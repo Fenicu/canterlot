@@ -475,7 +475,10 @@ async fn observation_upgrade_does_not_invent_a_provisional_result(pool: PgPool) 
     MIGRATOR.run(&pool).await.unwrap();
     assert_eq!(
         schema_newer_than(&pool, &old).await.unwrap(),
-        Some(SchemaNewer { from: 237, to: 236 })
+        Some(SchemaNewer {
+            from: MIGRATOR.iter().last().unwrap().version,
+            to: 236,
+        })
     );
     assert!(recorded(&pool, grant.issuance_id()).await.is_none());
     assert!(

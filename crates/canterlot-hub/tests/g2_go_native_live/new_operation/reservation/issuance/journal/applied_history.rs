@@ -473,7 +473,10 @@ async fn upgrade_does_not_certify_legacy_launch_facts(pool: PgPool) {
     MIGRATOR.run(&c.h.f.pool).await.unwrap();
     assert_eq!(
         schema_newer_than(&c.h.f.pool, &old).await.unwrap(),
-        Some(SchemaNewer { from: 237, to: 235 })
+        Some(SchemaNewer {
+            from: MIGRATOR.iter().last().unwrap().version,
+            to: 235,
+        })
     );
     assert!(c.h.established().await);
     assert!(!c.clean().await);

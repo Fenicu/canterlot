@@ -258,46 +258,70 @@ impl Fixture {
         }
     }
 
-    fn enqueue(
-        &self,
-        scope: NativeCommandScope,
-    ) -> (Result<(), NativeCommandEnqueueError>, ControlDown) {
-        let frame = ControlDown {
+    fn native_frames(scope: NativeCommandScope) -> [ControlDown; 2] {
+        let binding = wire::GoNativeExecutionBinding {
+            profile_name: "synthetic".into(),
+            harness: "opencode".into(),
+            native_profile_id: Uuid::now_v7().to_string(),
+            native_revision: Uuid::now_v7().to_string(),
+            usage_source: "synthetic".into(),
+            source_profile_id: Uuid::now_v7().to_string(),
+            source_binding_revision: Uuid::now_v7().to_string(),
+            account_revision: 1,
+            pair_generation: 1,
+            approval_request_id: Uuid::now_v7().to_string(),
+            restore_generation: scope.restore.to_string(),
+            target_machine_id: scope.machine.to_string(),
+            model: "opencode-go/demo".into(),
+            pricing: wire::GoPricing::Paid as i32,
+        };
+        let execution_id = Uuid::now_v7().to_string();
+        [
+            wire::command::Kind::GoNativeCompact(wire::GoNativeCompact {
+                binding: Some(binding.clone()),
+                compact: Some(Default::default()),
+            }),
+            wire::command::Kind::GoNativeSteer(wire::GoNativeSteer {
+                binding: Some(binding),
+                steer: Some(wire::SteerInput {
+                    input_id: Uuid::now_v7().to_string(),
+                    conversation_id: Uuid::now_v7().to_string(),
+                    expected_running_command_id: Uuid::now_v7().to_string(),
+                    ..Default::default()
+                }),
+            }),
+        ]
+        .map(|kind| ControlDown {
             msg: Some(control_down::Msg::Command(wire::Command {
                 command_id: Uuid::now_v7().to_string(),
                 dispatch_attempt: 1,
-                execution_id: Uuid::now_v7().to_string(),
+                execution_id: execution_id.clone(),
                 execution_generation: 1,
-                kind: Some(wire::command::Kind::GoNativeCompact(
-                    wire::GoNativeCompact {
-                        binding: Some(wire::GoNativeExecutionBinding {
-                            profile_name: "synthetic".into(),
-                            harness: "opencode".into(),
-                            native_profile_id: Uuid::now_v7().to_string(),
-                            native_revision: Uuid::now_v7().to_string(),
-                            usage_source: "synthetic".into(),
-                            source_profile_id: Uuid::now_v7().to_string(),
-                            source_binding_revision: Uuid::now_v7().to_string(),
-                            account_revision: 1,
-                            pair_generation: 1,
-                            approval_request_id: Uuid::now_v7().to_string(),
-                            restore_generation: scope.restore.to_string(),
-                            target_machine_id: scope.machine.to_string(),
-                            model: "opencode-go/demo".into(),
-                            pricing: wire::GoPricing::Paid as i32,
-                        }),
-                        compact: Some(Default::default()),
-                    },
-                )),
+                kind: Some(kind),
             })),
-        };
-        let result = self.registry.try_enqueue_native_command_with_gates(
+        })
+    }
+
+    fn enqueue(
+        &self,
+        scope: NativeCommandScope,
+        frame: ControlDown,
+    ) -> Result<(), NativeCommandEnqueueError> {
+        self.registry.try_enqueue_native_command_with_gates(
             ReleaseGates::tests_with_go_native_execution(),
             scope,
             &self.credential,
-            frame.clone(),
-        );
-        (result, frame)
+            frame,
+        )
+    }
+
+    fn assert_stale_scope(&self, scope: NativeCommandScope) {
+        for frame in Self::native_frames(scope) {
+            assert_eq!(
+                self.enqueue(scope, frame),
+                Err(NativeCommandEnqueueError::StaleScope)
+            );
+        }
     }
 
     fn availability(&self) -> Availability {
@@ -348,9 +372,16 @@ async fn assert_genuine_enables_enqueue(
     commands: &mut Streaming<ControlDown>,
 ) {
     assert_eq!(fx.availability(), Availability::Available);
-    let (result, frame) = fx.enqueue(scope);
-    assert_eq!(result, Ok(()));
-    assert_eq!(commands.message().await.unwrap(), Some(frame));
+    // Обе команды идут через одну очередь. Без отдельного допуска сжатия
+    // первой командой на проводе должно быть следующее за ним вливание.
+    let [compact, steer] = Fixture::native_frames(scope);
+    assert_eq!(fx.enqueue(scope, compact), Ok(()));
+    assert_eq!(fx.enqueue(scope, steer.clone()), Ok(()));
+    let received = tokio::time::timeout(Duration::from_secs(10), commands.message())
+        .await
+        .expect("timed out waiting for GoNativeSteer after Data acceptance")
+        .expect("Control failed while waiting for GoNativeSteer");
+    assert_eq!(received, Some(steer));
 }
 
 async fn reproduce(pool: PgPool, barrier: Option<Arc<CursorBarrier>>) {
@@ -390,10 +421,7 @@ async fn reproduce(pool: PgPool, barrier: Option<Arc<CursorBarrier>>) {
     assert!(data_a.data_incarnation != data_b.data_incarnation);
     assert!(a_control.message().await.unwrap().is_none());
     assert_eq!(fx.availability(), Availability::Degraded);
-    assert_eq!(
-        fx.enqueue(fresh).0,
-        Err(NativeCommandEnqueueError::StaleScope)
-    );
+    fx.assert_stale_scope(fresh);
 
     if let Some(barrier) = barrier {
         barrier.resume.notify_one();
@@ -406,10 +434,7 @@ async fn reproduce(pool: PgPool, barrier: Option<Arc<CursorBarrier>>) {
     assert_binding_rejected(&mut data).await;
     assert_eq!(fx.availability(), Availability::Degraded);
     for scope in [stale, fresh] {
-        assert_eq!(
-            fx.enqueue(scope).0,
-            Err(NativeCommandEnqueueError::StaleScope)
-        );
+        fx.assert_stale_scope(scope);
     }
 
     let (_genuine_tx, mut genuine) = fx.data(&data_b).await;
@@ -462,10 +487,7 @@ async fn distinct_hello_rejects_old_data_and_genuine_data_enables_native_enqueue
     let (_tx, mut stale_stream) = fx.data(&data_a).await;
     assert_binding_rejected(&mut stale_stream).await;
     assert_eq!(fx.availability(), Availability::Degraded);
-    assert_eq!(
-        fx.enqueue(fresh).0,
-        Err(NativeCommandEnqueueError::StaleScope)
-    );
+    fx.assert_stale_scope(fresh);
 
     let (data_tx, mut genuine) = fx.data(&data_b).await;
     assert_data_accepted(&mut genuine).await;
@@ -476,10 +498,7 @@ async fn distinct_hello_rejects_old_data_and_genuine_data_enables_native_enqueue
     drop(data_tx);
     assert!(genuine.message().await.unwrap().is_none());
     assert_eq!(fx.availability(), Availability::Degraded);
-    assert_eq!(
-        fx.enqueue(fresh).0,
-        Err(NativeCommandEnqueueError::StaleScope)
-    );
+    fx.assert_stale_scope(fresh);
 }
 
 #[tokio::test]
@@ -556,10 +575,7 @@ async fn unnegotiated_data_requires_control_acceptance_and_no_proof() {
     assert_data_accepted(&mut genuine).await;
     assert_eq!(fx.availability(), Availability::Available);
     let scope = fx.native_scope(&hello).await;
-    assert_eq!(
-        fx.enqueue(scope).0,
-        Err(NativeCommandEnqueueError::StaleScope)
-    );
+    fx.assert_stale_scope(scope);
 }
 
 fn legacy_truncation_hello(fx: &Fixture) -> wire::Hello {

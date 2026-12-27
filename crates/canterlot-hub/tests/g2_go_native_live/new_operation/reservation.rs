@@ -471,6 +471,26 @@ fn compact(execution: Uuid, binding: &pb::GoNativeExecutionBinding) -> pb::Comma
     )
 }
 
+async fn cancel_unsent_compact(
+    f: &Fixture,
+    tx: &mut Transaction<'_, Postgres>,
+    compact: &testkit::NativeReservation,
+) {
+    let cancelled = quota_turns::cancel_turn_before_transmission_in_tx(
+        tx,
+        f.scope().owner,
+        compact.command_id,
+        f.now().await,
+    )
+    .await
+    .unwrap();
+    assert!(cancelled.changed());
+    assert_eq!(
+        cancelled.assignment().state,
+        quota_turns::TurnState::Cancelled
+    );
+}
+
 #[tokio::test]
 async fn reservation_review_start_pins_fresh_and_resume_intent() {
     let pool = testkit::db().await;
@@ -534,16 +554,21 @@ async fn reservation_review_pending_switch_cannot_become_effective_binding() {
     let mut tx = f.pool.begin().await.unwrap();
     start(&f, &mut tx, conversation, execution, &binding).await;
     let first = compact(execution, &binding);
-    assert!(
-        reserve(&f, &mut tx, conversation, Uuid::now_v7(), &first)
-            .await
-            .is_some()
-    );
+    let reserved = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &first)
+        .await
+        .expect("compact before switch");
 
     let mut switched = binding.clone();
     switched.pricing = pb::GoPricing::Free as i32;
     let change = input(conversation, execution, &switched);
     let operation = Uuid::now_v7();
+    assert!(
+        reserve(&f, &mut tx, conversation, operation, &change)
+            .await
+            .is_none(),
+        "outstanding compact must block an explicit switch"
+    );
+    cancel_unsent_compact(&f, &mut tx, &reserved).await;
     let recorded = reserve(&f, &mut tx, conversation, operation, &change)
         .await
         .expect("explicit queued switch");
@@ -2120,11 +2145,9 @@ async fn authority_pins_direct_actor_and_approval_across_revocation() {
         .is_none()
     );
     assert!(reserve_as(&f, &mut tx, compact_key, actor).await.is_none());
-    assert!(
-        reserve_as(&f, &mut tx, compact_key, DirectOwner { owner })
-            .await
-            .is_some()
-    );
+    let owner_compact = reserve_as(&f, &mut tx, compact_key, DirectOwner { owner })
+        .await
+        .expect("owner may reserve compact");
     assert!(revalidate(&f, &mut tx, key).await);
     assert!(!revalidate(&f, &mut tx, operation_key(conversation, &msg)).await);
     quota_turns::mark_turn_uncertain_in_tx(&mut tx, owner, reserved.command_id, f.now().await)
@@ -2193,15 +2216,19 @@ async fn authority_pins_direct_actor_and_approval_across_revocation() {
             .is_none()
     );
     let fresh = input(conversation, execution, &binding);
+    let fresh_key = operation_key(conversation, &fresh);
     assert!(
-        reserve_as(
-            &f,
-            &mut tx,
-            operation_key(conversation, &fresh),
-            delegated(replacement)
-        )
-        .await
-        .is_some()
+        reserve_as(&f, &mut tx, fresh_key, delegated(replacement))
+            .await
+            .is_none(),
+        "outstanding owner compact must block fresh input even with a new grant"
+    );
+    cancel_unsent_compact(&f, &mut tx, &owner_compact).await;
+    assert!(reserve_as(&f, &mut tx, fresh_key, actor).await.is_none());
+    assert!(
+        reserve_as(&f, &mut tx, fresh_key, delegated(replacement))
+            .await
+            .is_some()
     );
     tx.commit().await.unwrap();
 
