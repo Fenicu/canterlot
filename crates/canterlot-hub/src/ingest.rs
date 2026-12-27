@@ -578,7 +578,8 @@ impl Ingest {
             None
         };
         let screened = self.journal_screen(machine_id, journal_id).await?;
-        self.screen_older_replays(credential, screened, batch, up_to_seq)
+        let entry_seq = up_to_seq;
+        self.screen_older_replays(credential, screened, batch, entry_seq)
             .await?;
         let mut execution_id = None;
         let mut reused = Vec::new();
@@ -588,9 +589,13 @@ impl Ingest {
                 .as_ref()
                 .map(|body| Sha256::digest(body.encode_to_vec()).to_vec());
             if record.seq < up_to_seq {
-                // Номер закоммичен, и запись с ним пришла снова. Расхождение — только
-                // номер выше потерянной точки обрезки: он занят записью, которую
-                // хранилище машины не сохранило. Обычный повтор ниже неё не событие.
+                // Пачка или другой приём могли сдвинуть голову. Эти номера
+                // ещё не проверялись, даже если на входе номер был головой.
+                if record.seq >= entry_seq {
+                    self.screen_replays(credential, screened, &[record]).await?;
+                }
+                // Диагностика повторной выдачи номера нужна выше потерянной
+                // точки обрезки, где хранилище машины утратило исходную запись.
                 if is_reused(record.seq, lost_from) {
                     reused.push(record.seq);
                 }
@@ -844,18 +849,24 @@ impl Ingest {
         batch: &JournalRecords,
         head: u64,
     ) -> Result<(), IngestError> {
-        if !journal.active {
-            return Ok(());
-        }
         let older: Vec<_> = batch
             .records
             .iter()
             .filter(|record| record.seq < head)
             .collect();
-        if older.is_empty() {
+        self.screen_replays(credential, journal, &older).await
+    }
+
+    async fn screen_replays(
+        &self,
+        credential: &[u8],
+        journal: applied_history::Journal,
+        records: &[&JournalRecord],
+    ) -> Result<(), IngestError> {
+        if !journal.active || records.is_empty() {
             return Ok(());
         }
-        let candidates = applied_history::replay_candidates(&self.pool, journal, &older).await?;
+        let candidates = applied_history::replay_candidates(&self.pool, journal, records).await?;
         if candidates.is_empty() {
             return Ok(());
         }
