@@ -19,7 +19,7 @@
     { value: '', label: 'Без профиля' },
     ...rows.map((row, index) => ({
       value: selectable(row) ? row.revision : `blocked:${index}`,
-      label: row.label,
+      label: row.status === 'known_free' ? `${row.label} · Бесплатная модель` : row.label,
       disabled: !selectable(row)
     }))
   ]);

@@ -1,7 +1,7 @@
 use canterlot_proto::go_native_execution::valid_binding;
 use canterlot_proto::worker::v1::GoNativeExecutionBinding;
 use chrono::{DateTime, Utc};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::{
@@ -75,6 +75,29 @@ pub struct ExecutionProof {
     pub checked_at: DateTime<Utc>,
     pub measurement: ExecutionMeasurement,
     pub(super) control: ExecutionControl,
+}
+
+/// Текущая активация должна назначать эту машину и завершить старую эпоху.
+pub(super) async fn verified_activation_in_tx(
+    conn: &mut PgConnection,
+    scope: Scope,
+    account: &str,
+    activation: &go_usage::NamedActivation,
+) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
+    let (Some(epoch), Some(confirmation)) =
+        (activation.activation_epoch, activation.confirmation_id)
+    else {
+        return Ok(None);
+    };
+    if epoch.is_nil()
+        || confirmation.is_nil()
+        || activation.polling_machine_id != Some(scope.machine)
+        || !legacy_drain::cutover_matches_in_tx(conn, scope.owner, account, true, Some(epoch))
+            .await?
+    {
+        return Ok(None);
+    }
+    Ok(Some((epoch, confirmation)))
 }
 
 /// Получить точную привязку и, для платной модели, текущий именованный замер.
@@ -201,18 +224,11 @@ pub async fn prove_execution_in_tx(
     else {
         return Ok(None);
     };
-    let (Some(epoch), Some(confirmation)) =
-        (activation.activation_epoch, activation.confirmation_id)
+    let Some((epoch, confirmation)) =
+        verified_activation_in_tx(tx, scope, account, &activation).await?
     else {
         return Ok(None);
     };
-    if epoch.is_nil()
-        || confirmation.is_nil()
-        || activation.polling_machine_id != Some(scope.machine)
-        || !legacy_drain::cutover_matches_in_tx(tx, scope.owner, account, true, Some(epoch)).await?
-    {
-        return Ok(None);
-    }
 
     let checked_at = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&mut **tx)

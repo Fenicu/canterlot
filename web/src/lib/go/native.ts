@@ -2,7 +2,7 @@ import { isGoCandidate } from '#lib/goBinding.js';
 import type { GoAccountsView, GoConsumerScope, GoNativeChoice } from './types.js';
 
 /** Хаб сверяет цель вместе с ревизией. Метка подписки не задаёт GoIntentInput. */
-export type NativeSelection = GoNativeChoice & { status: 'measured'; revision: string };
+export type NativeSelection = GoNativeChoice & { status: 'measured' | 'known_free'; revision: string };
 
 export function nativeCatalog(view: GoAccountsView | null, machineId: string, harness: string): GoNativeChoice[] {
   const rows = view?.native_choices;
@@ -24,7 +24,8 @@ export function nativeChoicesFor(rows: GoNativeChoice[], scope: GoConsumerScope 
 }
 
 export function selectable(row: GoNativeChoice): row is NativeSelection {
-  return row.status === 'measured' && typeof row.revision === 'string' && row.revision.trim() !== '';
+  return (row.status === 'measured' || row.status === 'known_free') &&
+    typeof row.revision === 'string' && row.revision.trim() !== '';
 }
 
 export function nativeReason(row: GoNativeChoice): string {
@@ -39,7 +40,8 @@ export function nativeReason(row: GoNativeChoice): string {
 
 export function selectionMatches(selection: NativeSelection, current: GoNativeChoice[]): boolean {
   return current.some((row) =>
-    selectable(row) && row.revision === selection.revision && row.label === selection.label &&
+    selectable(row) && row.status === selection.status && row.revision === selection.revision &&
+    row.label === selection.label &&
     row.machine_id === selection.machine_id && row.harness === selection.harness &&
     row.model === selection.model && row.effort === selection.effort
   );

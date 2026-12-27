@@ -13,12 +13,13 @@ use uuid::Uuid;
 
 use super::{
     ApprovalError, ApprovalReceipt, PairBinding, Scope, approved_pair_in_tx,
-    snapshot_matches_binding,
+    proof::verified_activation_in_tx, snapshot_matches_binding,
 };
 use crate::go_declarations::SourceState;
+use crate::go_named::{GoPricing, NamedError};
 use crate::go_usage;
 use crate::quota_lifecycle::CurrentGoSnapshot;
-use crate::session::{NativeCatalogRead, Registry};
+use crate::session::{NativeCatalogRead, NativeCommandScope, Registry};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -29,6 +30,8 @@ pub enum GoNativeChoiceStatus {
     AwaitingMeasurement,
     /// Есть свежий именованный замер подтверждённой пары. Оплата и запуск не проверялись.
     Measured,
+    /// Цена модели известна и равна нулю. Замер платных окон для выбора не нужен.
+    KnownFree,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -45,14 +48,70 @@ pub struct GoNativeChoice {
     pub revision: Option<String>,
 }
 
-/// Решение владельца неизменно закреплено за поколением и обеими ревизиями.
-/// Новое решение или повторная активация требуют нового выбора на телефоне.
-pub(super) fn revision(request: Uuid, epoch: Uuid) -> String {
+/// Сохраняем прежнюю ревизию платного выбора. Бесплатная ревизия закрепляет
+/// класс цены и точную модель, чтобы подорожание потребовало нового выбора.
+pub(super) fn revision(request: Uuid, epoch: Uuid, pricing: GoPricing, model: &str) -> String {
     let mut hash = Sha256::new();
-    hash.update(b"canterlot:go-native-choice:v1:");
+    match pricing {
+        GoPricing::Paid => hash.update(b"canterlot:go-native-choice:v1:"),
+        GoPricing::Free => hash.update(b"canterlot:go-native-choice:known-free:v1:"),
+    }
     hash.update(request.as_bytes());
     hash.update(epoch.as_bytes());
+    if pricing == GoPricing::Free {
+        hash.update(model.as_bytes());
+    }
     URL_SAFE_NO_PAD.encode(hash.finalize())
+}
+
+enum Pairing {
+    Blocked(GoNativeChoiceStatus),
+    Approved {
+        request: Uuid,
+        measured_epoch: Option<Uuid>,
+        free_epoch: Option<Uuid>,
+    },
+}
+
+impl Pairing {
+    async fn choice(
+        &self,
+        conn: &mut PgConnection,
+        registry: &Registry,
+        owner: Uuid,
+        model: &str,
+    ) -> Result<(GoNativeChoiceStatus, Option<String>), sqlx::Error> {
+        use GoNativeChoiceStatus::*;
+        let (request, measured_epoch, free_epoch) = match *self {
+            Self::Approved {
+                request,
+                measured_epoch,
+                free_epoch,
+            } => (request, measured_epoch, free_epoch),
+            Self::Blocked(status) => return Ok((status, None)),
+        };
+        let pricing = registry
+            .named_authority()
+            .resolve_price(conn, owner, model)
+            .await;
+        Ok(match pricing {
+            Ok(GoPricing::Free) => match free_epoch {
+                Some(epoch) => (
+                    KnownFree,
+                    Some(revision(request, epoch, GoPricing::Free, model)),
+                ),
+                None => (SourceUnavailable, None),
+            },
+            Err(NamedError::Db(error)) => return Err(error),
+            _ => match measured_epoch {
+                Some(epoch) => (
+                    Measured,
+                    Some(revision(request, epoch, GoPricing::Paid, model)),
+                ),
+                None => (AwaitingMeasurement, None),
+            },
+        })
+    }
 }
 
 async fn pairing(
@@ -62,30 +121,42 @@ async fn pairing(
     live: &NativeCatalogRead,
     entry: &GoNativeCatalogEntry,
     reading: Option<&CurrentGoSnapshot>,
-) -> Result<(GoNativeChoiceStatus, Option<String>), sqlx::Error> {
+    start_available: bool,
+) -> Result<Pairing, sqlx::Error> {
     use GoNativeChoiceStatus::*;
     if !live.sources.iter().any(|source| {
         source.account == entry.usage_source && source.source_state == SourceState::Ready
     }) {
-        return Ok((SourceUnavailable, None));
+        return Ok(Pairing::Blocked(SourceUnavailable));
     }
     let Some((binding, receipt)) = approved_pair_in_tx(conn, registry, scope, &entry.profile_name)
         .await
         .map_err(|ApprovalError::Db(error)| error)?
     else {
-        return Ok((Unapproved, None));
+        return Ok(Pairing::Blocked(Unapproved));
     };
     let account = &entry.usage_source;
-    if !named_reading(conn, &binding, &receipt, reading).await? {
-        return Ok((AwaitingMeasurement, None));
-    }
-    let Some(epoch) = go_usage::load_named_activation_in_tx(conn, scope.owner, account)
-        .await?
-        .and_then(|row| row.activation_epoch)
-    else {
-        return Ok((AwaitingMeasurement, None));
+    let activation = go_usage::load_named_activation_in_tx(conn, scope.owner, account).await?;
+    let measured_epoch = match activation.as_ref().and_then(|row| row.activation_epoch) {
+        Some(epoch) if named_reading(conn, &binding, &receipt, reading).await? => Some(epoch),
+        _ => None,
     };
-    Ok((Measured, Some(revision(receipt.request_id, epoch))))
+    let free_epoch = if start_available
+        && let Some(activation) = activation.as_ref()
+        && let Some((epoch, _)) =
+            verified_activation_in_tx(conn, scope, account, activation).await?
+        && go_usage::has_unique_poll_declaration_in_tx(conn, scope.owner, account, scope.machine)
+            .await?
+    {
+        Some(epoch)
+    } else {
+        None
+    };
+    Ok(Pairing::Approved {
+        request: receipt.request_id,
+        measured_epoch,
+        free_epoch,
+    })
 }
 
 pub(super) async fn named_reading(
@@ -146,13 +217,22 @@ pub(crate) async fn inventory_in_tx(
             control,
             restore,
         };
+        let command_scope = NativeCommandScope {
+            owner,
+            machine,
+            connection: control,
+            restore,
+            incarnation: live.incarnation,
+            report_generation: live.report_generation,
+        };
+        let start_data = registry.go_native_start_data(command_scope);
         let mut choices = Vec::new();
         for entry in &live.catalog.entries {
             // Отсутствующие и незавершённые профили не задают точной цели.
             if entry.models.is_empty() {
                 continue;
             }
-            let (status, revision) = if supported {
+            let pair = if supported {
                 pairing(
                     conn,
                     registry,
@@ -160,12 +240,14 @@ pub(crate) async fn inventory_in_tx(
                     &live,
                     entry,
                     readings.get(&entry.usage_source),
+                    start_data.is_some(),
                 )
                 .await?
             } else {
-                (GoNativeChoiceStatus::Unsupported, None)
+                Pairing::Blocked(GoNativeChoiceStatus::Unsupported)
             };
             for model in &entry.models {
+                let (status, revision) = pair.choice(conn, registry, owner, &model.model).await?;
                 for effort in &model.efforts {
                     choices.push(GoNativeChoice {
                         label: entry.usage_source.clone(),
@@ -184,6 +266,14 @@ pub(crate) async fn inventory_in_tx(
             live.incarnation == after.incarnation
                 && live.report_generation == after.report_generation
         }) {
+            if start_data.is_some() && registry.go_native_start_data(command_scope) != start_data {
+                for choice in &mut choices {
+                    if choice.status == GoNativeChoiceStatus::KnownFree {
+                        choice.status = GoNativeChoiceStatus::SourceUnavailable;
+                        choice.revision = None;
+                    }
+                }
+            }
             result.extend(choices);
         }
     }
