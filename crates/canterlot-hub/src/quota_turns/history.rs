@@ -5,36 +5,47 @@ use super::TurnWorkload;
 use crate::quota_identity::QuotaPair;
 
 // Архив принадлежит базовой нагрузке по метке или по UUID из состояния
-// опроса. Живые назначения и остатки завершений входят в неё только по метке.
+// опроса. Живые назначения и остатки завершений входят в неё только по метке,
+// кроме отдельной нативной проверки, которая сверяет тот же UUID профиля.
 macro_rules! base_workload_ctes {
-    () => {
-        "with poll as (
-            select source_profile_id
-              from go_usage_poll_state
-             where owner_id=$1 and provider=$2 and account=$3
-         ), live as (
-            select count(*) filter (
-                     where billing='paid' and state in ('assigned','active','uncertain')
-                   ) as paid,
-                   count(*) filter (
-                     where billing='free' and state in ('assigned','active','uncertain')
-                   ) as free,
-                   count(*) filter (where billing='paid' and state='uncertain') as uncertain
-              from quota_turn_assignments
-             where owner_id=$1 and subscription=$2 and account=$3
-         ), purged as (
-            select coalesce(sum(a.unresolved_paid),0)::bigint as paid
-              from go_purged_paid_workload a
-              left join poll p on true
-             where a.owner_id=$1 and a.subscription=$2
-               and (a.account=$3 or a.source_profile_id=p.source_profile_id)
-         ), base as (
-            select live.paid, live.free, live.uncertain, purged.paid as purged_paid,
-                   (select coalesce(sum(outstanding_paid),0)::bigint
-                      from go_completed_paid_workload
-                     where owner_id=$1 and provider=$2 and account=$3) as completed_paid
-              from live cross join purged
-         )"
+    ($live_source:literal, $completed_source:literal) => {
+        concat!(
+            "with poll as (
+                select source_profile_id
+                  from go_usage_poll_state
+                 where owner_id=$1 and provider=$2 and account=$3
+             ), live as (
+                select count(*) filter (
+                         where a.billing='paid' and a.state in ('assigned','active','uncertain')
+                       ) as paid,
+                       count(*) filter (
+                         where a.billing='free' and a.state in ('assigned','active','uncertain')
+                       ) as free,
+                       count(*) filter (where a.billing='paid' and a.state='uncertain') as uncertain
+                  from quota_turn_assignments a
+                  left join poll p on true
+                 where a.owner_id=$1 and a.subscription=$2
+                   and (a.account=$3",
+            $live_source,
+            ")
+             ), purged as (
+                select coalesce(sum(a.unresolved_paid),0)::bigint as paid
+                  from go_purged_paid_workload a
+                  left join poll p on true
+                 where a.owner_id=$1 and a.subscription=$2
+                   and (a.account=$3 or a.source_profile_id=p.source_profile_id)
+             ), base as (
+                select live.paid, live.free, live.uncertain, purged.paid as purged_paid,
+                       (select coalesce(sum(c.outstanding_paid),0)::bigint
+                          from go_completed_paid_workload c
+                          left join poll p on true
+                         where c.owner_id=$1 and c.provider=$2
+                           and (c.account=$3",
+            $completed_source,
+            ")) as completed_paid
+                  from live cross join purged
+             )"
+        )
     };
 }
 
@@ -72,12 +83,36 @@ pub async fn turn_workload_in_tx(
     pair: &QuotaPair,
 ) -> Result<TurnWorkload, sqlx::Error> {
     validate_candidate(owner_id, pair)?;
-    let row = sqlx::query_as(concat!(base_workload_ctes!(), " select * from base"))
+    let row = sqlx::query_as(concat!(base_workload_ctes!("", ""), " select * from base"))
         .bind(owner_id)
         .bind(&pair.subscription)
         .bind(&pair.account)
         .fetch_one(conn)
         .await?;
+    Ok(base_workload(row))
+}
+
+/// Нативная явная проверка видит также незавершённые и неотражённые платные
+/// ходы того же профиля-источника под прежней меткой. Разные профили не
+/// смешиваются, а архив и раньше следовал UUID из состояния опроса.
+pub(crate) async fn native_workload_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pair: &QuotaPair,
+) -> Result<TurnWorkload, sqlx::Error> {
+    validate_candidate(owner_id, pair)?;
+    let row = sqlx::query_as(concat!(
+        base_workload_ctes!(
+            " or (a.billing='paid' and a.completion_profile_id=p.source_profile_id)",
+            " or c.source_profile_id=p.source_profile_id"
+        ),
+        " select * from base"
+    ))
+    .bind(owner_id)
+    .bind(&pair.subscription)
+    .bind(&pair.account)
+    .fetch_one(conn)
+    .await?;
     Ok(base_workload(row))
 }
 
@@ -123,7 +158,7 @@ pub(crate) async fn historical_workload_in_tx(
     // Непрерывная ротация сохраняет пин через declaration_lineage. Точное
     // текущее объявление и поколение установки уже проверяет представление.
     let rows = sqlx::query_as::<_, SnapshotRow>(concat!(
-        base_workload_ctes!(),
+        base_workload_ctes!("", ""),
         ", candidate as (
             select pin.id, pin.restore_generation
               from go_current_managed_named_sources s
