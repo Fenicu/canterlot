@@ -1709,11 +1709,11 @@ pub(crate) async fn apply_native_input_sj_in_tx(
                 execution_state.as_str(),
                 "stopped" | "failed" | "owner_lost"
             );
-            let next_slot = match previous_slot {
+            let next_slot = match &previous_slot {
                 RunSlot::Dispatching {
                     input_id: slot_input,
                     attempt: slot_attempt,
-                } if slot_input == input_id && slot_attempt == base.dispatch_attempt => {
+                } if *slot_input == input_id && *slot_attempt == base.dispatch_attempt => {
                     if terminal {
                         RunSlot::Free
                     } else {
@@ -1721,7 +1721,7 @@ pub(crate) async fn apply_native_input_sj_in_tx(
                     }
                 }
                 RunSlot::Free if !terminal => RunSlot::Running { input_id },
-                slot => slot,
+                _ => previous_slot.clone(),
             };
             let pause = PauseReason::UnconfirmedDelivery { input_id };
             let pause_changed = queue.pause_reasons.0.contains(&pause);
