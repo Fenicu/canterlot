@@ -47,8 +47,8 @@ async fn fixture(pool: &PgPool) -> GrantNative {
     sqlx::raw_sql(
         "create schema grant_fixture;
          create sequence grant_fixture.resumed;
-         create table grant_fixture.sample (at_time timestamptz, delayed boolean, waiter int);
-         insert into grant_fixture.sample values(null, false, null);
+         create table grant_fixture.sample (at_time timestamptz, delayed boolean, waiter int, vxid text);
+         insert into grant_fixture.sample values(null, false, null, null);
          create function grant_fixture.clock_timestamp() returns timestamptz
          language plpgsql volatile as $$
          declare sampled timestamptz; delayed_sample boolean;
@@ -59,7 +59,11 @@ async fn fixture(pool: &PgPool) -> GrantNative {
            ) then
              return pg_catalog.clock_timestamp();
            end if;
-           if exists(select 1 from grant_fixture.sample where waiter=pg_backend_pid()) then
+           if exists (
+               select 1 from grant_fixture.sample s join pg_locks l
+                 on l.pid=s.waiter and l.virtualtransaction=s.vxid
+               where s.waiter=pg_backend_pid() and l.granted and l.locktype='virtualxid'
+           ) then
              perform nextval('grant_fixture.resumed');
            end if;
            select coalesce(at_time,pg_catalog.clock_timestamp()), delayed
@@ -128,6 +132,32 @@ async fn ship_unknown(n: &GrantNative, journal: Uuid, pool: &PgPool, sj: bool) {
     );
 }
 
+// При обработке сигнала процесс может выйти из WaitLatch, оставаясь в
+// очереди того же замка. Метка ожидания нужна при входе и для диагностики.
+// Непрерывность доказываем по самой заявке, включая момент её постановки.
+#[derive(Debug, PartialEq, Eq, sqlx::FromRow)]
+struct GrantWait {
+    pid: i32,
+    vxid: String,
+    holder_xid: String,
+    query: String,
+    query_start: DateTime<Utc>,
+    wait_start: DateTime<Utc>,
+}
+
+#[derive(Debug, sqlx::FromRow)]
+struct Observation {
+    #[sqlx(flatten)]
+    request: GrantWait,
+    wait_event_type: Option<String>,
+    wait_event: Option<String>,
+}
+
+// pg_stat_activity может обрезать конец длинного запроса записи события.
+const APPEND: &str = "with next_seq as ( insert into scope_counters (scope, last_seq) values ($1, 1) \
+    on conflict (scope) do update set last_seq = scope_counters.last_seq + 1 returning last_seq \
+    ), inserted as ( insert into events (id, scope, scope_seq, kind, conversation_id, execution_id,";
+
 // Держатель владеет ровно одной строкой. Для Control соединение выбирает
 // сам хаб. Устанавливаем его PID по точным запросу, XID и физической строке,
 // затем до снятия барьера проверяем тот же PID второй раз.
@@ -160,7 +190,9 @@ impl Barrier {
                     .fetch_one(&mut *tx)
                     .await
                     .unwrap(),
-                "select i.state,i.cancel_requested,%from inputs i%for update",
+                "select i.state,i.cancel_requested,i.service_note,i.owner_authored,i.direct_owner_input, \
+                 i.origin is null as no_origin,i.retry_of is null as no_retry,i.content from inputs i \
+                 where i.id=$1 and i.command_id=$2 and i.conversation_id=$3 and i.owner_id=$4 for update",
             )
         } else if stage == Stage::Issue {
             (
@@ -172,7 +204,7 @@ impl Barrier {
                 .fetch_one(&mut *tx)
                 .await
                 .unwrap(),
-                "with next_seq as (%insert into scope_counters%",
+                APPEND,
             )
         } else {
             sqlx::query("update grant_fixture.sample set delayed=true")
@@ -197,41 +229,87 @@ impl Barrier {
         }
     }
 
-    async fn waiter(&self, observer: &mut sqlx::PgConnection) -> Option<i32> {
-        sqlx::query_scalar(
-            "select a.pid from pg_stat_activity a
-             join pg_locks t on t.pid=a.pid and t.locktype='tuple' and t.granted
-             join pg_locks w on w.pid=a.pid and w.locktype='transactionid' and not w.granted
-             join pg_locks h on h.transactionid=w.transactionid and h.granted and h.pid=$1
-             where a.datname=current_database() and a.application_name='grant_fixture'
-               and a.wait_event_type='Lock' and pg_blocking_pids(a.pid)=array[$1]
-               and t.relation=$2::text::regclass and format('(%s,%s)',t.page,t.tuple)=$3
-               and a.query like $4",
+    async fn waiter(&self, observer: &mut sqlx::PgConnection) -> Option<Observation> {
+        // Сначала берём один снимок замков, затем читаем активность найденного
+        // PID. Иначе можно получить query_start ещё от Bind, а замки уже от
+        // Execute того же SQL. OFFSET 0 сохраняет зависимый подзапрос LATERAL.
+        let mut rows = sqlx::query_as::<_, Observation>(
+            "with locks as materialized (select * from pg_locks)
+             select a.pid, w.virtualtransaction as vxid, h.transactionid::text as holder_xid,
+                    a.query, a.query_start, w.waitstart as wait_start, a.wait_event_type, a.wait_event
+             from locks w
+             join locks t on t.pid=w.pid and t.virtualtransaction=w.virtualtransaction
+               and t.locktype='tuple' and t.granted and t.relation=$2::text::regclass
+               and format('(%s,%s)',t.page,t.tuple)=$3
+             join locks h on h.transactionid=w.transactionid and h.granted and h.pid=$1
+               and h.locktype='transactionid' and h.mode='ExclusiveLock'
+             cross join lateral (
+                 select pid, query, query_start, wait_event_type, wait_event
+                 from pg_stat_activity
+                 where pid=w.pid and datid=t.database and datname=current_database()
+                   and application_name='grant_fixture' and state='active'
+                 offset 0
+             ) a
+             where w.locktype='transactionid' and not w.granted and w.mode='ShareLock'
+               and w.waitstart is not null and pg_blocking_pids(a.pid)=array[$1]
+               and case when $5 then starts_with(regexp_replace(a.query, '\\s+', ' ', 'g'), $4)
+                        else regexp_replace(a.query, '\\s+', ' ', 'g')=$4 end",
         )
         .bind(self.holder)
         .bind(self.relation)
         .bind(&self.tuple)
         .bind(self.query)
-        .fetch_optional(observer)
+        .bind(self.query == APPEND)
+        .fetch_all(observer)
         .await
-        .unwrap()
+        .unwrap();
+        assert!(rows.len() <= 1, "ambiguous grant barrier: {rows:?}");
+        rows.pop()
+    }
+
+    async fn arrive(&self, observer: &mut sqlx::PgConnection, pid: Option<i32>) -> GrantWait {
+        let first = observe_backend(async || {
+            self.waiter(observer).await.filter(|o| {
+                o.wait_event_type.as_deref() == Some("Lock")
+                    && o.wait_event.as_deref() == Some("transactionid")
+            })
+        })
+        .await
+        .unwrap_or_else(|| {
+            panic!(
+                "no grant wait: pid={pid:?} holder={} {}{}",
+                self.holder, self.relation, self.tuple
+            )
+        });
+        if let Some(pid) = pid {
+            assert_eq!(first.request.pid, pid, "wrong waiter: {first:?}");
+        }
+        first.request
+    }
+
+    async fn confirm(&self, observer: &mut sqlx::PgConnection, first: &GrantWait) {
+        let second = self.waiter(observer).await;
+        if second.as_ref().map(|o| &o.request) != Some(first) {
+            let activity: Option<String> = sqlx::query_scalar(
+                "select format('state=%s event=%s.%s blockers=%s query=%s',
+                               state,wait_event_type,wait_event,pg_blocking_pids(pid),query)
+                 from pg_stat_activity where datname=current_database() and pid=$1",
+            )
+            .bind(first.pid)
+            .fetch_optional(observer)
+            .await
+            .unwrap();
+            panic!(
+                "lost barrier: holder={} {}{} first={first:?} second={second:?} current={activity:?}",
+                self.holder, self.relation, self.tuple
+            );
+        }
     }
 
     async fn release(mut self, pool: &PgPool, n: &GrantNative, change: Change, pid: Option<i32>) {
         let mut observer = pool.acquire().await.unwrap();
-        let waiter = timeout(WAIT, async {
-            loop {
-                if let Some(pid) = self.waiter(&mut observer).await {
-                    break pid;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .expect("exact grant row barrier");
-        if let Some(pid) = pid {
-            assert_eq!(waiter, pid);
-        }
+        let waiter = self.arrive(&mut observer, pid).await;
+        let mut sampled = None;
         match change {
             Change::Stop => publish_stop(n, n.cj).await,
             Change::OtherJournal => publish_stop(n, Uuid::now_v7()).await,
@@ -253,27 +331,23 @@ impl Barrier {
                 };
                 assert_eq!(now >= reset, change == Change::Reset);
                 assert_eq!(now > started + TimeDelta::minutes(5), change == Change::Age);
-                sqlx::query("update grant_fixture.sample set at_time=$1,delayed=false")
-                    .bind(now)
-                    .execute(&mut *self.tx)
-                    .await
-                    .unwrap();
+                sampled = Some(now);
             }
         }
-        // Признак следующего чтения именно этим соединением переживает
-        // откат выдачи. Таймаут на барьере не засчитываем за отказ Control.
-        if pid.is_none() {
-            sqlx::query("update grant_fixture.sample set waiter=$1")
-                .bind(waiter)
-                .execute(&mut *self.tx)
-                .await
-                .unwrap();
+        // Метка следующего чтения в той же транзакции переживает её откат.
+        // Повторное использование соединения после таймаута не подходит.
+        if sampled.is_some() || pid.is_none() {
+            sqlx::query(
+                "update grant_fixture.sample set at_time=$1, delayed=false, waiter=$2, vxid=$3",
+            )
+            .bind(sampled)
+            .bind(waiter.pid)
+            .bind(&waiter.vxid)
+            .execute(&mut *self.tx)
+            .await
+            .unwrap();
         }
-        assert_eq!(
-            self.waiter(&mut observer).await,
-            Some(waiter),
-            "lost barrier"
-        );
+        self.confirm(&mut observer, &waiter).await;
         self.tx.commit().await.unwrap();
     }
 }
@@ -400,14 +474,6 @@ async fn race(pool: PgPool, stage: Stage, change: Change) {
             };
             let marker = send_marker(&n).await;
             wrappers = delivered_wrappers(&drain_until_marker(&mut n.g.f.peer, marker).await);
-            if stage == Stage::Dequeue {
-                let resumed: bool =
-                    sqlx::query_scalar("select is_called from grant_fixture.resumed")
-                        .fetch_one(&pool)
-                        .await
-                        .unwrap();
-                assert!(resumed, "dequeue did not resume after the lock");
-            }
             assert_control_alive(&mut n.g.f.peer, 587).await;
             assert_after_issue_charge(&n, &draft).await;
             let saved: Uuid = sqlx::query_scalar(
@@ -426,6 +492,19 @@ async fn race(pool: PgPool, stage: Stage, change: Change) {
             }
         }
     };
+    if stage == Stage::Dequeue || matches!(change, Change::Age | Change::Reset | Change::Fresh) {
+        let resumed: bool = sqlx::query_scalar("select is_called from grant_fixture.resumed")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+        assert!(
+            resumed,
+            "{stage:?} {change:?} did not resume after the lock"
+        );
+    }
+    if stage == Stage::Issue && success {
+        assert_after_issue_charge(&n, &draft).await;
+    }
     let after = state(&n).await;
     let published: (i64, i64) = sqlx::query_as(
         "select count(*) filter (where kind='queue_state_changed'
@@ -674,19 +753,18 @@ async fn publishing(pool: PgPool, related: bool) {
         .fetch_one(&mut *tx)
         .await
         .unwrap(),
-        query: "with next_seq as (%insert into scope_counters%",
+        query: APPEND,
         tx,
     };
     let sender = clock_pool(&pool, 1).await;
     let pid = locks::pid(&mut sender.acquire().await.unwrap()).await;
     let mut observer = pool.acquire().await.unwrap();
     let issue = async {
-        let waiter = observe_backend(async || barrier.waiter(&mut observer).await).await;
-        assert_eq!(waiter, Some(pid));
+        let waiter = barrier.arrive(&mut observer, Some(pid)).await;
         let result = timeout(WAIT, n.issue(ticket))
             .await
             .expect("grant waited for stop");
-        assert_eq!(barrier.waiter(&mut observer).await, Some(pid));
+        barrier.confirm(&mut observer, &waiter).await;
         barrier.tx.commit().await.unwrap();
         result
     };
@@ -770,4 +848,126 @@ async fn stop_after_issue_decision_cannot_commit_first() {
 async fn dequeue_wait_unrelated_sj_stop() {
     let pool = testkit::db().await;
     race(pool, Stage::Dequeue, Change::OtherSj).await;
+}
+
+// Воспроизводим разрыв между показаниями pg_stat_activity и таблицей замков.
+// Только наблюдатель видит пустую метку, только после UPDATE в транзакции
+// держателя. Запрос выдачи, очередь ожидания и оба PID настоящие.
+#[tokio::test]
+async fn issue_still_blocked_without_wait_event_after_mutation() {
+    let pool = testkit::db().await;
+    sqlx::query("create sequence masked_event")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let observers = PgPoolOptions::new()
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query(
+                    "create temporary view pg_stat_activity as
+                     select datname, datid, pid, application_name, state, query, query_start,
+                            xact_start, backend_xid, backend_start, wait_event,
+                            case when datname=current_database() and application_name='grant_fixture'
+                              and exists (
+                                select 1 from pg_locks
+                                where pid=any(pg_blocking_pids(a.pid)) and granted
+                                  and relation=to_regclass('grant_fixture.sample')
+                                  and mode='RowExclusiveLock'
+                              ) then (select null::text where nextval('masked_event') > 0)
+                              else wait_event_type end as wait_event_type
+                       from pg_catalog.pg_stat_activity a",
+                )
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    race(observers, Stage::Issue, Change::Age).await;
+    let masked: bool = sqlx::query_scalar("select is_called from masked_event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        masked,
+        "second observation did not exercise the missing event"
+    );
+}
+
+// Оба запроса ждут один XID с одинаковым текстом, но на разных строках.
+// После отката к точке сохранения оба продолжаются. На тех же соединениях
+// следующая пара запросов не должна подтвердить предыдущее ожидание.
+#[tokio::test]
+async fn grant_barrier_distinguishes_rows_and_reused_connections() {
+    let pool = testkit::db().await;
+    sqlx::query("insert into scope_counters values ('target',0),('other',0)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    const LOCK: &str = "select ctid::text from scope_counters where scope=$1 for update";
+    let actors = clock_pool(&pool, 2).await;
+    let mut target = actors.acquire().await.unwrap();
+    let mut other = actors.acquire().await.unwrap();
+    let pid = locks::pid(&mut target).await;
+    let other_pid = locks::pid(&mut other).await;
+    let mut observer = pool.acquire().await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let holder = locks::pid(&mut tx).await;
+    let mut barrier = Barrier {
+        tx,
+        holder,
+        relation: "scope_counters",
+        tuple: String::new(),
+        query: LOCK,
+    };
+    let mut previous: Option<GrantWait> = None;
+    for _ in 0..2 {
+        sqlx::query("savepoint held")
+            .execute(&mut *barrier.tx)
+            .await
+            .unwrap();
+        let tuple: String = sqlx::query_scalar(LOCK)
+            .bind("target")
+            .fetch_one(&mut *barrier.tx)
+            .await
+            .unwrap();
+        barrier.tuple = sqlx::query_scalar(LOCK)
+            .bind("other")
+            .fetch_one(&mut *barrier.tx)
+            .await
+            .unwrap();
+        let observe = async {
+            barrier.arrive(&mut observer, Some(other_pid)).await;
+            barrier.tuple = tuple;
+            let first = barrier.arrive(&mut observer, Some(pid)).await;
+            if let Some(old) = previous.as_ref() {
+                assert_eq!(first.pid, old.pid);
+                assert_ne!(first.vxid, old.vxid);
+                assert_ne!(&first, old);
+            }
+            barrier.holder = other_pid;
+            assert!(barrier.waiter(&mut observer).await.is_none());
+            barrier.holder = holder;
+            barrier.query = APPEND;
+            assert!(barrier.waiter(&mut observer).await.is_none());
+            barrier.query = LOCK;
+            barrier.confirm(&mut observer, &first).await;
+            previous = Some(first);
+            sqlx::query("rollback to held")
+                .execute(&mut *barrier.tx)
+                .await
+                .unwrap();
+        };
+        let (a, b, ()) = tokio::join!(
+            sqlx::query(LOCK).bind("target").fetch_one(&mut *target),
+            sqlx::query(LOCK).bind("other").fetch_one(&mut *other),
+            observe,
+        );
+        a.unwrap();
+        b.unwrap();
+        assert!(barrier.waiter(&mut observer).await.is_none());
+    }
+    barrier.tx.rollback().await.unwrap();
 }
