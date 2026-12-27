@@ -7,9 +7,7 @@ use canterlot_proto::{
     worker::v1::{Command, GoNativeExecutionBinding, GoNativeStart, StartExecution, command::Kind},
 };
 use serde::{Deserialize, Serialize};
-#[cfg(feature = "testkit")]
-use sqlx::PgPool;
-use sqlx::{PgConnection, Postgres, Transaction};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::Instant;
 use utoipa::ToSchema;
 use uuid::Uuid;
