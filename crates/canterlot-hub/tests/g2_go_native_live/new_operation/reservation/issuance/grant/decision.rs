@@ -15,6 +15,7 @@ enum Stage {
 enum Change {
     Stop,
     OtherJournal,
+    OtherSj,
     Age,
     Reset,
     Fresh,
@@ -45,8 +46,9 @@ async fn clock_pool(pool: &PgPool, slots: u32) -> PgPool {
 async fn fixture(pool: &PgPool) -> GrantNative {
     sqlx::raw_sql(
         "create schema grant_fixture;
-         create table grant_fixture.sample (at_time timestamptz, delayed boolean);
-         insert into grant_fixture.sample values(null, false);
+         create sequence grant_fixture.resumed;
+         create table grant_fixture.sample (at_time timestamptz, delayed boolean, waiter int);
+         insert into grant_fixture.sample values(null, false, null);
          create function grant_fixture.clock_timestamp() returns timestamptz
          language plpgsql volatile as $$
          declare sampled timestamptz; delayed_sample boolean;
@@ -54,7 +56,11 @@ async fn fixture(pool: &PgPool) -> GrantNative {
            if current_query() <> 'select clock_timestamp()' then
              return pg_catalog.clock_timestamp();
            end if;
-           select coalesce(at_time,pg_catalog.clock_timestamp()), delayed into sampled, delayed_sample from grant_fixture.sample;
+           if exists(select 1 from grant_fixture.sample where waiter=pg_backend_pid()) then
+             perform nextval('grant_fixture.resumed');
+           end if;
+           select coalesce(at_time,pg_catalog.clock_timestamp()), delayed
+             into sampled, delayed_sample from grant_fixture.sample;
            if delayed_sample and exists (
                select 1 from pg_locks where pid=pg_backend_pid() and granted
                and relation='quota_turn_assignments'::regclass and mode='RowShareLock'
@@ -75,8 +81,11 @@ async fn publish_stop(n: &GrantNative, journal: Uuid) {
 }
 
 async fn publish_from(n: &GrantNative, journal: Uuid, pool: &PgPool) {
-    let sj = journal == n.sj;
-    let seq = if sj {
+    ship_unknown(n, journal, pool, journal == n.sj).await;
+}
+
+async fn ship_unknown(n: &GrantNative, journal: Uuid, pool: &PgPool, sj: bool) {
+    let seq = if journal == n.sj {
         4
     } else if journal == n.cj {
         2
@@ -140,7 +149,10 @@ impl Barrier {
     ) -> Self {
         let mut tx = pool.begin().await.unwrap();
         let holder = locks::pid(&mut tx).await;
-        let (relation, tuple, query) = if matches!(change, Change::Stop | Change::OtherJournal) {
+        let (relation, tuple, query) = if matches!(
+            change,
+            Change::Stop | Change::OtherJournal | Change::OtherSj
+        ) {
             (
                 "inputs",
                 sqlx::query_scalar("select ctid::text from inputs where id=$1 for update")
@@ -223,6 +235,7 @@ impl Barrier {
         match change {
             Change::Stop => publish_stop(n, n.cj).await,
             Change::OtherJournal => publish_stop(n, Uuid::now_v7()).await,
+            Change::OtherSj => ship_unknown(n, Uuid::now_v7(), pool, true).await,
             Change::Age | Change::Reset | Change::Fresh => {
                 let (started, reset): (DateTime<Utc>, DateTime<Utc>) = sqlx::query_as(
                     "select hub_started_at,rolling_resets_at from go_usage_snapshots
@@ -246,6 +259,15 @@ impl Barrier {
                     .await
                     .unwrap();
             }
+        }
+        // Признак следующего чтения именно этим соединением переживает
+        // откат выдачи. Таймаут на барьере не засчитываем за отказ Control.
+        if pid.is_none() {
+            sqlx::query("update grant_fixture.sample set waiter=$1")
+                .bind(waiter)
+                .execute(&mut *self.tx)
+                .await
+                .unwrap();
         }
         assert_eq!(
             self.waiter(&mut observer).await,
@@ -311,7 +333,10 @@ async fn race(pool: PgPool, stage: Stage, change: Change) {
     let pid = locks::pid(&mut isolated.acquire().await.unwrap()).await;
     let limits = LimitsConfig::default();
     let control = n.control();
-    let fresh = matches!(change, Change::Fresh | Change::OtherJournal);
+    let fresh = matches!(
+        change,
+        Change::Fresh | Change::OtherJournal | Change::OtherSj
+    );
     let mut wrappers = 0;
     let success = match stage {
         Stage::Probe => {
@@ -361,6 +386,14 @@ async fn race(pool: PgPool, stage: Stage, change: Change) {
             };
             let marker = send_marker(&n).await;
             wrappers = delivered_wrappers(&drain_until_marker(&mut n.g.f.peer, marker).await);
+            if stage == Stage::Dequeue {
+                let resumed: bool =
+                    sqlx::query_scalar("select is_called from grant_fixture.resumed")
+                        .fetch_one(&pool)
+                        .await
+                        .unwrap();
+                assert!(resumed, "dequeue did not resume after the lock");
+            }
             assert_control_alive(&mut n.g.f.peer, 587).await;
             assert_after_issue_charge(&n, &draft).await;
             let saved: Uuid = sqlx::query_scalar(
@@ -702,4 +735,10 @@ async fn stop_after_issue_decision_cannot_commit_first() {
     }
     assert_after_issue_charge(&n, &draft).await;
     shutdown(n).await;
+}
+
+#[tokio::test]
+async fn dequeue_wait_unrelated_sj_stop() {
+    let pool = testkit::db().await;
+    race(pool, Stage::Dequeue, Change::OtherSj).await;
 }

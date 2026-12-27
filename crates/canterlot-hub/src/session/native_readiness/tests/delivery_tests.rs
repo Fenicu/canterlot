@@ -234,3 +234,70 @@ async fn readiness_only_attempted_offer_accepts_feedback() {
         f.with_entry(|e| assert!(e.readiness.is_empty()));
     }
 }
+
+// Часы остановлены. Остаток срока замера, полученный из БД, короче
+// билета. Проверяем последнюю сверку уже внутри реестра и канала.
+#[tokio::test(start_paused = true)]
+async fn readiness_paid_deadline_expires_before_live_ticket() {
+    let mut f = Fixture::new().await;
+    let (original, frame) = f.ready_input().await;
+    let t = f.target;
+    let ticket_end = f.with_entry(|entry| entry.readiness[&t.execution].deadline);
+    drop(original);
+    let command = frame.command.unwrap();
+    let Some(command::Kind::GoNativeInput(body)) = &command.kind else {
+        panic!("expected input");
+    };
+    let binding = NativeInputGrantBinding {
+        scope: t.scope,
+        conversation: t.conversation,
+        operation: t.operation,
+        execution: t.execution,
+        execution_generation: t.generation,
+        command_id: t.command,
+        input_id: body.input.as_ref().unwrap().input_id.parse().unwrap(),
+        attempt: t.attempt,
+        command_bytes: command.encode_to_vec(),
+    };
+    let paid = ticket_end - PROBE_TIMEOUT / 2;
+    let pending = f
+        .registry
+        .start_persisted_input_probe(
+            ReleaseGates::tests_with_native_input_and_catalog(),
+            binding.clone(),
+            CREDENTIAL,
+            paid,
+        )
+        .unwrap();
+    let probe = f.take_wire();
+    assert!(f.mark_sent(&probe));
+    f.reply(result(&probe, Status::ProbeReady));
+    let ticket = pending.wait().await.unwrap().ticket;
+    let mut queue = f.queue();
+    assert!(ticket.persisted_ready_until(&binding, Some(paid)));
+    tokio::time::advance(PROBE_TIMEOUT / 2).await;
+    assert!(ticket.is_current());
+    assert!(!ticket.persisted_ready_until(&binding, Some(paid)));
+    assert!(matches!(
+        ticket.enqueue_persisted_locked(&binding, ticket.offer, paid),
+        Err(NativeCommandEnqueueError::StaleScope)
+    ));
+    // Проверяем оба срока на том же кадре без второго билета и без БД.
+    ticket
+        .enqueue_persisted_locked(&binding, ticket.offer, ticket_end)
+        .unwrap();
+    let (frame, kind) = queue.recv().await.unwrap();
+    assert_eq!(kind, CommandFrameKind::PersistedGrant);
+    let Some(control_down::Msg::GoNativeInputDelivery(delivery)) = frame.msg else {
+        panic!("expected private delivery");
+    };
+    assert!(!f.registry.attempt_delivery(&f.lease, CREDENTIAL, &delivery));
+    assert!(
+        !f.registry
+            .attempt_delivery_until(&f.lease, CREDENTIAL, &delivery, Some(paid))
+    );
+    assert!(
+        f.registry
+            .attempt_delivery_until(&f.lease, CREDENTIAL, &delivery, Some(ticket_end))
+    );
+}
