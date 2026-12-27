@@ -161,6 +161,11 @@ pub(super) fn parse_identity(
     .map_err(|error| error.to_string())
 }
 
+#[cfg(feature = "test-seams")]
+mod continuity;
+#[cfg(feature = "test-seams")]
+pub(super) use continuity::{InputLineage, local_history_intact};
+
 /// Локальный срез только для проверенного предложения. Не даёт права на повтор.
 #[cfg(feature = "test-seams")]
 #[doc(hidden)]
@@ -186,26 +191,17 @@ impl WorkerStore {
     ) -> Result<NativeInputObservation, StoreError> {
         use NativeInputObservation::*;
         self.ensure_open()?;
-        let _lock = self.lock_data_dir()?;
-        self.check_native_admission(authorization)?;
-        self.check_native_cj_writable()?;
-        if self.opening != authorization.opening
-            || !self.deferred_native.is_empty()
-            || !self.native_input_owner_current(command, journal)
+        let lock = File::open(&self.data_dir)?;
+        if rustix::fs::flock(&lock, rustix::fs::FlockOperation::NonBlockingLockExclusive).is_err()
+            || self.opening != authorization.opening
+            || !self.input_history_intact(command)?
         {
             return Ok(Unknown);
         }
-        for (dir, log) in [
-            ("cj", &self.cj),
-            ("inbox", &self.inbox),
-            ("receipts", &self.receipts),
-        ] {
-            if log.is_sealed().is_some()
-                || log.truncated_from().is_some()
-                || canterlot_journal::journal_id(&self.data_dir.join(dir))? != log.id()
-            {
-                return Ok(Unknown);
-            }
+        self.check_native_admission(authorization)?;
+        self.check_native_cj_writable()?;
+        if !self.deferred_native.is_empty() || !self.native_input_owner_current(command, journal) {
+            return Ok(Unknown);
         }
         let Some(identity) = NativeAssignment::from_command(command, NativeCommandKind::Input)
         else {
