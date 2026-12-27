@@ -2,6 +2,8 @@
 mod completion;
 #[path = "issuance/current_workload.rs"]
 mod current_workload;
+#[path = "issuance/grant.rs"]
+mod grant;
 #[path = "issuance/journal.rs"]
 mod journal;
 #[path = "issuance/lifecycle.rs"]
