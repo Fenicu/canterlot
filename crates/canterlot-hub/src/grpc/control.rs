@@ -1491,6 +1491,28 @@ impl WorkerControl for HubGrpc {
                                 _ = state.faults.pause(crate::fault_injection::Point::BeforeCommandSend) => {},
                             }
                         }
+                        if let Some(control_down::Msg::Command(_start)) = &command.msg
+                            && matches!(&_start.kind, Some(command::Kind::GoNativeStart(_)))
+                        {
+                            #[cfg(feature = "testkit")]
+                            if let crate::session::CommandFrameKind::NativeStart(handoff) = _kind {
+                                let scope = handoff.scope();
+                                if state.go_native_execution
+                                    && scope.owner == owner_id && scope.machine == machine_id
+                                    && scope.connection == connection_id && scope.incarnation == lease.key
+                                    && scope.restore == state.installation.restore_generation
+                                    && crate::go_native_approval::start::authorize_dequeue(
+                                        &state.pool, &state.registry, handoff, _start, &state.limits,
+                                    ).await
+                                    && !state.shutdown.is_cancelled() && lease.is_current()
+                                {
+                                    #[cfg(feature = "fault-injection")]
+                                    state.faults.command(_start.clone(), connection_id);
+                                    yield checked(command)?;
+                                }
+                            }
+                            continue;
+                        }
                         // Только единственный читатель приватной очереди может выдать
                         // сверку. Предыдущее решение о доставке к этому моменту завершено.
                         if let Some(control_down::Msg::GoNativeInputReconcileRequest(_request)) = &command.msg {
@@ -1561,7 +1583,8 @@ impl WorkerControl for HubGrpc {
                                         }
                                     }
                                     #[cfg(feature = "testkit")]
-                                    crate::session::CommandFrameKind::GrantObservation => false,
+                                    crate::session::CommandFrameKind::GrantObservation
+                                    | crate::session::CommandFrameKind::NativeStart(_) => false,
                                     crate::session::CommandFrameKind::Ordinary => false,
                                 };
                                 if delivered {

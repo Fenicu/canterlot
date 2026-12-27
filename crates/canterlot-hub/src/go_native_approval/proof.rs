@@ -46,6 +46,17 @@ impl ExecutionControl {
     pub fn incarnation(self) -> Uuid {
         self.incarnation
     }
+
+    pub(super) fn command_scope(self) -> NativeCommandScope {
+        NativeCommandScope {
+            owner: self.scope.owner,
+            machine: self.scope.machine,
+            connection: self.scope.control,
+            restore: self.scope.restore,
+            incarnation: self.incarnation,
+            report_generation: self.report_generation,
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -258,14 +269,6 @@ pub async fn prove_execution_in_tx(
 impl ExecutionProof {
     #[cfg_attr(not(any(test, feature = "testkit")), allow(dead_code))]
     pub(super) fn command_scope(&self) -> NativeCommandScope {
-        let control = self.control;
-        NativeCommandScope {
-            owner: control.scope.owner,
-            machine: control.scope.machine,
-            connection: control.scope.control,
-            restore: control.scope.restore,
-            incarnation: control.incarnation,
-            report_generation: control.report_generation,
-        }
+        self.control.command_scope()
     }
 }

@@ -1,4 +1,5 @@
 use canterlot_proto::OWNER_RECLAIMED;
+use canterlot_proto::worker::v1::{Instructions, StartExecution};
 use serde_json::json;
 use sqlx::{PgConnection, PgPool};
 use thiserror::Error;
@@ -450,10 +451,10 @@ pub async fn start_in_tx_with_native(
         correlation_id,
         native_override,
         fork,
-        false,
-        false,
+        StartMode::Ordinary,
     )
     .await
+    .map(|(started, _)| started)
 }
 
 /// Продолжение после входа OpenCode: пометка потерянного входа могла ещё не сойти с
@@ -471,10 +472,10 @@ pub(crate) async fn start_held_for_login_in_tx(
         correlation_id,
         None,
         None,
-        true,
-        false,
+        StartMode::AfterLogin,
     )
     .await
+    .map(|(started, _)| started)
 }
 
 /// Явный запуск именованного чата Go: вызывающий уже проверил точную привязку
@@ -492,13 +493,41 @@ pub(crate) async fn start_named_in_tx(
         correlation_id,
         None,
         None,
-        false,
-        true,
+        StartMode::Managed,
     )
     .await
+    .map(|(started, _)| started)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "testkit")]
+pub(crate) async fn prepare_go_native_start_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    correlation_id: Uuid,
+) -> Result<(StartedExecution, StartExecution), ExecutionError> {
+    let (started, body) = start_in_tx_with_native_impl(
+        conn,
+        owner_id,
+        conversation_id,
+        correlation_id,
+        None,
+        None,
+        StartMode::PrepareGoNative,
+    )
+    .await?;
+    let body = body.ok_or_else(|| sqlx::Error::Protocol("missing prepared Go Start".into()))?;
+    Ok((started, body))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    Ordinary,
+    AfterLogin,
+    Managed,
+    PrepareGoNative,
+}
+
 async fn start_in_tx_with_native_impl(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -506,9 +535,9 @@ async fn start_in_tx_with_native_impl(
     correlation_id: Uuid,
     native_override: Option<&str>,
     fork: Option<&ForkRecipe>,
-    allow_lost_login: bool,
-    named_internal: bool,
-) -> Result<StartedExecution, ExecutionError> {
+    mode: StartMode,
+) -> Result<(StartedExecution, Option<StartExecution>), ExecutionError> {
+    let named_internal = matches!(mode, StartMode::Managed | StartMode::PrepareGoNative);
     let found: Option<(String, Uuid, String)> = sqlx::query_as(
         "select c.harness, c.machine_id, m.role from conversations c join machines m on m.id = c.machine_id
          where c.id=$1 and c.owner_id=$2 and c.trashed_at is null",
@@ -600,7 +629,7 @@ async fn start_in_tx_with_native_impl(
     // ожидания, а сообщение владельца запускает исполнение вообще без HTTP-проверки.
     // Продолжение после завершённого входа — исключение: право даёт сам вход.
     if !named_internal
-        && !allow_lost_login
+        && mode != StartMode::AfterLogin
         && crate::opencode_login::model_auth_required_in_tx(
             &mut *conn,
             machine_id,
@@ -662,6 +691,19 @@ async fn start_in_tx_with_native_impl(
     }
     if let Some((execution_id, _, _)) = live(conn, conversation_id).await? {
         return Err(ExecutionError::AlreadyLive { execution_id });
+    }
+    // У Stop и обычного запуска та же очередь. После остановки нативный
+    // чат всё ещё закреплён за подготовленным профилем, продолжение отдельно.
+    if !first_start
+        && sqlx::query_scalar(
+            "select exists(select 1 from executions e
+                where e.conversation_id=$1 and go_native_execution_pinned(e.id))",
+        )
+        .bind(conversation_id)
+        .fetch_one(&mut *conn)
+        .await?
+    {
+        return Err(ExecutionError::NamedBindingRequired);
     }
     let fork = match row.try_get::<Option<Uuid>, _>("side_of")? {
         Some(parent) => {
@@ -754,6 +796,36 @@ async fn start_in_tx_with_native_impl(
         "owner".to_owned()
     } else {
         permission_mode
+    };
+    let prepared = if mode == StartMode::PrepareGoNative {
+        if !first_start
+            || resolved.mode != "clean"
+            || native.is_some()
+            || fork_recipe.is_some()
+            || fork.is_some()
+            || worktree.is_some()
+            || row
+                .try_get::<Option<Uuid>, _>("parent_conversation_id")?
+                .is_some()
+            || row.try_get::<i32, _>("spawn_depth")? != 0
+        {
+            return Err(sqlx::Error::Protocol("invalid prepared Go Start context".into()).into());
+        }
+        Some(StartExecution {
+            conversation_id: conversation_id.to_string(),
+            harness: row.try_get("harness")?,
+            workdir: row.try_get("workdir")?,
+            model: model.clone(),
+            effort: effort.clone(),
+            permission_mode: permission_mode.clone(),
+            instructions: Some(Instructions {
+                mode: resolved.mode.to_owned(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+    } else {
+        None
     };
     let generation: i64 = sqlx::query_scalar(
         "select coalesce(max(generation), 0) + 1 from executions where conversation_id = $1",
@@ -915,23 +987,25 @@ async fn start_in_tx_with_native_impl(
         .await?;
         payload["instructions"] = side_instructions;
     }
-    sqlx::query(
-        "insert into commands (id, machine_id, conversation_id, execution_id,
-                               execution_generation, kind, payload, delivery_state)
-         values ($1, $2, $3, $4, $5, 'start_execution', $6, 'pending')",
-    )
-    .bind(started.command_id)
-    .bind(machine_id)
-    .bind(conversation_id)
-    .bind(started.execution_id)
-    .bind(generation)
-    .bind(payload)
-    .execute(&mut *conn)
-    .await?;
-    sqlx::query("select pg_notify('canterlot_outbox', $1::text)")
-        .bind(machine_id.to_string())
+    if prepared.is_none() {
+        sqlx::query(
+            "insert into commands (id, machine_id, conversation_id, execution_id,
+                                   execution_generation, kind, payload, delivery_state)
+             values ($1, $2, $3, $4, $5, 'start_execution', $6, 'pending')",
+        )
+        .bind(started.command_id)
+        .bind(machine_id)
+        .bind(conversation_id)
+        .bind(started.execution_id)
+        .bind(generation)
+        .bind(payload)
         .execute(&mut *conn)
         .await?;
+        sqlx::query("select pg_notify('canterlot_outbox', $1::text)")
+            .bind(machine_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+    }
     // Живое исполнение не бывает усыплённым, кто бы его ни запустил.
     let pauses = queue.pause_reasons.0.len();
     queue.pause_reasons.0.retain(|reason| match reason {
@@ -1010,7 +1084,7 @@ async fn start_in_tx_with_native_impl(
         )
         .await?;
     }
-    Ok(started)
+    Ok((started, prepared))
 }
 
 /// Отказ запуску, который по текущему отчёту машины не сможет работать без песочницы.

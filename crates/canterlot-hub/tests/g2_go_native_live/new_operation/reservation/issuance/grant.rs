@@ -1,4 +1,6 @@
 use super::*;
+#[path = "grant/start_producer.rs"]
+mod start_producer;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use canterlot_hub::{
     delivery::{
