@@ -171,35 +171,23 @@ impl OwnerInput {
             drain_until_marker(&mut self.worker.f.peer, end)
                 .await
                 .into_iter()
-                .all(|frame| !matches!(
-                    frame.msg,
-                    Some(
-                        pb::control_down::Msg::GoNativeInputDelivery(_)
-                            | pb::control_down::Msg::GoNativeInputProbe(_)
-                    )
-                ) && !matches!(
-                    frame.msg,
-                    Some(pb::control_down::Msg::Command(pb::Command {
-                        kind: Some(
-                            pb::command::Kind::GoNativeInput(_)
-                                | pb::command::Kind::DeliverInput(_)
-                                | pb::command::Kind::GoInput(_)
-                        ),
-                        ..
-                    }))
-                ))
+                .all(|frame| !is_input_frame(frame.msg.as_ref()))
         );
     }
 
-    async fn deliver(&mut self) -> pb::GoNativeInputDelivery {
+    async fn probe(&mut self) -> pb::GoNativeInputProbe {
         let peer = &mut self.worker.f.peer;
-        let probe = loop {
-            if let Some(pb::control_down::Msg::GoNativeInputProbe(probe)) =
-                next_down(peer).await.msg
-            {
-                break probe;
+        loop {
+            let frame = next_down(peer).await;
+            if let Some(pb::control_down::Msg::GoNativeInputProbe(probe)) = frame.msg {
+                return probe;
             }
-        };
+            assert!(!is_input_frame(frame.msg.as_ref()));
+        }
+    }
+
+    async fn ready(&mut self, probe: &pb::GoNativeInputProbe) -> String {
+        let peer = &mut self.worker.f.peer;
         let offer = Uuid::now_v7().to_string();
         peer.tx
             .send(pb::ControlUp {
@@ -214,16 +202,41 @@ impl OwnerInput {
             })
             .await
             .unwrap();
+        offer
+    }
+
+    async fn deliver(&mut self) -> pb::GoNativeInputDelivery {
+        let probe = self.probe().await;
+        let offer = self.ready(&probe).await;
+        let peer = &mut self.worker.f.peer;
         loop {
-            if let Some(pb::control_down::Msg::GoNativeInputDelivery(delivery)) =
-                next_down(peer).await.msg
-            {
+            let frame = next_down(peer).await;
+            if let Some(pb::control_down::Msg::GoNativeInputDelivery(delivery)) = frame.msg {
                 assert_eq!(delivery.correlation.as_ref(), Some(&probe));
                 assert_eq!(delivery.offer_id, offer);
                 return delivery;
             }
+            assert!(!is_input_frame(frame.msg.as_ref()));
         }
     }
+}
+
+fn is_input_frame(message: Option<&pb::control_down::Msg>) -> bool {
+    matches!(
+        message,
+        Some(
+            pb::control_down::Msg::GoNativeInputDelivery(_)
+                | pb::control_down::Msg::GoNativeInputProbe(_)
+                | pb::control_down::Msg::Command(pb::Command {
+                    kind: Some(
+                        pb::command::Kind::GoNativeInput(_)
+                            | pb::command::Kind::DeliverInput(_)
+                            | pb::command::Kind::GoInput(_)
+                    ),
+                    ..
+                })
+        )
+    )
 }
 
 fn batch(journal: Uuid, bodies: Vec<Body>) -> pb::JournalRecords {
@@ -291,6 +304,22 @@ async fn delivered(harness: &'static str, pool: PgPool) {
     assert!(input.settings.is_none());
     assert!(input.merge_branches.is_empty());
     assert_eq!(native.counts().await, (1, 1, 1, 1, 1));
+    let turn: (String, String, String, String) = sqlx::query_as(
+        "select account,billing,state,harness from quota_turn_assignments where turn_id=$1",
+    )
+    .bind(command.command_id.parse::<Uuid>().unwrap())
+    .fetch_one(&native.worker.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        turn,
+        (
+            MAIN.1.into(),
+            "paid".into(),
+            "assigned".into(),
+            harness.into()
+        )
+    );
 
     let draft_path = native.url("draft");
     assert_eq!(
@@ -322,6 +351,18 @@ async fn delivered(harness: &'static str, pool: PgPool) {
     );
     sqlx::query("update queue_state set closed=true where conversation_id=$1")
         .bind(native.conversation)
+        .execute(&native.worker.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        client
+            .send(Method::POST, &path, Some("paid-input"), Some(body(TEXT)))
+            .await
+            .json::<Value>(),
+        response
+    );
+    sqlx::query("delete from idempotency_keys where owner_id=$1 and key='paid-input'")
+        .bind(native.worker.f.scope().owner)
         .execute(&native.worker.f.pool)
         .await
         .unwrap();
@@ -506,4 +547,53 @@ async fn owner_input_http_hides_foreign_conversation() {
     assert_eq!(result.status.as_u16(), 404);
     assert_eq!(native.counts().await, (0, 0, 0, 0, 0));
     native.assert_no_input_frame().await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn owner_input_http_rechecks_settings_before_control_yield() {
+    use canterlot_hub::fault_injection::Point;
+
+    let mut native = OwnerInput::start(testkit::db().await, "pi").await;
+    native.establish().await;
+    let client = native
+        .client(ReleaseGates::tests_with_native_input_and_catalog())
+        .as_owner();
+    let path = native.url("inputs");
+    let posted = client
+        .send(Method::POST, &path, Some("pre-yield"), Some(body(TEXT)))
+        .await;
+    assert_eq!(posted.status.as_u16(), 201);
+    let probe = native.probe().await;
+    let blocked = native
+        .worker
+        .f
+        .hub
+        .faults
+        .pause_next(Point::BeforeCommandSend);
+    native.ready(&probe).await;
+    let resume = timeout(WAIT, blocked).await.unwrap().unwrap();
+    let before = native.counts().await;
+    sqlx::query("update conversations set permission_mode='changed' where id=$1")
+        .bind(native.conversation)
+        .execute(&native.worker.f.pool)
+        .await
+        .unwrap();
+    let end = marker(&native.worker.f, native.execution);
+    resume.send(()).unwrap();
+    assert!(
+        drain_until_marker(&mut native.worker.f.peer, end)
+            .await
+            .into_iter()
+            .all(|frame| !is_input_frame(frame.msg.as_ref()))
+    );
+    assert_eq!(before, (1, 1, 1, 1, 1));
+    assert_eq!(native.counts().await, before);
+    assert_eq!(
+        client
+            .send(Method::POST, &path, Some("pre-yield"), Some(body(TEXT)))
+            .await
+            .json::<Value>(),
+        posted.json::<Value>(),
+    );
 }

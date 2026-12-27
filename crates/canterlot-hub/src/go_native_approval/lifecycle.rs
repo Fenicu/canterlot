@@ -53,6 +53,30 @@ use crate::session::Registry;
 
 #[cfg(any(test, feature = "testkit"))]
 pub(crate) mod grant;
+#[cfg(feature = "testkit")]
+pub(crate) mod owner_input;
+
+/// Нативный режим сохраняется после остановки. Любой остаток его записи
+/// запрещает общему маршруту подменять допуск нативного ввода.
+pub(crate) async fn native_owner_access(
+    pool: &sqlx::PgPool,
+    owner: Uuid,
+    conversation: Uuid,
+) -> Result<Option<bool>, sqlx::Error> {
+    sqlx::query_scalar(
+        "select owner_id=$1 and trashed_at is null from conversations x
+          where id=$2 and (
+              exists(select 1 from executions e where e.conversation_id=x.id
+                      and go_native_execution_pinned(e.id))
+              or exists(select 1 from commands c where c.conversation_id=x.id
+                         and c.kind in ('go_native_start','go_native_input',
+                                        'go_native_steer','go_native_compact')))",
+    )
+    .bind(owner)
+    .bind(conversation)
+    .fetch_optional(pool)
+    .await
+}
 
 #[cfg(any(test, feature = "testkit"))]
 const OPERATION: &str = "submit_native_input";
@@ -310,7 +334,8 @@ async fn submit_native_input_inner(
     }
     let execution: Option<(String, Option<String>, bool, bool)> = sqlx::query_as(
         "select state,outcome,hibernate_requested,fresh_fork from executions
-          where id=$1 and conversation_id=$2 and generation=$3 for no key update",
+          where id=$1 and conversation_id=$2 and generation=$3
+            and not owner_stop_requested for no key update",
     )
     .bind(req.execution)
     .bind(req.conversation)
@@ -413,7 +438,8 @@ async fn submit_native_input_inner(
         "insert into inputs
            (id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,
             received_at,client_idempotency_key,submission_hash,origin,owner_authored,direct_owner_input)
-         values($1,$2,$3,$4,$5,$6,'queued',$7,$8,$5,$9,null,true,true)",
+         values($1,$2,$3,$4,$5,$6,'queued',$7,$8,$5,$9,null,true,true)
+         on conflict (owner_id,client_idempotency_key) do nothing",
     )
     .bind(req.input_id)
     .bind(req.conversation)
@@ -497,6 +523,36 @@ pub async fn submit_native_input_in_tx(
     req: &NativeInputRequest<'_>,
     limits: &LimitsConfig,
 ) -> Result<NativeInputOutcome, NativeInputError> {
+    let command = validate_request(control, req)?;
+    let hash = request_hash(req);
+    let mut savepoint = tx.begin().await?; // db::begin: savepoint
+    let result = submit_native_input_inner(
+        &mut savepoint,
+        registry,
+        control,
+        req,
+        &command,
+        &hash,
+        limits,
+    )
+    .await;
+    match result {
+        Ok(outcome) => {
+            savepoint.commit().await?;
+            Ok(outcome)
+        }
+        Err(error) => {
+            let _ = savepoint.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+#[cfg(any(test, feature = "testkit"))]
+fn validate_request(
+    control: ExecutionControl,
+    req: &NativeInputRequest<'_>,
+) -> Result<Command, NativeInputError> {
     if req.owner.is_nil()
         || req.conversation.is_nil()
         || req.execution.is_nil()
@@ -526,29 +582,7 @@ pub async fn submit_native_input_in_tx(
     }) {
         return Err(NativeInputError::Invalid("content"));
     }
-    let command = build_native_input_command(req)?;
-    let hash = request_hash(req);
-    let mut savepoint = tx.begin().await?; // db::begin: savepoint
-    let result = submit_native_input_inner(
-        &mut savepoint,
-        registry,
-        control,
-        req,
-        &command,
-        &hash,
-        limits,
-    )
-    .await;
-    match result {
-        Ok(outcome) => {
-            savepoint.commit().await?;
-            Ok(outcome)
-        }
-        Err(error) => {
-            let _ = savepoint.rollback().await;
-            Err(error)
-        }
-    }
+    build_native_input_command(req)
 }
 
 #[cfg(any(test, feature = "testkit"))]
@@ -839,9 +873,17 @@ async fn prepare_gates_in_tx(
     {
         return Ok(None);
     }
+    if let Some(Kind::GoNativeStart(body)) = &start_command.kind
+        && let Some(start) = &body.start
+        && !start.permission_mode.is_empty()
+        && !fixed_start_settings_in_tx(tx, key.conversation, start).await?
+    {
+        return Ok(None);
+    }
     let execution_row: Option<(String, Option<String>, bool, bool)> = sqlx::query_as(
         "select state,outcome,hibernate_requested,fresh_fork from executions
-          where id=$1 and conversation_id=$2 and generation=$3 for no key update",
+          where id=$1 and conversation_id=$2 and generation=$3
+            and not owner_stop_requested for no key update",
     )
     .bind(execution)
     .bind(key.conversation)
@@ -1025,6 +1067,26 @@ async fn prepare_gates_in_tx(
         return Ok(None);
     }
     Ok(Some((IssueGate::New { input_id, attempt }, decision)))
+}
+
+#[cfg(any(test, feature = "testkit"))]
+async fn fixed_start_settings_in_tx(
+    conn: &mut PgConnection,
+    conversation: Uuid,
+    start: &canterlot_proto::worker::v1::StartExecution,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(select 1 from conversations c join machine_harnesses h
+          on h.machine_id=c.machine_id and h.harness=c.harness
+         where c.id=$1 and c.workdir=$2 and c.effort=$3 and c.permission_mode=$4
+           and c.instruction_profile='clean' and h.permission_modes ? $4)",
+    )
+    .bind(conversation)
+    .bind(&start.workdir)
+    .bind(&start.effort)
+    .bind(&start.permission_mode)
+    .fetch_one(conn)
+    .await
 }
 
 /// Отменить нативный ввод, ещё не получивший исходного намерения передачи.

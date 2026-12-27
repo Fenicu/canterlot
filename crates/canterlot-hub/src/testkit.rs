@@ -1451,7 +1451,10 @@ pub async fn start_persisted_native_input_probe(
         return Ok(None);
     };
     Ok(Some(registry.start_persisted_input_probe(
-        release, binding, credential, deadline,
+        release,
+        binding,
+        crate::session::ReadinessLink::Credential(credential),
+        deadline,
     )?))
 }
 

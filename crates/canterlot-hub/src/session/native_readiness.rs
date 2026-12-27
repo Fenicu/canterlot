@@ -26,6 +26,12 @@ pub(crate) mod observation;
 const MAX_PROBES: usize = 16;
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
+pub(crate) enum ReadinessLink<'a> {
+    Credential(&'a [u8]),
+    #[cfg(feature = "testkit")]
+    OriginalData(Uuid),
+}
+
 #[doc(hidden)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct ReadinessTarget {
@@ -946,6 +952,20 @@ impl Registry {
             && entry.availability == Availability::Available
     }
 
+    #[cfg(feature = "testkit")]
+    pub(crate) fn native_input_data(&self, scope: NativeCommandScope) -> Option<Uuid> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&scope.machine)?;
+        if entry.credential.is_empty() || !self.readiness_current(entry, scope) {
+            return None;
+        }
+        entry
+            .data
+            .as_ref()
+            .filter(|(_, cancel)| !cancel.is_cancelled())
+            .map(|(key, _)| *key)
+    }
+
     /// Снимок уже применённого отчёта воркера без подмены его содержимого.
     pub fn test_readiness_scope(
         &self,
@@ -1023,7 +1043,13 @@ impl Registry {
         target: ReadinessTarget,
         credential: &[u8],
     ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
-        self.start_probe(release, target, credential, None, None)
+        self.start_probe(
+            release,
+            target,
+            ReadinessLink::Credential(credential),
+            None,
+            None,
+        )
     }
 
     /// Только синтетическая фикстура задаёт исходную команду до пробы.
@@ -1035,7 +1061,13 @@ impl Registry {
         credential: &[u8],
         original: &Command,
     ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
-        self.start_probe(release, target, credential, Some(original), None)
+        self.start_probe(
+            release,
+            target,
+            ReadinessLink::Credential(credential),
+            Some(original),
+            None,
+        )
     }
 
     /// Тестовый вход интегрированного потребителя сохранённого ввода.
@@ -1043,7 +1075,7 @@ impl Registry {
         &self,
         release: ReleaseGates,
         binding: NativeInputGrantBinding,
-        credential: &[u8],
+        link: ReadinessLink<'_>,
         paid_deadline: Instant,
     ) -> Result<PendingPersistedInputProbe, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::InvalidFrame;
@@ -1065,7 +1097,7 @@ impl Registry {
         let pending = self.start_probe(
             release,
             target,
-            credential,
+            link,
             Some(&original),
             Some((binding.clone(), paid_deadline)),
         )?;
@@ -1076,7 +1108,7 @@ impl Registry {
         &self,
         release: ReleaseGates,
         target: ReadinessTarget,
-        credential: &[u8],
+        link: ReadinessLink<'_>,
         original: Option<&Command>,
         persisted: Option<(NativeInputGrantBinding, Instant)>,
     ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
@@ -1136,10 +1168,21 @@ impl Registry {
         let original = original.map(Message::encode_to_vec);
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&target.scope.machine).ok_or(StaleScope)?;
-        if credential.is_empty()
-            || entry.credential != credential
-            || !self.readiness_current(entry, target.scope)
-        {
+        if entry.credential.is_empty() || !self.readiness_current(entry, target.scope) {
+            return Err(StaleScope);
+        }
+        let data_key = entry
+            .data
+            .as_ref()
+            .filter(|(_, cancel)| !cancel.is_cancelled())
+            .ok_or(StaleScope)?
+            .0;
+        let link_current = match link {
+            ReadinessLink::Credential(credential) => entry.credential == credential,
+            #[cfg(feature = "testkit")]
+            ReadinessLink::OriginalData(original) => data_key == original,
+        };
+        if !link_current {
             return Err(StaleScope);
         }
         let now = Instant::now();
@@ -1147,7 +1190,6 @@ impl Registry {
         if entry.readiness.len() >= MAX_PROBES && !entry.readiness.contains_key(&target.execution) {
             return Err(Full);
         }
-        let data_key = entry.data.as_ref().ok_or(StaleScope)?.0;
         let persisted = match persisted {
             Some((_, deadline)) if deadline <= now => return Err(StaleScope),
             Some((binding, _)) => Some(binding),
@@ -1189,7 +1231,7 @@ impl Registry {
                 registry: self.clone(),
                 target,
                 request: wire.request_id,
-                credential: credential.to_vec(),
+                credential: entry.credential.clone(),
                 persisted,
             },
             reply: receiver,
