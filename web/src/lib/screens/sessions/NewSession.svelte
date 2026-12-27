@@ -118,7 +118,10 @@
   ));
   const efforts = $derived(models.find((item) => item.id === modelId)?.efforts ?? []);
   const auto = $derived(harness === AUTO_HARNESS);
-  const permissions = $derived(auto ? autoPermissions(harnesses) : (selectedHarness?.permission_modes ?? []));
+  const permissions = $derived.by(() => {
+    const modes = auto ? autoPermissions(harnesses) : (selectedHarness?.permission_modes ?? []);
+    return nativeSelection ? modes.filter((mode) => mode?.trim()) : modes;
+  });
   const harnessOptions = $derived(
     harnesses.length > 0 ? [{ value: AUTO_HARNESS, label: 'Авто' }, ...harnesses.map((item) => ({ value: item.id, label: item.title }))] : []
   );
@@ -133,7 +136,14 @@
     })
   ]);
   const presetOptions = $derived(presets.map((item) => ({ value: item.id, label: item.title })));
-  const permissionOptions = $derived(permissions.map((value) => ({ value, label: permissionLabel(value) })));
+  const permissionOptions = $derived.by(() => {
+    const options = permissions.map((value) => ({ value, label: permissionLabel(value) }));
+    // Даже единственный оставшийся режим нужно выбрать явно.
+    if (nativeSelection && !permission && options.length) {
+      return [{ value: '', label: 'Выберите режим', disabled: true }, ...options];
+    }
+    return options;
+  });
   const canResume = $derived(
     Boolean(
       machine?.capabilities?.includes('claude_histories_v1') &&
@@ -334,11 +344,15 @@
     collapsed = Boolean(previous.machineId && previous.harness && previous.workdir && previous.modelId && previous.effort);
   });
 
-  // Другой агент может не знать выбранный режим: тогда снова действует значение по умолчанию.
+  // При выбранном профиле Go не заменяем отозванный режим даже после его возвращения.
   $effect(() => {
     const modes = permissions;
-    if (modes.length === 0 || modes.includes(permission)) return;
-    permission = modes.includes(DEFAULT_PERMISSION_MODE) ? DEFAULT_PERMISSION_MODE : (modes[0] ?? '');
+    if (modes.includes(permission)) return;
+    if (nativeSelection) {
+      permission = '';
+    } else if (modes.length) {
+      permission = modes.includes(DEFAULT_PERMISSION_MODE) ? DEFAULT_PERMISSION_MODE : (modes[0] ?? '');
+    }
   });
 
   $effect(() => {
@@ -684,7 +698,12 @@
       <Button variant="text" onclick={() => { nativeSelection = null; }}>Сбросить выбор профиля</Button>
     {/if}
     {#if permissionOptions.length > 0}
-      <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={auto ? undefined : permissionPickerHint(permission, provider, selectedHarness?.sandbox_unavailable)} />
+      <Select
+        label="Режим разрешений"
+        options={permissionOptions}
+        bind:value={permission}
+        hint={auto || !permission ? undefined : permissionPickerHint(permission, provider, selectedHarness?.sandbox_unavailable)}
+      />
     {/if}
     <Select label="Инструкции" options={presetOptions} bind:value={profile} hint={selectedPreset?.description} />
     <Toggle block label="Кранч" hint="Продолжать после восстановления лимитов" bind:checked={crunch} />
