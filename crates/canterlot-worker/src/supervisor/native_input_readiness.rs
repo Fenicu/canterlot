@@ -37,6 +37,8 @@ pub(super) struct InputReadiness {
     epoch: u64,
     offer: Option<Offer>,
     recovering: bool,
+    #[cfg(feature = "test-seams")]
+    last_intent: Option<InputIntent>,
     preparation: Option<Preparation>,
     #[cfg(test)]
     pub(super) before_verification: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -48,16 +50,31 @@ struct Offer {
     correlation: GoNativeInputProbe,
     id: String,
     adapter_epoch: u64,
+    #[cfg(feature = "test-seams")]
+    journal: Uuid,
+    #[cfg(feature = "test-seams")]
+    through: u64,
+    #[cfg(feature = "test-seams")]
+    binding: [u8; 32],
 }
 
 struct Preparation {
     offer: Offer,
     digest: [u8; 32],
     effective: GoNativeExecutionBinding,
+    #[cfg(feature = "test-seams")]
+    conflict: bool,
     verification: Pin<Box<dyn Future<Output = PreparationResult> + Send>>,
 }
 
-pub(super) type PreparationResult = Result<NativeInput, &'static str>;
+type PreparationResult = Result<NativeInput, &'static str>;
+
+// За время разбора приоритетных сообщений могла начаться другая проверка.
+// Даже ошибка относится только к исходному предложению.
+pub(super) struct PreparedInput {
+    offer_id: String,
+    pub(super) result: PreparationResult,
+}
 
 pub(super) struct NativeInput {
     transmission: Transmission,
@@ -66,9 +83,12 @@ pub(super) struct NativeInput {
     binding: GoNativeExecutionBinding,
 }
 
-pub(super) async fn native_input_prepared(state: &mut InputReadiness) -> PreparationResult {
+pub(super) async fn native_input_prepared(state: &mut InputReadiness) -> PreparedInput {
     match &mut state.preparation {
-        Some(preparation) => preparation.verification.as_mut().await,
+        Some(preparation) => PreparedInput {
+            result: preparation.verification.as_mut().await,
+            offer_id: preparation.offer.id.clone(),
+        },
         None => pending().await,
     }
 }
@@ -225,6 +245,12 @@ impl Supervisor {
                 correlation: probe,
                 id: reply.offer_id.clone(),
                 adapter_epoch,
+                #[cfg(feature = "test-seams")]
+                journal: self.sj.journal_id(),
+                #[cfg(feature = "test-seams")]
+                through: self.sj.last_seq(),
+                #[cfg(feature = "test-seams")]
+                binding: fingerprint(self.native_go.effective.as_ref().expect("eligible binding")),
             });
         }
         // Между проверкой прикрепления и отправкой нет точки ожидания.
@@ -316,7 +342,7 @@ impl Supervisor {
             );
             return;
         }
-        if let Some(preparation) = &self.input_readiness.preparation
+        if let Some(preparation) = &mut self.input_readiness.preparation
             && preparation.offer.attachment == id
             && preparation.offer.epoch == self.input_readiness.epoch
             && preparation.offer.correlation == correlation
@@ -324,6 +350,10 @@ impl Supervisor {
         {
             // Пока первая проверка идёт, повтор ждёт её исхода.
             if preparation.digest != digest {
+                #[cfg(feature = "test-seams")]
+                {
+                    preparation.conflict = true;
+                }
                 self.send_native_input_ack(key, "invalid");
             }
             return;
@@ -375,6 +405,8 @@ impl Supervisor {
             offer,
             digest,
             effective,
+            #[cfg(feature = "test-seams")]
+            conflict: false,
             verification: Box::pin(async move {
                 #[cfg(test)]
                 if let Some(gate) = before_verification {
@@ -394,14 +426,17 @@ impl Supervisor {
 
     pub(super) async fn on_native_input_prepared(
         &mut self,
-        result: PreparationResult,
+        prepared: PreparedInput,
     ) -> Result<(), SupervisorError> {
         let Some(Preparation {
             offer,
             digest,
             effective,
             ..
-        }) = self.input_readiness.preparation.take()
+        }) = self
+            .input_readiness
+            .preparation
+            .take_if(|p| p.offer.id == prepared.offer_id)
         else {
             return Ok(());
         };
@@ -411,7 +446,7 @@ impl Supervisor {
         {
             return Ok(());
         }
-        let Ok(mut input) = result else {
+        let Ok(mut input) = prepared.result else {
             self.reply_stale_delivery(offer.correlation, offer.id);
             return Ok(());
         };
@@ -450,6 +485,14 @@ impl Supervisor {
         // После проверки не уступаем циклу до записи намерения. До неё ни
         // таблица принятых команд, ни рецепт форка, ни адаптер не меняются.
         self.journal_input_intent(key)?;
+        #[cfg(feature = "test-seams")]
+        {
+            self.input_readiness.last_intent = Some(InputIntent {
+                offer,
+                digest,
+                seq: self.sj.last_seq(),
+            });
+        }
         self.native_go.frames.insert(key.0, digest);
         self.inputs.insert(
             key,
@@ -482,5 +525,136 @@ impl Supervisor {
             },
         })
         .await
+    }
+}
+
+// Помним только последнее намерение. Для более ранних предложений
+// отсутствие этой записи не доказывает, что передачи не было.
+#[cfg(feature = "test-seams")]
+struct InputIntent {
+    offer: Offer,
+    digest: [u8; 32],
+    seq: u64,
+}
+
+#[cfg(feature = "test-seams")]
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum InputDecision {
+    Unknown,
+    Intent {
+        journal: Uuid,
+        seq: u64,
+    },
+    Prevented {
+        journal: Uuid,
+        through: u64,
+        // Пока кадр в очереди, известно лишь отозванное предложение.
+        observed_frame: Option<[u8; 32]>,
+    },
+}
+
+#[cfg(feature = "test-seams")]
+impl Supervisor {
+    /// Решение только для данного предложения. Авторство и исходную
+    /// выдачу проверяет хаб, прекращение отправки до IPC доказывает воркер.
+    pub(super) fn reconcile_native_input(
+        &mut self,
+        attachment: u64,
+        journal: Uuid,
+        wrapper: &GoNativeInputDelivery,
+    ) -> InputDecision {
+        use InputDecision::{Intent, Prevented, Unknown};
+        use canterlot_proto::worker::v1::{GoPricing, content_block};
+
+        if !self.readiness_attachment(attachment)
+            || journal.is_nil()
+            || journal != self.sj.journal_id()
+            || !valid_ipc_delivery(wrapper)
+        {
+            return Unknown;
+        }
+        let probe = wrapper.correlation.as_ref().expect("validated probe");
+        let frame = wrapper.delivery.as_ref().expect("validated frame");
+        let binding = frame.binding.as_ref().expect("validated binding");
+        let command = frame
+            .deliver
+            .as_ref()
+            .and_then(|d| d.command.as_ref())
+            .expect("validated command");
+        let Some(Kind::GoNativeInput(operation)) = &command.kind else {
+            return Unknown;
+        };
+        let input = operation.input.as_ref().expect("validated input");
+        if probe.execution_id != self.spec.execution_id.to_string()
+            || probe.execution_generation != self.spec.generation
+            || input.conversation_id != self.spec.conversation_id.to_string()
+            || binding.pricing != GoPricing::Paid as i32
+            || input.settings.is_some()
+            || !input.merge_branches.is_empty()
+            || !input
+                .content
+                .iter()
+                .all(|block| matches!(block.block, Some(content_block::Block::Text(_))))
+        {
+            return Unknown;
+        }
+
+        let digest = fingerprint(frame);
+        let exact = |offer: &Offer| {
+            offer.attachment == attachment
+                && offer.journal == journal
+                && offer.id == wrapper.offer_id
+                && offer.correlation == *probe
+                && offer.binding == fingerprint(binding)
+        };
+        let state = &self.input_readiness;
+        if let Some(intent) = &state.last_intent
+            && exact(&intent.offer)
+            && intent.digest == digest
+        {
+            return Intent {
+                journal,
+                seq: intent.seq,
+            };
+        }
+
+        let (offer, observed_frame) = match (&state.offer, &state.preparation) {
+            (Some(offer), None) => (offer, None),
+            (None, Some(p)) if !p.conflict && p.digest == digest && &p.effective == binding => {
+                (&p.offer, Some(digest))
+            }
+            _ => return Unknown,
+        };
+        if !exact(offer)
+            || offer.epoch != state.epoch
+            || self.native_input_adapter_epoch() != Some(offer.adapter_epoch)
+            || self.native_go.effective.as_ref() != Some(binding)
+            || self.obsolete_input_probe(probe)
+            || !self.eligible_native_input()
+            || !self.live_native_input_adapter()
+            || self.ship_stalled
+        {
+            return Unknown;
+        }
+
+        // Как и при записи намерения, между сверкой и отзывом нет await.
+        // Удаляем и проверку: она может ждать сколь угодно долго. Уже
+        // вынесенный из неё результат проверит свой offer_id перед записью.
+        let offered_at = offer.through;
+        self.input_readiness.retire();
+        self.input_readiness.preparation = None;
+        let Some(through) = self.sj.input_cut(
+            &self.exec_dir,
+            self.spec.execution_id,
+            self.spec.generation,
+            offered_at,
+        ) else {
+            return Unknown;
+        };
+        Prevented {
+            journal,
+            through,
+            observed_frame,
+        }
     }
 }

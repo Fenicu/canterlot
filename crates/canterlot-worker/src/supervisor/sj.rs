@@ -45,7 +45,27 @@ struct Ship {
     inflight: VecDeque<u64>,
 }
 
+// Только создатель журнала наблюдал все решения с начала исполнения.
+// При повторном открытии даже целый хвост не восстанавливает эту связь.
+#[cfg(feature = "test-seams")]
+struct InputLineage {
+    directory: (u64, u64),
+    execution: Option<(Uuid, u64)>,
+    last_intent: u64,
+}
+
+#[cfg(feature = "test-seams")]
+fn directory_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = path.symlink_metadata().ok()?;
+    metadata
+        .is_dir()
+        .then_some((metadata.dev(), metadata.ino()))
+}
+
 pub(super) struct Sj {
+    #[cfg(feature = "test-seams")]
+    lineage: Option<InputLineage>,
     journal: Journal,
     journal_id: Uuid,
     ship: Option<Ship>,
@@ -74,7 +94,8 @@ pub(super) struct Sj {
 
 impl Sj {
     pub fn create(exec_dir: &Path) -> Result<Sj, SupervisorError> {
-        let journal = if exec_dir.join("sj").try_exists()? {
+        let existing = exec_dir.join("sj").try_exists()?;
+        let journal = if existing {
             Journal::open(&exec_dir.join("sj"), JournalOptions::default())?.0
         } else {
             Journal::create(
@@ -86,6 +107,16 @@ impl Sj {
         let journal_id = journal.id().0;
         let segments = journal.segment_count();
         let mut sj = Sj {
+            #[cfg(feature = "test-seams")]
+            lineage: if existing {
+                None
+            } else {
+                directory_identity(&exec_dir.join("sj")).map(|directory| InputLineage {
+                    directory,
+                    execution: None,
+                    last_intent: 0,
+                })
+            },
             journal,
             journal_id,
             ship: None,
@@ -119,6 +150,19 @@ impl Sj {
     }
 
     fn observe(&mut self, seq: u64, body: &Body) {
+        #[cfg(feature = "test-seams")]
+        if let Some(lineage) = &mut self.lineage {
+            match body {
+                Body::JournalOpened(opened) => {
+                    lineage.execution = Uuid::parse_str(&opened.execution_id)
+                        .ok()
+                        .filter(|_| seq == 1)
+                        .map(|id| (id, opened.generation));
+                }
+                Body::TransmissionStarted(_) => lineage.last_intent = seq,
+                _ => {}
+            }
+        }
         if canterlot_proto::is_stream_progress(body) {
             self.progress_seq = seq;
         }
@@ -212,6 +256,37 @@ impl Sj {
 
     pub fn journal_id(&self) -> Uuid {
         self.journal_id
+    }
+
+    /// Сверка не лечит журнал и не продвигает подтверждения. Снимок
+    /// проверяет и признаки потери, которых не видно по курсору писателя.
+    #[cfg(feature = "test-seams")]
+    pub fn input_cut(
+        &self,
+        exec_dir: &Path,
+        execution: Uuid,
+        generation: u64,
+        offered_at: u64,
+    ) -> Option<u64> {
+        let lineage = self.lineage.as_ref()?;
+        let path = exec_dir.join("sj");
+        if lineage.execution != Some((execution, generation))
+            || lineage.last_intent > offered_at
+            || self.last_seq() < offered_at
+            || self.journal.needs_reopen()
+            || self.closed_reason.is_some()
+            || !self.pending.is_empty()
+            || directory_identity(&path)? != lineage.directory
+        {
+            return None;
+        }
+        let snapshot = Journal::open_read_only(&path).ok()?;
+        (!snapshot.incomplete()
+            && snapshot.id() == self.journal.id()
+            && snapshot.first_seq() == self.journal.first_seq()
+            && snapshot.last_seq() == self.last_seq()
+            && snapshot.acked_seq() == self.acked_seq())
+        .then_some(self.last_seq())
     }
 
     pub fn progress_seq(&self) -> u64 {
@@ -371,6 +446,10 @@ impl Sj {
     fn heal(&mut self) -> Result<(), SupervisorError> {
         if !self.journal.needs_reopen() {
             return Ok(());
+        }
+        #[cfg(feature = "test-seams")]
+        {
+            self.lineage = None;
         }
         let before = self.journal.last_seq();
         self.journal.reopen()?;

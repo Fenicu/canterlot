@@ -171,6 +171,15 @@ struct ShareQueue {
 
 #[allow(clippy::large_enum_variant)]
 enum Control {
+    // Локальный запрос выполняется в той же очереди, что отмена и замена IPC.
+    #[cfg(feature = "test-seams")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "пока нет транспорта сверки"))]
+    ReconcileNativeInput {
+        attachment: u64,
+        journal: Uuid,
+        delivery: Box<canterlot_proto::worker::ipc::GoNativeInputDelivery>,
+        reply: tokio::sync::oneshot::Sender<native_input_readiness::InputDecision>,
+    },
     Message(u64, ControlToSupervisor),
     Closed(u64),
 }
@@ -1241,19 +1250,7 @@ impl Supervisor {
                     self.on_adapter_events(event).await
                 },
                 result = native_input_readiness::native_input_prepared(&mut self.input_readiness) => {
-                    // Уже ожидающие события получают своё место перед решением о передаче.
-                    if !self.adapter_exited && !matches!(self.lifecycle, Lifecycle::Draining { .. })
-                        && let Some(event) = ready_adapter_event(&mut self.adapter).await
-                    {
-                        let handled = self.on_adapter_events(event).await;
-                        self.survive_storage_failure(handled)?;
-                    }
-                    for _ in 0..control_rx.len() {
-                        let Ok(control) = control_rx.try_recv() else { break };
-                        let handled = self.on_control(control).await;
-                        self.survive_storage_failure(handled)?;
-                    }
-                    self.on_native_input_prepared(result).await
+                    self.finish_native_input_preparation(result, &mut control_rx).await
                 }
                 result = close_result(&mut self.closing) => {
                     self.closing = None;
@@ -1272,6 +1269,29 @@ impl Supervisor {
             };
             self.survive_storage_failure(handled)?;
         }
+    }
+
+    async fn finish_native_input_preparation(
+        &mut self,
+        result: native_input_readiness::PreparedInput,
+        control_rx: &mut mpsc::Receiver<Control>,
+    ) -> Result<(), SupervisorError> {
+        // Уже ожидающие события получают своё место перед решением о передаче.
+        if !self.adapter_exited
+            && !matches!(self.lifecycle, Lifecycle::Draining { .. })
+            && let Some(event) = ready_adapter_event(&mut self.adapter).await
+        {
+            let handled = self.on_adapter_events(event).await;
+            self.survive_storage_failure(handled)?;
+        }
+        for _ in 0..control_rx.len() {
+            let Ok(control) = control_rx.try_recv() else {
+                break;
+            };
+            let handled = self.on_control(control).await;
+            self.survive_storage_failure(handled)?;
+        }
+        self.on_native_input_prepared(result).await
     }
 
     /// Событие адаптера и те, что уже готовы следом: одной пачкой до записи в журнал.
@@ -1511,6 +1531,17 @@ impl Supervisor {
 
     async fn handle_control(&mut self, control: Control) -> Result<(), SupervisorError> {
         let (id, message) = match control {
+            #[cfg(feature = "test-seams")]
+            Control::ReconcileNativeInput {
+                attachment,
+                journal,
+                delivery,
+                reply,
+            } => {
+                let decision = self.reconcile_native_input(attachment, journal, &delivery);
+                let _ = reply.send(decision);
+                return Ok(());
+            }
             Control::Closed(id) => {
                 self.drop_connection(id);
                 return Ok(());

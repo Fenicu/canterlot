@@ -428,7 +428,10 @@ async fn g2_330_native_compaction_records_terminal_once_across_reconnect() {
 }
 
 async fn readiness_fixture() -> Fixture {
-    let mut f = Fixture::new();
+    start_readiness_fixture(Fixture::new()).await
+}
+
+async fn start_readiness_fixture(mut f: Fixture) -> Fixture {
     f.load_serialized_spec();
     f.supervisor.native_test_adapter = Some((
         f.supervisor.adapter.take().unwrap(),
@@ -1064,7 +1067,7 @@ async fn native_readiness_discards_preparation_after_adapter_epoch_changes() {
         f.send(Down::GoNativeInputDelivery(delivery.clone())).await;
         let prepared =
             native_input_readiness::native_input_prepared(&mut f.supervisor.input_readiness).await;
-        assert!(prepared.is_ok());
+        assert!(prepared.result.is_ok());
         {
             // Адаптер может пройти восстановление в одном опросе без события.
             let mut state = f.effects.lock().unwrap();
