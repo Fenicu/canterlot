@@ -6,6 +6,8 @@ mod current_workload;
 mod journal;
 #[path = "issuance/lifecycle.rs"]
 mod lifecycle;
+#[path = "issuance/source_change.rs"]
+mod source_change;
 
 use super::*;
 
