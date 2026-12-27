@@ -16,6 +16,7 @@ struct Item {
     ahead: usize,
     _permit: mpsc::OwnedPermit<ControlDown>,
     frame: ControlDown,
+    kind: CommandFrameKind,
 }
 
 pub(crate) struct CommandQueue(Arc<Mutex<Queue>>);
@@ -49,6 +50,7 @@ impl Queue {
         entry: &SessionEntry,
         frame: ControlDown,
         deadline: tokio::time::Instant,
+        kind: CommandFrameKind,
     ) -> Result<Option<Waker>, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::{Closed, Full};
         let queue = entry.queue.upgrade().ok_or(Closed)?;
@@ -69,24 +71,25 @@ impl Queue {
             ahead,
             _permit: permit,
             frame,
+            kind,
         });
         Ok(queue.waiter.take())
     }
 }
 
 impl CommandQueue {
-    pub(crate) async fn recv(&mut self) -> Option<(ControlDown, bool)> {
+    pub(crate) async fn recv(&mut self) -> Option<(ControlDown, CommandFrameKind)> {
         std::future::poll_fn(|cx| {
             let mut queue = self.0.lock().expect("control queue lock");
             if let Some(item) = queue.private.pop_front_if(|item| item.ahead == 0) {
-                return Poll::Ready(Some((item.frame, true)));
+                return Poll::Ready(Some((item.frame, item.kind)));
             }
             match queue.ordinary.poll_recv(cx) {
                 Poll::Ready(Some(frame)) => {
                     for item in &mut queue.private {
                         item.ahead -= 1;
                     }
-                    Poll::Ready(Some((frame, false)))
+                    Poll::Ready(Some((frame, CommandFrameKind::Ordinary)))
                 }
                 Poll::Ready(None) => Poll::Ready(None),
                 Poll::Pending => {

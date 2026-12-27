@@ -1,6 +1,13 @@
 //! Тестовый контур пробы готовности без выдачи команды и без учёта расхода.
 
 use super::*;
+use crate::config::LimitsConfig;
+use crate::go_native_approval::lifecycle::grant::{
+    NativeInputGrantBinding, issue_native_input_grant_in_tx,
+    validate_native_input_grant_enqueue_in_tx,
+};
+use crate::go_native_approval::reservation::OperationKey;
+use crate::go_native_approval::{ApprovalError, ExecutionControl};
 use canterlot_proto::{
     go_native_input_readiness::{
         CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_control_delivery, valid_probe, valid_reply,
@@ -10,6 +17,7 @@ use canterlot_proto::{
         GoNativeInputReadinessStatus as Status, command,
     },
 };
+use sqlx::PgPool;
 use tokio::time::{Instant, timeout_at};
 
 const MAX_PROBES: usize = 16;
@@ -34,6 +42,7 @@ pub(super) struct ProbeSlot {
     deadline: Instant,
     original: Option<Vec<u8>>,
     phase: Phase,
+    persisted: Option<NativeInputGrantBinding>,
 }
 
 enum Phase {
@@ -59,6 +68,8 @@ struct ProbeGuard {
     registry: Registry,
     target: ReadinessTarget,
     request: String,
+    credential: Vec<u8>,
+    persisted: Option<NativeInputGrantBinding>,
 }
 
 impl Drop for ProbeGuard {
@@ -117,6 +128,223 @@ impl PendingReadinessProbe {
     }
 }
 
+/// Ошибка тестового потребителя сохранённой выдачи.
+#[doc(hidden)]
+#[derive(Debug, thiserror::Error)]
+pub enum NativeGrantError {
+    #[error("persisted input grant required")]
+    NotPersisted,
+    #[error("input grant already issued")]
+    AlreadyIssued,
+    #[error("input grant refused")]
+    Refused,
+    #[error("input grant scope is stale")]
+    StaleScope,
+    #[error("input grant target is invalid")]
+    InvalidTarget,
+    #[error("input grant commit acknowledgement is ambiguous")]
+    Ambiguous,
+    #[error(transparent)]
+    Db(#[from] sqlx::Error),
+    #[error(transparent)]
+    Approval(#[from] ApprovalError),
+    #[error(transparent)]
+    Input(#[from] crate::go_native_approval::lifecycle::NativeInputError),
+    #[error(transparent)]
+    Enqueue(#[from] NativeCommandEnqueueError),
+}
+
+/// Ожидание пробы сохранённого ввода; сам билет остаётся привязан к точной
+/// сохранённой команде и её области.
+#[doc(hidden)]
+pub struct PendingPersistedInputProbe {
+    pending: PendingReadinessProbe,
+    binding: NativeInputGrantBinding,
+}
+
+impl PendingPersistedInputProbe {
+    pub fn request_id(&self) -> &str {
+        self.pending.request_id()
+    }
+
+    pub async fn wait(self) -> Result<PersistedInputReadinessTicket, ProbeEnded> {
+        let binding = self.binding;
+        let ticket = self.pending.wait().await?;
+        if ticket.guard.persisted.as_ref() != Some(&binding) {
+            return Err(ProbeEnded::Invalidated);
+        }
+        Ok(PersistedInputReadinessTicket { ticket, binding })
+    }
+}
+
+/// Готовый билет сохранённого ввода. У него нет низкоуровневого enqueue:
+/// единственный путь — исходная выдача, затем постановка в приватную очередь.
+#[doc(hidden)]
+pub struct PersistedInputReadinessTicket {
+    ticket: ReadyReadinessTicket,
+    binding: NativeInputGrantBinding,
+}
+
+impl PersistedInputReadinessTicket {
+    pub fn is_current(&self) -> bool {
+        self.ticket.is_current()
+    }
+
+    pub fn cancel(&self) {
+        self.ticket.cancel();
+    }
+
+    pub async fn issue(
+        self,
+        pool: &PgPool,
+        control: ExecutionControl,
+        limits: &LimitsConfig,
+    ) -> Result<PersistedInputGrant, NativeGrantError> {
+        let Self { ticket, binding } = self;
+        if ticket.guard.persisted.as_ref() != Some(&binding) {
+            return Err(NativeGrantError::NotPersisted);
+        }
+        if !ticket.persisted_ready_for_scope(&binding) {
+            return Err(NativeGrantError::StaleScope);
+        }
+        let Some(command) = binding.decode_command() else {
+            return Err(NativeGrantError::InvalidTarget);
+        };
+        let issuance_id = ticket.offer;
+        if issuance_id.is_nil() {
+            return Err(NativeGrantError::InvalidTarget);
+        }
+        let registry = ticket.guard.registry.clone();
+        let key = OperationKey {
+            conversation: binding.conversation,
+            operation_id: binding.operation,
+            command: &command,
+        };
+        let mut tx = crate::db::begin(pool).await?;
+        let outcome = issue_native_input_grant_in_tx(
+            &mut tx,
+            &registry,
+            control,
+            key,
+            &binding,
+            issuance_id,
+            limits,
+        )
+        .await;
+        match outcome {
+            Ok(Some(crate::go_native_approval::lifecycle::NativeIssueOutcome::Issued)) => {
+                if !ticket.persisted_ready_for_scope(&binding) {
+                    let _ = tx.rollback().await;
+                    return Err(NativeGrantError::StaleScope);
+                }
+                match tx.commit().await {
+                    Ok(()) => Ok(PersistedInputGrant {
+                        ticket,
+                        binding,
+                        issuance_id,
+                    }),
+                    Err(_) => Err(NativeGrantError::Ambiguous),
+                }
+            }
+            Ok(Some(crate::go_native_approval::lifecycle::NativeIssueOutcome::AlreadyIssued)) => {
+                let _ = tx.rollback().await;
+                Err(NativeGrantError::AlreadyIssued)
+            }
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                Err(NativeGrantError::Refused)
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(error.into())
+            }
+        }
+    }
+}
+
+/// Единственный владелец права постановки после положительного Issued.
+#[doc(hidden)]
+pub struct PersistedInputGrant {
+    ticket: ReadyReadinessTicket,
+    binding: NativeInputGrantBinding,
+    issuance_id: Uuid,
+}
+
+impl PersistedInputGrant {
+    pub fn issuance_id(&self) -> Uuid {
+        self.issuance_id
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.ticket.persisted_ready_for_scope(&self.binding)
+    }
+
+    pub fn cancel(&self) {
+        self.ticket.cancel();
+    }
+
+    pub async fn enqueue(
+        self,
+        pool: &PgPool,
+        control: ExecutionControl,
+        limits: &LimitsConfig,
+    ) -> Result<(), NativeGrantError> {
+        let Self {
+            ticket,
+            binding,
+            issuance_id,
+        } = self;
+        if !ticket.persisted_ready_for_scope(&binding) {
+            return Err(NativeGrantError::StaleScope);
+        }
+        let Some(command) = binding.decode_command() else {
+            return Err(NativeGrantError::InvalidTarget);
+        };
+        let registry = ticket.guard.registry.clone();
+        let key = OperationKey {
+            conversation: binding.conversation,
+            operation_id: binding.operation,
+            command: &command,
+        };
+        let mut tx = crate::db::begin(pool).await?;
+        let valid = validate_native_input_grant_enqueue_in_tx(
+            &mut tx,
+            &registry,
+            control,
+            key,
+            &binding,
+            issuance_id,
+            limits,
+        )
+        .await;
+        let waiter = match valid {
+            Ok(true) => match ticket.enqueue_persisted_locked(&binding, issuance_id) {
+                Ok(waiter) => waiter,
+                Err(error) => {
+                    let _ = tx.rollback().await;
+                    return Err(error.into());
+                }
+            },
+            Ok(false) => {
+                let _ = tx.rollback().await;
+                return Err(NativeGrantError::Refused);
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error.into());
+            }
+        };
+        let result = match tx.commit().await {
+            Ok(()) => Ok(()),
+            Err(_) => Err(NativeGrantError::Ambiguous),
+        };
+        if let Some(waiter) = waiter {
+            waiter.wake();
+        }
+        result
+    }
+}
+
 /// Идентичность ответа остаётся отзывной, даже когда ожидающий её уже получил.
 #[doc(hidden)]
 pub struct ReadyReadinessTicket {
@@ -162,7 +390,7 @@ impl ReadyReadinessTicket {
         credential: &[u8],
         delivery: GoNativeInputDelivery,
     ) -> Result<(), NativeCommandEnqueueError> {
-        use NativeCommandEnqueueError::{Closed, InvalidFrame, StaleScope};
+        use NativeCommandEnqueueError::{Closed, InvalidFrame, StaleScope, Unauthorized};
         let target = self.guard.target;
         let registry = &self.guard.registry;
         if operation != target.operation
@@ -186,6 +414,9 @@ impl ReadyReadinessTicket {
             return Err(StaleScope);
         }
         let slot = entry.readiness.get(&target.execution).ok_or(StaleScope)?;
+        if slot.persisted.is_some() {
+            return Err(Unauthorized);
+        }
         if slot.target != target
             || Some(&slot.wire) != delivery.correlation.as_ref()
             || !matches!(slot.phase, Phase::Ready(id) if id == self.offer)
@@ -205,7 +436,12 @@ impl ReadyReadinessTicket {
         let frame = ControlDown {
             msg: Some(control_down::Msg::GoNativeInputDelivery(delivery)),
         };
-        match native_queue::Queue::enqueue(entry, frame, slot.deadline) {
+        match native_queue::Queue::enqueue(
+            entry,
+            frame,
+            slot.deadline,
+            CommandFrameKind::TestTransport,
+        ) {
             Ok(waiter) => {
                 entry
                     .readiness
@@ -217,6 +453,144 @@ impl ReadyReadinessTicket {
                     waiter.wake();
                 }
                 Ok(())
+            }
+            Err(error) => {
+                if error == Closed {
+                    entry.readiness.remove(&target.execution);
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn persisted_ready_for_scope(&self, binding: &NativeInputGrantBinding) -> bool {
+        if self.guard.persisted.as_ref() != Some(binding) || self.offer.is_nil() || !binding.valid()
+        {
+            return false;
+        }
+        let target = self.guard.target;
+        if target.scope != binding.scope
+            || target.conversation != binding.conversation
+            || target.operation != binding.operation
+            || target.execution != binding.execution
+            || target.generation != binding.execution_generation
+            || target.command != binding.command_id
+            || target.attempt != binding.attempt
+        {
+            return false;
+        }
+        let registry = &self.guard.registry;
+        let mut entries = registry.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&binding.scope.machine) else {
+            return false;
+        };
+        if entry.credential != self.guard.credential
+            || !registry.readiness_current(entry, binding.scope)
+        {
+            return false;
+        }
+        let Some(slot) = entry.readiness.get(&target.execution) else {
+            return false;
+        };
+        slot.target == target
+            && slot.wire.request_id == self.guard.request
+            && slot.persisted.as_ref() == Some(binding)
+            && slot.original.as_ref() == Some(&binding.command_bytes)
+            && slot.deadline > Instant::now()
+            && entry
+                .data
+                .as_ref()
+                .is_some_and(|(key, _)| *key == slot.data_key)
+            && matches!(slot.phase, Phase::Ready(offer) if offer == self.offer)
+    }
+
+    fn enqueue_persisted_locked(
+        &self,
+        binding: &NativeInputGrantBinding,
+        issuance_id: Uuid,
+    ) -> Result<Option<std::task::Waker>, NativeCommandEnqueueError> {
+        use NativeCommandEnqueueError::{Closed, InvalidFrame, StaleScope, Unauthorized};
+        let target = self.guard.target;
+        if self.guard.persisted.as_ref() != Some(binding)
+            || self.offer != issuance_id
+            || issuance_id.is_nil()
+            || !binding.valid()
+        {
+            return Err(Unauthorized);
+        }
+        if target.scope != binding.scope
+            || target.conversation != binding.conversation
+            || target.operation != binding.operation
+            || target.execution != binding.execution
+            || target.generation != binding.execution_generation
+            || target.command != binding.command_id
+            || target.attempt != binding.attempt
+        {
+            return Err(StaleScope);
+        }
+        let Some(command) = binding.decode_command() else {
+            return Err(InvalidFrame);
+        };
+        let delivery = GoNativeInputDelivery {
+            correlation: Some(GoNativeInputProbe {
+                request_id: self.guard.request.clone(),
+                command_id: target.command.to_string(),
+                execution_id: target.execution.to_string(),
+                execution_generation: target.generation,
+                dispatch_attempt: target.attempt,
+            }),
+            offer_id: self.offer.to_string(),
+            command: Some(command),
+        };
+        if !valid_control_delivery(&delivery) {
+            return Err(InvalidFrame);
+        }
+        let bytes = delivery
+            .command
+            .as_ref()
+            .expect("validated command")
+            .encode_to_vec();
+        if bytes != binding.command_bytes {
+            return Err(InvalidFrame);
+        }
+        let registry = &self.guard.registry;
+        let mut entries = registry.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&target.scope.machine).ok_or(StaleScope)?;
+        if entry.credential != self.guard.credential
+            || !registry.readiness_current(entry, binding.scope)
+        {
+            return Err(StaleScope);
+        }
+        let slot = entry.readiness.get(&target.execution).ok_or(StaleScope)?;
+        if slot.target != target
+            || Some(&slot.wire) != delivery.correlation.as_ref()
+            || slot.persisted.as_ref() != Some(binding)
+            || !matches!(slot.phase, Phase::Ready(id) if id == self.offer)
+            || slot.original.as_ref() != Some(&bytes)
+            || slot.deadline <= Instant::now()
+            || entry
+                .data
+                .as_ref()
+                .is_none_or(|(key, _)| *key != slot.data_key)
+        {
+            return Err(StaleScope);
+        }
+        let frame = ControlDown {
+            msg: Some(control_down::Msg::GoNativeInputDelivery(delivery)),
+        };
+        match native_queue::Queue::enqueue(
+            entry,
+            frame,
+            slot.deadline,
+            CommandFrameKind::PersistedGrant,
+        ) {
+            Ok(waiter) => {
+                entry
+                    .readiness
+                    .get_mut(&target.execution)
+                    .expect("current slot")
+                    .phase = Phase::Queued(self.offer);
+                Ok(waiter)
             }
             Err(error) => {
                 if error == Closed {
@@ -342,7 +716,7 @@ impl Registry {
         target: ReadinessTarget,
         credential: &[u8],
     ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
-        self.start_probe(release, target, credential, None)
+        self.start_probe(release, target, credential, None, None)
     }
 
     /// Только синтетическая фикстура задаёт исходную команду до пробы.
@@ -354,7 +728,40 @@ impl Registry {
         credential: &[u8],
         original: &Command,
     ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
-        self.start_probe(release, target, credential, Some(original))
+        self.start_probe(release, target, credential, Some(original), None)
+    }
+
+    /// Тестовый вход интегрированного потребителя сохранённого ввода.
+    pub(crate) fn start_persisted_input_probe(
+        &self,
+        release: ReleaseGates,
+        binding: NativeInputGrantBinding,
+        credential: &[u8],
+    ) -> Result<PendingPersistedInputProbe, NativeCommandEnqueueError> {
+        use NativeCommandEnqueueError::InvalidFrame;
+        if !binding.valid() {
+            return Err(InvalidFrame);
+        }
+        let target = ReadinessTarget {
+            scope: binding.scope,
+            conversation: binding.conversation,
+            operation: binding.operation,
+            execution: binding.execution,
+            generation: binding.execution_generation,
+            command: binding.command_id,
+            attempt: binding.attempt,
+        };
+        let Some(original) = binding.decode_command() else {
+            return Err(InvalidFrame);
+        };
+        let pending = self.start_probe(
+            release,
+            target,
+            credential,
+            Some(&original),
+            Some(binding.clone()),
+        )?;
+        Ok(PendingPersistedInputProbe { pending, binding })
     }
 
     fn start_probe(
@@ -363,6 +770,7 @@ impl Registry {
         target: ReadinessTarget,
         credential: &[u8],
         original: Option<&Command>,
+        persisted: Option<NativeInputGrantBinding>,
     ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::{Closed, Full, InvalidFrame, ReleaseDisabled, StaleScope};
 
@@ -404,6 +812,20 @@ impl Registry {
                 return Err(InvalidFrame);
             }
         }
+        if let Some(binding) = &persisted {
+            if !binding.valid()
+                || target.scope != binding.scope
+                || target.conversation != binding.conversation
+                || target.operation != binding.operation
+                || target.execution != binding.execution
+                || target.generation != binding.execution_generation
+                || target.command != binding.command_id
+                || target.attempt != binding.attempt
+                || original.is_none_or(|command| command.encode_to_vec() != binding.command_bytes)
+            {
+                return Err(InvalidFrame);
+            }
+        }
         let original = original.map(Message::encode_to_vec);
         let mut entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get_mut(&target.scope.machine).ok_or(StaleScope)?;
@@ -430,6 +852,7 @@ impl Registry {
                 deadline,
                 original,
                 phase: Phase::Pending { reply, sent: false },
+                persisted: persisted.clone(),
             },
         );
         if let Err(error) = entry.commands.try_send(ControlDown {
@@ -451,6 +874,8 @@ impl Registry {
                 registry: self.clone(),
                 target,
                 request: wire.request_id,
+                credential: credential.to_vec(),
+                persisted,
             },
             reply: receiver,
             deadline,

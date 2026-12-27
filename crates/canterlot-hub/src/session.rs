@@ -39,7 +39,8 @@ mod native_readiness;
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 pub use native_readiness::{
-    PendingReadinessProbe, ProbeEnded, ReadinessTarget, ReadyReadinessTicket,
+    NativeGrantError, PendingPersistedInputProbe, PendingReadinessProbe, PersistedInputGrant,
+    PersistedInputReadinessTicket, ProbeEnded, ReadinessTarget, ReadyReadinessTicket,
 };
 
 pub const CAPABILITY_PILOT_V1: &str = "pilot_v1";
@@ -336,6 +337,16 @@ pub enum NativeCommandEnqueueError {
     StaleScope,
     Full,
     Closed,
+    Unauthorized,
+}
+
+/// Происхождение кадра очереди Control: обычная команда, низкоуровневый
+/// транспортный тест или приватный кадр интегрированного потребителя.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CommandFrameKind {
+    Ordinary,
+    TestTransport,
+    PersistedGrant,
 }
 
 /// Данные публикации области отчёта: владелец, поколение восстановления,

@@ -1,0 +1,670 @@
+//! Интегрированный тестовый потребитель одного сохранённого нативного ввода:
+//! проба только допустимого головного ввода, единственная выдача по билету и
+//! повторная проверка перед постановкой в приватную очередь и перед отправкой.
+//! Производственный путь не открывается: все входные точки тестовые.
+
+use super::*;
+use crate::session::NativeCommandScope;
+use canterlot_proto::go_native_input_readiness::valid_control_delivery;
+use canterlot_proto::worker::v1::GoNativeInputDelivery;
+
+/// Точная сохранённая личность ввода, с которой связывается билет готовности.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NativeInputGrantBinding {
+    pub(crate) scope: NativeCommandScope,
+    pub(crate) conversation: Uuid,
+    pub(crate) operation: Uuid,
+    pub(crate) execution: Uuid,
+    pub(crate) execution_generation: u64,
+    pub(crate) command_id: Uuid,
+    pub(crate) input_id: Uuid,
+    pub(crate) attempt: u32,
+    pub(crate) command_bytes: Vec<u8>,
+}
+
+impl NativeInputGrantBinding {
+    pub(crate) fn decode_command(&self) -> Option<Command> {
+        Command::decode(self.command_bytes.as_slice()).ok()
+    }
+
+    pub(crate) fn valid(&self) -> bool {
+        valid_grant_binding(self)
+    }
+}
+
+fn control_scope(control: ExecutionControl) -> NativeCommandScope {
+    let scope = control.scope();
+    NativeCommandScope {
+        owner: scope.owner,
+        machine: scope.machine,
+        connection: scope.control,
+        restore: scope.restore,
+        incarnation: control.incarnation(),
+        report_generation: control.report_generation,
+    }
+}
+
+fn valid_grant_binding(binding: &NativeInputGrantBinding) -> bool {
+    let Some(command) = binding.decode_command().filter(valid_command) else {
+        return false;
+    };
+    let Some(Kind::GoNativeInput(body)) = command.kind.as_ref() else {
+        return false;
+    };
+    let Some(binding_in_command) = body.binding.as_ref().filter(|value| valid_binding(value))
+    else {
+        return false;
+    };
+    let Some(input) = body.input.as_ref() else {
+        return false;
+    };
+    binding_in_command.pricing == GoPricing::Paid as i32
+        && !binding.scope.owner.is_nil()
+        && !binding.scope.machine.is_nil()
+        && !binding.scope.connection.is_nil()
+        && !binding.scope.restore.is_nil()
+        && !binding.scope.incarnation.is_nil()
+        && !binding.conversation.is_nil()
+        && !binding.operation.is_nil()
+        && !binding.execution.is_nil()
+        && !binding.command_id.is_nil()
+        && !binding.input_id.is_nil()
+        && binding.execution_generation > 0
+        && binding.attempt > 0
+        && i32::try_from(binding.attempt).is_ok()
+        && command.command_id == binding.command_id.to_string()
+        && command.execution_id == binding.execution.to_string()
+        && command.execution_generation == binding.execution_generation
+        && command.dispatch_attempt == binding.attempt
+        && input.input_id == binding.input_id.to_string()
+        && input.conversation_id == binding.conversation.to_string()
+        && input.settings.is_none()
+        && input.merge_branches.is_empty()
+        && !input.content.is_empty()
+        && input.content.iter().all(|block| match &block.block {
+            Some(canterlot_proto::worker::v1::content_block::Block::Text(text)) => {
+                !text.text.is_empty()
+            }
+            _ => false,
+        })
+        && binding_in_command.target_machine_id == binding.scope.machine.to_string()
+        && binding_in_command.restore_generation == binding.scope.restore.to_string()
+        && command.encode_to_vec() == binding.command_bytes
+}
+
+fn key_matches_binding(key: OperationKey<'_>, binding: &NativeInputGrantBinding) -> bool {
+    let Some(command) = binding.decode_command() else {
+        return false;
+    };
+    key.conversation == binding.conversation
+        && key.operation_id == binding.operation
+        && key.command.command_id == binding.command_id.to_string()
+        && key.command.execution_id == binding.execution.to_string()
+        && key.command.execution_generation == binding.execution_generation
+        && key.command.dispatch_attempt == binding.attempt
+        && key.command.encode_to_vec() == binding.command_bytes
+        && command.encode_to_vec() == binding.command_bytes
+}
+
+async fn issuance_available_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    command_id: Uuid,
+    issuance_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    if issuance_id.is_nil() {
+        return Ok(false);
+    }
+    let collision: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_native_transfer_intents
+          where issuance_id=$1 and command_id<>$2)",
+    )
+    .bind(issuance_id)
+    .bind(command_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(!collision)
+}
+
+#[derive(sqlx::FromRow)]
+struct StoredGrantRow {
+    kind: String,
+    delivery_state: String,
+    machine_id: Uuid,
+    conversation_id: Uuid,
+    execution_id: Option<Uuid>,
+    execution_generation: i64,
+    dispatch_attempt: i32,
+    native_payload: Option<String>,
+    exact_payload: bool,
+    owner_id: Uuid,
+    operation_id: Uuid,
+    r_conversation_id: Uuid,
+    r_execution_id: Uuid,
+    r_execution_generation: i64,
+    r_machine_id: Uuid,
+    harness: String,
+    binding: Vec<u8>,
+    start_anchor: bool,
+    input_id: Option<Uuid>,
+    target_command_id: Option<Uuid>,
+    running_command_id: Option<Uuid>,
+    authority_actor: Option<String>,
+    authority_initiator: Option<Uuid>,
+    authority_origin: Option<String>,
+    authority_selection: Option<String>,
+    authority_grant_id: Option<Uuid>,
+}
+
+async fn verify_grant_identity_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    binding: &NativeInputGrantBinding,
+    issuance_id: Uuid,
+    expected_scope: NativeCommandScope,
+    require_dispatched: bool,
+) -> Result<bool, NativeInputError> {
+    let scope = control_scope(control);
+    if scope != expected_scope
+        || !valid_grant_binding(binding)
+        || !key_matches_binding(key, binding)
+        || issuance_id.is_nil()
+    {
+        return Ok(false);
+    }
+    let Some(command) = binding.decode_command() else {
+        return Ok(false);
+    };
+    let Some(Kind::GoNativeInput(body)) = command.kind.as_ref() else {
+        return Ok(false);
+    };
+    let Some(command_binding) = body.binding.as_ref() else {
+        return Ok(false);
+    };
+    let expected_encoded = STANDARD.encode(&binding.command_bytes);
+    let row: Option<StoredGrantRow> = sqlx::query_as(
+        "select c.kind,c.delivery_state,c.machine_id,c.conversation_id,c.execution_id,
+                c.execution_generation,c.dispatch_attempt,
+                c.payload->>'native_command' as native_payload,
+                c.payload = jsonb_build_object('native_command', c.payload->>'native_command')
+                    as exact_payload,
+                r.owner_id,r.operation_id,r.conversation_id as r_conversation_id,
+                r.execution_id as r_execution_id,
+                r.execution_generation as r_execution_generation,
+                r.machine_id as r_machine_id,r.harness,r.binding,r.start_anchor,r.input_id,
+                r.target_command_id,r.running_command_id,r.authority_actor,
+                r.authority_initiator,r.authority_origin,r.authority_selection,
+                r.authority_grant_id
+           from commands c join go_native_reservations r on r.command_id=c.id
+          where c.id=$1 and r.owner_id=$2
+          for key share of c,r",
+    )
+    .bind(binding.command_id)
+    .bind(scope.owner)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    let generation = i64::try_from(binding.execution_generation).unwrap_or(-1);
+    let attempt = i32::try_from(binding.attempt).unwrap_or(-1);
+    let source_profile = command_binding.source_profile_id.parse::<Uuid>().ok();
+    let exact_row = row.kind == "go_native_input"
+        && row.delivery_state == "native_reserved"
+        && row.machine_id == scope.machine
+        && row.conversation_id == binding.conversation
+        && row.execution_id == Some(binding.execution)
+        && row.execution_generation == generation
+        && row.dispatch_attempt == attempt
+        && row.native_payload.as_deref() == Some(expected_encoded.as_str())
+        && row.exact_payload
+        && row.owner_id == scope.owner
+        && row.operation_id == binding.operation
+        && !row.operation_id.is_nil()
+        && row.r_conversation_id == binding.conversation
+        && row.r_execution_id == binding.execution
+        && row.r_execution_generation == generation
+        && row.r_machine_id == scope.machine
+        && row.harness == command_binding.harness
+        && row.binding == command_binding.encode_to_vec()
+        && !row.start_anchor
+        && row.input_id == Some(binding.input_id)
+        && row.target_command_id.is_none()
+        && row.running_command_id.is_none()
+        && row.authority_actor.as_deref() == Some("owner")
+        && row.authority_initiator == Some(scope.owner)
+        && row.authority_origin.as_deref() == Some("direct")
+        && row.authority_selection.as_deref() == Some("explicit")
+        && row.authority_grant_id.is_none();
+    if !exact_row {
+        return Ok(false);
+    }
+    let intent: Option<(Uuid, i32, Uuid, Uuid, String, Uuid, Uuid)> = sqlx::query_as(
+        "select issuance_id,dispatch_attempt,connection_id,control_incarnation,
+                report_generation::text,restore_generation,source_profile_id
+           from go_native_transfer_intents where command_id=$1",
+    )
+    .bind(binding.command_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let intent_matches = intent
+        == Some((
+            issuance_id,
+            attempt,
+            scope.connection,
+            scope.incarnation,
+            scope.report_generation.to_string(),
+            scope.restore,
+            source_profile.unwrap_or_else(Uuid::nil),
+        ));
+    if !intent_matches {
+        return Ok(false);
+    }
+    let input: Option<(
+        String,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        Json<serde_json::Value>,
+        bool,
+        bool,
+    )> = sqlx::query_as(
+        "select state,cancel_requested,service_note,owner_authored,direct_owner_input,
+                    origin is null,retry_of is null,content,
+                    transmitted_machine_ms is null,agent_confirmed_at is null
+               from inputs
+              where id=$1 and command_id=$2 and conversation_id=$3 and owner_id=$4",
+    )
+    .bind(binding.input_id)
+    .bind(binding.command_id)
+    .bind(binding.conversation)
+    .bind(scope.owner)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some((
+        state,
+        cancel_requested,
+        service_note,
+        owner_authored,
+        direct_owner_input,
+        no_origin,
+        no_retry,
+        content,
+        no_transmitted,
+        no_confirmed,
+    )) = input
+    else {
+        return Ok(false);
+    };
+    if (require_dispatched && state != "dispatched")
+        || cancel_requested
+        || service_note
+        || !owner_authored
+        || !direct_owner_input
+        || !no_origin
+        || !no_retry
+        || !no_transmitted
+        || !no_confirmed
+        || !command_content_matches(&command, &content.0)
+    {
+        return Ok(false);
+    }
+    let attachments: bool =
+        sqlx::query_scalar("select exists(select 1 from input_attachments where input_id=$1)")
+            .bind(binding.input_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    Ok(!attachments)
+}
+
+async fn verify_dispatched_state_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    control: ExecutionControl,
+    binding: &NativeInputGrantBinding,
+) -> Result<bool, sqlx::Error> {
+    let scope = control_scope(control);
+    let attempt = i32::try_from(binding.attempt).unwrap_or(-1);
+    let slot: Option<(String, Option<Uuid>, Option<i32>)> = sqlx::query_as(
+        "select run_slot,run_slot_input_id,run_slot_attempt
+           from queue_state where conversation_id=$1",
+    )
+    .bind(binding.conversation)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if slot != Some(("dispatching".into(), Some(binding.input_id), Some(attempt))) {
+        return Ok(false);
+    }
+    let input_state: Option<String> = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(binding.input_id)
+        .fetch_optional(&mut **tx)
+        .await?;
+    if input_state.as_deref() != Some("dispatched") {
+        return Ok(false);
+    }
+    let pending_control: bool = sqlx::query_scalar(
+        "select exists(select 1 from commands
+          where target_command_id=$1 and kind in ('cancel_input','withdraw_input')
+            and delivery_state<>'completed'
+            and payload->>'target_dispatch_attempt'=$2)
+          or exists(select 1 from commands
+          where execution_id=$3 and kind='stop_execution'
+            and delivery_state<>'completed')",
+    )
+    .bind(binding.command_id)
+    .bind(attempt.to_string())
+    .bind(binding.execution)
+    .fetch_one(&mut **tx)
+    .await?;
+    if pending_control {
+        return Ok(false);
+    }
+    let owner_stopped: bool =
+        sqlx::query_scalar("select owner_stop_requested from executions where id=$1")
+            .bind(binding.execution)
+            .fetch_one(&mut **tx)
+            .await?;
+    if owner_stopped {
+        return Ok(false);
+    }
+    let progressed: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_native_journal_facts where command_id=$1)
+             or exists(select 1 from go_native_input_facts where command_id=$1)
+             or exists(select 1 from runs where input_command_id=$1)",
+    )
+    .bind(binding.command_id)
+    .fetch_one(&mut **tx)
+    .await?;
+    if progressed {
+        return Ok(false);
+    }
+    let competing: bool = sqlx::query_scalar(
+        "select exists(
+            select 1 from inputs i
+             where i.conversation_id=$1 and i.id<>$2
+               and (i.state in ('queued','dispatched','on_machine','transmitting','acceptance_unconfirmed')
+                    or (i.state='accepted' and not i.service_note and not exists(
+                        select 1 from runs r where r.input_command_id=i.command_id
+                           and r.finished_at is not null)))
+        ) or exists(
+            select 1 from go_native_reservations r
+              join quota_turn_assignments a on a.turn_id=r.command_id
+              join inputs i on i.command_id=r.command_id
+             where r.execution_id=$3 and r.command_id<>$4
+               and i.state not in ('cancelled','rejected')
+               and a.state not in ('completed','cancelled')
+        ) or exists(
+            select 1 from go_native_reservations r
+             where r.owner_id=$5 and r.operation_id=$6 and r.command_id<>$4
+        )",
+    )
+    .bind(binding.conversation)
+    .bind(binding.input_id)
+    .bind(binding.execution)
+    .bind(binding.command_id)
+    .bind(scope.owner)
+    .bind(binding.operation)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(!competing)
+}
+
+async fn verify_issued_grant_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    binding: &NativeInputGrantBinding,
+    issuance_id: Uuid,
+) -> Result<bool, NativeInputError> {
+    if !verify_grant_identity_in_tx(tx, control, key, binding, issuance_id, binding.scope, true)
+        .await?
+    {
+        return Ok(false);
+    }
+    Ok(verify_dispatched_state_in_tx(tx, control, binding).await?)
+}
+
+/// Проверить допустимый головной ввод под замками и вернуть его точную
+/// сохранённую личность. Вызывается в транзакции, которую вызывающий
+/// откатывает: проба не оставляет выдачи, слота или намерения.
+pub(crate) async fn load_persisted_input_probe_binding_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    limits: &LimitsConfig,
+) -> Result<Option<NativeInputGrantBinding>, NativeInputError> {
+    let scope = control_scope(control);
+    let command = key.command;
+    let Some(Kind::GoNativeInput(body)) = command.kind.as_ref().filter(|_| valid_command(command))
+    else {
+        return Ok(None);
+    };
+    let Some(command_binding) = body.binding.as_ref().filter(|value| valid_binding(value)) else {
+        return Ok(None);
+    };
+    let Some(input) = body.input.as_ref() else {
+        return Ok(None);
+    };
+    let (Ok(command_id), Ok(execution), Ok(conversation), Ok(input_id)) = (
+        command.command_id.parse::<Uuid>(),
+        command.execution_id.parse::<Uuid>(),
+        input.conversation_id.parse::<Uuid>(),
+        input.input_id.parse::<Uuid>(),
+    ) else {
+        return Ok(None);
+    };
+    if conversation != key.conversation
+        || command_binding.pricing != GoPricing::Paid as i32
+        || command_binding.target_machine_id != scope.machine.to_string()
+        || command_binding.restore_generation != scope.restore.to_string()
+        || input.settings.is_some()
+        || !input.merge_branches.is_empty()
+    {
+        return Ok(None);
+    }
+    let temp_issuance = Uuid::now_v7();
+    if !issuance_available_in_tx(tx, command_id, temp_issuance).await? {
+        return Ok(None);
+    }
+    let outcome =
+        materialize_native_input_issue_in_tx(tx, registry, control, key, temp_issuance, limits)
+            .await?;
+    if outcome != Some(NativeIssueOutcome::Issued) {
+        return Ok(None);
+    }
+    let binding = NativeInputGrantBinding {
+        scope,
+        conversation,
+        operation: key.operation_id,
+        execution,
+        execution_generation: command.execution_generation,
+        command_id,
+        input_id,
+        attempt: command.dispatch_attempt,
+        command_bytes: command.encode_to_vec(),
+    };
+    if !verify_grant_identity_in_tx(tx, control, key, &binding, temp_issuance, scope, true).await?
+        || !verify_dispatched_state_in_tx(tx, control, &binding).await?
+    {
+        return Ok(None);
+    }
+    Ok(Some(binding))
+}
+
+/// Исходная выдача по билету: только новый Issued, без повтора и без
+/// самостоятельной выдачи из AlreadyIssued. Вызывающий фиксирует транзакцию
+/// после окончательной проверки билета.
+pub(crate) async fn issue_native_input_grant_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    binding: &NativeInputGrantBinding,
+    issuance_id: Uuid,
+    limits: &LimitsConfig,
+) -> Result<Option<NativeIssueOutcome>, NativeInputError> {
+    if !valid_grant_binding(binding)
+        || !key_matches_binding(key, binding)
+        || issuance_id.is_nil()
+        || binding.scope != control_scope(control)
+        || !issuance_available_in_tx(tx, binding.command_id, issuance_id).await?
+    {
+        return Ok(None);
+    }
+    let outcome =
+        materialize_native_input_issue_in_tx(tx, registry, control, key, issuance_id, limits)
+            .await?;
+    match outcome {
+        Some(NativeIssueOutcome::Issued) => {
+            if !verify_issued_grant_in_tx(tx, control, key, binding, issuance_id).await? {
+                return Ok(None);
+            }
+            Ok(Some(NativeIssueOutcome::Issued))
+        }
+        Some(NativeIssueOutcome::AlreadyIssued) => {
+            if !verify_grant_identity_in_tx(
+                tx,
+                control,
+                key,
+                binding,
+                issuance_id,
+                binding.scope,
+                false,
+            )
+            .await?
+            {
+                return Ok(None);
+            }
+            Ok(Some(NativeIssueOutcome::AlreadyIssued))
+        }
+        None => Ok(None),
+    }
+}
+
+/// Повторная полная проверка перед единственной постановкой в приватную
+/// очередь. AlreadyIssued сам по себе не годен: проверяются удержанный слот
+/// выдачи, отсутствие отмены, Stop, паузы, фактов и конфликтующей работы.
+pub(crate) async fn validate_native_input_grant_enqueue_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    binding: &NativeInputGrantBinding,
+    issuance_id: Uuid,
+    limits: &LimitsConfig,
+) -> Result<bool, NativeInputError> {
+    if !valid_grant_binding(binding)
+        || !key_matches_binding(key, binding)
+        || issuance_id.is_nil()
+        || binding.scope != control_scope(control)
+        || !issuance_available_in_tx(tx, binding.command_id, issuance_id).await?
+    {
+        return Ok(false);
+    }
+    let outcome =
+        materialize_native_input_issue_in_tx(tx, registry, control, key, issuance_id, limits)
+            .await?;
+    if outcome != Some(NativeIssueOutcome::AlreadyIssued) {
+        return Ok(false);
+    }
+    verify_issued_grant_in_tx(tx, control, key, binding, issuance_id).await
+}
+
+/// Окончательная проверка приватного кадра перед единственным решением о
+/// попытке. Ничего не пишет; вызывающий держит замки до attempt_delivery.
+pub(crate) async fn validate_native_input_dequeue_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    delivery: &GoNativeInputDelivery,
+    limits: &LimitsConfig,
+) -> Result<bool, NativeInputError> {
+    if !valid_control_delivery(delivery) {
+        return Ok(false);
+    }
+    let Some(command) = delivery.command.as_ref() else {
+        return Ok(false);
+    };
+    let Some(Kind::GoNativeInput(body)) = command.kind.as_ref() else {
+        return Ok(false);
+    };
+    let Some(input) = body.input.as_ref() else {
+        return Ok(false);
+    };
+    let (Ok(command_id), Ok(execution), Ok(conversation), Ok(input_id), Ok(issuance_id)) = (
+        command.command_id.parse::<Uuid>(),
+        command.execution_id.parse::<Uuid>(),
+        input.conversation_id.parse::<Uuid>(),
+        input.input_id.parse::<Uuid>(),
+        delivery_offer_id(delivery),
+    ) else {
+        return Ok(false);
+    };
+    let operation: Option<Uuid> = sqlx::query_scalar(
+        "select r.operation_id from go_native_reservations r
+           join commands c on c.id=r.command_id
+          where c.id=$1 and c.kind='go_native_input'",
+    )
+    .bind(command_id)
+    .fetch_optional(&mut **tx)
+    .await?;
+    let Some(operation) = operation else {
+        return Ok(false);
+    };
+    let binding = NativeInputGrantBinding {
+        scope: control_scope(control),
+        conversation,
+        operation,
+        execution,
+        execution_generation: command.execution_generation,
+        command_id,
+        input_id,
+        attempt: command.dispatch_attempt,
+        command_bytes: command.encode_to_vec(),
+    };
+    let key = OperationKey {
+        conversation,
+        operation_id: operation,
+        command,
+    };
+    validate_native_input_grant_enqueue_in_tx(
+        tx,
+        registry,
+        control,
+        key,
+        &binding,
+        issuance_id,
+        limits,
+    )
+    .await
+}
+
+fn delivery_offer_id(delivery: &GoNativeInputDelivery) -> Result<Uuid, ()> {
+    Uuid::parse_str(&delivery.offer_id).map_err(|_| ())
+}
+
+/// Узнать, относится ли кадр к сохранённой нативной команде. Нужен только
+/// для того, чтобы низкоуровневый транспортный тестовый канал не мог доставить
+/// сохранённый ввод в обход интегрированного потребителя.
+pub(crate) async fn delivery_command_is_persisted(
+    pool: &sqlx::PgPool,
+    delivery: &GoNativeInputDelivery,
+) -> Result<bool, sqlx::Error> {
+    let Some(command) = delivery.command.as_ref() else {
+        return Ok(false);
+    };
+    let Ok(command_id) = Uuid::parse_str(&command.command_id) else {
+        return Ok(false);
+    };
+    sqlx::query_scalar(
+        "select exists(select 1 from go_native_reservations r
+          join commands c on c.id=r.command_id
+         where c.id=$1 and c.kind='go_native_input')",
+    )
+    .bind(command_id)
+    .fetch_one(pool)
+    .await
+}

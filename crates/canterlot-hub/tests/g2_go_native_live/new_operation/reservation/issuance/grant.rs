@@ -6,7 +6,7 @@ use canterlot_hub::{
         submit::ContentBlock,
     },
     ingest::{Ingest, IngestOutcome, JournalKind},
-    session::{ReadinessTarget, ReadyReadinessTicket},
+    session::PersistedInputReadinessTicket,
     testkit::{self, NativeInputRequest, TestHubOptions},
 };
 use canterlot_proto::{
@@ -402,7 +402,15 @@ impl GrantNative {
         self.stored_command(command_id).await
     }
 
-    async fn ready_ticket(&mut self, draft: &GrantDraft) -> ReadyReadinessTicket {
+    async fn ready_ticket(&mut self, draft: &GrantDraft) -> PersistedInputReadinessTicket {
+        self.ready_ticket_with_offer(draft, None).await
+    }
+
+    async fn ready_ticket_with_offer(
+        &mut self,
+        draft: &GrantDraft,
+        offer: Option<Uuid>,
+    ) -> PersistedInputReadinessTicket {
         let command = self.key_command(draft.command).await;
         let registry = self.g.f.hub.registry.clone();
         let control = self.control();
@@ -411,36 +419,18 @@ impl GrantNative {
             operation_id: draft.operation,
             command: &command,
         };
-        let mut tx = self.g.f.pool.begin().await.unwrap();
-        let scope = testkit::check_native_reserved_eligibility_in_tx(
-            &mut tx,
+        let pending = testkit::start_persisted_native_input_probe(
+            &self.g.f.pool,
             &registry,
             control,
             key,
+            &self.credential(),
+            ReleaseGates::tests_with_native_input_and_catalog(),
             &LimitsConfig::default(),
         )
         .await
-        .unwrap()
-        .expect("eligible")
-        .scope;
-        tx.rollback().await.unwrap();
-        let target = ReadinessTarget {
-            scope,
-            conversation: self.conversation,
-            operation: draft.operation,
-            execution: self.execution,
-            generation: 1,
-            command: draft.command,
-            attempt: 1,
-        };
-        let pending = registry
-            .start_test_input_probe(
-                ReleaseGates::tests_with_native_input_and_catalog(),
-                target,
-                &self.credential(),
-                &command,
-            )
-            .unwrap();
+        .expect("probe eligibility")
+        .expect("eligible exact FIFO head");
         let probe = loop {
             let frame = next_down(&mut self.g.f.peer).await;
             match frame.msg {
@@ -450,7 +440,7 @@ impl GrantNative {
             }
         };
         assert_eq!(probe.request_id, pending.request_id());
-        let offer = Uuid::now_v7();
+        let offer = offer.unwrap_or_else(Uuid::now_v7);
         self.g
             .f
             .peer
@@ -467,6 +457,15 @@ impl GrantNative {
             .await
             .unwrap();
         timeout(WAIT, pending.wait()).await.unwrap().unwrap()
+    }
+
+    async fn issue(
+        &self,
+        ticket: PersistedInputReadinessTicket,
+    ) -> Result<testkit::PersistedInputGrant, testkit::NativeGrantError> {
+        ticket
+            .issue(&self.g.f.pool, self.control(), &LimitsConfig::default())
+            .await
     }
 
     async fn issue_low_level(&self, draft: &GrantDraft, issuance: Uuid) {
@@ -836,18 +835,15 @@ async fn run_dequeue_case(pool: PgPool, mutation: GrantMutation) {
     n.submit(&draft).await;
     let ticket = n.ready_ticket(&draft).await;
     assert!(ticket.is_current(), "{mutation:?}: ready ticket current");
-    n.issue_low_level(&draft, Uuid::now_v7()).await;
+    let grant = n.issue(ticket).await.unwrap();
     let resume =
         n.g.f
             .hub
             .faults
             .pause_next(canterlot_hub::fault_injection::Point::BeforeCommandSend);
-    ticket
-        .enqueue_test_input(
-            draft.operation,
-            &n.credential(),
-            n.key_command(draft.command).await,
-        )
+    grant
+        .enqueue(&n.g.f.pool, n.control(), &LimitsConfig::default())
+        .await
         .unwrap();
     let resume = timeout(WAIT, resume).await.unwrap().unwrap();
     mutate_after_issue(&n, &draft, mutation).await;
@@ -876,10 +872,11 @@ async fn run_after_issue_case(pool: PgPool, mutation: GrantMutation) {
     let draft = n.draft("synthetic grant enqueue");
     n.submit(&draft).await;
     let ticket = n.ready_ticket(&draft).await;
-    n.issue_low_level(&draft, Uuid::now_v7()).await;
+    let grant = n.issue(ticket).await.unwrap();
     mutate_after_issue(&n, &draft, mutation).await;
-    let command = n.key_command(draft.command).await;
-    let enqueued = ticket.enqueue_test_input(draft.operation, &n.credential(), command);
+    let enqueued = grant
+        .enqueue(&n.g.f.pool, n.control(), &LimitsConfig::default())
+        .await;
     let marker = send_marker(&n).await;
     let frames = drain_until_marker(&mut n.g.f.peer, marker).await;
     let wrappers = delivered_wrappers(&frames);

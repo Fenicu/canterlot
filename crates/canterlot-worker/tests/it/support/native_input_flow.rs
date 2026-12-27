@@ -334,22 +334,28 @@ async fn fresh_readiness_scope(est: &Established<'_>) -> NativeCommandScope {
     scope.expect("fresh readiness scope")
 }
 
-async fn probe(
-    hub: &TestHub,
-    credential: &[u8],
-    target: ReadinessTarget,
-    command: &Command,
-) -> Result<ReadyReadinessTicket, ProbeEnded> {
-    hub.registry
-        .start_test_input_probe(
-            ReleaseGates::tests_with_native_input_and_catalog(),
-            target,
-            credential,
-            command,
-        )
-        .unwrap()
-        .wait()
-        .await
+async fn probe_persisted(
+    est: &Established<'_>,
+    input: &SubmittedInput,
+) -> testkit::PersistedInputReadinessTicket {
+    let key = testkit::NativeOperationKey {
+        conversation: est.conversation,
+        operation_id: input.draft.operation,
+        command: &input.persisted,
+    };
+    let pending = testkit::start_persisted_native_input_probe(
+        &est.pool,
+        &est.hub.registry,
+        control_for(est, est.connection),
+        key,
+        &est.credential,
+        ReleaseGates::tests_with_native_input_and_catalog(),
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap()
+    .expect("eligible exact FIFO head");
+    pending.wait().await.expect("ready persisted ticket")
 }
 
 fn record_at(
@@ -438,18 +444,6 @@ struct SettledSnapshot {
     prompts: Vec<String>,
     launches: usize,
     supervisors: Vec<(u32, u64)>,
-}
-
-fn readiness_target(input: &SubmittedInput, est: &Established<'_>) -> ReadinessTarget {
-    ReadinessTarget {
-        scope: input.scope,
-        conversation: est.conversation,
-        operation: input.draft.operation,
-        execution: est.execution,
-        generation: 1,
-        command: input.draft.command,
-        attempt: 1,
-    }
 }
 
 async fn submit_direct_input(est: &Established<'_>) -> SubmittedInput {
@@ -757,30 +751,35 @@ async fn probe_negative_ready_tickets(est: &Established<'_>, input: &SubmittedIn
     tx.rollback().await.unwrap();
     assert!(authority, "direct owner authority must remain valid");
 
-    let target = readiness_target(input, est);
-    let obsolete = probe(&est.hub, &est.credential, target, &input.persisted)
-        .await
-        .unwrap();
+    let obsolete = probe_persisted(est, input).await;
     assert!(obsolete.is_current());
-    let cancelled = probe(&est.hub, &est.credential, target, &input.persisted)
-        .await
-        .unwrap();
+    let cancelled = probe_persisted(est, input).await;
     assert!(cancelled.is_current());
     assert!(!obsolete.is_current());
-    assert_eq!(
-        obsolete.enqueue_test_input(draft.operation, &est.credential, input.persisted.clone()),
-        Err(StaleScope)
-    );
+    let error = obsolete
+        .issue(
+            &est.pool,
+            control_for(est, est.connection),
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, testkit::NativeGrantError::StaleScope));
     assert_eq!(
         conversation_counts(&est.pool, est.conversation).await,
         input.submitted
     );
     cancelled.cancel();
     assert!(!cancelled.is_current());
-    assert_eq!(
-        cancelled.enqueue_test_input(draft.operation, &est.credential, input.persisted.clone()),
-        Err(StaleScope)
-    );
+    let error = cancelled
+        .issue(
+            &est.pool,
+            control_for(est, est.connection),
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, testkit::NativeGrantError::StaleScope));
     assert!(!cancelled.is_current());
 
     assert!((est.prompts)().is_empty());
@@ -831,8 +830,8 @@ async fn probe_negative_ready_tickets(est: &Established<'_>, input: &SubmittedIn
 async fn commit_original_issue(
     est: &Established<'_>,
     input: &SubmittedInput,
-    winning: &ReadyReadinessTicket,
-) -> CommittedIssue {
+    winning: testkit::PersistedInputReadinessTicket,
+) -> (CommittedIssue, testkit::PersistedInputGrant) {
     let draft = &input.draft;
     let key = testkit::NativeOperationKey {
         conversation: est.conversation,
@@ -864,22 +863,13 @@ async fn commit_original_issue(
     );
     assert_eq!(eligible.scope.restore, input.scope.restore);
 
-    let issuance_id = Uuid::now_v7();
-    let mut tx = est.pool.begin().await.unwrap();
-    let issued = testkit::materialize_native_input_issue_in_tx(
-        &mut tx,
-        &est.hub.registry,
-        issue_control,
-        key,
-        issuance_id,
-        &LimitsConfig::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(issued, Some(testkit::NativeIssueOutcome::Issued));
-    tx.commit().await.unwrap();
+    let grant = winning
+        .issue(&est.pool, issue_control, &LimitsConfig::default())
+        .await
+        .unwrap();
+    let issuance_id = grant.issuance_id();
     assert!(
-        winning.is_current(),
+        grant.is_current(),
         "winning Ready identity must survive original Issued commit"
     );
     let intent: (Uuid, i32, Uuid, Uuid, String, Uuid, Uuid) = sqlx::query_as(
@@ -966,7 +956,7 @@ async fn commit_original_issue(
         Some(testkit::NativeIssueOutcome::AlreadyIssued)
     );
     assert!(
-        winning.is_current(),
+        grant.is_current(),
         "AlreadyIssued replay must not create fresh Ready authority"
     );
     assert_eq!(
@@ -998,17 +988,20 @@ async fn commit_original_issue(
         operation_image(&est.pool, draft.command).await,
         image_after_issue
     );
-    assert!(winning.is_current());
-    CommittedIssue {
-        image: image_after_issue,
-    }
+    assert!(grant.is_current());
+    (
+        CommittedIssue {
+            image: image_after_issue,
+        },
+        grant,
+    )
 }
 
 async fn deliver_committed_issue(
     est: &Established<'_>,
     input: &SubmittedInput,
     issue: &CommittedIssue,
-    winning: ReadyReadinessTicket,
+    grant: testkit::PersistedInputGrant,
 ) {
     let draft = &input.draft;
     assert_eq!(
@@ -1019,18 +1012,18 @@ async fn deliver_committed_issue(
     assert_eq!(input_row(&est.pool, draft.input).await.state, "dispatched");
     assert!((est.prompts)().is_empty());
     assert!(
-        winning.is_current(),
+        grant.is_current(),
         "winning Ready identity must survive issuance and replay controls"
     );
     let blocked = est.hub.faults.pause_next(Point::BeforeCommandSend);
-    winning
-        .enqueue_test_input(draft.operation, &est.credential, input.persisted.clone())
+    grant
+        .enqueue(
+            &est.pool,
+            control_for(est, est.connection),
+            &LimitsConfig::default(),
+        )
+        .await
         .unwrap();
-    assert!(!winning.is_current());
-    assert_eq!(
-        winning.enqueue_test_input(draft.operation, &est.credential, input.persisted.clone()),
-        Err(StaleScope)
-    );
     let resume = timeout(WAIT, blocked)
         .await
         .expect("delivery BeforeCommandSend barrier")
@@ -1756,17 +1749,10 @@ pub async fn exercise_native_input(
     probe_negative_ready_tickets(&est, &input).await;
     // Билет победы нужен до материализации выдачи, вне SQL-блокировок;
     // один и тот же билет проходит выдачу и расходуется на отправку один раз.
-    let winning = probe(
-        &est.hub,
-        &est.credential,
-        readiness_target(&input, &est),
-        &input.persisted,
-    )
-    .await
-    .unwrap();
+    let winning = probe_persisted(&est, &input).await;
     assert!(winning.is_current());
-    let issue = commit_original_issue(&est, &input, &winning).await;
-    deliver_committed_issue(&est, &input, &issue, winning).await;
+    let (issue, grant) = commit_original_issue(&est, &input, winning).await;
+    deliver_committed_issue(&est, &input, &issue, grant).await;
     let settled = settle_and_reflect(&est, &input, &issue).await;
     reconnect_and_stop(est, &input, &settled).await;
 }

@@ -52,6 +52,9 @@ use crate::quota_turns::{TurnBilling, TurnState};
 use crate::session::Registry;
 
 #[cfg(any(test, feature = "testkit"))]
+pub(crate) mod grant;
+
+#[cfg(any(test, feature = "testkit"))]
 const OPERATION: &str = "submit_native_input";
 
 #[cfg(any(test, feature = "testkit"))]
@@ -829,7 +832,8 @@ async fn prepare_gates_in_tx(
         "select i.state,i.cancel_requested,i.service_note,i.owner_authored,i.direct_owner_input,
                 i.origin is null as no_origin,i.retry_of is null as no_retry,i.content
            from inputs i
-          where i.id=$1 and i.command_id=$2 and i.conversation_id=$3 and i.owner_id=$4",
+          where i.id=$1 and i.command_id=$2 and i.conversation_id=$3 and i.owner_id=$4
+          for update",
     )
     .bind(input_id)
     .bind(command_id)

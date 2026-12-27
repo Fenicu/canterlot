@@ -105,7 +105,7 @@ async fn readiness_full_retry_single_consumer_and_closed() {
     let enqueue = || ticket.enqueue(f.target.operation, CREDENTIAL, delivery.clone());
     assert_eq!(enqueue(), Err(Full));
     assert!(ticket.is_current());
-    assert!(!queue.recv().await.unwrap().1);
+    assert_eq!(queue.recv().await.unwrap().1, CommandFrameKind::Ordinary);
     std::thread::scope(|scope| {
         let a = scope.spawn(enqueue);
         let b = enqueue();
@@ -117,9 +117,12 @@ async fn readiness_full_retry_single_consumer_and_closed() {
     drop(ticket);
     assert!(matches!(f.start(filler), Err(Full)));
     for _ in 1..capacity {
-        assert!(!queue.recv().await.unwrap().1);
+        assert_eq!(queue.recv().await.unwrap().1, CommandFrameKind::Ordinary);
     }
-    assert!(queue.recv().await.unwrap().1);
+    assert_eq!(
+        queue.recv().await.unwrap().1,
+        CommandFrameKind::TestTransport
+    );
     assert!(f.registry.attempt_delivery(&f.lease, CREDENTIAL, &delivery));
     assert!(!f.registry.attempt_delivery(&f.lease, CREDENTIAL, &delivery));
     assert_eq!(f.with_entry(|e| e.commands.capacity()), capacity);
@@ -158,7 +161,10 @@ async fn readiness_dequeued_input_revoked_before_attempt() {
         ticket
             .enqueue(t.operation, CREDENTIAL, delivery.clone())
             .unwrap();
-        assert!(queue.recv().await.unwrap().1);
+        assert_eq!(
+            queue.recv().await.unwrap().1,
+            CommandFrameKind::TestTransport
+        );
         let _replacement;
         let successor;
         let control;
@@ -211,7 +217,10 @@ async fn readiness_only_attempted_offer_accepts_feedback() {
             .enqueue(f.target.operation, CREDENTIAL, delivery.clone())
             .unwrap();
         f.reply(feedback.clone());
-        assert!(queue.recv().await.unwrap().1);
+        assert_eq!(
+            queue.recv().await.unwrap().1,
+            CommandFrameKind::TestTransport
+        );
         assert!(f.registry.attempt_delivery(&f.lease, CREDENTIAL, &delivery));
         f.reply(result(delivery.correlation.as_ref().unwrap(), status));
         f.with_entry(|e| {
