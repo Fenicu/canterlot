@@ -134,8 +134,8 @@ async fn accept(
     );
     let mut tx = crate::db::begin(&context.pool).await?;
     conversations::lock_owner(&mut tx, owner).await?;
-    let (machine, closed): (Uuid, Option<bool>) = sqlx::query_as(
-        "select c.machine_id,q.closed from conversations c
+    let (machine, closed, busy): (Uuid, Option<bool>, Option<bool>) = sqlx::query_as(
+        "select c.machine_id,q.closed,q.run_slot<>'free' from conversations c
            left join queue_state q on q.conversation_id=c.id
           where c.id=$1 and c.owner_id=$2 and c.trashed_at is null",
     )
@@ -159,6 +159,9 @@ async fn accept(
             reason: "invalid_retry",
         }
         .into());
+    }
+    if busy == Some(true) {
+        return Err(OwnerChatError::InvalidState("run_in_progress"));
     }
     let launch = sqlx::query_as::<_, StartLink>(
         "select r.execution_id,r.execution_generation,t.connection_id,t.control_incarnation
