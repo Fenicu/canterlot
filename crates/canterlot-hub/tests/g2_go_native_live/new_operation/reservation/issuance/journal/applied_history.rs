@@ -190,3 +190,44 @@ async fn sj_below_head_replay_preserves_claimed_target() {
         "SJ replay below head lost the claimed target"
     );
 }
+
+#[tokio::test]
+async fn cj_late_completed_control_receipt_preserves_input_attribution() {
+    let c = Case::new(testkit::db().await).await;
+    let control = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands (id,machine_id,conversation_id,execution_id,
+                execution_generation,kind,payload,delivery_state,dispatch_attempt,target_command_id)
+         values ($1,$2,$3,$4,1,'withdraw_input',jsonb_build_object(
+                    'target_dispatch_attempt',1,'target_command_id',$5::uuid::text),'completed',1,$5)",
+    )
+    .bind(control)
+    .bind(c.h.f.scope().machine)
+    .bind(c.h.conversation)
+    .bind(c.h.execution)
+    .bind(c.input_id())
+    .execute(&c.h.f.pool)
+    .await
+    .unwrap();
+    c.cj_prefix(stored(&control.to_string(), 1), false).await;
+}
+
+#[tokio::test]
+async fn cj_gap_heals_with_contiguous_replay() {
+    let c = Case::new(testkit::db().await).await;
+    let missing = stored(&Uuid::now_v7().to_string(), 1);
+    let tail = stored(&Uuid::now_v7().to_string(), 1);
+    assert_eq!(
+        c.h.submit(JournalKind::Cj, c.h.cj, 3, vec![tail.clone()])
+            .await
+            .unwrap(),
+        IngestOutcome::Gap {
+            committed_seq: 1,
+            got_seq: 3
+        }
+    );
+    assert_eq!(c.h.cursor(c.h.cj).await, Some(1));
+    c.h.commit(JournalKind::Cj, c.h.cj, 2, vec![missing, tail])
+        .await;
+    assert!(c.clean().await);
+}
