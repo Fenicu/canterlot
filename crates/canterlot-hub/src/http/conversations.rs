@@ -256,6 +256,41 @@ async fn submit(
         retry_of: body.retry_of,
         received_at: chrono::Utc::now(),
     };
+    if let Some(owned) =
+        crate::go_native_approval::lifecycle::native_owner_access(&s.pool, o.owner_id, id).await?
+    {
+        if !owned {
+            return deleted_or(&s, o.owner_id, id, Err(ApiError::new(ErrorCode::NotFound))).await;
+        }
+        if !s.release.go_native_execution() {
+            return Err(ApiError::new(ErrorCode::CapabilityMissing));
+        }
+        #[cfg(not(feature = "testkit"))]
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+        #[cfg(feature = "testkit")]
+        {
+            use crate::go_native_approval::lifecycle::owner_input;
+
+            let result = owner_input::submit(
+                owner_input::Context {
+                    pool: s.pool.clone(),
+                    registry: s.registry.clone(),
+                    limits: s.limits.clone(),
+                    release: s.release,
+                    restore: s.installation.restore_generation,
+                    shutdown: s.shutdown.clone(),
+                },
+                request,
+                c,
+                body.device_id,
+                body.go_intent,
+            )
+            .await
+            .map_err(ApiError::from);
+            let result = deleted_or(&s, o.owner_id, id, result).await?;
+            return Ok((StatusCode::CREATED, Json(result)));
+        }
+    }
     let named = crate::go_owner::is_named(&s.pool, id).await?;
     if named && !s.release.go_execution() {
         return Err(ApiError::new(ErrorCode::CapabilityMissing));
