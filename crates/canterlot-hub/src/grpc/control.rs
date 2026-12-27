@@ -8,6 +8,9 @@ use super::{
     checked,
 };
 
+#[cfg(feature = "testkit")]
+mod native_outcome;
+
 fn accepted_secret_v2(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid) -> bool {
     state
         .registry
@@ -1351,10 +1354,13 @@ impl WorkerControl for HubGrpc {
                                     }
                                 }
                             }
-                            Some(control_up::Msg::NativeGoCommandOutcome(_)) => {
-                                // Нативная возможность в этом срезе выключена и
-                                // не согласуется: отдельный исход не разбирается
-                                // и не переводится в именованную обработку.
+                            Some(control_up::Msg::NativeGoCommandOutcome(_outcome)) => {
+                                #[cfg(feature = "testkit")]
+                                if native_outcome::matches(
+                                    &state, &lease, owner_id, &authenticated.credential, &_outcome,
+                                ).await {
+                                    continue;
+                                }
                                 Err(session_log.error(Status::invalid_argument("capability_missing")))?;
                             }
                             Some(control_up::Msg::GoLegacySuppressionAck(ack)) => {
