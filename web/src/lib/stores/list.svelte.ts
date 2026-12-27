@@ -12,6 +12,17 @@ import type { BookmarkChange } from "#lib/bookmarks/model.js";
 import { accountOf, limitKey, type LimitWindow, type ProviderLimits, type ProviderStatus, type WindowForecast } from "./limits";
 import { PlanModel, type PlanTask } from "./plan.svelte";
 
+/** При пересечении со старой строкой берём замер этой же пары целиком, без подстановки окон. */
+function limitPairs(rows: ProviderLimits[]): ProviderLimits[] {
+  const pairs = new Map<string, ProviderLimits>();
+  for (const row of rows) {
+    if (row.subscription && row.subscription.account !== accountOf(row)) continue;
+    const key = limitKey(row.provider, row.account);
+    if (!pairs.has(key) || row.subscription) pairs.set(key, row);
+  }
+  return [...pairs.values()];
+}
+
 /**
  * Прогноз из события `limits_changed`: поле, если хаб его прислал; иначе прежний прогноз,
  * пока окно то же (тот же сброс), — до следующего снимка он верен приблизительно.
@@ -321,8 +332,7 @@ export class ListStore {
       rows = null;
     }
     if (epoch !== this.#limitsEpoch || version !== this.#limitKeyVersion(key)) return;
-    const row = rows?.find((item) => item.provider === provider && accountOf(item) === account
-      && (!item.subscription || item.subscription.account === account));
+    const row = limitPairs(rows ?? []).find((item) => item.provider === provider && accountOf(item) === account);
     if (!row && (rows === null || rows.length > 0)) {
       // Ошибка или чужая пара не подтверждает прежние показания.
       this.#markLimitReload(key, "failed");
@@ -405,7 +415,7 @@ export class ListStore {
     for (const id of vanished) this.#markDeleted(id);
     this.groups = data.groups ?? [];
     this.counts = data.counts ?? this.counts;
-    this.limits = data.limits ?? [];
+    this.limits = limitPairs(data.limits ?? []);
     this.#limitsEpoch += 1;
     this.#limitReloadQueue.clear();
     this.#authoritativeLimitKeys = new SvelteSet(this.limits.flatMap((row) => row.subscription ? [limitKey(row.provider, row.account)] : []));

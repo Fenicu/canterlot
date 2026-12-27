@@ -11,6 +11,7 @@ export class LimitsRefresh {
   pending = $state(false);
   note = $state('');
   #baseline = 0;
+  #request = 0;
   #timer: ReturnType<typeof setTimeout> | undefined;
 
   observe(updatedAt: number): void {
@@ -19,24 +20,28 @@ export class LimitsRefresh {
 
   async run(updatedAt: number): Promise<void> {
     if (this.pending) return;
+    const request = ++this.#request;
     this.pending = true;
     this.note = '';
     this.#baseline = updatedAt;
     try {
       await refreshLimits();
     } catch (error) {
-      this.#finish(failure(error));
+      if (request === this.#request) this.#finish(failure(error));
       return;
     }
+    // Событие с результатом может опередить ответ на запрос обновления.
+    if (request !== this.#request) return;
     this.#timer = setTimeout(() => this.#finish('Новых данных пока нет'), WAIT_FOR_READING_MS);
   }
 
   dispose(): void {
+    this.#request += 1;
     clearTimeout(this.#timer);
   }
 
   #finish(message: string): void {
-    clearTimeout(this.#timer);
+    this.dispose();
     this.pending = false;
     this.note = message;
   }

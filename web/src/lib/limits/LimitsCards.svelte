@@ -1,5 +1,6 @@
 <script lang="ts">
   import GoSubscriptionInfo from './GoSubscriptionInfo.svelte';
+  import Icon from '#lib/ui/Icon.svelte';
   import Gauge from '#lib/ui/Gauge.svelte';
   import SubscriptionLogo from './SubscriptionLogo.svelte';
   import { pairLabel } from './label.js';
@@ -16,10 +17,12 @@
         <button type="button" class="card" data-pair={pair.key} data-tone={pair.tone} class:named={Boolean(pair.subscription)} onclick={() => onopen(pair.key)}>
           {#if !pair.subscription && !pair.reloadMessage}<span class="sr-only">{pairLabel(pair)}{note ? `, ${note.brief}` : ''}</span>{/if}
           <span class="head" aria-hidden={!pair.subscription && !pair.reloadMessage}>
-            <SubscriptionLogo vendor={pair.vendor} name={pair.name} size="small" />
+            {#if !pair.subscription}<SubscriptionLogo vendor={pair.vendor} name={pair.name} size="small" />{/if}
             <span class="name">{pair.name}</span>
+            {#if pair.subscription}<Icon name="chevron" />{/if}
           </span>
-          {#if pair.subscription}<GoSubscriptionInfo details={pair.subscription} />
+          {#if pair.subscription}
+            <span class="caption">{['Остаток', ...pair.subscription.harnesses].join(' · ')}</span>
           {:else if pair.reloadMessage}<span class="note" data-tone="warning">{pair.reloadMessage}</span>{/if}
           {#each cardWindows(pair) as window (window.id)}
             <span class="window" data-window={window.id} data-tone={window.tone} data-stale={window.state === 'stale' || undefined} aria-hidden={!pair.subscription}>
@@ -29,14 +32,15 @@
               {/if}
               <b>{window.meter.text}</b>
               {#if pair.subscription}
-                {#if window.state === 'stale' || window.meter.limited}
-                  <span class="window-detail">{[window.state === 'stale' ? 'устарело' : '', window.meter.limited ? 'ограничено' : ''].filter(Boolean).join(' · ')}</span>
-                {/if}
+                {#if window.meter.limited}<span class="restriction">Провайдер ограничил доступ</span>{/if}
+                {#if window.state === 'stale' && !pair.stale}<span class="restriction">устарело</span>{/if}
                 {#if window.meter.resetLong}<span class="window-detail">{window.meter.resetLong}</span>{/if}
               {/if}
             </span>
           {/each}
           {#if pair.subscription}
+            {#if pair.stale}<span class="restriction">Данные устарели</span>{/if}
+            <GoSubscriptionInfo details={pair.subscription} compact showHarnesses={false} />
             {#if pair.status}<span class="marks">{pair.status.company} · {pair.status.text}</span>{/if}
           {:else if pair.status || pair.reserve || pair.estimated || pair.poll?.failure}
             <span class="marks" aria-hidden="true">{[pair.status?.text, pair.reserve ? 'резерв' : '', pair.estimated ? 'оценка' : '', pair.poll?.failure ? 'ошибка опроса' : ''].filter(Boolean).join(' · ')}</span>
@@ -66,8 +70,13 @@
     min-height: var(--target);
     overflow-wrap: anywhere;
   }
+  .named .head { justify-content: space-between; --icon: var(--icon-small); font-size: var(--fs-meta); }
+  .caption { color: var(--secondary); }
+  .restriction { grid-column: 1 / -1; color: var(--warning); }
   .named .name { overflow: visible; white-space: normal; overflow-wrap: anywhere; }
-  .named .window { grid-template-columns: minmax(0, 1fr) max-content; width: 100%; }
+  .named .window { grid-template-columns: minmax(0, 1fr) auto; gap: var(--s1) var(--s2); width: 100%; border-top: var(--hairline) solid var(--line); padding-top: var(--s2); }
+  .named .tag { color: var(--text); font-size: var(--fs-sm); }
+  .named b { font-size: var(--fs-meta); }
   .window-detail { grid-column: 1 / -1; color: var(--secondary); font-size: var(--fs-xs); }
   .gauge { display: flex; min-width: 0; --gauge-width: 100%; }
   b { font-weight: var(--weight-semibold); font-variant-numeric: tabular-nums; }
