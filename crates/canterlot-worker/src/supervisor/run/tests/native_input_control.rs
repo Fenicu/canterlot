@@ -86,6 +86,8 @@ impl Pair {
         step(&mut f, &mut controls, Frame::Ship).await;
         f.supervisor.pump_shipping().unwrap();
         step(&mut f, &mut controls, Frame::Ack).await;
+        // При открытом журнале подтверждение сначала накапливается в памяти.
+        f.supervisor.sj.flush().unwrap();
         assert!(f.supervisor.sj.fully_acked());
 
         let frame = wrap_input(&f);
