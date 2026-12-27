@@ -1535,3 +1535,7 @@ async fn review_336_native_steer_rejects_replaced_or_missing_attachment() {
         assert_eq!(key_open_count(&f.key_watch), 0);
     }
 }
+
+#[cfg(feature = "test-seams")]
+#[path = "native_input_recovery.rs"]
+mod recovery;
