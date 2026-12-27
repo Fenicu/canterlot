@@ -950,28 +950,10 @@ async fn wait_for_issuance_lock(
 ) -> i32 {
     let mut last = Vec::new();
     observe_backend(async || {
-        let rows: Vec<(i32, Vec<i32>, bool, Option<String>, bool, bool)> = sqlx::query_as(
-            "with recursive tree(waiter, blocker) as (
-                select pid, unnest(pg_blocking_pids(pid))
-                  from pg_stat_activity where datname=current_database()
-                union
-                select t.waiter, unnest(pg_blocking_pids(t.blocker))
-                  from tree t
-                  join pg_stat_activity a
-                    on a.pid=t.blocker and a.datname=current_database()
-             )
-             select a.pid,pg_blocking_pids(a.pid),a.query like $1,a.wait_event,
-                    exists(select 1 from tree t where t.waiter=a.pid and t.blocker=$2),
-                    not exists(
-                      select 1 from tree t
-                        join pg_stat_activity b
-                          on b.pid=t.blocker and b.datname=current_database()
-                       where t.waiter=a.pid and t.blocker<>$2
-                         and (b.wait_event_type is distinct from 'Lock' or b.wait_event is null)
-                    )
-               from pg_stat_activity a
-              where a.datname=current_database() and a.pid<>pg_backend_pid()
-                and (a.wait_event_type='Lock' or a.pid=$2 or a.pid=$3)",
+        let rows: Vec<(i32, Vec<i32>, bool, Option<String>)> = sqlx::query_as(
+            "select pid,pg_blocking_pids(pid),query like $1,wait_event
+               from pg_stat_activity where datname=current_database() and pid<>pg_backend_pid()
+                 and (wait_event_type='Lock' or pid=$2 or pid=$3)",
         )
         .bind(prefix)
         .bind(holder)
@@ -981,13 +963,8 @@ async fn wait_for_issuance_lock(
         .unwrap();
         let matched = rows
             .iter()
-            .find(|(pid, blockers, expected, event, reaches, chain)| {
-                waiter.is_none_or(|id| id == *pid)
-                    && *expected
-                    && event.is_some()
-                    && *reaches
-                    && *chain
-                    && (!blockers.is_empty() || *pid == holder)
+            .find(|(pid, blockers, expected, _)| {
+                waiter.is_none_or(|id| id == *pid) && *expected && blockers.contains(&holder)
             })
             .map(|row| row.0);
         last = rows;
