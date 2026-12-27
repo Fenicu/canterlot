@@ -284,6 +284,7 @@ async fn start_producer_discards_ticket_for_superseded_control() {
     let pool = testkit::db().await;
     let (g, receipt) = ready(pool, "opencode").await;
     let req = request(&g.f, receipt.request_id, "opencode");
+    let original_incarnation = control(&g.f).incarnation();
     let ticket = reserve(&g.f, &req).await.expect("original Start ticket");
     let execution = ticket.execution().execution_id;
     let Fixture {
@@ -293,7 +294,7 @@ async fn start_producer_discards_ticket_for_superseded_control() {
         peer,
     } = g.f;
     let mut peer = peer
-        .reconnect(
+        .reconnect_reusing_id(
             &hub,
             &machine,
             &[PILOT, V1, NATIVE, CAPABILITY_INSTRUCTIONS_V1],
@@ -312,13 +313,13 @@ async fn start_producer_discards_ticket_for_superseded_control() {
         machine,
         peer,
     };
+    assert_eq!(f.scope().control, req.scope.control);
+    assert_ne!(control(&f).incarnation(), original_incarnation);
     assert!(matches!(
         ticket.enqueue(),
         Err(canterlot_hub::session::NativeCommandEnqueueError::StaleScope)
     ));
-    let mut new_request = request(&f, receipt.request_id, "opencode");
-    assert!(reserve(&f, &new_request).await.is_none());
-    new_request.scope = req.scope;
+    let new_request = request(&f, receipt.request_id, "opencode");
     assert!(reserve(&f, &new_request).await.is_none());
     let end = marker(&f, execution);
     assert!(starts(drain_until_marker(&mut f.peer, end).await).is_empty());
