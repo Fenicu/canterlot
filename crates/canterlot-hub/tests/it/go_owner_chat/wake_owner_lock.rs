@@ -6,7 +6,7 @@ use canterlot_hub::{
     dispatcher::Dispatcher,
     scheduler::{ClaimedJob, JobKind, Scheduler},
 };
-use sqlx::PgConnection;
+use sqlx::{PgConnection, postgres::PgPoolOptions};
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
@@ -414,8 +414,29 @@ async fn one_shot_cancel_waits_for_the_claimed_wake_without_owner_lock() -> Test
     })
     .await??;
 
+    let cancel_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*f.pool.connect_options()).clone())
+        .await?;
+    let cancel_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&cancel_pool)
+        .await?;
+    let observer = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*f.pool.connect_options()).clone())
+        .await?;
+    let stale_before: bool = sqlx::query_scalar(
+        "select exists(select 1 from pg_stat_activity
+          where datname=current_database() and pid=$1
+            and query like 'select id,payload from scheduled_jobs%')",
+    )
+    .bind(cancel_pid)
+    .fetch_one(&mut *holder)
+    .await?;
+    assert!(!stale_before, "cancellation SQL must not have started yet");
+
     let cancel = crunch::cancel_resume_at_reset(
-        &f.pool,
+        &cancel_pool,
         f.owner,
         job.conversation_id.unwrap(),
         "cancel-claimed-one-shot",
@@ -423,29 +444,44 @@ async fn one_shot_cancel_waits_for_the_claimed_wake_without_owner_lock() -> Test
         Uuid::now_v7(),
     );
     tokio::pin!(cancel);
-    let observe_cancellation = async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "select exists(select 1 from pg_stat_activity
-                  where datname=current_database() and $1=any(pg_blocking_pids(pid))
-                    and query like 'select id,payload from scheduled_jobs%')",
-            )
-            .bind(scheduler_pid)
-            .fetch_one(&mut *holder)
-            .await?;
-            if waiting {
-                return Ok::<(), sqlx::Error>(());
-            }
-            tokio::task::yield_now().await;
-        }
-    };
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
-            waiting = observe_cancellation => waiting,
+            waiting = async {
+                loop {
+                    let waiting: bool = sqlx::query_scalar(
+                        "select exists(select 1 from pg_stat_activity
+                          where datname=current_database() and pid=$2
+                            and wait_event_type='Lock'
+                            and query like 'select id,payload from scheduled_jobs%'
+                            and $1=any(pg_blocking_pids(pid)))",
+                    )
+                    .bind(scheduler_pid)
+                    .bind(cancel_pid)
+                    .fetch_one(&observer)
+                    .await?;
+                    if waiting {
+                        return Ok::<(), sqlx::Error>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            } => waiting,
             result = &mut cancel => panic!("cancellation did not wait for the scheduled job: {result:?}"),
         }
     })
     .await??;
+
+    let seen_on_holder: bool = sqlx::query_scalar(
+        "select exists(select 1 from pg_stat_activity
+          where datname=current_database() and $1=any(pg_blocking_pids(pid))
+            and query like 'select id,payload from scheduled_jobs%')",
+    )
+    .bind(scheduler_pid)
+    .fetch_one(&mut *holder)
+    .await?;
+    assert!(
+        seen_on_holder,
+        "holder activity snapshot stayed stale: scheduler_pid={scheduler_pid} cancel_pid={cancel_pid}"
+    );
 
     holder.commit().await?;
     let (wake_result, cancel_result) = tokio::time::timeout(Duration::from_secs(10), async {
