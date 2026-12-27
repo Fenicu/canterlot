@@ -275,6 +275,39 @@ fn operation_key<'a>(conversation: Uuid, turn: &'a OldTurn) -> testkit::NativeOp
     }
 }
 
+async fn trash_chat(f: &Fixture, conversation: Uuid) {
+    use canterlot_hub::deletion;
+    sqlx::query(
+        "update executions set state='stopped',outcome='user_stop' where conversation_id=$1",
+    )
+    .bind(conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let key = format!("source-change-trash-{}", Uuid::now_v7());
+    deletion::trash(&f.pool, f.scope().owner, conversation, &key, Uuid::now_v7())
+        .await
+        .unwrap();
+}
+
+async fn purge_chat(f: &Fixture, conversation: Uuid) {
+    use canterlot_hub::deletion;
+    let dir = tempfile::tempdir().unwrap();
+    let (_, blobs) = testkit::test_blob_store(dir.path());
+    let key = format!("source-change-purge-{}", Uuid::now_v7());
+    deletion::purge(
+        &f.pool,
+        blobs.as_ref(),
+        f.scope().owner,
+        conversation,
+        f.now().await,
+        &key,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+}
+
 async fn record_old_intent(f: &Fixture, turn: &OldTurn) -> Option<testkit::TransferIntentResult> {
     let control = approval::ExecutionControl::capture(&f.hub.registry, f.scope()).unwrap();
     let mut tx = f.pool.begin().await.unwrap();
@@ -428,8 +461,8 @@ async fn renamed_same_source_purged_work_counts_once_across_new_reservation_purg
         record_old_intent(&f, &old).await,
         Some(testkit::TransferIntentResult::Recorded)
     );
-    trash_reserved_chat(&f, old.conversation).await;
-    purge_reserved_chat(&f, old.conversation).await;
+    trash_chat(&f, old.conversation).await;
+    purge_chat(&f, old.conversation).await;
     let archive: Vec<(String, Option<Uuid>, i64)> = sqlx::query_as(
         "select account,source_profile_id,unresolved_paid from go_purged_paid_workload
           where owner_id=$1 order by account",
@@ -506,8 +539,8 @@ async fn renamed_same_source_purged_work_counts_once_across_new_reservation_purg
     assert_eq!(replay.command_id, fresh.command_id());
     tx.commit().await.unwrap();
 
-    trash_reserved_chat(&f, fresh.conversation).await;
-    purge_reserved_chat(&f, fresh.conversation).await;
+    trash_chat(&f, fresh.conversation).await;
+    purge_chat(&f, fresh.conversation).await;
     let archive: Vec<(String, Option<Uuid>, i64)> = sqlx::query_as(
         "select account,source_profile_id,unresolved_paid from go_purged_paid_workload
           where owner_id=$1 order by account",
