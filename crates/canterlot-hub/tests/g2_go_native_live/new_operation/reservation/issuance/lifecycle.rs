@@ -3794,6 +3794,7 @@ async fn input_rejected_retires_both_controls_without_refund() {
         ("completed".into(), expected)
     );
     assert_eq!(input_state(&n, draft.input).await.0, "rejected");
+    assert!(!input_state(&n, draft.input).await.1);
     assert_eq!(assignment(&n, draft.command).await.0, "uncertain");
     assert_eq!(slot(&n).await, ("free".into(), None, None));
     assert_eq!(workload(&n.f).await.active_paid, 1);
