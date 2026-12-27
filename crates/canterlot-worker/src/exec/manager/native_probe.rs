@@ -27,7 +27,7 @@ pub use reconciliation::NativeInputWitness;
 use super::{Actor, Deliver, ExecError, LocalFile, Msg, down, native_key, open, try_send_frame};
 use crate::exec::{NativeDispatch, NativeHubLink, Shared};
 #[cfg(feature = "fault-injection")]
-use crate::fault_injection::{NativeReadinessStage, SessionProbe};
+use crate::fault_injection::{NativeReadinessStage, NativeReadinessTrace};
 use canterlot_proto::{
     go_native_input_readiness::{
         CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_control_delivery, valid_ipc_delivery,
@@ -128,7 +128,7 @@ pub(super) struct Probe {
     reply_to: mpsc::Sender<ControlUp>,
     ingress: Option<tokio::sync::OwnedSemaphorePermit>,
     #[cfg(feature = "fault-injection")]
-    trace: Option<SessionProbe>,
+    trace: Option<NativeReadinessTrace>,
     #[cfg(feature = "test-seams")]
     baseline: Option<Box<transport::Baseline>>,
 }
@@ -137,7 +137,7 @@ pub(super) struct Probe {
 impl Probe {
     fn trace(&self, stage: NativeReadinessStage) {
         if let Some(trace) = &self.trace {
-            trace.native_readiness_stage(&self.request.request_id, stage);
+            trace.record(&self.request.request_id, stage);
         }
     }
 }

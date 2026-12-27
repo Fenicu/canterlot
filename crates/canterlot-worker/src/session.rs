@@ -3810,7 +3810,7 @@ impl Worker {
             }
             #[cfg(feature = "fault-injection")]
             {
-                link.probe_trace = Some(self.probe.clone());
+                link.probe_trace = Some(self.probe.native_readiness.clone());
             }
             link
         };
