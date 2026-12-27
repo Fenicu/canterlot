@@ -13,6 +13,73 @@ use canterlot_hub::testkit::{
 use pb::record_body::Body;
 use prost::Message;
 use sha2::{Digest, Sha256};
+use sqlx::PgConnection;
+use std::future::Future;
+
+const OWNER_LOCK: &str =
+    "select pg_advisory_xact_lock(hashtextextended('canterlot:attributes:'||$1::text,0))";
+const MATERIALIZE_QUEUE: &str = "select * from queue_state where conversation_id=$1 for update";
+const STOP_QUEUE: &str = "select q.* from queue_state q join conversations c on c.id = q.conversation_id where q.conversation_id = $1 and c.owner_id = $2 for update of q";
+
+#[derive(Debug, sqlx::FromRow)]
+struct LockSample {
+    blockers: Vec<i32>,
+    query: String,
+    wait_event_type: Option<String>,
+    wait_event: Option<String>,
+}
+
+impl LockSample {
+    async fn read(observer: &mut PgConnection, waiter: i32) -> Self {
+        sqlx::query_as(
+            "with blocked as materialized (select pg_blocking_pids($1) as blockers)
+             select blockers, regexp_replace(query, '\\s+', ' ', 'g') as query,
+                    wait_event_type, wait_event
+               from blocked cross join pg_stat_activity
+              where pid=$1 and datname=current_database()",
+        )
+        .bind(waiter)
+        .fetch_optional(observer)
+        .await
+        .unwrap_or_else(|_| panic!("lock observation failed for waiter {waiter}"))
+        .unwrap_or_else(|| panic!("waiter {waiter} disappeared"))
+    }
+
+    fn matches(&self, holder: i32, expected: &str) -> bool {
+        self.blockers == [holder]
+            && self.query == expected
+            && self.wait_event_type.as_deref() == Some("Lock")
+            && self.wait_event.is_some()
+    }
+}
+
+async fn wait_exact_lock<F: Future>(
+    observer: &mut PgConnection,
+    waiter: i32,
+    holder: i32,
+    stage: &'static str,
+    expected_query: &'static str,
+    operation: F,
+) -> Result<(), F::Output> {
+    let mut last = None;
+    tokio::select! {
+        result = operation => {
+            eprintln!("waiter {waiter} finished before {stage} lock held by {holder}; last observation {last:?}");
+            Err(result)
+        },
+        lock = observe_backend(async || {
+            let sample = LockSample::read(observer, waiter).await;
+            let matches = sample.matches(holder, expected_query);
+            last = Some(sample);
+            matches.then_some(())
+        }) => {
+            lock.unwrap_or_else(|| panic!(
+                "waiter {waiter} missed {stage} lock held by {holder}; last observation {last:?}"
+            ));
+            Ok(())
+        }
+    }
+}
 
 fn control(n: &Native) -> approval::ExecutionControl {
     approval::ExecutionControl::capture(&n.f.hub.registry, n.f.scope()).unwrap()
@@ -631,7 +698,7 @@ async fn established_native_launch_admits_one_direct_paid_text_input() {
 }
 
 #[tokio::test]
-async fn unestablished_manual_and_changed_launches_refuse_native_input() {
+async fn unestablished_manual_running_is_refused() {
     let raw = Native::raw(testkit::db().await).await;
     let draft = Draft::new("synthetic unestablished");
     assert!(matches!(
@@ -649,7 +716,10 @@ async fn unestablished_manual_and_changed_launches_refuse_native_input() {
         "a manual state update is not surviving Start evidence"
     );
     assert_eq!(raw.snapshot().await, before);
+}
 
+#[tokio::test]
+async fn mutated_established_launch_and_binding_are_refused() {
     let n = Native::new(testkit::db().await).await;
     for mutation in [
         "starting",
@@ -771,7 +841,10 @@ async fn unestablished_manual_and_changed_launches_refuse_native_input() {
         Err(NativeInputError::Invalid(_))
     ));
     assert_eq!(n.snapshot().await, before);
+}
 
+#[tokio::test]
+async fn missing_start_intent_refuses_native_input() {
     // Без исходного намерения Start запуск не установлен даже при совпадающих
     // журналах и ручной отметке running.
     let mut missing = Native::raw(testkit::db().await).await;
@@ -1050,7 +1123,14 @@ async fn post_reservation_failure_rolls_back_sequence_workload_and_retry_succeed
 #[tokio::test]
 async fn last_paid_slot_contention_rechecks_locked_eligibility_and_spends_once() {
     let n = Native::new(testkit::db().await).await;
-    policy(&n.f, 100.0, 68.0, 5).await;
+    sqlx::query("update owners set routing_policy=$2 where id=$1")
+        .bind(n.owner())
+        .bind(serde_json::json!({"providers": {"opencode": {
+            "max_weekly_percent": 100.0, "max_monthly_percent": 68.0
+        }}}))
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
     let mut tx = n.f.pool.begin().await.unwrap();
     let now = n.f.now().await;
     let v1 = register(&n.f, &mut tx, &n.binding.harness, now).await;
@@ -1078,48 +1158,52 @@ async fn last_paid_slot_contention_rechecks_locked_eligibility_and_spends_once()
     .await
     .unwrap();
     assert_eq!(submitted.submitted.input_id, winner.input);
-    let pool = n.f.pool.clone();
-    let registry = n.f.hub.registry.clone();
-    let scope = n.f.scope();
     let loser_binding = n.binding.clone();
-    let loser_conversation = n.conversation;
-    let loser_execution = n.execution;
-    let loser_owner = n.owner();
-    let loser_content = loser.content.clone();
-    let loser_key = loser.key.clone();
-    let waiter = tokio::spawn(async move {
-        let mut tx = pool.begin().await.unwrap();
-        let control = approval::ExecutionControl::capture(&registry, scope).unwrap();
+    let mut waiter_tx = n.f.pool.begin().await.unwrap();
+    let waiter_pid = super::locks::pid(&mut waiter_tx).await;
+    let observer_pool = super::locks::dedicated_pool(&n.f.pool, 1).await;
+    let mut observer = observer_pool.acquire().await.unwrap();
+    let waiter = async {
         let request = NativeInputRequest {
-            owner: loser_owner,
-            conversation: loser_conversation,
-            execution: loser_execution,
+            owner: n.owner(),
+            conversation: n.conversation,
+            execution: n.execution,
             execution_generation: 1,
             binding: &loser_binding,
             operation_id: loser.operation,
             command_id: loser.command,
             input_id: loser.input,
-            idempotency_key: &loser_key,
-            content: &loser_content,
+            idempotency_key: &loser.key,
+            content: &loser.content,
             received_at: loser.received,
             correlation_id: loser.correlation,
             origin: None,
-            authority: testkit::OperationAuthority::DirectOwner { owner: loser_owner },
+            authority: testkit::OperationAuthority::DirectOwner { owner: n.owner() },
         };
         let result = testkit::submit_native_input_in_tx(
-            &mut tx,
-            &registry,
-            control,
+            &mut waiter_tx,
+            &n.f.hub.registry,
+            control(&n),
             &request,
             &LimitsConfig::default(),
         )
         .await;
-        tx.commit().await.unwrap();
+        waiter_tx.commit().await.unwrap();
         result
-    });
-    wait_blocking_query(&n.f.pool, holder, "select pg_advisory_xact_lock%").await;
+    };
+    tokio::pin!(waiter);
+    wait_exact_lock(
+        &mut observer,
+        waiter_pid,
+        holder,
+        "owner",
+        OWNER_LOCK,
+        &mut waiter,
+    )
+    .await
+    .expect("waiter blocked on owner");
     holding.commit().await.unwrap();
-    let result = timeout(WAIT, waiter).await.unwrap().unwrap();
+    let result = timeout(WAIT, waiter).await.unwrap();
     assert!(
         matches!(result, Err(NativeInputError::Refused)),
         "{result:?}"
@@ -1669,7 +1753,7 @@ async fn stop_pause_and_cancel_with_native_slot_commit_and_keep_exact_target() {
 }
 
 #[tokio::test]
-async fn issue_and_stop_order_contention_leaves_no_stale_grant() {
+async fn issue_waits_for_stop_and_sees_pause() {
     // Stop фиксируется, пока выдача ждёт очередь: она обязана увидеть паузу.
     let n = Native::new(testkit::db().await).await;
     let draft = Draft::new("synthetic wait stop");
@@ -1688,37 +1772,48 @@ async fn issue_and_stop_order_contention_leaves_no_stale_grant() {
     .execute(&mut *writer)
     .await
     .unwrap();
-    let pool = n.f.pool.clone();
-    let registry = n.f.hub.registry.clone();
-    let issue_control = control(&n);
-    let conversation = n.conversation;
-    let operation = draft.operation;
-    let waiter = tokio::spawn(async move {
-        let mut tx = pool.begin().await.unwrap();
-        let key = testkit::NativeOperationKey {
-            conversation,
-            operation_id: operation,
-            command: &command,
-        };
+    let mut waiter_tx = n.f.pool.begin().await.unwrap();
+    let waiter_pid = super::locks::pid(&mut waiter_tx).await;
+    let observer_pool = super::locks::dedicated_pool(&n.f.pool, 1).await;
+    let mut observer = observer_pool.acquire().await.unwrap();
+    let key = testkit::NativeOperationKey {
+        conversation: n.conversation,
+        operation_id: draft.operation,
+        command: &command,
+    };
+    let waiter = async {
         let result = testkit::materialize_native_input_issue_in_tx(
-            &mut tx,
-            &registry,
-            issue_control,
+            &mut waiter_tx,
+            &n.f.hub.registry,
+            control(&n),
             key,
             Uuid::now_v7(),
             &LimitsConfig::default(),
         )
         .await;
-        tx.commit().await.unwrap();
+        waiter_tx.commit().await.unwrap();
         result
-    });
-    wait_blocking_query(&n.f.pool, holder, "%queue_state%").await;
+    };
+    tokio::pin!(waiter);
+    wait_exact_lock(
+        &mut observer,
+        waiter_pid,
+        holder,
+        "issue_queue",
+        MATERIALIZE_QUEUE,
+        &mut waiter,
+    )
+    .await
+    .expect("issue blocked on queue");
     writer.commit().await.unwrap();
     let result = timeout(WAIT, waiter).await.unwrap().unwrap().unwrap();
     assert_eq!(result, None);
     assert_eq!(slot(&n).await, ("free".into(), None, None));
     assert_eq!(n.snapshot().await.intents, 0);
+}
 
+#[tokio::test]
+async fn stop_waits_for_issue_and_keeps_occupied_slot() {
     // Выдача фиксируется, пока Stop ждёт: Stop обязан завершиться с занятым слотом.
     let n = Native::new(testkit::db().await).await;
     let draft = Draft::new("synthetic issue stop");
@@ -1745,22 +1840,35 @@ async fn issue_and_stop_order_contention_leaves_no_stale_grant() {
     .await
     .unwrap();
     assert_eq!(issued, Some(NativeIssueOutcome::Issued));
-    let pool = n.f.pool.clone();
+    let waiter_pool = super::locks::dedicated_pool(&n.f.pool, 1).await;
+    let waiter_pid = {
+        let mut probe = waiter_pool.acquire().await.unwrap();
+        super::locks::pid(&mut probe).await
+    };
+    let observer_pool = super::locks::dedicated_pool(&n.f.pool, 1).await;
+    let mut observer = observer_pool.acquire().await.unwrap();
     let owner = n.owner();
     let conversation = n.conversation;
-    let stopper = tokio::spawn(async move {
-        request_stop(
-            &pool,
-            owner,
-            conversation,
-            "native-stop-race",
-            Uuid::now_v7(),
-        )
-        .await
-    });
-    wait_blocking_query(&n.f.pool, holder, "%queue_state%").await;
+    let stopper = request_stop(
+        &waiter_pool,
+        owner,
+        conversation,
+        "native-stop-race",
+        Uuid::now_v7(),
+    );
+    tokio::pin!(stopper);
+    wait_exact_lock(
+        &mut observer,
+        waiter_pid,
+        holder,
+        "stop_queue",
+        STOP_QUEUE,
+        &mut stopper,
+    )
+    .await
+    .expect("stop blocked on queue");
     writer.commit().await.unwrap();
-    let outcome = timeout(WAIT, stopper).await.unwrap().unwrap().unwrap();
+    let outcome = timeout(WAIT, stopper).await.unwrap().unwrap();
     let StopOutcome::Requested {
         withdraw_command_id: Some(withdraw),
         ..
@@ -1907,7 +2015,7 @@ async fn native_journal_settles_storage_transmission_acceptance_completion_and_p
 }
 
 #[tokio::test]
-async fn native_unissued_reservation_and_cj_rejection_stay_conservative() {
+async fn unissued_receipt_without_intent_and_queue_cancel_stay_conservative() {
     let n = Native::new(testkit::db().await).await;
     let draft = Draft::new("synthetic unissued");
     n.submit(&draft).await.unwrap();
@@ -1939,7 +2047,10 @@ async fn native_unissued_reservation_and_cj_rejection_stay_conservative() {
     assert_eq!(cancelled, CancelOutcome::Cancelled);
     assert_eq!(assignment(&n, draft.command).await.0, "cancelled");
     assert_eq!(workload(&n.f).await.active_paid, 0);
+}
 
+#[tokio::test]
+async fn cj_rejection_after_issue_keeps_paid_charge_conservative() {
     let n = Native::new(testkit::db().await).await;
     let draft = Draft::new("synthetic rejected");
     n.submit(&draft).await.unwrap();
@@ -1954,7 +2065,7 @@ async fn native_unissued_reservation_and_cj_rejection_stay_conservative() {
 }
 
 #[tokio::test]
-async fn native_journal_excludes_adopted_foreign_changed_and_contradictory_work() {
+async fn native_journal_excludes_adopted_foreign_changed_and_disputed_work() {
     // Приписанный, чужого поколения и пришедший через CJ конец не учитывается.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
@@ -2038,7 +2149,10 @@ async fn native_journal_excludes_adopted_foreign_changed_and_contradictory_work(
     assert_eq!(assignment(&n, draft.command).await.0, "active");
     assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
     assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 0);
+}
 
+#[tokio::test]
+async fn missing_acceptance_keeps_native_input_uncertain() {
     // Без приёма одной передачи и RunFinished недостаточно: ход остаётся неясным.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
@@ -2068,7 +2182,10 @@ async fn native_journal_excludes_adopted_foreign_changed_and_contradictory_work(
         .await
         .unwrap();
     assert_eq!(run_count, 0);
+}
 
+#[tokio::test]
+async fn contradictory_acceptance_and_rejection_keep_conservative_charge() {
     // Отказ адаптера после приёма противоречив: расход сохраняется.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
@@ -2103,7 +2220,7 @@ async fn native_journal_excludes_adopted_foreign_changed_and_contradictory_work(
 }
 
 #[tokio::test]
-async fn native_lost_journal_and_adapter_rejection_keep_uncertainty() {
+async fn lost_journal_blocks_completion_conservatively() {
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
     let draft = Draft::new("synthetic lost");
@@ -2135,7 +2252,10 @@ async fn native_lost_journal_and_adapter_rejection_keep_uncertainty() {
     assert_eq!(assignment(&n, draft.command).await.0, "active");
     assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
     assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 0);
+}
 
+#[tokio::test]
+async fn adapter_rejection_marks_uncertain_and_frees_slot() {
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
     let draft = Draft::new("synthetic adapter rejection");
@@ -2152,7 +2272,10 @@ async fn native_lost_journal_and_adapter_rejection_keep_uncertainty() {
     assert_eq!(assignment(&n, draft.command).await.0, "uncertain");
     assert_eq!(slot(&n).await, ("free".into(), None, None));
     assert_eq!(workload(&n.f).await.active_paid, 1);
+}
 
+#[tokio::test]
+async fn withdrawn_requires_real_pending_control_and_releases_once() {
     // Отвод без реальной ожидающей управляющей команды ничего не доказывает.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
@@ -2199,7 +2322,10 @@ async fn native_lost_journal_and_adapter_rejection_keep_uncertainty() {
             .unwrap();
     assert_eq!(control.0, "completed");
     assert_eq!(control.1["cancelled"], true);
+}
 
+#[tokio::test]
+async fn cancel_won_after_transmission_keeps_charge() {
     // Отвод после начала передачи противоречив и не возвращает расход.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
@@ -2227,7 +2353,10 @@ async fn native_lost_journal_and_adapter_rejection_keep_uncertainty() {
         ("dispatching".into(), Some(draft.input), Some(1))
     );
     assert_eq!(workload(&n.f).await.active_paid, 1);
+}
 
+#[tokio::test]
+async fn cancel_won_with_pending_control_releases_once() {
     // Реальная ожидающая отмена до передачи снимает назначение один раз.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
@@ -2261,7 +2390,7 @@ async fn native_lost_journal_and_adapter_rejection_keep_uncertainty() {
 }
 
 #[tokio::test]
-async fn native_settles_historical_evidence_after_rights_change_without_fresh_delivery() {
+async fn native_settles_historical_evidence_after_rights_change() {
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
     let draft = Draft::new("synthetic historical");
@@ -2315,7 +2444,10 @@ async fn native_settles_historical_evidence_after_rights_change_without_fresh_de
     let _ = n.f.reading_at(MAIN.1, now, now).await;
     let after = workload(&n.f).await;
     assert_eq!(after.awaiting_reflection_paid, 0);
+}
 
+#[tokio::test]
+async fn disabled_approval_refuses_fresh_native_issue() {
     // В новом разговоре отключённое согласие не материализует намерение.
     let n = Native::new(testkit::db().await).await;
     let draft = Draft::new("synthetic disabled fresh");
@@ -2331,7 +2463,7 @@ async fn native_settles_historical_evidence_after_rights_change_without_fresh_de
 }
 
 #[tokio::test]
-async fn competing_native_and_ordinary_inputs_refuse_new_submission() {
+async fn competing_native_inputs_refuse_new_submission() {
     let n = Native::new(testkit::db().await).await;
     let first = Draft::new("synthetic first");
     n.submit(&first).await.unwrap();
@@ -2341,7 +2473,10 @@ async fn competing_native_and_ordinary_inputs_refuse_new_submission() {
         Err(NativeInputError::Conflict)
     ));
     assert_eq!(n.snapshot().await.inputs, 1);
+}
 
+#[tokio::test]
+async fn ordinary_queued_input_refuses_native_submission() {
     let n = Native::new(testkit::db().await).await;
     let mut tx = n.f.pool.begin().await.unwrap();
     insert_blocking_input(&n, &mut tx, 1).await;
@@ -2434,7 +2569,10 @@ async fn native_issue_races_permanent_purge_and_archive_anonymously() {
         assert!(archive[0].find(&needle).is_none(), "{needle}");
     }
     assert!(archive[0].contains(MAIN.1));
+}
 
+#[tokio::test]
+async fn unissued_native_purge_leaves_no_anonymous_charge() {
     // Уборка невыданного ввода из очереди не оставляет анонимного расхода.
     let n = Native::new(testkit::db().await).await;
     let draft = Draft::new("synthetic unissued purge");
@@ -2466,29 +2604,37 @@ async fn concurrent_identical_native_submits_serialize_to_one_replayed_effect() 
     .await
     .unwrap();
     assert!(!first.replayed);
-    let pool = n.f.pool.clone();
-    let registry = n.f.hub.registry.clone();
-    let execution_control = control(&n);
-    let owner = n.owner();
-    let conversation = n.conversation;
-    let execution = n.execution;
     let waiter_binding = n.binding.clone();
     let waiter_draft = draft.clone();
-    let waiter = tokio::spawn(async move {
-        let mut tx = pool.begin().await.unwrap();
-        let request = waiter_draft.request_owned(owner, conversation, execution, &waiter_binding);
+    let mut waiter_tx = n.f.pool.begin().await.unwrap();
+    let waiter_pid = super::locks::pid(&mut waiter_tx).await;
+    let observer_pool = super::locks::dedicated_pool(&n.f.pool, 1).await;
+    let mut observer = observer_pool.acquire().await.unwrap();
+    let waiter = async {
+        let request =
+            waiter_draft.request_owned(n.owner(), n.conversation, n.execution, &waiter_binding);
         let result = testkit::submit_native_input_in_tx(
-            &mut tx,
-            &registry,
-            execution_control,
+            &mut waiter_tx,
+            &n.f.hub.registry,
+            control(&n),
             &request,
             &LimitsConfig::default(),
         )
         .await;
-        tx.commit().await.unwrap();
+        waiter_tx.commit().await.unwrap();
         result
-    });
-    wait_blocking_query(&n.f.pool, holder, "select pg_advisory_xact_lock%").await;
+    };
+    tokio::pin!(waiter);
+    wait_exact_lock(
+        &mut observer,
+        waiter_pid,
+        holder,
+        "owner",
+        OWNER_LOCK,
+        &mut waiter,
+    )
+    .await
+    .expect("waiter blocked on owner");
     holding.commit().await.unwrap();
     let second = timeout(WAIT, waiter).await.unwrap().unwrap().unwrap();
     assert!(second.replayed);
@@ -2506,9 +2652,13 @@ async fn concurrent_identical_native_submits_serialize_to_one_replayed_effect() 
     .await
     .unwrap();
     assert_eq!(queued, 1);
+}
 
+#[tokio::test]
+async fn concurrent_changed_native_submit_returns_conflict() {
     // Изменённый запрос с тем же ключом обязан быть конфликтом, а не отказом.
     let n = Native::new(testkit::db().await).await;
+    let draft = Draft::new("synthetic foreign replay key");
     let held_draft = Draft::new("synthetic changed base");
     let mut holding = n.f.pool.begin().await.unwrap();
     let holder = sqlx::query_scalar("select pg_backend_pid()")
@@ -2527,30 +2677,38 @@ async fn concurrent_identical_native_submits_serialize_to_one_replayed_effect() 
     .await
     .unwrap();
     assert!(!held.replayed);
-    let pool = n.f.pool.clone();
-    let registry = n.f.hub.registry.clone();
-    let execution_control = control(&n);
-    let owner = n.owner();
-    let conversation = n.conversation;
-    let execution = n.execution;
     let waiter_binding = n.binding.clone();
     let mut changed = held_draft.clone();
     changed.content = content("synthetic changed content");
-    let waiter = tokio::spawn(async move {
-        let mut tx = pool.begin().await.unwrap();
-        let request = changed.request_owned(owner, conversation, execution, &waiter_binding);
+    let mut waiter_tx = n.f.pool.begin().await.unwrap();
+    let waiter_pid = super::locks::pid(&mut waiter_tx).await;
+    let observer_pool = super::locks::dedicated_pool(&n.f.pool, 1).await;
+    let mut observer = observer_pool.acquire().await.unwrap();
+    let waiter = async {
+        let request =
+            changed.request_owned(n.owner(), n.conversation, n.execution, &waiter_binding);
         let result = testkit::submit_native_input_in_tx(
-            &mut tx,
-            &registry,
-            execution_control,
+            &mut waiter_tx,
+            &n.f.hub.registry,
+            control(&n),
             &request,
             &LimitsConfig::default(),
         )
         .await;
-        tx.commit().await.unwrap();
+        waiter_tx.commit().await.unwrap();
         result
-    });
-    wait_blocking_query(&n.f.pool, holder, "select pg_advisory_xact_lock%").await;
+    };
+    tokio::pin!(waiter);
+    wait_exact_lock(
+        &mut observer,
+        waiter_pid,
+        holder,
+        "owner",
+        OWNER_LOCK,
+        &mut waiter,
+    )
+    .await
+    .expect("waiter blocked on owner");
     holding.commit().await.unwrap();
     let conflict = timeout(WAIT, waiter).await.unwrap().unwrap();
     assert!(
@@ -2592,7 +2750,7 @@ async fn concurrent_identical_native_submits_serialize_to_one_replayed_effect() 
 
 #[tokio::test]
 async fn second_registered_sj_cannot_refund_or_settle_the_original_input() {
-    let mut n = Native::new(testkit::db().await).await;
+    let n = Native::new(testkit::db().await).await;
     let original = n.sj.unwrap();
     let draft = Draft::new("synthetic second journal");
     n.submit(&draft).await.unwrap();

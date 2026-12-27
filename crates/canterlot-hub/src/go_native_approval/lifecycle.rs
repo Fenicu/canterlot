@@ -246,8 +246,8 @@ async fn submit_native_input_inner(
     limits: &LimitsConfig,
 ) -> Result<NativeInputOutcome, NativeInputError> {
     let scope = control.scope();
-    crate::conversations::lock_owner(&mut **tx, scope.owner).await?;
-    match idempotency::lookup(&mut **tx, req.owner, req.idempotency_key, OPERATION, hash).await? {
+    crate::conversations::lock_owner(tx, scope.owner).await?;
+    match idempotency::lookup(tx, req.owner, req.idempotency_key, OPERATION, hash).await? {
         Begin::Replay(response) => {
             return Ok(NativeInputOutcome {
                 submitted: parse_submitted(response)?,
@@ -258,7 +258,7 @@ async fn submit_native_input_inner(
         Begin::New => {}
     }
     let Some((start_operation, start_command)) = load_start_launch_in_tx(
-        &mut **tx,
+        tx,
         req.owner,
         scope.machine,
         req.conversation,
@@ -319,7 +319,7 @@ async fn submit_native_input_inner(
     if state != "running" || outcome.is_some() || hibernating || fresh_fork {
         return Err(NativeInputError::Refused);
     }
-    if crate::guarded_copy::is_guarded_in_tx(&mut **tx, req.conversation).await? {
+    if crate::guarded_copy::is_guarded_in_tx(tx, req.conversation).await? {
         return Err(NativeInputError::Refused);
     }
     let queue: LockedQueue =
@@ -337,7 +337,7 @@ async fn submit_native_input_inner(
                and (i.state in ('queued','dispatched','on_machine','transmitting','acceptance_unconfirmed')
                     or (i.state='accepted' and not exists(
                         select 1 from runs r where r.input_command_id=i.command_id
-                           and r.finished_at is not null))))
+                           and r.finished_at is not null)))
         ) or exists(
             select 1 from go_native_reservations r
               join quota_turn_assignments a on a.turn_id=r.command_id
@@ -435,7 +435,7 @@ async fn submit_native_input_inner(
         go_confirmed: true,
     };
     let event = events::append(
-        &mut **tx,
+        tx,
         NewEvent {
             scope: Scope::Conversation {
                 id: req.conversation,
@@ -463,7 +463,7 @@ async fn submit_native_input_inner(
     let response =
         serde_json::to_value(&submitted).map_err(|error| sqlx::Error::Encode(Box::new(error)))?;
     if !idempotency::record(
-        &mut **tx,
+        tx,
         req.owner,
         req.idempotency_key,
         OPERATION,
@@ -524,7 +524,7 @@ pub async fn submit_native_input_in_tx(
     }
     let command = build_native_input_command(req)?;
     let hash = request_hash(req);
-    let mut savepoint = tx.begin().await?;
+    let mut savepoint = tx.begin().await?; // db::begin: savepoint
     let result = submit_native_input_inner(
         &mut savepoint,
         registry,
@@ -594,7 +594,7 @@ pub async fn materialize_native_input_issue_in_tx(
     let Ok(execution) = command.execution_id.parse::<Uuid>() else {
         return Ok(None);
     };
-    let mut savepoint = tx.begin().await?;
+    let mut savepoint = tx.begin().await?; // db::begin: savepoint
     let result = materialize_issue_inner(
         &mut savepoint,
         registry,
@@ -644,7 +644,7 @@ async fn materialize_issue_inner(
         return Ok(None);
     }
     quota_turns::lock_poll_state_existing_in_tx(
-        &mut **tx,
+        tx,
         scope.owner,
         GO_SUBSCRIPTION,
         &binding.usage_source,
@@ -682,7 +682,7 @@ async fn materialize_issue_inner(
     let correlation_id = Uuid::now_v7();
     queue
         .save(
-            &mut **tx,
+            tx,
             &RunSlot::Dispatching { input_id, attempt },
             Some(execution),
             correlation_id,
@@ -693,7 +693,7 @@ async fn materialize_issue_inner(
         .execute(&mut **tx)
         .await?;
     events::append(
-        &mut **tx,
+        tx,
         NewEvent {
             scope: Scope::Conversation {
                 id: key.conversation,
@@ -730,14 +730,9 @@ async fn prepare_gates_in_tx(
     let Ok(generation) = i64::try_from(command.execution_generation) else {
         return Ok(None);
     };
-    let Some((start_operation, start_command)) = load_start_launch_in_tx(
-        &mut **tx,
-        scope.owner,
-        scope.machine,
-        key.conversation,
-        execution,
-    )
-    .await?
+    let Some((start_operation, start_command)) =
+        load_start_launch_in_tx(tx, scope.owner, scope.machine, key.conversation, execution)
+            .await?
     else {
         return Ok(None);
     };
@@ -798,11 +793,11 @@ async fn prepare_gates_in_tx(
     if !queue.pause_reasons.0.is_empty() || !queue.hold_reasons.0.is_empty() {
         return Ok(None);
     }
-    if crate::guarded_copy::is_guarded_in_tx(&mut **tx, key.conversation).await? {
+    if crate::guarded_copy::is_guarded_in_tx(tx, key.conversation).await? {
         return Ok(None);
     }
-    if crate::rewinds::model_work_blocked(&mut **tx, execution).await?
-        || crate::rewinds::unresolved(&mut **tx, key.conversation).await?
+    if crate::rewinds::model_work_blocked(tx, execution).await?
+        || crate::rewinds::unresolved(tx, key.conversation).await?
     {
         return Ok(None);
     }
@@ -1382,6 +1377,7 @@ async fn record_unissued_in_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn input_transition_event(
     conn: &mut PgConnection,
     conversation_id: Uuid,
@@ -2238,22 +2234,20 @@ pub(crate) async fn apply_cj_input_receipt_in_tx(
     .bind(base.conversation_id)
     .fetch_optional(&mut *conn)
     .await?
-    {
-        if queue.slot()?
+        && queue.slot()?
             == (RunSlot::Dispatching {
                 input_id,
                 attempt: base.dispatch_attempt,
             })
-        {
-            queue
-                .save(
-                    &mut *conn,
-                    &RunSlot::Free,
-                    Some(base.execution_id),
-                    correlation_id,
-                )
-                .await?;
-        }
+    {
+        queue
+            .save(
+                &mut *conn,
+                &RunSlot::Free,
+                Some(base.execution_id),
+                correlation_id,
+            )
+            .await?;
     }
     input_transition_event(
         conn,

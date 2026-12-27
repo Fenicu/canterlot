@@ -176,6 +176,14 @@ async fn seed_native_start(
     )
     .await;
 
+    exec(
+        &f.pool,
+        "insert into go_native_input_facts(command_id,fact,journal_id,seq)
+         values($1,'accepted',$2,1)",
+        &[command, receipt_journal],
+    )
+    .await;
+
     ids.into_iter().map(|id| id.to_string()).chain([payload])
 }
 
