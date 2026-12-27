@@ -5310,6 +5310,116 @@ async fn healthy_metadata_replacement_keeps_native_completion_blocked_by_real_sj
 }
 
 #[tokio::test]
+async fn sealed_cj_late_ack_and_clean_report_cannot_readmit_native_input() {
+    let pool = testkit::db().await;
+    let n = Native::reported(pool, 0).await;
+    let draft = Draft::new("synthetic late receipt");
+    let n = report_cj(n, 0).await;
+    assert_eq!(journal_report(&n, n.cj).await, Some((0, 1)));
+    assert!(matches!(
+        n.submit(&draft).await,
+        Err(NativeInputError::Refused)
+    ));
+
+    // Запечатанный воркер так не пишет. Воспроизводим опоздавший пакет
+    // и его повтор после потерянного ACK, затем новый отчёт того же журнала.
+    let late = batch(n.cj, 2, vec![stored(&Uuid::now_v7().to_string(), 1)]);
+    let (first, replay) = tokio::join!(
+        n.ship_records(JournalKind::Cj, late.clone()),
+        n.ship_records(JournalKind::Cj, late)
+    );
+    assert_eq!(first.unwrap(), 2);
+    assert_eq!(replay.unwrap(), 2);
+    assert_eq!(journal_cursor(&n, n.cj).await, Some(2));
+    let n = report_cj(n, 2).await;
+    assert_eq!(journal_report(&n, n.cj).await, Some((2, 2)));
+    let before = n.snapshot().await;
+    assert!(
+        matches!(n.submit(&draft).await, Err(NativeInputError::Refused)),
+        "late CJ ACK and clean checkpoint reopened native input admission"
+    );
+    assert_eq!(n.snapshot().await, before);
+    assert_eq!(
+        journal_stop(&n, n.cj).await,
+        Some(("cj".into(), 2, "storage_lost_data".into()))
+    );
+    assert_eq!(journal_stop(&n, n.sj.unwrap()).await, None);
+}
+
+#[tokio::test]
+async fn sealed_cj_record_fault_cannot_enable_native_receipt() {
+    let pool = testkit::db().await;
+    let n = Native::new(pool).await;
+    let draft = Draft::new("synthetic stopped receipt");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let n = report_cj(n, 0).await;
+    let n = report_cj(n, 9).await;
+    assert_eq!(journal_report(&n, n.cj).await, Some((9, 1)));
+    let error = n.ship_unknown(JournalKind::Cj, n.cj, 2).await.unwrap_err();
+    assert_eq!(error.message(), "unknown_record");
+    let stop = journal_stop(&n, n.cj).await;
+    let receipt = stored(&draft.command.to_string(), 1);
+    assert_eq!(
+        n.ship(JournalKind::Cj, n.cj, 2, vec![receipt])
+            .await
+            .unwrap(),
+        2
+    );
+    assert_eq!(input_state(&n, draft.input).await.0, "dispatched");
+    assert_eq!(stop, Some(("cj".into(), 2, "storage_lost_data".into())));
+    assert_eq!(journal_stop(&n, n.cj).await, stop);
+}
+
+#[tokio::test]
+async fn sealed_sj_late_ack_and_clean_report_keep_loss_and_block_settlement() {
+    let pool = testkit::db().await;
+    let n = Native::new(pool).await;
+    let sj = n.sj.unwrap();
+    let draft = Draft::new("synthetic late transmission");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    assert_eq!(
+        n.ship(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+            .await
+            .unwrap(),
+        2
+    );
+    let n = report_sj(n, sj, 0).await;
+    assert_eq!(journal_report(&n, sj).await, Some((0, 3)));
+    for _ in 0..2 {
+        assert_eq!(
+            n.ship(JournalKind::Sj, sj, 4, vec![transmission(&id, 1)])
+                .await
+                .unwrap(),
+            4
+        );
+    }
+    assert_eq!(journal_cursor(&n, sj).await, Some(4));
+    let n = report_sj(n, sj, 9).await;
+    assert_eq!(journal_report(&n, sj).await, Some((9, 4)));
+    let stop = journal_stop(&n, sj).await;
+    let error = n.ship_unknown(JournalKind::Sj, sj, 5).await.unwrap_err();
+    assert_eq!(error.message(), "unknown_record");
+    let fault = journal_stop(&n, sj).await;
+    assert_eq!(
+        n.ship(JournalKind::Sj, sj, 5, vec![transmission(&id, 1)])
+            .await
+            .unwrap(),
+        5
+    );
+    // Даже без стопа сам отчёт SJ уже закрывает расчёт. Причина потери
+    // должна остаться видна и после подтверждения, и после другой ошибки.
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    assert_eq!(assignment(&n, draft.command).await.0, "assigned");
+    assert_eq!(journal_stop(&n, n.cj).await, None);
+    assert_eq!(stop, Some(("sj".into(), 4, "storage_lost_data".into())));
+    assert_eq!(fault, stop);
+    assert_eq!(journal_stop(&n, sj).await, stop);
+}
+
+#[tokio::test]
 async fn healthy_cj_checkpoint_recovers_stored_receipt_after_ordinary_stop_through_range_ack() {
     let n = Native::reported(testkit::db().await, 0).await;
     let sj = n.sj.unwrap();

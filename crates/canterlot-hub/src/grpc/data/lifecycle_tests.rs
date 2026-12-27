@@ -786,6 +786,85 @@ async fn control_only_truncation_records_lost_cj_and_resumable_sj() {
     );
 }
 
+#[tokio::test]
+async fn sealed_cj_late_control_ack_keeps_machine_warning() {
+    let pool = crate::testkit::db().await;
+    let fx = Fixture::start(pool.clone(), None, false).await;
+    let machine = fx.machine.machine_id;
+    let mut hello = legacy_truncation_hello(&fx);
+    let (tx, mut stream, _) = fx.control(&hello).await;
+    advance_cj(&tx, &mut stream, &hello.cj_journal_id).await;
+    fx.registry.expire_control_for_tests(machine);
+    hello.connection_id = Uuid::now_v7().to_string();
+    let (tx, mut stream, accepted) = fx.control(&hello).await;
+    assert_eq!(accepted.committed[0].committed_seq, 1);
+    let mut late = first_record(&hello.cj_journal_id);
+    late.records[0].seq = 2;
+    tx.send(wire::ControlUp {
+        msg: Some(wire::control_up::Msg::CjRecords(late)),
+    })
+    .await
+    .unwrap();
+    let Some(control_down::Msg::CjAck(ack)) = stream.message().await.unwrap().unwrap().msg else {
+        panic!("expected late CJ ACK");
+    };
+    assert_eq!(ack.up_to_seq, 2);
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(
+        crate::ingest::sealed_journals(&mut conn, machine)
+            .await
+            .unwrap(),
+        ["cj"]
+    );
+    assert_eq!(
+        crate::ingest::stopped_journals(&mut conn, machine)
+            .await
+            .unwrap(),
+        ["cj"]
+    );
+}
+
+#[tokio::test]
+async fn sealed_cj_reset_accepts_fresh_lineage_without_a_stop() {
+    let pool = crate::testkit::db().await;
+    let mut fx = Fixture::start(pool.clone(), None, false).await;
+    let machine = fx.machine.machine_id;
+    let mut hello = legacy_truncation_hello(&fx);
+    let (tx, mut stream, _) = fx.control(&hello).await;
+    advance_cj(&tx, &mut stream, &hello.cj_journal_id).await;
+    fx.registry.expire_control_for_tests(machine);
+    hello.connection_id = Uuid::now_v7().to_string();
+    let (_tx, _stream, _) = fx.control(&hello).await;
+    assert_eq!(
+        journal_loss(&pool, &hello.cj_journal_id).await.stop,
+        Some(("cj".into(), 2, crate::ingest::STORAGE_LOST_DATA.into()))
+    );
+    fx.registry.expire_control_for_tests(machine);
+    fx.machine.token = machines::rotate_token(&pool, machine, true, true)
+        .await
+        .unwrap()
+        .unwrap();
+    let fresh = legacy_truncation_hello(&fx);
+    assert_ne!(hello.cj_journal_id, fresh.cj_journal_id);
+    let (tx, mut stream, accepted) = fx.control(&fresh).await;
+    assert_eq!(accepted.committed[0].committed_seq, 0);
+    advance_cj(&tx, &mut stream, &fresh.cj_journal_id).await;
+    assert_eq!(
+        journal_loss(&pool, &hello.cj_journal_id).await,
+        JournalLoss {
+            report: None,
+            stop: None
+        }
+    );
+    assert_eq!(
+        journal_loss(&pool, &fresh.cj_journal_id).await,
+        JournalLoss {
+            report: Some((0, 0)),
+            stop: None
+        }
+    );
+}
+
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
 async fn superseded_control_cannot_overwrite_replacement_truncation() {
