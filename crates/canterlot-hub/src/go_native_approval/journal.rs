@@ -419,6 +419,9 @@ pub async fn established_in_tx(
     }
     // Курсоры не блокируем под очередью. Приём держит её до фиксации,
     // поэтому обе последовательности должны быть уже видны целиком.
+    // Чистый CJ на уровне курсора или выше на момент отчёта — не потеря:
+    // сравниваем сохранённую пару отчёта, а не сегодняшний курсор. Отчёт SJ
+    // и любой неснятый стоп остаются консервативными.
     let confirmed: bool = sqlx::query_scalar(
         "select exists (
             select 1 from go_native_reservations r
@@ -443,7 +446,12 @@ pub async fn established_in_tx(
                  where f.command_id=r.command_id and f.fact in ('rejected','unissued','disputed'))
              and not exists(select 1 from journal_cursors other
                  where other.execution_id=r.execution_id and other.journal_id<>sj.journal_id)
-             and not exists(select 1 from journal_losses where journal_id in (cj.journal_id,sj.journal_id))
+             and not exists(select 1 from journal_losses l
+                 where l.journal_id=cj.journal_id
+                   and (l.machine_id<>cj.machine_id
+                        or l.last_intact_seq<l.committed_seq))
+             and not exists(select 1 from journal_losses l
+                 where l.journal_id=sj.journal_id)
              and not exists(select 1 from journal_stops where journal_id in (cj.journal_id,sj.journal_id))
              and not exists(select 1 from executions where conversation_id=r.conversation_id
                  and generation>r.execution_generation)

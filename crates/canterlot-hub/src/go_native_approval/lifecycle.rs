@@ -1299,12 +1299,7 @@ async fn valid_native_journal_in_tx(
     if execution != Some(execution_id) || kind != "sj" || closed || discarded {
         return Ok(false);
     }
-    let lost: bool =
-        sqlx::query_scalar("select exists(select 1 from journal_losses where journal_id=$1)")
-            .bind(journal_id)
-            .fetch_one(&mut *conn)
-            .await?;
-    if lost {
+    if journal_lost_in_tx(&mut *conn, journal_id).await? {
         return Ok(false);
     }
     sqlx::query_scalar(
@@ -1355,11 +1350,17 @@ async fn valid_native_cj_journal_in_tx(
                 on j.machine_id=m.id and j.journal_id=m.cj_journal_id
              where m.id=$1 and m.cj_journal_id=$2
                and j.kind='cj' and not j.closed and not j.discarded
-               and not exists(select 1 from journal_losses l where l.journal_id=j.journal_id)
+               and not exists(select 1 from journal_losses l
+                   where l.journal_id=j.journal_id
+                     and (l.machine_id<>j.machine_id
+                          or l.last_intact_seq<l.committed_seq))
+               and not exists(select 1 from journal_stops s
+                   where s.journal_id=j.journal_id and s.reason=$3)
         )",
     )
     .bind(machine_id)
     .bind(journal_id)
+    .bind(crate::ingest::STORAGE_LOST_DATA)
     .fetch_one(conn)
     .await
 }
@@ -1388,6 +1389,33 @@ async fn intent_matches_for_input_in_tx(
         && restore.to_string() == binding.restore_generation)
 }
 
+/// Отчёт журнала — потеря, кроме чистого CJ на уровне курсора или выше на
+/// момент отчёта. Сохранённую пару отчёта не сверяем с сегодняшним курсором;
+/// отчёт SJ и стоп потери хранилища блокируют консервативно. Обычная остановка
+/// записи не потеря: повтор после обновления применяется до снятия стопа range_ack.
+async fn journal_lost_in_tx(
+    conn: &mut PgConnection,
+    journal_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(
+            select 1 from journal_losses l
+            left join journal_cursors c on c.journal_id = l.journal_id
+            where l.journal_id = $1
+              and (c.kind is distinct from 'cj'
+                   or c.machine_id is distinct from l.machine_id
+                   or l.last_intact_seq < l.committed_seq)
+         ) or exists(
+            select 1 from journal_stops s
+            where s.journal_id = $1 and s.reason = $2
+         )",
+    )
+    .bind(journal_id)
+    .bind(crate::ingest::STORAGE_LOST_DATA)
+    .fetch_one(conn)
+    .await
+}
+
 async fn has_disputed_or_lost_in_tx(
     conn: &mut PgConnection,
     command_id: Uuid,
@@ -1403,12 +1431,7 @@ async fn has_disputed_or_lost_in_tx(
     if disputed {
         return Ok(true);
     }
-    let lost: bool =
-        sqlx::query_scalar("select exists(select 1 from journal_losses where journal_id=$1)")
-            .bind(journal_id)
-            .fetch_one(&mut *conn)
-            .await?;
-    Ok(lost)
+    journal_lost_in_tx(conn, journal_id).await
 }
 
 async fn fact_exists_in_tx(
@@ -2490,12 +2513,7 @@ pub(crate) async fn apply_cj_input_receipt_in_tx(
     stored: bool,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let lost: bool =
-        sqlx::query_scalar("select exists(select 1 from journal_losses where journal_id=$1)")
-            .bind(journal_id)
-            .fetch_one(&mut *conn)
-            .await?;
-    if lost {
+    if journal_lost_in_tx(&mut *conn, journal_id).await? {
         return Ok(());
     }
     let Some(base) = load_native_input_base_in_tx(&mut *conn, machine_id, command_id).await? else {
