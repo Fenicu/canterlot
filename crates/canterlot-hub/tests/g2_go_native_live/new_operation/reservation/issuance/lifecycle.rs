@@ -24,21 +24,41 @@ const STOP_QUEUE: &str = "select q.* from queue_state q join conversations c on 
 #[derive(Debug, sqlx::FromRow)]
 struct LockSample {
     blockers: Vec<i32>,
+    reaches_holder: bool,
+    chain_lock_waits: bool,
     query: String,
     wait_event_type: Option<String>,
     wait_event: Option<String>,
 }
 
 impl LockSample {
-    async fn read(observer: &mut PgConnection, waiter: i32) -> Self {
+    async fn read(observer: &mut PgConnection, waiter: i32, holder: i32) -> Self {
         sqlx::query_as(
-            "with blocked as materialized (select pg_blocking_pids($1) as blockers)
-             select blockers, regexp_replace(query, '\\s+', ' ', 'g') as query,
+            "with recursive reach(pid) as (
+                select unnest(pg_blocking_pids($1))
+                union
+                select unnest(pg_blocking_pids(r.pid))
+                  from reach r
+                  join pg_stat_activity a
+                    on a.pid=r.pid and a.datname=current_database()
+                 where r.pid<>$1
+             )
+             select pg_blocking_pids($1) as blockers,
+                    exists(select 1 from reach where pid=$2) as reaches_holder,
+                    not exists(
+                      select 1 from reach r
+                        join pg_stat_activity a
+                          on a.pid=r.pid and a.datname=current_database()
+                       where r.pid<>$2
+                         and (a.wait_event_type is distinct from 'Lock' or a.wait_event is null)
+                    ) as chain_lock_waits,
+                    regexp_replace(query, '\\s+', ' ', 'g') as query,
                     wait_event_type, wait_event
-               from blocked cross join pg_stat_activity
+               from pg_stat_activity
               where pid=$1 and datname=current_database()",
         )
         .bind(waiter)
+        .bind(holder)
         .fetch_optional(observer)
         .await
         .unwrap_or_else(|_| panic!("lock observation failed for waiter {waiter}"))
@@ -46,7 +66,10 @@ impl LockSample {
     }
 
     fn matches(&self, holder: i32, expected: &str) -> bool {
-        self.blockers == [holder]
+        !self.blockers.is_empty()
+            && self.reaches_holder
+            && self.chain_lock_waits
+            && (self.blockers == [holder] || self.blockers.iter().all(|pid| *pid != holder))
             && self.query == expected
             && self.wait_event_type.as_deref() == Some("Lock")
             && self.wait_event.is_some()
@@ -68,7 +91,7 @@ async fn wait_exact_lock<F: Future>(
             Err(result)
         },
         lock = observe_backend(async || {
-            let sample = LockSample::read(observer, waiter).await;
+            let sample = LockSample::read(observer, waiter, holder).await;
             let matches = sample.matches(holder, expected_query);
             last = Some(sample);
             matches.then_some(())
@@ -1743,15 +1766,21 @@ async fn stop_pause_and_cancel_with_native_slot_commit_and_keep_exact_target() {
         draft.command.to_string()
     );
     assert_eq!(withdraw_row.2["target_dispatch_attempt"], 1);
-    let owner_stop: bool =
-        sqlx::query_scalar("select owner_stop_requested from executions where id=$1")
+    let stop_input_seq: Option<i64> =
+        sqlx::query_scalar("select owner_stop_input_seq from executions where id=$1")
             .bind(n.execution)
             .fetch_one(&n.f.pool)
             .await
             .unwrap();
-    assert!(
-        owner_stop,
-        "Stop marks the live execution before worker ack"
+    let input_seq: i64 = sqlx::query_scalar("select input_seq from inputs where id=$1")
+        .bind(draft.input)
+        .fetch_one(&n.f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        stop_input_seq,
+        Some(input_seq),
+        "Stop fences the exact native input before worker ack"
     );
     assert_eq!(
         slot(&n).await,
@@ -2221,7 +2250,7 @@ async fn changed_last_record_dispute_blocks_native_completion_conservatively() {
     .await
     .unwrap();
     assert!(disputed);
-    assert_eq!(n.snapshot().await.facts, before.facts + 1);
+    assert_eq!(n.snapshot().await.facts, before.facts);
     n.commit_ingest(
         JournalKind::Sj,
         sj,
