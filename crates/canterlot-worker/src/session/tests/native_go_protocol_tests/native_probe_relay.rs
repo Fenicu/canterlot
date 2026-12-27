@@ -133,6 +133,174 @@ async fn negotiated_probe_round_trips_through_current_worker_links() {
     );
 }
 
+#[cfg(feature = "fault-injection")]
+#[tokio::test(flavor = "current_thread")]
+async fn g2_634_independent_ready_replies_share_original_control_without_loss() {
+    use crate::fault_injection::{NativeReadinessStage, SessionProbe};
+
+    let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+        generation: Uuid::parse_str(&id(0x14)).unwrap(),
+        capabilities: vec![
+            CAP.into(),
+            READY.into(),
+            CAPABILITY_DATA_INCARNATION_V1.into(),
+        ],
+        ..Default::default()
+    })
+    .await;
+    let _profile = configure_native(&mut hub.config);
+    let [first_start, second_start] = [0x30, 0x50].map(|base| {
+        let mut start = native_command();
+        start.command_id = id(base);
+        start.execution_id = id(base + 1);
+        start.execution_generation = u64::from(base);
+        let Some(command::Kind::GoNativeStart(operation)) = &mut start.kind else {
+            unreachable!();
+        };
+        operation.start.as_mut().unwrap().conversation_id = id(base + 2);
+        start
+    });
+    let (first_start, first) = prepared_input(&hub.config, first_start, 0x34);
+    let (second_start, second) = prepared_input(&hub.config, second_start, 0x54);
+    let first_journal = Uuid::now_v7();
+    let second_journal = Uuid::now_v7();
+    let (first_socket, mut first_peer) = tokio::net::UnixStream::pair().unwrap();
+    let (second_socket, mut second_peer) = tokio::net::UnixStream::pair().unwrap();
+    first_socket.writable().await.unwrap();
+    second_socket.writable().await.unwrap();
+
+    let trace = SessionProbe::default();
+    let mut worker = Worker::new(hub.config.clone(), store)
+        .with_release_gates(ReleaseGates::tests_with_go_native_execution())
+        .with_session_probe(trace.clone());
+    let (resume, paused) = tokio::sync::mpsc::channel(1);
+    worker.pause_test_readiness = Some(paused);
+    let retained_store = worker.store.client();
+    let actors = [
+        (first_start, first_socket, first_journal),
+        (second_start, second_socket, second_journal),
+    ];
+    let owners = actors
+        .each_ref()
+        .map(|(start, _, journal)| (start.clone(), *journal));
+    worker.install_test_actor = Some(Box::new(move |manager| {
+        for (start, socket, journal) in actors {
+            crate::exec::install_probe_test_actor(
+                manager,
+                start,
+                socket,
+                vec![CAP.into(), READY.into()],
+                Some(journal),
+            );
+        }
+    }));
+    let mut state = worker.state();
+    let (stop, shutdown) = watch::channel(false);
+    let join = tokio::spawn(worker.run(shutdown));
+    wait_live(&mut state).await;
+    for (start, journal) in owners {
+        seed_attached_owner(retained_store.clone(), start, journal).await;
+    }
+    let hello = next_hello(&mut hub).await;
+    let data = next_data_hello(&mut hub).await;
+    assert!(hello.optional_capabilities.iter().any(|cap| cap == READY));
+    assert!(!hello.optional_capabilities.iter().any(|cap| cap == AUDIT));
+    assert_eq!(hello.connection_id, data.connection_id);
+    assert_eq!(
+        data.data_incarnation.as_deref(),
+        Some(support::TEST_DATA_INCARNATION)
+    );
+
+    let first_probe = first.correlation.clone().unwrap();
+    let second_probe = second.correlation.clone().unwrap();
+    send_probe(&mut hub, first_probe.clone()).await;
+    send_probe(&mut hub, second_probe.clone()).await;
+    assert_eq!(
+        next_ipc(&mut first_peer).await,
+        control_to_supervisor::Msg::GoNativeInputProbe(first_probe.clone())
+    );
+    assert_eq!(
+        next_ipc(&mut second_peer).await,
+        control_to_supervisor::Msg::GoNativeInputProbe(second_probe.clone())
+    );
+
+    // Оба актора получают свои ответы, пока поток Ready ещё не читает очередь.
+    // Эхо с чужой корреляцией не должно расходовать ожидаемый ответ актора.
+    let mut publications = Vec::new();
+    for (peer, own, foreign) in [
+        (&mut first_peer, &first, &second),
+        (&mut second_peer, &second, &first),
+    ] {
+        let ready = GoNativeInputReadinessStatus::ProbeReady;
+        reply_to_offer(peer, foreign, ready).await;
+        reply_to_offer(peer, own, ready).await;
+        let request = &own.correlation.as_ref().unwrap().request_id;
+        publications.push(
+            tokio::time::timeout(Duration::from_secs(5), trace.readiness_publication(request))
+                .await
+                .expect("matched reply must reach the publication step"),
+        );
+    }
+    let ordinary = Command {
+        command_id: id(0x70),
+        dispatch_attempt: ATTEMPT,
+        execution_id: id(0x71),
+        execution_generation: 1,
+        kind: Some(command::Kind::StopExecution(StopExecution::default())),
+    };
+    let ordinary_id = ordinary.command_id.clone();
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::Command(ordinary)),
+    })
+    .await;
+    super::super::wait_command_stored(&mut hub, &ordinary_id).await;
+    drop(resume);
+    let queued = [NativeReadinessStage::ReplyQueued; 2];
+    if publications != queued {
+        drop(retained_store);
+        stop.send_replace(true);
+        join.await.unwrap().unwrap();
+        assert_eq!(
+            publications, queued,
+            "matched replies for distinct executions must both queue"
+        );
+        return;
+    }
+    for delivery in [&first, &second] {
+        assert_eq!(
+            next_readiness_reply(&mut hub).await,
+            readiness_reply(delivery, GoNativeInputReadinessStatus::ProbeReady),
+        );
+    }
+    for (own, foreign) in [(&first, &second), (&second, &first)] {
+        let crossed = GoNativeInputDelivery {
+            offer_id: foreign.offer_id.clone(),
+            ..own.clone()
+        };
+        assert!(canterlot_proto::go_native_input_readiness::valid_control_delivery(&crossed));
+        send_delivery(&mut hub, crossed).await;
+    }
+    let renewed = GoNativeInputDelivery {
+        correlation: Some(GoNativeInputProbe {
+            request_id: id(0x62),
+            ..first_probe
+        }),
+        offer_id: id(0x63),
+        ..first.clone()
+    };
+    ready_offer(&mut hub, &mut first_peer, &renewed).await;
+    send_delivery(&mut hub, first).await;
+    for (delivery, peer) in [(&renewed, &mut first_peer), (&second, &mut second_peer)] {
+        send_delivery(&mut hub, delivery.clone()).await;
+        expect_delivery(peer, delivery).await;
+    }
+    assert_eq!(trace.data_attaches(), 1);
+    assert_eq!(*state.borrow(), SessionState::Live);
+    drop(retained_store);
+    stop.send_replace(true);
+    join.await.unwrap().unwrap();
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn readiness_probe_requires_both_capabilities_on_accepted_control() {
     for accepted in [CAP, READY] {
@@ -218,6 +386,62 @@ enum InputIngress {
     Renewal,
 }
 
+fn prepared_input(
+    config: &crate::config::WorkerConfig,
+    mut start: Command,
+    slot: u8,
+) -> (Command, GoNativeInputDelivery) {
+    let data_dir = &config.data_dir;
+    let Some(command::Kind::GoNativeStart(operation)) = &mut start.kind else {
+        unreachable!();
+    };
+    operation.start.as_mut().unwrap().native_conversation_id = "ses_mock".into();
+    let binding = operation.binding.as_mut().unwrap();
+    binding.target_machine_id = config.machine_id.to_string();
+    binding.restore_generation = config.restore_generation.to_string();
+    binding.native_profile_id =
+        crate::machine::go_native::read_persisted_native_identity(data_dir, "open-launch")
+            .unwrap()
+            .native_profile_id;
+    {
+        let source = crate::go_profiles::GoProfiles::new(data_dir)
+            .acquire("reader-open")
+            .unwrap();
+        binding.source_profile_id = source.profile_id().into();
+        binding.source_binding_revision = source.binding_revision().into();
+    }
+    let input = Command {
+        command_id: id(slot + 2),
+        kind: Some(command::Kind::GoNativeInput(GoNativeInput {
+            binding: Some(binding.clone()),
+            input: Some(DeliverInput {
+                conversation_id: operation.start.as_ref().unwrap().conversation_id.clone(),
+                input_id: id(slot),
+                content: vec![ContentBlock {
+                    block: Some(content_block::Block::Text(TextBlock {
+                        text: "Synthetic readiness payload".into(),
+                    })),
+                }],
+                ..Default::default()
+            }),
+        })),
+        ..start.clone()
+    };
+    let probe = GoNativeInputProbe {
+        request_id: id(slot + 1),
+        command_id: input.command_id.clone(),
+        dispatch_attempt: input.dispatch_attempt,
+        execution_id: input.execution_id.clone(),
+        execution_generation: input.execution_generation,
+    };
+    let delivery = GoNativeInputDelivery {
+        correlation: Some(probe.clone()),
+        offer_id: id(slot + 3),
+        command: Some(input),
+    };
+    (start, delivery)
+}
+
 async fn exercise_input_ingress(case: InputIngress) {
     use canterlot_proto::go_native_input_readiness::{valid_control_delivery, valid_ipc_delivery};
 
@@ -233,54 +457,9 @@ async fn exercise_input_ingress(case: InputIngress) {
     .await;
     let _profile = configure_native(&mut hub.config);
     let data_dir = hub.config.data_dir.clone();
-    let mut start = native_command();
-    let Some(command::Kind::GoNativeStart(operation)) = &mut start.kind else {
-        unreachable!();
-    };
-    operation.start.as_mut().unwrap().native_conversation_id = "ses_mock".into();
-    let binding = operation.binding.as_mut().unwrap();
-    binding.target_machine_id = hub.config.machine_id.to_string();
-    binding.restore_generation = hub.config.restore_generation.to_string();
-    binding.native_profile_id =
-        crate::machine::go_native::read_persisted_native_identity(&data_dir, "open-launch")
-            .unwrap()
-            .native_profile_id;
-    {
-        let source = crate::go_profiles::GoProfiles::new(&data_dir)
-            .acquire("reader-open")
-            .unwrap();
-        binding.source_profile_id = source.profile_id().into();
-        binding.source_binding_revision = source.binding_revision().into();
-    }
-    let input = Command {
-        command_id: id(0x78),
-        kind: Some(command::Kind::GoNativeInput(GoNativeInput {
-            binding: Some(binding.clone()),
-            input: Some(DeliverInput {
-                conversation_id: operation.start.as_ref().unwrap().conversation_id.clone(),
-                input_id: id(0x76),
-                content: vec![ContentBlock {
-                    block: Some(content_block::Block::Text(TextBlock {
-                        text: "Synthetic readiness payload".into(),
-                    })),
-                }],
-                ..Default::default()
-            }),
-        })),
-        ..start.clone()
-    };
-    let probe = GoNativeInputProbe {
-        request_id: id(0x77),
-        command_id: input.command_id.clone(),
-        dispatch_attempt: input.dispatch_attempt,
-        execution_id: input.execution_id.clone(),
-        execution_generation: input.execution_generation,
-    };
-    let delivery = GoNativeInputDelivery {
-        correlation: Some(probe.clone()),
-        offer_id: id(0x79),
-        command: Some(input.clone()),
-    };
+    let (start, delivery) = prepared_input(&hub.config, native_command(), 0x76);
+    let input = delivery.command.clone().unwrap();
+    let probe = delivery.correlation.clone().unwrap();
     assert!(valid_control_delivery(&delivery));
 
     let owned_start = start.clone();

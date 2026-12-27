@@ -40,6 +40,8 @@ struct NativeReadinessState {
         tokio::sync::mpsc::OwnedPermit<canterlot_proto::worker::v1::ControlUp>,
     )>,
     stages: Vec<(String, NativeReadinessStage)>,
+    #[cfg(all(test, feature = "test-seams"))]
+    publication: Arc<tokio::sync::Notify>,
 }
 
 impl SessionProbe {
@@ -73,6 +75,21 @@ impl SessionProbe {
             .iter()
             .filter_map(|(id, stage)| (id == request).then_some(*stage))
             .collect()
+    }
+
+    #[cfg(all(test, feature = "test-seams"))]
+    pub(crate) async fn readiness_publication(&self, request: &str) -> NativeReadinessStage {
+        let publication = self.native_readiness.0.lock().unwrap().publication.clone();
+        loop {
+            if let Some(stage) = self
+                .native_readiness_stages(request)
+                .into_iter()
+                .find(|stage| stage.is_publication())
+            {
+                return stage;
+            }
+            publication.notified().await;
+        }
     }
 
     pub(crate) fn data_attached(&self) {
@@ -126,15 +143,22 @@ impl NativeReadinessTrace {
     pub(crate) fn record(&self, request: &str, stage: NativeReadinessStage) {
         let mut trace = self.0.lock().unwrap();
         push(&mut trace.stages, (request.to_owned(), stage));
-        if matches!(
-            stage,
-            NativeReadinessStage::ReplyBackpressured
-                | NativeReadinessStage::ReplyControlClosed
-                | NativeReadinessStage::ReplyQueued
-        ) && trace.held.as_ref().is_some_and(|(id, _)| id == request)
-        {
-            trace.held.take();
+        if stage.is_publication() {
+            if trace.held.as_ref().is_some_and(|(id, _)| id == request) {
+                trace.held.take();
+            }
+            #[cfg(all(test, feature = "test-seams"))]
+            trace.publication.notify_one();
         }
+    }
+}
+
+impl NativeReadinessStage {
+    fn is_publication(self) -> bool {
+        matches!(
+            self,
+            Self::ReplyBackpressured | Self::ReplyControlClosed | Self::ReplyQueued
+        )
     }
 }
 
