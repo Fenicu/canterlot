@@ -88,6 +88,7 @@ pub(crate) struct Handoff {
     operation: Uuid,
     issuance: Uuid,
     manual_reading: Option<Box<ManualReading>>,
+    authority: OperationAuthority,
 }
 
 impl Handoff {
@@ -120,6 +121,17 @@ impl NativeStartTicket {
         &self.started
     }
 
+    pub(crate) fn delegate_launch(&self) -> super::lifecycle::delegate_input::Launch {
+        super::lifecycle::delegate_input::Launch {
+            control: self.handoff.control,
+            data_key: self.handoff.data_key,
+            conversation: self.handoff.conversation,
+            operation: self.handoff.operation,
+            authority: self.handoff.authority,
+            frame: self.frame.clone(),
+        }
+    }
+
     pub fn enqueue(self) -> Result<(), NativeCommandEnqueueError> {
         self.registry
             .enqueue_go_native_start(self.handoff, self.frame)
@@ -150,7 +162,15 @@ pub async fn reserve(
     if !lock_machine_in_tx(&mut tx, request.scope.owner, request.scope.machine).await? {
         return Ok(None);
     }
-    let result = reserve_start_in_tx(&mut tx, registry, control, request, None, limits).await?;
+    let result = reserve_start_in_tx(
+        &mut tx,
+        registry,
+        control,
+        request,
+        StartOrigin::Owner(None),
+        limits,
+    )
+    .await?;
     if result.is_some() {
         tx.commit().await?;
     }
@@ -223,10 +243,110 @@ pub(crate) async fn reserve_owner_in_tx(
         registry,
         control,
         &request,
-        Some(&choice.revision),
+        StartOrigin::Owner(Some(&choice.revision)),
         limits,
     )
     .await
+}
+
+pub(crate) struct DelegateStart<'a> {
+    pub(crate) scope: Scope,
+    pub(crate) operation: Uuid,
+    pub(crate) account: &'a str,
+    pub(crate) harness: &'a str,
+    pub(crate) model: &'a str,
+    pub(crate) effort: Option<&'a str>,
+    pub(crate) mode: &'a str,
+    pub(crate) workdir: &'a str,
+    pub(crate) parent: conversations::ParentLink,
+    pub(crate) title: Option<String>,
+    pub(crate) crunch: conversations::CrunchSetting,
+}
+
+struct DelegateOrigin {
+    authority: OperationAuthority,
+    parent: conversations::ParentLink,
+    title: Option<String>,
+    crunch: conversations::CrunchSetting,
+}
+
+enum StartOrigin<'a> {
+    Owner(Option<&'a str>),
+    Delegate(DelegateOrigin),
+}
+
+pub(crate) async fn reserve_delegate_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    choice: DelegateStart<'_>,
+    limits: &LimitsConfig,
+) -> Result<Option<NativeStartTicket>, NativeStartError> {
+    let scope = choice.scope;
+    let Some(control) = ExecutionControl::capture(registry, scope) else {
+        return Ok(None);
+    };
+    let Some(live) = registry
+        .native_catalog_snapshot(scope.owner, scope.machine, scope.control, scope.restore)
+        .filter(|live| {
+            live.incarnation == control.incarnation()
+                && live.report_generation == control.report_generation
+        })
+    else {
+        return Ok(None);
+    };
+    let mut entries =
+        live.catalog.entries.iter().filter(|entry| {
+            entry.usage_source == choice.account && entry.harness == choice.harness
+        });
+    let Some(entry) = entries.next().filter(|_| entries.next().is_none()) else {
+        return Ok(None);
+    };
+    let Some(model) = entry
+        .models
+        .iter()
+        .find(|model| model.model == choice.model)
+    else {
+        return Ok(None);
+    };
+    let Some(approval) = load_active_approval(
+        tx,
+        scope.owner,
+        scope.machine,
+        &entry.harness,
+        &entry.profile_name,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    let Some(grant_id) = super::authority::read_in_tx(tx, scope.owner, approval.request_id)
+        .await?
+        .and_then(|state| state.grant_id)
+    else {
+        return Ok(None);
+    };
+    let request = NativeStartRequest {
+        scope,
+        operation_id: choice.operation,
+        approval_request_id: approval.request_id,
+        profile: &entry.profile_name,
+        harness: choice.harness,
+        model: choice.model,
+        effort: choice.effort.unwrap_or(&model.default_effort),
+        permission_mode: choice.mode,
+        workdir: choice.workdir,
+    };
+    let origin = StartOrigin::Delegate(DelegateOrigin {
+        authority: OperationAuthority::DirectDelegate {
+            owner: scope.owner,
+            sender: choice.parent.id,
+            grant_id,
+        },
+        parent: choice.parent,
+        title: choice.title,
+        crunch: choice.crunch,
+    });
+    reserve_start_in_tx(tx, registry, control, &request, origin, limits).await
 }
 
 async fn reserve_start_in_tx(
@@ -234,7 +354,7 @@ async fn reserve_start_in_tx(
     registry: &Registry,
     control: ExecutionControl,
     request: &NativeStartRequest<'_>,
-    revision: Option<&str>,
+    origin: StartOrigin<'_>,
     limits: &LimitsConfig,
 ) -> Result<Option<NativeStartTicket>, NativeStartError> {
     let Scope { owner, machine, .. } = request.scope;
@@ -261,12 +381,12 @@ async fn reserve_start_in_tx(
         return Ok(None);
     };
     let mut manual_reading = None;
-    if let Some(revision) = revision {
+    if let StartOrigin::Owner(Some(revision)) = &origin {
         let pricing = match proof.measurement {
             ExecutionMeasurement::Free => GoPricing::Free,
             ExecutionMeasurement::Paid(_) => GoPricing::Paid,
         };
-        if revision
+        if *revision
             != choices::revision(
                 proof.approval.request_id,
                 proof.activation_epoch,
@@ -287,7 +407,20 @@ async fn reserve_start_in_tx(
             manual_reading = Some(Box::new(reading));
         }
     }
-    let actor = OperationAuthority::DirectOwner { owner };
+    let (actor, parent, title, crunch) = match origin {
+        StartOrigin::Owner(_) => (
+            OperationAuthority::DirectOwner { owner },
+            None,
+            None,
+            Default::default(),
+        ),
+        StartOrigin::Delegate(origin) => (
+            origin.authority,
+            Some(origin.parent),
+            origin.title,
+            origin.crunch,
+        ),
+    };
     let conversation = conversations::create_named_in_tx(
         tx,
         NewConversation {
@@ -299,13 +432,13 @@ async fn reserve_start_in_tx(
             effort: request.effort.to_owned(),
             permission_mode: Some(request.permission_mode.to_owned()),
             instruction_profile: Some("clean".to_owned()),
-            title: None,
+            title,
             color: None,
             group_ids: Vec::new(),
-            crunch: Default::default(),
+            crunch,
             start: false,
             resume_native_id: None,
-            parent: None,
+            parent,
             worktree_source: None,
             branch_from: None,
             canonical_workdir: false,
@@ -314,13 +447,36 @@ async fn reserve_start_in_tx(
         request.operation_id,
         registry,
         None,
-        true,
+        matches!(actor, OperationAuthority::DirectOwner { .. }),
     )
     .await?
     .conversation_id;
-    let (started, start) =
-        executions::prepare_go_native_start_in_tx(tx, owner, conversation, request.operation_id)
-            .await?;
+    let (started, mut start) = executions::prepare_go_native_start_in_tx(
+        tx,
+        owner,
+        conversation,
+        request.operation_id,
+        parent.map(|parent| parent.id),
+    )
+    .await?;
+    if parent.is_some() {
+        use crate::session::{
+            CAPABILITY_MCP_SERVERS_V1, CAPABILITY_REMOTE_SPAWN_V1, CAPABILITY_SESSION_TOOLS_V1,
+        };
+        let Some(capabilities) =
+            registry.capabilities_for_connection(machine, request.scope.control)
+        else {
+            return Ok(None);
+        };
+        let has = |name| capabilities.iter().any(|capability| capability == name);
+        if !has(CAPABILITY_SESSION_TOOLS_V1)
+            || (start.remote && !has(CAPABILITY_REMOTE_SPAWN_V1))
+            || (start.delegate_mcp.is_some() && !has(CAPABILITY_MCP_SERVERS_V1))
+        {
+            return Ok(None);
+        }
+        start.capabilities = capabilities;
+    }
     let frame = Command {
         command_id: started.command_id.to_string(),
         execution_id: started.execution_id.to_string(),
@@ -347,7 +503,9 @@ async fn reserve_start_in_tx(
     {
         return Ok(None);
     }
-    conversations::emit_created_in_tx(tx, owner, conversation, request.operation_id).await?;
+    if matches!(actor, OperationAuthority::DirectOwner { .. }) {
+        conversations::emit_created_in_tx(tx, owner, conversation, request.operation_id).await?;
+    }
     Ok(Some(NativeStartTicket {
         registry: registry.clone(),
         handoff: Handoff {
@@ -357,6 +515,7 @@ async fn reserve_start_in_tx(
             operation: request.operation_id,
             issuance,
             manual_reading,
+            authority: actor,
         },
         frame,
         #[cfg(feature = "testkit")]
@@ -542,6 +701,7 @@ async fn authorize_in_transaction(
         return Ok(None);
     }
     let scope = handoff.scope();
+    let (actor, initiator, grant) = handoff.authority.columns();
     let original: bool = sqlx::query_scalar(
         "select exists(
             select 1 from go_native_transfer_intents i
@@ -549,7 +709,8 @@ async fn authorize_in_transaction(
              where i.command_id=$1 and i.issuance_id=$2 and i.connection_id=$3
                and i.control_incarnation=$4 and i.report_generation=$5::text::numeric
                and i.restore_generation=$6 and i.source_profile_id::text=$7
-               and r.start_anchor and r.authority_actor='owner' and i.dispatch_attempt=1
+               and r.start_anchor and r.authority_actor=$8 and r.authority_initiator=$9
+               and r.authority_grant_id is not distinct from $10 and i.dispatch_attempt=1
                and not exists(select 1 from go_native_journal_facts f where f.command_id=i.command_id)
                and not exists(select 1 from go_native_reservations other
                                where other.execution_id=r.execution_id and other.command_id<>r.command_id)
@@ -562,10 +723,37 @@ async fn authorize_in_transaction(
     .bind(scope.report_generation.to_string())
     .bind(scope.restore)
     .bind(&binding.source_profile_id)
+    .bind(actor)
+    .bind(initiator)
+    .bind(grant)
     .fetch_one(&mut *tx)
     .await?;
-    if !original {
+    if !original
+        || !super::lifecycle::delegate_input::current_sender_in_tx(
+            &mut tx,
+            registry,
+            handoff.authority,
+            handoff.operation,
+            handoff.conversation,
+        )
+        .await?
+    {
         return Ok(None);
+    }
+    if matches!(handoff.authority, OperationAuthority::DirectDelegate { .. }) {
+        let pending: bool = sqlx::query_scalar(
+            "select exists(select 1 from go_native_delegate_tasks
+              where conversation_id=$1 and start_command_id=$2 and data_key=$3
+                and state='pending' and deadline>clock_timestamp())",
+        )
+        .bind(handoff.conversation)
+        .bind(command_id)
+        .bind(handoff.data_key)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !pending {
+            return Ok(None);
+        }
     }
     let key = OperationKey {
         conversation: handoff.conversation,
@@ -643,6 +831,21 @@ async fn lock_start_target(
     .await?;
     if !roots.is_some_and(|roots| conversations::workdir_allowed(&start.workdir, &roots)) {
         return Ok(false);
+    }
+    if start.isolate_mcp {
+        let current: Option<Vec<String>> =
+            sqlx::query_scalar("select delegate_mcp_servers from machines where id=$1")
+                .bind(scope.machine)
+                .fetch_one(&mut **tx)
+                .await?;
+        if current.as_ref()
+            != start
+                .delegate_mcp
+                .as_ref()
+                .map(|delegation| &delegation.names)
+        {
+            return Ok(false);
+        }
     }
     let created: Option<Uuid> = sqlx::query_scalar(
         "select id from executions where id=$1 and conversation_id=$2 and generation=1

@@ -26,16 +26,16 @@ pub(crate) struct Context {
     pub shutdown: CancellationToken,
 }
 
-struct Handoff {
-    control: ExecutionControl,
-    data_key: Uuid,
-    binding: NativeInputGrantBinding,
-    deadline: Instant,
+pub(super) struct Handoff {
+    pub(super) control: ExecutionControl,
+    pub(super) data_key: Uuid,
+    pub(super) binding: NativeInputGrantBinding,
+    pub(super) deadline: Instant,
 }
 
 impl Handoff {
-    async fn deliver(self, context: &Context) -> Result<(), NativeGrantError> {
-        let pending = context.registry.start_owner_input_probe(
+    pub(super) async fn deliver(self, context: &Context) -> Result<(), NativeGrantError> {
+        let pending = context.registry.start_fixed_input_probe(
             context.release,
             self.binding,
             self.data_key,

@@ -1687,6 +1687,14 @@ impl Scheduler {
 
     pub async fn maintenance(&self) -> Result<(), sqlx::Error> {
         let results = [
+            async {
+                if let Some(registry) = &self.registry {
+                    crate::go_native_approval::lifecycle::delegate_input::task::reconcile_abandoned(
+                        &self.pool, registry,
+                    ).await?;
+                }
+                Ok(())
+            }.await,
             events::purge_older_than(&self.pool, Duration::from_secs(7 * 86400)).await.map(|_| ()),
             crate::machine_updates::purge(&self.pool).await.map(|_| ()),
             sqlx::query("delete from limit_snapshots where observed_at < clock_timestamp() - $1 * interval '1 day'").bind(self.history_days as f64).execute(&self.pool).await.map(|_| ()),
@@ -1709,10 +1717,11 @@ impl Scheduler {
             sqlx::query(
                 "delete from idempotency_keys
                   where created_at < clock_timestamp() - interval '7 days'
-                    and operation not in ($1, $2)",
+                    and operation not in ($1, $2, $3)",
             )
             .bind(crate::updates::discovery::OPERATION_APPLY)
             .bind(crate::go_native_approval::start::CREATE_OPERATION)
+            .bind(crate::session_tools::spawn::native::OPERATION)
             .execute(&self.pool)
             .await
             .map(|_| ()),

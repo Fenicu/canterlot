@@ -748,13 +748,35 @@ async fn g2_609_pi_lost_observation_cannot_renew_on_replacement() {
 }
 
 #[cfg(feature = "fault-injection")]
-#[cfg(feature = "fault-injection")]
 #[tokio::test]
 async fn authenticated_hub_http_free_native_pi_input_runs_without_paid_poll() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(pool, crate::native_input::InputPath::HttpFreeInput).await;
 }
 
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_650_pi_explicit_native_delegate_paid_delivers_once_and_respects_revoke() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::Delegate { free: false },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_650_pi_explicit_native_delegate_free_delivers_once_and_respects_revoke() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::Delegate { free: true },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
 async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPath) {
     let (bench, local, log) = fixture();
     let mut config = (*local.config).clone();
@@ -804,9 +826,19 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
         return;
     }
     assert_eq!(prompts.len(), 1);
-    assert_eq!(
-        prompts[0]["message"],
-        crate::native_input::NATIVE_INPUT_PROMPT
-    );
+    if matches!(path, crate::native_input::InputPath::Delegate { .. }) {
+        let text = prompts[0]["message"].as_str().unwrap();
+        assert_eq!(
+            text.split_once("\n\n").unwrap().1,
+            crate::native_input::NATIVE_INPUT_PROMPT
+        );
+        let pid = u32::try_from(execution[0]["pid"].as_u64().unwrap()).unwrap();
+        assert!(start_ticks(pid).is_err(), "Pi survived Stop");
+    } else {
+        assert_eq!(
+            prompts[0]["message"],
+            crate::native_input::NATIVE_INPUT_PROMPT
+        );
+    }
     local.assert_no_key_opens();
 }

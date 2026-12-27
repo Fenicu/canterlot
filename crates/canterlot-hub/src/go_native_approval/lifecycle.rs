@@ -36,6 +36,7 @@ use crate::quota_lifecycle::GO_SUBSCRIPTION;
 use crate::quota_turns::{self, TurnBilling, TurnState};
 use crate::session::Registry;
 
+pub(crate) mod delegate_input;
 pub(crate) mod grant;
 pub(crate) mod owner_input;
 
@@ -285,6 +286,18 @@ async fn submit_native_input_inner(
     if !valid_native_fixed_operation(&anchor, req.binding) {
         return Err(NativeInputError::Refused);
     }
+    if !matches_start_authority(tx, req.owner, &start_command, req.authority).await?
+        || !delegate_input::current_sender_in_tx(
+            tx,
+            registry,
+            req.authority,
+            start_operation,
+            req.conversation,
+        )
+        .await?
+    {
+        return Err(NativeInputError::Refused);
+    }
     let start_key = OperationKey {
         conversation: req.conversation,
         operation_id: start_operation,
@@ -420,7 +433,7 @@ async fn submit_native_input_inner(
         "insert into inputs
            (id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,
             received_at,client_idempotency_key,submission_hash,origin,owner_authored,direct_owner_input)
-         values($1,$2,$3,$4,$5,$6,'queued',$7,$8,$5,$9,null,true,true)
+         values($1,$2,$3,$4,$5,$6,'queued',$7,$8,$5,$9,$10,$11,$11)
          on conflict (owner_id,client_idempotency_key) do nothing",
     )
     .bind(req.input_id)
@@ -432,6 +445,8 @@ async fn submit_native_input_inner(
     .bind(req.command_id)
     .bind(req.received_at)
     .bind(hash)
+    .bind(req.origin)
+    .bind(is_owner(req.authority))
     .execute(&mut **tx)
     .await?
     .rows_affected();
@@ -530,6 +545,32 @@ pub async fn submit_native_input_in_tx(
     }
 }
 
+fn is_owner(authority: OperationAuthority) -> bool {
+    matches!(authority, OperationAuthority::DirectOwner { .. })
+}
+
+async fn reserved_authority(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    command: &Command,
+) -> Result<Option<OperationAuthority>, sqlx::Error> {
+    let Ok(command_id) = command.command_id.parse::<Uuid>() else {
+        return Ok(None);
+    };
+    Ok(super::authority::load_in_tx(tx, command_id)
+        .await?
+        .and_then(|row| row.for_owner(owner)))
+}
+
+async fn matches_start_authority(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    start: &Command,
+    authority: OperationAuthority,
+) -> Result<bool, sqlx::Error> {
+    Ok(reserved_authority(tx, owner, start).await? == Some(authority))
+}
+
 fn validate_request(
     control: ExecutionControl,
     req: &NativeInputRequest<'_>,
@@ -543,8 +584,14 @@ fn validate_request(
         || req.input_id.is_nil()
         || req.owner != control.scope().owner
         || req.binding.target_machine_id != control.scope().machine.to_string()
-        || req.authority != (OperationAuthority::DirectOwner { owner: req.owner })
-        || req.origin.is_some()
+        || match req.authority {
+            OperationAuthority::DirectOwner { owner } => owner != req.owner || req.origin.is_some(),
+            OperationAuthority::DirectDelegate {
+                owner,
+                sender,
+                grant_id,
+            } => owner != req.owner || sender.is_nil() || grant_id.is_nil() || req.origin.is_none(),
+        }
         || !valid_binding(req.binding)
     {
         return Err(NativeInputError::Invalid("request"));
@@ -836,6 +883,21 @@ async fn prepare_gates_in_tx(
     if !valid_native_fixed_operation(&anchor, binding) {
         return Ok(None);
     }
+    let Some(authority) = reserved_authority(tx, scope.owner, command).await? else {
+        return Ok(None);
+    };
+    if !matches_start_authority(tx, scope.owner, &start_command, authority).await?
+        || !delegate_input::current_sender_in_tx(
+            tx,
+            registry,
+            authority,
+            start_operation,
+            key.conversation,
+        )
+        .await?
+    {
+        return Ok(None);
+    }
     let start_key = OperationKey {
         conversation: key.conversation,
         operation_id: start_operation,
@@ -925,6 +987,20 @@ async fn prepare_gates_in_tx(
     let Ok(input_id) = deliver.input_id.parse::<Uuid>() else {
         return Ok(None);
     };
+    if matches!(authority, OperationAuthority::DirectDelegate { .. }) {
+        let staged: bool = sqlx::query_scalar(
+            "select exists(select 1 from go_native_delegate_tasks
+              where conversation_id=$1 and input_id=$2 and state='input'
+                and deadline>clock_timestamp())",
+        )
+        .bind(key.conversation)
+        .bind(input_id)
+        .fetch_one(&mut **tx)
+        .await?;
+        if !staged {
+            return Ok(None);
+        }
+    }
     let row: Option<InputGateRow> = sqlx::query_as(
         "select i.state,i.cancel_requested,i.service_note,i.owner_authored,i.direct_owner_input,
                 i.origin is null as no_origin,i.retry_of is null as no_retry,i.content
@@ -943,9 +1019,9 @@ async fn prepare_gates_in_tx(
     };
     if row.cancel_requested
         || row.service_note
-        || !row.owner_authored
-        || !row.direct_owner_input
-        || !row.no_origin
+        || row.owner_authored != is_owner(authority)
+        || row.direct_owner_input != is_owner(authority)
+        || row.no_origin != is_owner(authority)
         || !row.no_retry
         || !command_content_matches(command, &row.content.0)
     {
@@ -1222,7 +1298,7 @@ pub(crate) async fn native_input_authority_in_tx(
                 and a.conversation_id=r.conversation_id and a.harness=r.harness
           where c.id=$2 and c.kind='go_native_input'
             and c.delivery_state='native_reserved' and c.machine_id=$1
-            and r.machine_id=$1 and r.authority_actor='owner'
+            and r.machine_id=$1 and r.authority_actor in ('owner','delegate')
             and r.start_anchor=false and r.target_command_id is null
             and r.running_command_id is null and r.input_id is not null",
     )
@@ -1349,13 +1425,15 @@ async fn load_native_input_base_in_tx(
                 and i.conversation_id=r.conversation_id and i.owner_id=r.owner_id
           where c.id=$1 and c.kind='go_native_input'
             and c.delivery_state='native_reserved' and c.machine_id=$2
-            and r.machine_id=$2 and r.authority_actor='owner'
+            and r.machine_id=$2 and r.authority_actor in ('owner','delegate')
             and r.start_anchor=false and r.target_command_id is null
             and r.running_command_id is null and r.input_id is not null
             and exists(select 1 from go_native_reservations sr
                 join commands sc on sc.id=sr.command_id and sc.kind='go_native_start'
                     and sc.delivery_state='native_reserved'
-               where sr.start_anchor and sr.authority_actor='owner'
+               where sr.start_anchor and sr.authority_actor=r.authority_actor
+                 and sr.authority_initiator=r.authority_initiator
+                 and sr.authority_grant_id is not distinct from r.authority_grant_id
                  and sr.execution_id=r.execution_id and sr.execution_generation=r.execution_generation
                  and sr.conversation_id=r.conversation_id and sr.owner_id=r.owner_id
                  and sr.machine_id=r.machine_id and sr.binding=r.binding)",
@@ -1506,7 +1584,7 @@ async fn historical_launch_journal_in_tx(
             join go_native_reservations sr
               on sr.execution_id=$2 and sr.machine_id=$1
              and sr.execution_generation=$3 and sr.start_anchor
-             and sr.authority_actor='owner'
+             and sr.authority_actor in ('owner','delegate')
             join commands sc on sc.id=sr.command_id and sc.kind='go_native_start'
                  and sc.delivery_state='native_reserved' and sc.machine_id=$1
             join go_native_transfer_intents si on si.command_id=sr.command_id

@@ -1123,7 +1123,7 @@ impl Registry {
         )
     }
 
-    pub(crate) fn start_owner_input_probe(
+    pub(crate) fn start_fixed_input_probe(
         &self,
         release: ReleaseGates,
         binding: NativeInputGrantBinding,

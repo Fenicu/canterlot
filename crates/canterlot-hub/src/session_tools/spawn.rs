@@ -5,6 +5,9 @@
 
 use std::{collections::BTreeSet, fmt};
 
+#[path = "spawn/native.rs"]
+pub(crate) mod native;
+
 use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -2821,6 +2824,29 @@ pub async fn spawn(
     caller: &Caller,
     arguments: Value,
 ) -> Result<Value, ToolError> {
+    spawn_impl(context, caller, arguments, None).await
+}
+
+pub(crate) async fn authenticated_spawn(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+    runtime: native::Runtime,
+) -> Result<Value, ToolError> {
+    let context = context.clone();
+    let caller = *caller;
+    // Отмена RPC не отбирает билет у транзакции, которая уже фиксируется.
+    tokio::spawn(async move { spawn_impl(&context, &caller, arguments, Some(runtime)).await })
+        .await
+        .map_err(|_| ToolError::new(ToolErrorCode::Internal))?
+}
+
+async fn spawn_impl(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+    native: Option<native::Runtime>,
+) -> Result<Value, ToolError> {
     let template: SpawnArgs = parse_arguments("session_spawn", normalise_route(arguments)?)?;
     check_arguments(&template)?;
     let attachments_present = !template.attachment_ids.is_empty();
@@ -2828,6 +2854,14 @@ pub async fn spawn(
         let mut args = template.clone();
         let mut tx = crate::db::begin(&context.pool).await?;
         send::lock_sender(&mut tx, caller.conversation_id).await?;
+        if let Some(runtime) = native
+            && let Some(answer) =
+                native::replay(&mut tx, &context.registry, caller, &template, runtime).await?
+        {
+            // Повтор может окончательно удержать задание, потерявшее исходную связь.
+            tx.commit().await?;
+            return Ok(answer);
+        }
         if let Some(answer) = replayed(
             &mut tx,
             caller,
@@ -2841,6 +2875,12 @@ pub async fn spawn(
         }
         // Владелец раньше строки разговора: тот же порядок у удаления и создания.
         conversations::lock_owner(&mut tx, caller.owner_id).await?;
+        if let Some(runtime) = native
+            && let Some(launch) =
+                Box::pin(native::prepare(&mut tx, context, caller, &args, runtime)).await?
+        {
+            return launch.commit(tx, context, runtime).await;
+        }
         // Строка пары запуска раньше очереди родителя: встречный путь SJ держит
         // пару и идёт в ту же очередь, поэтому ждать её под очередью нельзя.
         let prelocked = prelock_direct_spawn_if_starting(&mut tx, context, caller, &args).await?;

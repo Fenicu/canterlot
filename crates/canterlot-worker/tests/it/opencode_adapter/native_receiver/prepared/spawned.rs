@@ -630,13 +630,35 @@ async fn g2_609_opencode_lost_observation_cannot_renew_on_replacement() {
 }
 
 #[cfg(feature = "fault-injection")]
-#[cfg(feature = "fault-injection")]
 #[tokio::test]
 async fn authenticated_hub_http_free_native_opencode_input_runs_without_paid_poll() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(pool, crate::native_input::InputPath::HttpFreeInput).await;
 }
 
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_650_opencode_explicit_native_delegate_paid_delivers_once_and_respects_revoke() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::Delegate { free: false },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_650_opencode_explicit_native_delegate_free_delivers_once_and_respects_revoke() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::Delegate { free: true },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
 async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPath) {
     let (bench, local, log) = fixture_with_version("2.6.7");
     let mut config = (*local.config).clone();
@@ -716,10 +738,18 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
         format!("/api/session/{}/prompt", bench.fake.session())
     );
     assert_eq!(prompts[0]["authorized"], true);
-    assert_eq!(
-        prompts[0]["body"]["text"],
-        crate::native_input::NATIVE_INPUT_PROMPT
-    );
+    if matches!(path, crate::native_input::InputPath::Delegate { .. }) {
+        let text = prompts[0]["body"]["text"].as_str().unwrap();
+        assert_eq!(
+            text.split_once("\n\n").unwrap().1,
+            crate::native_input::NATIVE_INPUT_PROMPT
+        );
+    } else {
+        assert_eq!(
+            prompts[0]["body"]["text"],
+            crate::native_input::NATIVE_INPUT_PROMPT
+        );
+    }
     assert!(bench.fake.pids().is_empty());
     local.assert_no_key_opens();
 }

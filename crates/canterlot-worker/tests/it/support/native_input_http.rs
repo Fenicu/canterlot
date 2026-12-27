@@ -102,6 +102,6 @@ pub(super) async fn create(
         *execution,
         *command,
         *operation,
-        StartDelivery::Http,
+        StartDelivery::Enqueued,
     )
 }

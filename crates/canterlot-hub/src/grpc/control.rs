@@ -1493,7 +1493,7 @@ impl WorkerControl for HubGrpc {
                                     && scope.connection == connection_id && scope.incarnation == lease.key
                                     && scope.restore == state.installation.restore_generation
                                     && crate::go_native_approval::start::authorize_dequeue(
-                                        &state.pool, &state.registry, handoff, _start, &state.limits,
+                                        &state.pool, &state.registry, *handoff, _start, &state.limits,
                                     ).await
                                     && !state.shutdown.is_cancelled() && lease.is_current()
                                 {

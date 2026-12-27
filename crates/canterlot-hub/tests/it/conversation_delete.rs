@@ -46,6 +46,10 @@ async fn exec(pool: &PgPool, sql: &'static str, ids: &[Uuid]) {
     query.execute(pool).await.unwrap();
 }
 
+fn native_task_brief(conversation: Uuid) -> String {
+    format!("Синтетическое задание {conversation}")
+}
+
 async fn seed_native_start(
     f: &Fixture,
     conversation: Uuid,
@@ -168,6 +172,19 @@ async fn seed_native_start(
         ],
     )
     .await;
+
+    sqlx::query(
+        "insert into go_native_delegate_tasks
+                (conversation_id,start_command_id,data_key,deadline,chain_depth,brief)
+         values($1,$2,$3,clock_timestamp()+interval '1 minute',1,$4)",
+    )
+    .bind(conversation)
+    .bind(command)
+    .bind(Uuid::now_v7())
+    .bind(native_task_brief(conversation))
+    .execute(&f.pool)
+    .await
+    .unwrap();
 
     // Синтетическая связь с исходным запросом Ready нужна только для обхода
     // внешних ключей. В реальной выдаче проба относится к Input, а не к Start.
@@ -1061,6 +1078,14 @@ async fn delete_leaves_no_row_in_any_table_that_references_the_conversation(pool
     .unwrap();
     assert_eq!(revisions, 1);
     let untouched = mentions(&f.pool, &bystander.needles).await;
+    for (conversation, rows) in [
+        (victim.conversation, &seeded),
+        (bystander.conversation, &untouched),
+    ] {
+        let tasks = &rows["go_native_delegate_tasks"];
+        assert_eq!(tasks.len(), 1);
+        assert!(tasks[0].contains(&native_task_brief(conversation)));
+    }
     for rows in [&seeded, &untouched] {
         assert_eq!(rows["go_native_input_probes"].len(), 1);
         assert_eq!(rows["go_native_input_observations"].len(), 1);

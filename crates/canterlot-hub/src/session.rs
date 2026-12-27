@@ -362,7 +362,7 @@ pub(crate) enum CommandFrameKind {
     PersistedGrant,
     #[cfg(feature = "testkit")]
     GrantObservation,
-    NativeStart(crate::go_native_approval::start::Handoff),
+    NativeStart(Box<crate::go_native_approval::start::Handoff>),
 }
 
 /// Данные публикации области отчёта: владелец, поколение восстановления,

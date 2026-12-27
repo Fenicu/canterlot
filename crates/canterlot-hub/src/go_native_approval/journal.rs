@@ -253,6 +253,9 @@ pub(crate) async fn receive(
     .execute(&mut *conn)
     .await?
     .rows_affected();
+    if inserted == 1 && row.kind == "go_native_start" {
+        notice_start(conn, row.conversation_id).await?;
+    }
     if inserted == 1 && row.kind == "go_native_input" && fact != "unissued" {
         super::lifecycle::apply_cj_input_receipt_in_tx(
             conn,
@@ -307,7 +310,7 @@ pub(crate) async fn observe_start(
     };
     // Уникальный якорь и исключение обычного запуска действуют для всего
     // исполнения. Существующий или второй SJ не может стать его подтверждением.
-    sqlx::query(
+    let conversation: Option<Uuid> = sqlx::query_scalar(
         "insert into go_native_journal_facts(command_id,fact,journal_id,seq)
          select r.command_id,$1,j.journal_id,$2
            from go_native_reservations r
@@ -323,7 +326,8 @@ pub(crate) async fn observe_start(
                             where other.execution_id=e.id and other.journal_id<>j.journal_id)
             and (($8::text is null and i.issuance_id=any($9)) or exists(select 1 from go_native_journal_facts f
                 where f.command_id=r.command_id and f.journal_id=j.journal_id and f.fact=$8))
-         on conflict (command_id,fact) do nothing",
+         on conflict (command_id,fact) do nothing
+         returning (select conversation_id from commands where id=go_native_journal_facts.command_id)",
     )
     .bind(fact)
     .bind(seq)
@@ -334,8 +338,23 @@ pub(crate) async fn observe_start(
     .bind(journal)
     .bind(previous)
     .bind(intents)
-    .execute(conn)
+    .fetch_optional(&mut *conn)
     .await?;
+    if let Some(conversation) = conversation.filter(|_| fact == "running") {
+        notice_start(conn, conversation).await?;
+    }
+    Ok(())
+}
+
+pub(super) const START_NOTICE: &str = "go_native_start_fact";
+
+async fn notice_start(conn: &mut PgConnection, conversation: Uuid) -> Result<(), sqlx::Error> {
+    let scope = crate::events::Scope::Conversation { id: conversation }.key();
+    sqlx::query("select pg_notify($1,$2)")
+        .bind(crate::events::CHANNEL)
+        .bind(crate::bus::notice_payload(&scope, START_NOTICE))
+        .execute(conn)
+        .await?;
     Ok(())
 }
 
@@ -438,7 +457,7 @@ pub async fn established_in_tx(
                 and cj.kind='cj' and cj.journal_id=s.journal_id and cj.committed_seq>=s.seq
             join journal_cursors sj on sj.machine_id=m.id and sj.execution_id=r.execution_id
                 and sj.kind='sj' and sj.journal_id=a.journal_id and sj.committed_seq>=a.seq
-           where r.command_id=$1 and r.execution_id=$2 and r.start_anchor and r.authority_actor='owner'
+           where r.command_id=$1 and r.execution_id=$2 and r.start_anchor and r.authority_actor in ('owner','delegate')
              and i.source_profile_id::text=$3 and i.restore_generation=$4
              and not cj.closed and not cj.discarded and not sj.closed and not sj.discarded
              and not exists(select 1 from go_native_journal_facts f

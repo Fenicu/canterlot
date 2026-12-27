@@ -504,6 +504,7 @@ pub(crate) async fn prepare_go_native_start_in_tx(
     owner_id: Uuid,
     conversation_id: Uuid,
     correlation_id: Uuid,
+    parent: Option<Uuid>,
 ) -> Result<(StartedExecution, StartExecution), ExecutionError> {
     let (started, body) = start_in_tx_with_native_impl(
         conn,
@@ -512,7 +513,7 @@ pub(crate) async fn prepare_go_native_start_in_tx(
         correlation_id,
         None,
         None,
-        StartMode::PrepareGoNative,
+        StartMode::PrepareGoNative { parent },
     )
     .await?;
     let body = body.ok_or_else(|| sqlx::Error::Protocol("missing prepared Go Start".into()))?;
@@ -524,7 +525,7 @@ enum StartMode {
     Ordinary,
     AfterLogin,
     Managed,
-    PrepareGoNative,
+    PrepareGoNative { parent: Option<Uuid> },
 }
 
 async fn start_in_tx_with_native_impl(
@@ -536,7 +537,7 @@ async fn start_in_tx_with_native_impl(
     fork: Option<&ForkRecipe>,
     mode: StartMode,
 ) -> Result<(StartedExecution, Option<StartExecution>), ExecutionError> {
-    let named_internal = matches!(mode, StartMode::Managed | StartMode::PrepareGoNative);
+    let named_internal = matches!(mode, StartMode::Managed | StartMode::PrepareGoNative { .. });
     let found: Option<(String, Uuid, String)> = sqlx::query_as(
         "select c.harness, c.machine_id, m.role from conversations c join machines m on m.id = c.machine_id
          where c.id=$1 and c.owner_id=$2 and c.trashed_at is null",
@@ -796,17 +797,20 @@ async fn start_in_tx_with_native_impl(
     } else {
         permission_mode
     };
-    let prepared = if mode == StartMode::PrepareGoNative {
+    let parent = row.try_get::<Option<Uuid>, _>("parent_conversation_id")?;
+    let spawn_depth = row.try_get::<i32, _>("spawn_depth")?;
+    let mut prepared = if let StartMode::PrepareGoNative {
+        parent: expected_parent,
+    } = mode
+    {
         if !first_start
             || resolved.mode != "clean"
             || native.is_some()
             || fork_recipe.is_some()
             || fork.is_some()
             || worktree.is_some()
-            || row
-                .try_get::<Option<Uuid>, _>("parent_conversation_id")?
-                .is_some()
-            || row.try_get::<i32, _>("spawn_depth")? != 0
+            || parent != expected_parent
+            || (spawn_depth > 0) != expected_parent.is_some()
         {
             return Err(sqlx::Error::Protocol("invalid prepared Go Start context".into()).into());
         }
@@ -885,10 +889,7 @@ async fn start_in_tx_with_native_impl(
         payload["fork_recipe"] = recipe.to_json();
     }
     // Делегированной сессию делает глубина, а не родитель: потомок удалённого родителя остаётся таким.
-    let delegated = row
-        .try_get::<Option<Uuid>, _>("parent_conversation_id")?
-        .is_some()
-        || row.try_get::<i32, _>("spawn_depth")? > 0;
+    let delegated = parent.is_some() || spawn_depth > 0;
     if delegated {
         payload["isolate_mcp"] = json!(true);
         // null — владелец не трогал переключатели: воркер берёт worker.toml.
@@ -897,8 +898,13 @@ async fn start_in_tx_with_native_impl(
                 .bind(machine_id)
                 .fetch_one(&mut *conn)
                 .await?;
-        if let Some(names) = delegate {
+        if let Some(names) = &delegate {
             payload["delegate_mcp_servers"] = json!(names);
+        }
+        if let Some(start) = &mut prepared {
+            start.isolate_mcp = true;
+            start.delegate_mcp =
+                delegate.map(|names| canterlot_proto::worker::v1::McpDelegation { names });
         }
     }
     // Агентское расписание: хаб отнёс каталог к области памяти по тексту пути, поэтому воркер
@@ -908,7 +914,7 @@ async fn start_in_tx_with_native_impl(
     }
     // Запуск по просьбе сессии с другой машины: воркер сверяет каталоги с каноническими, потому что
     // область памяти потомка хаб проверил по тексту пути. Флаг ставится при каждом старте.
-    if let Some(parent) = row.try_get::<Option<Uuid>, _>("parent_conversation_id")? {
+    if let Some(parent) = parent {
         let remote: Option<bool> =
             sqlx::query_scalar("select machine_id <> $2 from conversations where id=$1")
                 .bind(parent)
@@ -917,6 +923,9 @@ async fn start_in_tx_with_native_impl(
                 .await?;
         if remote == Some(true) {
             payload["remote"] = json!(true);
+            if let Some(start) = &mut prepared {
+                start.remote = true;
+            }
         }
     }
     // Согласие на подсказку в основном ответе действует со следующего исполнения.

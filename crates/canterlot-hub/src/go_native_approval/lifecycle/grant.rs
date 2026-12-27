@@ -266,6 +266,10 @@ async fn verify_grant_identity_in_tx(
     let generation = i64::try_from(binding.execution_generation).unwrap_or(-1);
     let attempt = i32::try_from(binding.attempt).unwrap_or(-1);
     let source_profile = command_binding.source_profile_id.parse::<Uuid>().ok();
+    let Some(authority) = reserved_authority(tx, scope.owner, &command).await? else {
+        return Ok(false);
+    };
+    let (actor, initiator, grant) = authority.columns();
     let exact_row = row.kind == "go_native_input"
         && row.delivery_state == "native_reserved"
         && row.machine_id == scope.machine
@@ -288,11 +292,11 @@ async fn verify_grant_identity_in_tx(
         && row.input_id == Some(binding.input_id)
         && row.target_command_id.is_none()
         && row.running_command_id.is_none()
-        && row.authority_actor.as_deref() == Some("owner")
-        && row.authority_initiator == Some(scope.owner)
+        && row.authority_actor.as_deref() == Some(actor)
+        && row.authority_initiator == Some(initiator)
         && row.authority_origin.as_deref() == Some("direct")
         && row.authority_selection.as_deref() == Some("explicit")
-        && row.authority_grant_id.is_none();
+        && row.authority_grant_id == grant;
     if !exact_row {
         return Ok(false);
     }
@@ -353,9 +357,9 @@ async fn verify_grant_identity_in_tx(
     if expected_state.is_some_and(|expected| state != expected)
         || cancel_requested
         || service_note
-        || !owner_authored
-        || !direct_owner_input
-        || !no_origin
+        || owner_authored != is_owner(authority)
+        || direct_owner_input != is_owner(authority)
+        || no_origin != is_owner(authority)
         || !no_retry
         || !no_transmitted
         || !no_confirmed

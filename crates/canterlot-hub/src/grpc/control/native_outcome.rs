@@ -83,7 +83,9 @@ pub(super) async fn matches(
             and c.delivery_state='native_reserved' and c.payload->>'native_command' is not null
             and (c.kind in ('go_native_start','go_native_input')
                  or ($5 and c.kind='go_native_compact'))
-            and ($5 or r.authority_actor='owner')
+            and (r.authority_actor='owner'
+                 or (r.authority_actor='delegate' and c.kind in ('go_native_start','go_native_input'))
+                 or $5)
             and r.start_anchor=(c.kind='go_native_start')
             and r.target_command_id is null and r.authority_actor is not null",
     )

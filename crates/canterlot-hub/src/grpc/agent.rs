@@ -213,6 +213,22 @@ async fn handle(
                     grpc.blobs.as_deref(),
                 )
                 .await
+            } else if tool == "sessions.spawn" && grpc.go_native_execution {
+                #[cfg(not(feature = "testkit"))]
+                let release = canterlot_proto::release::ReleaseGates::RELEASE;
+                #[cfg(feature = "testkit")]
+                let release =
+                    canterlot_proto::release::ReleaseGates::tests_with_go_native_execution();
+                Box::pin(crate::session_tools::spawn::authenticated_spawn(
+                    &context,
+                    &caller,
+                    arguments,
+                    crate::session_tools::spawn::native::Runtime {
+                        restore: grpc.installation.restore_generation,
+                        release,
+                    },
+                ))
+                .await
             } else {
                 crate::session_tools::call(&context, &caller, tool, arguments).await
             };

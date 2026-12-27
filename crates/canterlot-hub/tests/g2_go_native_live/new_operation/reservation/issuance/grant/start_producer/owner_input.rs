@@ -8,6 +8,9 @@ use super::cancellation::{Boundary, KEY, cancel_request, receipts};
 #[path = "owner_input/turns.rs"]
 mod turns;
 
+#[path = "delegate.rs"]
+mod delegate;
+
 const TEXT: &str = "Synthetic owner input";
 
 struct OwnerInput {

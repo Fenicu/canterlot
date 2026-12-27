@@ -56,7 +56,7 @@ impl Registry {
             entry,
             frame,
             tokio::time::Instant::now() + Duration::from_secs(1),
-            CommandFrameKind::NativeStart(handoff),
+            CommandFrameKind::NativeStart(Box::new(handoff)),
         )?;
         drop(entries);
         if let Some(waiter) = waiter {

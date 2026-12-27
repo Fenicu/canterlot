@@ -73,6 +73,7 @@ mod http;
 
 #[path = "native_input_flow.rs"]
 mod flow;
+use flow::delegate;
 pub use flow::{InputPath, exercise_native_input};
 
 fn frame(command: Command) -> ControlDown {
@@ -638,6 +639,7 @@ pub enum StartPath {
     Reconcile,
     Http,
     HttpFree,
+    Delegate { free: bool },
     HttpReconcile,
 }
 
@@ -860,7 +862,7 @@ async fn seed_paid_usage(
     restore: Uuid,
     binding: &GoNativeExecutionBinding,
 ) {
-    // Синтетические пороги/стоимость хода и активация пары: как в хабовых фикстурах.
+    // Синтетические пороги и стоимость хода совпадают с хабовыми фикстурами.
     sqlx::query("update owners set routing_policy=$2 where id=$1")
         .bind(owner)
         .bind(serde_json::json!({
@@ -881,7 +883,6 @@ async fn seed_paid_usage(
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    activate_pair(pool, owner, machine_id, &binding.usage_source).await;
 
     // Синтетический успешный именованный замер через настоящие переходы опроса.
     let snapshot = publish_named_poll(
@@ -1104,6 +1105,7 @@ struct Established<'a> {
     execution: Uuid,
     start: Command,
     start_operation: Uuid,
+    delegate: Option<Box<delegate::Spawn>>,
     cj_journal: Uuid,
     sj_journal: Uuid,
     restore: Uuid,
@@ -1127,7 +1129,7 @@ enum StartDelivery {
         issuance: Uuid,
     },
     Owner(Box<testkit::NativeStartTicket>),
-    Http,
+    Enqueued,
 }
 
 // Только повтор воспроизводит заранее записанный запуск с известным
@@ -1336,7 +1338,11 @@ async fn establish_start_fixture<'a>(
         path,
         StartPath::Http | StartPath::HttpFree | StartPath::HttpReconcile
     );
-    let free = path == StartPath::HttpFree;
+    let delegating = matches!(path, StartPath::Delegate { .. });
+    let free = matches!(
+        path,
+        StartPath::HttpFree | StartPath::Delegate { free: true }
+    );
     let pricing = if free {
         // Явная цена стенда для той же модели, которую объявляет дочерний процесс.
         [(
@@ -1357,7 +1363,16 @@ async fn establish_start_fixture<'a>(
         pool.clone(),
         TestHubOptions {
             test_go_native_execution: true,
-            http: via_http.then(testkit::test_http_config),
+            http: (via_http || delegating).then(testkit::test_http_config),
+            // Пауза между запусками от одного родителя скрыла бы проверку отзыва.
+            session_tools: if delegating {
+                canterlot_hub::config::SessionToolsConfig {
+                    spawn_stagger: Duration::ZERO,
+                    ..Default::default()
+                }
+            } else {
+                Default::default()
+            },
             pricing,
             ..Default::default()
         },
@@ -1377,7 +1392,7 @@ async fn establish_start_fixture<'a>(
     config.ca_cert = root.join("ca.pem");
     config.token_file = root.join("token");
     fs::write(&config.ca_cert, &hub.pki.ca_pem).unwrap();
-    fs::write(&config.token_file, machine.token).unwrap();
+    fs::write(&config.token_file, &machine.token).unwrap();
     fs::set_permissions(&config.token_file, fs::Permissions::from_mode(0o600)).unwrap();
     config.secrets = secrets.config();
     config.execution.supervisor_exe = Some(env!("CARGO_BIN_EXE_canterlot-worker").into());
@@ -1472,19 +1487,25 @@ async fn establish_start_fixture<'a>(
         control: connection_id,
         restore,
     };
-    let preview = approval::preview(&pool, &hub.registry, scope, &candidate.profile_name)
-        .await
-        .unwrap()
-        .expect("native profile approval preview");
-    let request_id = Uuid::now_v7();
-    let Outcome::Applied(receipt) =
-        approval::confirm(&pool, &hub.registry, owner, &preview, request_id)
+    let request_id = if delegating {
+        activate_pair(&pool, owner, machine_id, &candidate.usage_source).await;
+        delegate::confirm(&hub, &pool, &pin).await
+    } else {
+        let preview = approval::preview(&pool, &hub.registry, scope, &candidate.profile_name)
             .await
             .unwrap()
-    else {
-        panic!("native profile approval was not applied");
+            .expect("native profile approval preview");
+        let request_id = Uuid::now_v7();
+        let Outcome::Applied(receipt) =
+            approval::confirm(&pool, &hub.registry, owner, &preview, request_id)
+                .await
+                .unwrap()
+        else {
+            panic!("native profile approval was not applied");
+        };
+        assert_eq!(receipt.request_id, request_id);
+        request_id
     };
-    assert_eq!(receipt.request_id, request_id);
     let pair_generation: i64 = sqlx::query_scalar(
         "select pair_generation from go_native_owner_approvals
           where owner_id=$1 and request_id=$2",
@@ -1504,7 +1525,7 @@ async fn establish_start_fixture<'a>(
         source_binding_revision: candidate.source_binding_revision.to_string(),
         account_revision: candidate.account_revision,
         pair_generation,
-        approval_request_id: receipt.request_id.to_string(),
+        approval_request_id: request_id.to_string(),
         restore_generation: restore.to_string(),
         target_machine_id: machine_id.to_string(),
         model: pin.model.clone(),
@@ -1515,9 +1536,10 @@ async fn establish_start_fixture<'a>(
         } as i32,
     };
     assert!(valid_binding(&binding));
-    if free {
+    if !delegating {
         activate_pair(&pool, owner, machine_id, &binding.usage_source).await;
-    } else {
+    }
+    if !free {
         seed_paid_usage(&pool, owner, machine_id, connection_id, restore, &binding).await;
     }
 
@@ -1535,18 +1557,23 @@ async fn establish_start_fixture<'a>(
     let request = testkit::NativeStartRequest {
         scope,
         operation_id: operation,
-        approval_request_id: receipt.request_id,
+        approval_request_id: request_id,
         profile: &pin.profile_name,
         harness: &pin.harness,
         model: &pin.model,
         effort,
-        permission_mode: &spec.permission_mode,
+        permission_mode: if delegating {
+            "bypass"
+        } else {
+            &spec.permission_mode
+        },
         workdir: workdir.to_str().unwrap(),
     };
     // HTTP ставит билет в очередь до возврата ответа. Перехватываем
     // выдачу заранее, чтобы проверить резерв до приёма воркером.
     let dequeue =
         (path != StartPath::Replay).then(|| hub.faults.pause_next(Point::BeforeCommandSend));
+    let mut delegate = None;
     let (conversation, execution, command_id, operation, delivery) = if path == StartPath::Replay {
         let (conversation, start, issuance) =
             reserve_replay(&pool, &hub, scope, operation, &binding, spec, prompts).await;
@@ -1568,7 +1595,28 @@ async fn establish_start_fixture<'a>(
                 .iter()
                 .any(|m| m.model == request.model && m.efforts.iter().any(|e| e == effort))
         );
-        if via_http {
+        if delegating {
+            let (child, execution, command, spawn) = timeout(
+                WAIT,
+                Box::pin(delegate::spawn(
+                    &hub,
+                    &pool,
+                    &machine.token,
+                    &request,
+                    &binding,
+                )),
+            )
+            .await
+            .expect("authorized AgentCall and replay");
+            delegate = Some(Box::new(spawn));
+            (
+                child,
+                execution,
+                command,
+                operation,
+                StartDelivery::Enqueued,
+            )
+        } else if via_http {
             timeout(
                 WAIT,
                 Box::pin(http::create(
@@ -1632,6 +1680,21 @@ async fn establish_start_fixture<'a>(
         assert_eq!(original.encode_to_vec(), start.encode_to_vec());
     } else {
         let launch = body.start.as_ref().unwrap();
+        if delegating {
+            assert!(launch.isolate_mcp);
+            assert!(
+                launch
+                    .capabilities
+                    .iter()
+                    .any(|c| c == canterlot_hub::session::CAPABILITY_SESSION_TOOLS_V1)
+            );
+            assert!(
+                !start
+                    .encode_to_vec()
+                    .windows(NATIVE_INPUT_PROMPT.len())
+                    .any(|w| w == NATIVE_INPUT_PROMPT.as_bytes())
+            );
+        }
         assert_eq!(launch.conversation_id, conversation.to_string());
         assert_eq!(launch.harness, request.harness);
         assert_eq!(launch.model, request.model);
@@ -1752,14 +1815,27 @@ async fn establish_start_fixture<'a>(
         let records = journal.read_from(1, usize::MAX).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].payload, start.encode_to_vec());
+        let delivery = delegating.then(|| hub.faults.pause_next(Point::BeforePrivateDeliveryYield));
         stored.release();
 
         // Не принимаем запуск после потери канала даже при успешной
         // последующей доставке журналов с теми же идентификаторами.
         until("original Start history or connection loss", async || {
+            let history = facts(&pool, command_id).await;
+            if delegating && start_evidence(&history).is_none() {
+                let state: String = sqlx::query_scalar("select state from executions where id=$1")
+                    .bind(execution)
+                    .fetch_one(&pool)
+                    .await
+                    .unwrap();
+                assert!(
+                    !matches!(state.as_str(), "failed" | "stopped"),
+                    "delegate Start {state}: {history:?}"
+                );
+            }
             hub.registry.connection_id(machine_id) != Some(connection_id)
                 || initial.data_attaches() != 1
-                || start_evidence(&facts(&pool, command_id).await).is_some()
+                || start_evidence(&history).is_some()
         })
         .await;
         assert_single_start(&hub.faults, &start, connection_id);
@@ -1785,6 +1861,16 @@ async fn establish_start_fixture<'a>(
             .unwrap()
             .running
             .0;
+        if let Some(delivery) = delivery {
+            // До первого ввода уже есть оба журнала запуска и отдельный процесс.
+            let Ok(Ok(resume)) = timeout(WAIT, delivery).await else {
+                let counts = flow::conversation_counts(&pool, conversation).await;
+                panic!("delegate Input missing after established Start: {counts:?}");
+            };
+            assert_eq!(launches(), 1);
+            assert!(prompts().is_empty());
+            resume.send(()).unwrap();
+        }
         (
             connection_id,
             sj,
@@ -1984,10 +2070,14 @@ async fn establish_start_fixture<'a>(
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(counts, (1, 1, 0, 0));
+    if delegating {
+        assert_eq!(counts, (1, 1, 1, 1));
+    } else {
+        assert_eq!(counts, (1, 1, 0, 0));
+        assert!((prompts)().is_empty());
+    }
     assert_eq!(guard.members().len(), 1);
     assert_eq!((launches)(), 1);
-    assert!((prompts)().is_empty());
 
     Established {
         hub,
@@ -2002,6 +2092,7 @@ async fn establish_start_fixture<'a>(
         conversation,
         execution,
         start,
+        delegate,
         start_operation: operation,
         cj_journal,
         sj_journal,
@@ -2040,6 +2131,7 @@ pub async fn establish_start(
         owner,
         machine_id,
         credential: _credential,
+        delegate: _,
         binding,
         conversation,
         execution,

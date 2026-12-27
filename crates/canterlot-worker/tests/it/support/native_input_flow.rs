@@ -162,7 +162,7 @@ async fn assignment_row(pool: &PgPool, command_id: Uuid) -> AssignmentRow {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, sqlx::FromRow)]
-struct ConversationCounts {
+pub(super) struct ConversationCounts {
     commands: i64,
     reservations: i64,
     inputs: i64,
@@ -173,7 +173,7 @@ struct ConversationCounts {
     next_seq: i64,
 }
 
-async fn conversation_counts(pool: &PgPool, conversation: Uuid) -> ConversationCounts {
+pub(super) async fn conversation_counts(pool: &PgPool, conversation: Uuid) -> ConversationCounts {
     sqlx::query_as(
         "select
            (select count(*) from commands where conversation_id=$1) as commands,
@@ -1650,6 +1650,45 @@ async fn settle_and_reflect(
     assert_eq!(queue, (false, true, true));
     assert_eq!(operation_image(&est.pool, draft.command).await, issue.image);
 
+    reflect_paid(est).await;
+
+    let settled_input_image = operation_image(&est.pool, draft.command).await;
+    let settled_start_image =
+        operation_image(&est.pool, est.start.command_id.parse::<Uuid>().unwrap()).await;
+    assert_eq!(settled_input_image, issue.image);
+    assert_eq!(settled_start_image, est.image);
+    let settled = SettledSnapshot {
+        counts: conversation_counts(&est.pool, est.conversation).await,
+        input_facts: input_facts(&est.pool, draft.command).await,
+        journal_facts: facts(&est.pool, draft.command).await,
+        input_image: settled_input_image,
+        start_image: settled_start_image,
+        cursors: (
+            cursor_row(&est.pool, est.machine_id, est.cj_journal).await,
+            cursor_row(&est.pool, est.machine_id, est.sj_journal).await,
+        ),
+        load: workload(&est.pool, est.owner, &est.binding).await,
+        poll: load_poll_state(&est.pool, est.owner, &est.binding).await,
+        assignment: assignment_row(&est.pool, draft.command).await,
+        input: input_row(&est.pool, draft.input).await,
+        runs: runs_for_conversation(&est.pool, est.conversation).await,
+        prompts: (est.prompts)(),
+        launches: (est.launches)(),
+        supervisors: est.guard.members(),
+    };
+    assert_eq!(settled.prompts, vec![NATIVE_INPUT_PROMPT.to_owned()]);
+    assert_eq!(settled.launches, 1);
+    assert_eq!(settled.supervisors.len(), 1);
+    assert_eq!(settled.input_facts, input_facts_final);
+    assert_eq!(settled.journal_facts, journal_facts);
+    assert_eq!(
+        operation_image(&est.pool, draft.command).await,
+        settled.input_image
+    );
+    settled
+}
+
+async fn reflect_paid(est: &Established<'_>) {
     let awaiting = workload(&est.pool, est.owner, &est.binding).await;
     assert_eq!(
         awaiting,
@@ -1729,41 +1768,6 @@ async fn settle_and_reflect(
             uncertain_paid: 0,
         }
     );
-
-    let settled_input_image = operation_image(&est.pool, draft.command).await;
-    let settled_start_image =
-        operation_image(&est.pool, est.start.command_id.parse::<Uuid>().unwrap()).await;
-    assert_eq!(settled_input_image, issue.image);
-    assert_eq!(settled_start_image, est.image);
-    let settled = SettledSnapshot {
-        counts: conversation_counts(&est.pool, est.conversation).await,
-        input_facts: input_facts(&est.pool, draft.command).await,
-        journal_facts: facts(&est.pool, draft.command).await,
-        input_image: settled_input_image,
-        start_image: settled_start_image,
-        cursors: (
-            cursor_row(&est.pool, est.machine_id, est.cj_journal).await,
-            cursor_row(&est.pool, est.machine_id, est.sj_journal).await,
-        ),
-        load: workload(&est.pool, est.owner, &est.binding).await,
-        poll: load_poll_state(&est.pool, est.owner, &est.binding).await,
-        assignment: assignment_row(&est.pool, draft.command).await,
-        input: input_row(&est.pool, draft.input).await,
-        runs: runs_for_conversation(&est.pool, est.conversation).await,
-        prompts: (est.prompts)(),
-        launches: (est.launches)(),
-        supervisors: est.guard.members(),
-    };
-    assert_eq!(settled.prompts, vec![NATIVE_INPUT_PROMPT.to_owned()]);
-    assert_eq!(settled.launches, 1);
-    assert_eq!(settled.supervisors.len(), 1);
-    assert_eq!(settled.input_facts, input_facts_final);
-    assert_eq!(settled.journal_facts, journal_facts);
-    assert_eq!(
-        operation_image(&est.pool, draft.command).await,
-        settled.input_image
-    );
-    settled
 }
 
 async fn reconnect_and_stop(
@@ -1904,6 +1908,7 @@ async fn reconnect_and_stop(
         execution,
         start,
         start_operation: _,
+        delegate: _,
         cj_journal: _,
         sj_journal: _,
         restore: _,
@@ -2068,6 +2073,9 @@ async fn free_http_input(est: Established<'_>) {
     assert_eq!((est.prompts)(), vec![NATIVE_INPUT_PROMPT.to_owned()]);
 }
 
+#[path = "native_input_delegate.rs"]
+pub(super) mod delegate;
+
 #[path = "native_input_observation.rs"]
 mod observation;
 
@@ -2081,6 +2089,7 @@ pub enum InputPath {
     HttpSettleWithControlBackpressure,
     HttpInput,
     HttpFreeInput,
+    Delegate { free: bool },
     HttpPrevent,
     HttpLose,
 }
@@ -2110,6 +2119,7 @@ pub async fn exercise_native_input(
             InputPath::HttpSettle
             | InputPath::HttpSettleWithControlBackpressure
             | InputPath::HttpInput => StartPath::Http,
+            InputPath::Delegate { free } => StartPath::Delegate { free },
             InputPath::HttpFreeInput => StartPath::HttpFree,
             InputPath::HttpPrevent | InputPath::HttpLose => StartPath::HttpReconcile,
             InputPath::Prevent | InputPath::Lose => StartPath::Reconcile,
@@ -2125,6 +2135,11 @@ pub async fn exercise_native_input(
     let faults = est.hub.faults.clone();
     let start = est.start.clone();
     let connection = est.connection;
+    if matches!(path, InputPath::Delegate { .. }) {
+        Box::pin(delegate::settle(est)).await;
+        assert_single_start(&faults, &start, connection);
+        return;
+    }
     if path == InputPath::HttpFreeInput {
         Box::pin(free_http_input(est)).await;
         assert_single_start(&faults, &start, connection);
