@@ -1144,6 +1144,12 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
     });
     let mut go_confirm_changed = go_confirm.clone();
     go_confirm_changed["expected"]["snapshot_attempt"] = json!(999);
+    let native_start_path = "/api/v1/conversations/go-native";
+    let native_start = json!({
+        "machine_id": machine, "label": "go-cover", "revision": "A".repeat(43),
+        "harness": "pi", "model": "opencode-go/deepseek-v4.1-flash", "effort": "high",
+        "permission_mode": "bypass", "workdir": "/tmp/native"
+    });
     let cases = vec![
         case(
             Method::POST,
@@ -1782,11 +1788,14 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         .into_iter()
         .filter(|(method, path)| method != "GET" && method != "HEAD" && !exempt(method, path))
         .collect();
-    let fixtures: BTreeSet<(String, String)> = cases
+    let mut fixtures: BTreeSet<(String, String)> = cases
         .iter()
         .map(|c| (c.method.as_str().to_owned(), c.template.to_owned()))
         .collect();
     assert_eq!(fixtures.len(), cases.len(), "one fixture per route");
+    // Успешная запись и повтор проверяются в native_http_opencode и
+    // native_http_pi с подлинным Control. Здесь проверяем выпускной маршрут.
+    assert!(fixtures.insert(("POST".into(), native_start_path.into())));
     let without: Vec<_> = mutating.difference(&fixtures).collect();
     assert!(
         without.is_empty(),
@@ -1807,6 +1816,27 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
             .unwrap()
     };
     let error_code = |r: &TestResponse| r.json::<Value>()["error"]["code"].clone();
+    let native_key = "whole_api_native_start";
+    let missing_key = client
+        .send(
+            Method::POST,
+            native_start_path,
+            None,
+            Some(native_start.clone()),
+        )
+        .await;
+    assert_eq!(missing_key.status, 400);
+    let native_release = client
+        .send(
+            Method::POST,
+            native_start_path,
+            Some(native_key),
+            Some(native_start),
+        )
+        .await;
+    assert_eq!(native_release.status, 409);
+    assert_eq!(error_code(&native_release), "capability_missing");
+    assert_eq!(keys(native_key).await, 0);
     let mut checked = BTreeMap::new();
     for (i, c) in cases.into_iter().enumerate() {
         let key = format!("whole_api_{i}");
@@ -1844,7 +1874,7 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         assert_eq!(keys(&key).await, 1, "{route}: key after the conflict");
         checked.insert(route, first.status.as_u16());
     }
-    assert_eq!(checked.len(), mutating.len());
+    assert_eq!(checked.len() + 1, mutating.len());
 }
 
 #[test]

@@ -53,8 +53,8 @@ async fn creates_exactly_once(pool: PgPool, harness: &str) {
     );
     assert_eq!(first.status.as_u16(), 201);
     assert_eq!(duplicate.status.as_u16(), 201);
+    assert_eq!(first.body, duplicate.body);
     let created: Value = first.json();
-    assert_eq!(created, duplicate.json::<Value>());
     assert_eq!(created["started"], false);
     let id: Uuid = serde_json::from_value(created["conversation_id"].clone()).unwrap();
     let end = marker(f, id);
@@ -91,7 +91,7 @@ async fn creates_exactly_once(pool: PgPool, harness: &str) {
     publish(&f.hub, &f.machine, &mut f.peer, replacement).await;
     let replay = post(&owner, "native-once", &body).await;
     assert_eq!(replay.status.as_u16(), 201);
-    assert_eq!(replay.json::<Value>(), created);
+    assert_eq!(replay.body, first.body);
     let disabled = client(f, ReleaseGates::RELEASE).as_owner();
     let replay_without_release = post(&disabled, "native-once", &body).await;
     assert_eq!(replay_without_release.status.as_u16(), 201);
@@ -107,6 +107,14 @@ async fn creates_exactly_once(pool: PgPool, harness: &str) {
     let end = marker(f, id);
     assert!(starts(drain_until_marker(&mut f.peer, end).await).is_empty());
     assert_eq!(counts(f).await, (1, 1, 1, 1, 1, 0, 0));
+    let recorded: Vec<Value> = sqlx::query_scalar(
+        "select response->'receipt' from idempotency_keys where owner_id=$1 and key='native-once'",
+    )
+    .bind(f.scope().owner)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(recorded, vec![created]);
 }
 
 #[tokio::test]
