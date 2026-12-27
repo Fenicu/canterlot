@@ -591,6 +591,7 @@ fn advertised_capabilities_with(
     if release.go_native_execution() && native_go_active {
         capabilities.push(CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned());
         capabilities.push(CAPABILITY_DATA_INCARNATION_V1.to_owned());
+        capabilities.push(CAPABILITY_GO_NATIVE_INPUT_READY_V1.to_owned());
     }
     if release.go_usage_poll() {
         capabilities.push(CAPABILITY_GO_USAGE_POLL_V1.to_owned());
@@ -3167,23 +3168,19 @@ impl Worker {
             self.named_go_authorization.is_some(),
             native_go_authorization.is_some(),
         );
-        if cfg!(feature = "test-seams")
-            && self.release != ReleaseGates::RELEASE
-            && self.release.go_native_execution()
-            && native_go_authorization.is_some()
+        #[cfg(feature = "test-seams")]
+        if !self.control_opened
+            && crate::exec::supports_input_reconciliation(self.release)
+            && optional_capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+            && self
+                .manager
+                .as_ref()
+                .unwrap()
+                .input_reconciliation_enabled()
         {
-            optional_capabilities.push(CAPABILITY_GO_NATIVE_INPUT_READY_V1.to_owned());
-            #[cfg(feature = "test-seams")]
-            if !self.control_opened
-                && crate::exec::supports_input_reconciliation(self.release)
-                && self
-                    .manager
-                    .as_ref()
-                    .unwrap()
-                    .input_reconciliation_enabled()
-            {
-                optional_capabilities.push(input_audit::CAP.to_owned());
-            }
+            optional_capabilities.push(input_audit::CAP.to_owned());
         }
         optional_capabilities.extend(fork_at_capabilities(
             &self.config,
