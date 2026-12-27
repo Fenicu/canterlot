@@ -1228,6 +1228,8 @@ async fn load_native_input_base_in_tx(
     .await
 }
 
+pub(crate) mod terminal;
+
 fn validate_native_input_command(
     base: &NativeInputBase,
     binding: &GoNativeExecutionBinding,
@@ -1302,15 +1304,26 @@ async fn valid_native_journal_in_tx(
     if journal_lost_in_tx(&mut *conn, journal_id).await? {
         return Ok(false);
     }
+    Ok(
+        native_launch_journal_in_tx(conn, machine_id, execution_id, execution_generation).await?
+            == Some(journal_id),
+    )
+}
+
+async fn native_launch_journal_in_tx(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    execution_id: Uuid,
+    execution_generation: i64,
+) -> Result<Option<Uuid>, sqlx::Error> {
     sqlx::query_scalar(
-        "select exists(
-            select 1 from journal_cursors j
+        "select j.journal_id from journal_cursors j
             join go_native_reservations sr
-              on sr.execution_id=$3 and sr.machine_id=$2
-             and sr.execution_generation=$4 and sr.start_anchor
+              on sr.execution_id=$2 and sr.machine_id=$1
+             and sr.execution_generation=$3 and sr.start_anchor
              and sr.authority_actor='owner'
             join commands sc on sc.id=sr.command_id and sc.kind='go_native_start'
-                 and sc.delivery_state='native_reserved' and sc.machine_id=$2
+                 and sc.delivery_state='native_reserved' and sc.machine_id=$1
             join go_native_transfer_intents si on si.command_id=sr.command_id
                  and si.dispatch_attempt=sc.dispatch_attempt
             join go_native_journal_facts o on o.command_id=sr.command_id
@@ -1323,18 +1336,17 @@ async fn valid_native_journal_in_tx(
             join executions e on e.id=sr.execution_id
                  and e.conversation_id=sr.conversation_id
                  and e.generation=sr.execution_generation
-           where j.journal_id=$1 and j.machine_id=$2 and j.kind='sj'
-             and j.execution_id=$3 and not j.closed and not j.discarded
+           where j.machine_id=$1 and j.kind='sj'
+             and j.execution_id=$2 and not j.closed and not j.discarded
              and not exists(select 1 from go_native_journal_facts d
                              where d.command_id=sr.command_id
                                and d.fact in ('disputed','rejected','unissued'))
-        )",
+        ",
     )
-    .bind(journal_id)
     .bind(machine_id)
     .bind(execution_id)
     .bind(execution_generation)
-    .fetch_one(&mut *conn)
+    .fetch_optional(conn)
     .await
 }
 
@@ -1568,6 +1580,37 @@ async fn input_transition_event(
             .bind(input_id)
             .bind(event.scope_seq)
             .execute(conn)
+            .await?;
+    }
+    Ok(())
+}
+
+async fn release_resolved_input_in_tx(
+    conn: &mut PgConnection,
+    queue: &mut LockedQueue,
+    base: &NativeInputBase,
+    input_id: Uuid,
+    resolve_pause: bool,
+    correlation_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let before = queue.slot()?;
+    let slot = if before
+        == (RunSlot::Dispatching {
+            input_id,
+            attempt: base.dispatch_attempt,
+        }) {
+        RunSlot::Free
+    } else {
+        before.clone()
+    };
+    let pause = PauseReason::UnconfirmedDelivery { input_id };
+    let clear_pause = resolve_pause && queue.pause_reasons.0.contains(&pause);
+    if clear_pause {
+        queue.pause_reasons.0.retain(|reason| *reason != pause);
+    }
+    if slot != before || clear_pause {
+        queue
+            .save(conn, &slot, Some(base.execution_id), correlation_id)
             .await?;
     }
     Ok(())
@@ -1912,21 +1955,8 @@ pub(crate) async fn apply_native_input_control_in_tx(
         .await?
         .rows_affected();
         if changed == 1 {
-            if queue.slot()?
-                == (RunSlot::Dispatching {
-                    input_id,
-                    attempt: base.dispatch_attempt,
-                })
-            {
-                queue
-                    .save(
-                        &mut *conn,
-                        &RunSlot::Free,
-                        Some(base.execution_id),
-                        correlation_id,
-                    )
-                    .await?;
-            }
+            release_resolved_input_in_tx(conn, &mut queue, &base, input_id, true, correlation_id)
+                .await?;
             input_transition_event(
                 &mut *conn,
                 base.conversation_id,
@@ -2599,20 +2629,18 @@ pub(crate) async fn apply_cj_input_receipt_in_tx(
     .bind(base.conversation_id)
     .fetch_optional(&mut *conn)
     .await?
-        && queue.slot()?
-            == (RunSlot::Dispatching {
-                input_id,
-                attempt: base.dispatch_attempt,
-            })
     {
-        queue
-            .save(
-                &mut *conn,
-                &RunSlot::Free,
-                Some(base.execution_id),
-                correlation_id,
-            )
-            .await?;
+        // Отказ проясняет закрытие слота, но не отменяет настоящий факт
+        // неопределённой передачи от супервизора.
+        release_resolved_input_in_tx(
+            conn,
+            &mut queue,
+            &base,
+            input_id,
+            base.input_state != "acceptance_unconfirmed",
+            correlation_id,
+        )
+        .await?;
     }
     input_transition_event(
         conn,

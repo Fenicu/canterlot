@@ -33,7 +33,10 @@ use crate::{
     },
     events::{self, NewEvent, Scope},
     executions::{self, ExecutionError},
-    go_native_approval::journal::{self as native_journal, Receipt as NativeReceipt},
+    go_native_approval::{
+        journal::{self as native_journal, Receipt as NativeReceipt},
+        lifecycle::terminal::{self as native_terminal, Retirement},
+    },
     model::{ExecutionState, HoldReason, InputState},
 };
 
@@ -2686,10 +2689,9 @@ async fn apply_body(
             let generation =
                 i64::try_from(fact.generation).map_err(|_| IngestError::InvalidRecord)?;
             let to = fact.state.parse().map_err(|_| IngestError::InvalidRecord)?;
-            let owned: Option<Uuid> = sqlx::query_scalar(
-                "select e.id from executions e join conversations c on c.id = e.conversation_id where e.id = $1 and e.generation = $2 and c.machine_id = $3",
-            ).bind(execution_id).bind(generation).bind(machine_id).fetch_optional(&mut *conn).await?;
-            if owned.is_some() {
+            if let Some(run) =
+                owned_execution(conn, machine_id, execution_id, Some(fact.generation)).await?
+            {
                 let outcome = (!fact.outcome.is_empty()).then_some(fact.outcome.as_str());
                 apply_execution_fact(
                     conn,
@@ -2712,6 +2714,25 @@ async fn apply_body(
                         .bind(execution_id)
                         .fetch_one(&mut *conn)
                         .await?;
+                let retired_native_input = if let Some(position) = cj
+                    && matches!(
+                        (to, outcome),
+                        (ExecutionState::Failed, Some("supervisor_died"))
+                            | (ExecutionState::Stopped, Some("machine_rebooted"))
+                    ) {
+                    native_terminal::release_in_tx(
+                        conn,
+                        &run,
+                        generation,
+                        Retirement::WorkerDrained {
+                            cj: position.journal,
+                        },
+                        correlation_id,
+                    )
+                    .await?
+                } else {
+                    false
+                };
                 if state == to.as_str() {
                     if to == ExecutionState::Running {
                         sqlx::query("update executions set native_conversation_id = coalesce(nullif($2, ''), native_conversation_id) where id = $1")
@@ -2802,21 +2823,31 @@ async fn apply_body(
                         }
                         sqlx::query("update commands set delivery_state = 'completed', completed_at = coalesce(completed_at, now()), result = case when kind in ('stop_execution', 'resolve_owner_lost') then jsonb_build_object('outcome', $3::text) else jsonb_build_object('status', 'superseded') end, last_status = case when kind = 'interrupt' then 'superseded' else last_status end where execution_id = $1 and machine_id = $2 and kind in ('stop_execution', 'interrupt', 'resolve_owner_lost') and delivery_state <> 'completed'")
                             .bind(execution_id).bind(machine_id).bind(&stored_outcome).execute(&mut *conn).await?;
-                        if let Some(outcome) = stored_outcome
-                            .as_deref()
-                            .filter(|outcome| ends_without_supervisor(outcome))
-                        {
-                            close_dead_journal(
-                                conn,
-                                machine_id,
-                                execution_id,
-                                fact.generation,
-                                outcome,
-                                correlation_id,
-                            )
-                            .await?;
-                        }
                     }
+                }
+                // Последний факт SJ мог успеть завершить исполнение до гибели
+                // супервизора. CJ в таком случае закрывает журнал без смены итога.
+                let closing_outcome = if retired_native_input {
+                    outcome
+                } else if state == to.as_str()
+                    && matches!(to, ExecutionState::Stopped | ExecutionState::Failed)
+                {
+                    stored_outcome
+                        .as_deref()
+                        .filter(|outcome| ends_without_supervisor(outcome))
+                } else {
+                    None
+                };
+                if let Some(outcome) = closing_outcome {
+                    close_dead_journal(
+                        conn,
+                        machine_id,
+                        execution_id,
+                        fact.generation,
+                        outcome,
+                        correlation_id,
+                    )
+                    .await?;
                 }
                 if state == to.as_str()
                     && matches!(
@@ -6134,6 +6165,14 @@ async fn apply_journal_body(
         }
         Body::JournalClosed(fact) => {
             if parse_id(&fact.execution_id)? != run.execution_id || owned_execution(conn, machine_id, run.execution_id, Some(fact.generation)).await?.is_none() { return Err(IngestError::ForeignExecution); }
+            let generation = i64::try_from(fact.generation).map_err(|_| IngestError::InvalidRecord)?;
+            native_terminal::release_in_tx(
+                conn,
+                &run,
+                generation,
+                Retirement::SupervisorClosed { journal: journal_id, reason: &fact.reason },
+                correlation_id,
+            ).await?;
             blocks::close_journal(conn, &run, fact, correlation_id).await?;
             sqlx::query("update journal_cursors set closed = true where journal_id = $1").bind(journal_id).execute(&mut *conn).await?;
             execution_event(conn, &run, "journal_closed", json!({"reason": fact.reason, "generation": fact.generation, "journal_id": journal_id}), correlation_id).await?;
