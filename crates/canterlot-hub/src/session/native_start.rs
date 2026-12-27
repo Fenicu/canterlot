@@ -16,30 +16,16 @@ impl Registry {
         entry: &mut SessionEntry,
         scope: NativeCommandScope,
     ) -> Option<Uuid> {
-        if entry.key != scope.incarnation
-            || entry.credential.is_empty()
-            || !entry.reconciled
-            || ![
-                CAPABILITY_GO_NATIVE_EXECUTION_V1,
-                CAPABILITY_INSTRUCTIONS_V1,
-                go_native_execution::CAPABILITY_DATA_INCARNATION_V1,
-            ]
-            .into_iter()
-            .all(|wanted| entry.capabilities.iter().any(|cap| cap == wanted))
+        if ![
+            CAPABILITY_INSTRUCTIONS_V1,
+            go_native_execution::CAPABILITY_DATA_INCARNATION_V1,
+        ]
+        .into_iter()
+        .all(|wanted| entry.capabilities.iter().any(|cap| cap == wanted))
         {
             return None;
         }
-        let matches_report = self
-            .current_native_catalog(entry, scope.owner, scope.connection, scope.restore)
-            .is_some_and(|catalog| catalog.report_generation == scope.report_generation);
-        if !matches_report || entry.availability != Availability::Available {
-            return None;
-        }
-        entry
-            .data
-            .as_ref()
-            .filter(|(_, cancel)| !cancel.is_cancelled())
-            .map(|(key, _)| *key)
+        self.current_native_input_data(entry, scope)
     }
 
     pub(crate) fn enqueue_go_native_start(

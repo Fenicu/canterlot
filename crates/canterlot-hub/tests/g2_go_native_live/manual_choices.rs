@@ -100,7 +100,7 @@ async fn owner_only_and_absent_in_release_even_with_live_approval() {
 #[tokio::test]
 async fn exact_named_measurement_is_read_only_and_revision_is_opaque() {
     let pool = testkit::db().await;
-    let f = fixture(pool, true).await;
+    let (f, _tx, _down) = Fixture::with_start_data(pool, resolution_catalog()).await;
     let client = client(&f, true).as_owner();
     let receipt = f.approve(MAIN.0).await;
     activate(&f).await;
@@ -147,7 +147,7 @@ async fn exact_named_measurement_is_read_only_and_revision_is_opaque() {
 #[tokio::test]
 async fn mixed_missing_stale_trial_replacement_and_partial_reports_never_borrow_a_choice() {
     let pool = testkit::db().await;
-    let mut f = fixture(pool, true).await;
+    let (mut f, _tx, _down) = Fixture::with_start_data(pool, resolution_catalog()).await;
     let client = client(&f, true).as_owner();
     let rows = choices(&client).await;
     assert_eq!(rows.len(), 6);

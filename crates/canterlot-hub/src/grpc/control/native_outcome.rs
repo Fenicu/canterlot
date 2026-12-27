@@ -1,7 +1,7 @@
 //! Уведомление о приёме команды не заменяет факты CJ и SJ. Даже точное
 //! совпадение лишь позволяет продолжить чтение того же потока Control.
 use super::{HubGrpc, NativeGoCommandOutcome, Uuid};
-use crate::session::{ControlLease, NativeCommandScope};
+use crate::{go_native_approval::Scope, session::ControlLease};
 use canterlot_proto::go_native_execution::{
     offers_data_incarnation, valid_native_go_command_outcome,
 };
@@ -28,19 +28,17 @@ struct Issued {
     machine_id: Uuid,
     connection_id: Uuid,
     control_incarnation: Uuid,
-    report_generation: String,
     restore_generation: Uuid,
 }
 
 impl Issued {
-    fn matches(&self, scope: NativeCommandScope, outcome: &NativeGoCommandOutcome) -> bool {
+    fn matches(&self, scope: Scope, incarnation: Uuid, outcome: &NativeGoCommandOutcome) -> bool {
         self.command_id.to_string() == outcome.command_id
             && u32::try_from(self.dispatch_attempt) == Ok(outcome.dispatch_attempt)
             && self.owner_id == scope.owner
             && self.machine_id == scope.machine
-            && self.connection_id == scope.connection
-            && self.control_incarnation == scope.incarnation
-            && self.report_generation == scope.report_generation.to_string()
+            && self.connection_id == scope.control
+            && self.control_incarnation == incarnation
             && self.restore_generation == scope.restore
     }
 }
@@ -74,10 +72,11 @@ pub(super) async fn matches(
     // не берём замки очереди и не ждём БД дольше бюджета Control.
     let lookup = sqlx::query_as::<_, Issued>(
         "select i.command_id,i.dispatch_attempt,r.owner_id,r.machine_id,
-                i.connection_id,i.control_incarnation,i.report_generation::text,i.restore_generation
+                i.connection_id,i.control_incarnation,i.restore_generation
            from go_native_transfer_intents i
            join go_native_reservations r using(command_id)
            join commands c on c.id=i.command_id and c.dispatch_attempt=i.dispatch_attempt
+                          and c.machine_id=r.machine_id
            join machine_credentials m on m.machine_id=r.machine_id
           where i.command_id=$1 and r.machine_id=$2 and r.owner_id=$3
             and m.token_sha256=$4 and m.revoked_at is null
@@ -99,23 +98,20 @@ pub(super) async fn matches(
     else {
         return false;
     };
-    state
-        .registry
-        .native_catalog_snapshot(owner, machine, link.connection_id, restore)
-        .is_some_and(|snapshot| {
-            snapshot.incarnation == lease.key
-                && issued.matches(
-                    NativeCommandScope {
-                        owner,
-                        machine,
-                        connection: link.connection_id,
-                        restore,
-                        incarnation: snapshot.incarnation,
-                        report_generation: snapshot.report_generation,
-                    },
-                    outcome,
-                )
-        })
+    // Квитанция называет попытку, но не поколение отчёта. Оно ограничивает
+    // выдачу кадра, а после выдачи даже синхронизация нового отчёта допустима.
+    let scope = Scope {
+        owner,
+        machine,
+        control: link.connection_id,
+        restore,
+    };
+    issued.matches(scope, lease.key, outcome)
+        && state
+            .registry
+            .control_credential_for_incarnation(machine, scope.control, lease.key)
+            .as_deref()
+            == Some(credential)
         && lease.is_current()
 }
 
@@ -127,19 +123,17 @@ mod tests {
         worker::v1::NativeGoCommandOutcomeKind,
     };
 
-    fn sample() -> (NativeCommandScope, NativeGoCommandOutcome) {
-        let scope = NativeCommandScope {
+    fn sample() -> (Scope, NativeGoCommandOutcome) {
+        let scope = Scope {
             owner: Uuid::now_v7(),
             machine: Uuid::now_v7(),
-            connection: Uuid::now_v7(),
+            control: Uuid::now_v7(),
             restore: Uuid::now_v7(),
-            incarnation: Uuid::now_v7(),
-            report_generation: 1,
         };
         (
             scope,
             NativeGoCommandOutcome {
-                connection_id: scope.connection.to_string(),
+                connection_id: scope.control.to_string(),
                 restore_generation: scope.restore.to_string(),
                 command_id: Uuid::now_v7().to_string(),
                 dispatch_attempt: 1,
@@ -158,7 +152,7 @@ mod tests {
         ]
         .map(str::to_owned);
         let check = |enabled, caps: &[String], o: &NativeGoCommandOutcome| {
-            addressed(enabled, caps, s.connection, s.restore, o)
+            addressed(enabled, caps, s.control, s.restore, o)
         };
         assert!(check(true, &caps, &outcome));
         assert!(!check(false, &caps, &outcome));
@@ -181,31 +175,31 @@ mod tests {
     #[test]
     fn g2_609_native_outcome_matches_only_issued_attempt() {
         let (s, outcome) = sample();
+        let incarnation = Uuid::now_v7();
         let issued = Issued {
             command_id: outcome.command_id.parse().unwrap(),
             dispatch_attempt: 1,
             owner_id: s.owner,
             machine_id: s.machine,
-            connection_id: s.connection,
-            control_incarnation: s.incarnation,
-            report_generation: "1".into(),
+            connection_id: s.control,
+            control_incarnation: incarnation,
             restore_generation: s.restore,
         };
-        assert!(issued.matches(s, &outcome));
-        for change in 0..8 {
+        assert!(issued.matches(s, incarnation, &outcome));
+        for change in 0..7 {
+            let mut key = incarnation;
             let mut scope = s;
             let mut wrong = outcome.clone();
             match change {
                 0 => scope.machine = Uuid::now_v7(),
                 1 => scope.owner = Uuid::now_v7(),
-                2 => scope.connection = Uuid::now_v7(),
-                3 => scope.incarnation = Uuid::now_v7(),
+                2 => scope.control = Uuid::now_v7(),
+                3 => key = Uuid::now_v7(),
                 4 => scope.restore = Uuid::now_v7(),
-                5 => scope.report_generation += 1,
-                6 => wrong.command_id = Uuid::now_v7().to_string(),
+                5 => wrong.command_id = Uuid::now_v7().to_string(),
                 _ => wrong.dispatch_attempt += 1,
             }
-            assert!(!issued.matches(scope, &wrong));
+            assert!(!issued.matches(scope, key, &wrong));
         }
     }
 }

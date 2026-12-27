@@ -976,7 +976,16 @@ impl Registry {
 
     pub(crate) fn native_input_data(&self, scope: NativeCommandScope) -> Option<Uuid> {
         let mut entries = self.entries.lock().expect("session registry lock");
-        let entry = entries.get_mut(&scope.machine)?;
+        self.current_native_input_data(entries.get_mut(&scope.machine)?, scope)
+    }
+
+    // Пустой запуск и первый ввод требуют одну и ту же исходную пару потоков.
+    // Проверяем её под тем же замком, что и постановку запуска в очередь.
+    pub(super) fn current_native_input_data(
+        &self,
+        entry: &mut SessionEntry,
+        scope: NativeCommandScope,
+    ) -> Option<Uuid> {
         if entry.credential.is_empty() || !self.readiness_current(entry, scope) {
             return None;
         }

@@ -121,7 +121,6 @@ async fn pairing(
     live: &NativeCatalogRead,
     entry: &GoNativeCatalogEntry,
     reading: Option<&CurrentGoSnapshot>,
-    start_available: bool,
 ) -> Result<Pairing, sqlx::Error> {
     use GoNativeChoiceStatus::*;
     if !live.sources.iter().any(|source| {
@@ -141,8 +140,7 @@ async fn pairing(
         Some(epoch) if named_reading(conn, &binding, &receipt, reading).await? => Some(epoch),
         _ => None,
     };
-    let free_epoch = if start_available
-        && let Some(activation) = activation.as_ref()
+    let free_epoch = if let Some(activation) = activation.as_ref()
         && let Some((epoch, _)) =
             verified_activation_in_tx(conn, scope, account, activation).await?
         && go_usage::has_unique_poll_declaration_in_tx(conn, scope.owner, account, scope.machine)
@@ -232,7 +230,11 @@ pub(crate) async fn inventory_in_tx(
             if entry.models.is_empty() {
                 continue;
             }
-            let pair = if supported {
+            let pair = if !supported {
+                Pairing::Blocked(GoNativeChoiceStatus::Unsupported)
+            } else if start_data.is_none() {
+                Pairing::Blocked(GoNativeChoiceStatus::SourceUnavailable)
+            } else {
                 pairing(
                     conn,
                     registry,
@@ -240,11 +242,8 @@ pub(crate) async fn inventory_in_tx(
                     &live,
                     entry,
                     readings.get(&entry.usage_source),
-                    start_data.is_some(),
                 )
                 .await?
-            } else {
-                Pairing::Blocked(GoNativeChoiceStatus::Unsupported)
             };
             for model in &entry.models {
                 let (status, revision) = pair.choice(conn, registry, owner, &model.model).await?;
@@ -268,7 +267,7 @@ pub(crate) async fn inventory_in_tx(
         }) {
             if start_data.is_some() && registry.go_native_start_data(command_scope) != start_data {
                 for choice in &mut choices {
-                    if choice.status == GoNativeChoiceStatus::KnownFree {
+                    if choice.revision.is_some() {
                         choice.status = GoNativeChoiceStatus::SourceUnavailable;
                         choice.revision = None;
                     }

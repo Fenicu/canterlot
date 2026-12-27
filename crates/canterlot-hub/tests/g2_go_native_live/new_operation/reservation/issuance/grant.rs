@@ -133,16 +133,20 @@ async fn open_grant_peer(
         }
         None => panic!("grant fixture Control hello reply empty"),
     };
-    for cap in [
-        CAPABILITY_GO_NATIVE_EXECUTION_V1,
-        CAPABILITY_GO_NATIVE_INPUT_READY_V1,
-    ] {
-        assert!(
-            accepted.capabilities.iter().any(|known| known == cap),
-            "grant fixture must negotiate {cap}: {:?}",
-            accepted.capabilities
-        );
-    }
+    assert!(
+        accepted
+            .capabilities
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_NATIVE_EXECUTION_V1)
+    );
+    let ready = |caps: &[String]| {
+        caps.iter()
+            .any(|cap| cap == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+    };
+    assert_eq!(
+        ready(&accepted.capabilities),
+        ready(&hello.optional_capabilities)
+    );
     let data_incarnation = accepted.data_incarnation.expect("data incarnation");
     let data_channel = Endpoint::from_shared(format!("https://{}", hub.addr))
         .unwrap()
@@ -205,6 +209,24 @@ async fn open_grant_peer(
         data_down,
         data_hello,
     )
+}
+
+impl Fixture {
+    // Обзор с доступным запуском требует удерживать и настоящий поток Data.
+    pub(crate) async fn with_start_data(
+        pool: PgPool,
+        catalog: pb::GoNativeCatalog,
+    ) -> (Self, mpsc::Sender<pb::DataUp>, Streaming<pb::DataDown>) {
+        let mut g = GrantFixture::new(
+            pool,
+            &[canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1],
+            None,
+            |_| {},
+        )
+        .await;
+        g.f.report("initial", declarations(), catalog).await;
+        (g.f, g.data_tx.unwrap(), g._data_down)
+    }
 }
 
 impl GrantFixture {

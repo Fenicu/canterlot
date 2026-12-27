@@ -496,3 +496,6 @@ async fn native_http_refusals_leave_no_work() {
     .unwrap();
     assert_eq!(saved, 0);
 }
+
+#[path = "link.rs"]
+mod link;
