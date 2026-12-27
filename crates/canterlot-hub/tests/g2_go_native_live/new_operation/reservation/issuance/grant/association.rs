@@ -138,11 +138,13 @@ async fn request_collision_rolls_back_the_whole_new_issue() {
         n.issue(ticket).await,
         Err(testkit::NativeGrantError::Refused)
     ));
-    let reused = n.ready_ticket_with_offer(&draft, Some(offer)).await;
-    assert!(matches!(
-        n.issue(reused).await,
-        Err(testkit::NativeGrantError::Refused)
-    ));
+    for alias in [offer, request] {
+        let reused = n.ready_ticket_with_offer(&draft, Some(alias)).await;
+        assert!(matches!(
+            n.issue(reused).await,
+            Err(testkit::NativeGrantError::Refused)
+        ));
+    }
     assert_eq!(rows(&pool).await, [(offer, request, 1, None)]);
     let after = grant_counts(&n).await;
     assert_eq!(after.intents, 0);
@@ -163,6 +165,67 @@ async fn request_collision_rolls_back_the_whole_new_issue() {
         delivered_wrappers(&drain_until_marker(&mut n.g.f.peer, marker).await),
         0
     );
+
+    let fresh = n.ready_ticket(&draft).await;
+    drop(n.issue(fresh).await.unwrap());
+    assert_eq!(rows(&pool).await.len(), 2);
+    trash_reserved_chat(&n.g.f, n.conversation).await;
+    purge_reserved_chat(&n.g.f, n.conversation).await;
+    assert_eq!(rows(&pool).await, [(offer, request, 1, None)]);
+    shutdown(n).await;
+}
+
+#[tokio::test]
+async fn cj_stop_during_association_write_rolls_back_issue() {
+    use canterlot_hub::grpc::Ingest as _;
+
+    let pool = testkit::db().await;
+    let mut n = GrantNative::new(pool.clone()).await;
+    let draft = n.draft("synthetic blocked association");
+    n.submit(&draft).await;
+    let before = grant_counts(&n).await;
+    let ticket = n.ready_ticket(&draft).await;
+    let mut holder = pool.begin().await.unwrap();
+    let pid = locks::pid(&mut holder).await;
+    sqlx::query("lock table go_native_input_probes in share mode")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    // Стоп проходит через обычную публикацию, пока выдача уже записала
+    // намерение и события, но ещё не завершила запись пробы.
+    let stop = async {
+        wait_blocking_query(&pool, pid, "insert into go_native_input_probes%").await;
+        let error = Ingest::new(pool.clone())
+            .cj_records(
+                n.g.f.machine.machine_id,
+                &n.credential(),
+                pb::JournalRecords {
+                    journal_id: n.cj.to_string(),
+                    records: vec![pb::JournalRecord {
+                        seq: 2,
+                        body: Some(pb::RecordBody { body: None }),
+                    }],
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(error.message(), "unknown_record");
+        let reason: String =
+            sqlx::query_scalar("select reason from journal_stops where journal_id=$1 and seq=2")
+                .bind(n.cj)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(reason, "unknown_record");
+        holder.commit().await.unwrap();
+    };
+    let (result, ()) = tokio::join!(n.issue(ticket), stop);
+    assert!(matches!(result, Err(testkit::NativeGrantError::Refused)));
+    assert!(rows(&pool).await.is_empty());
+    let after = grant_counts(&n).await;
+    assert_eq!(after.intents, 0);
+    assert_eq!(after.input_events, before.input_events);
+    assert_eq!(input_row(&n, draft.input).await.0, "queued");
     shutdown(n).await;
 }
 
@@ -316,6 +379,15 @@ async fn upgrade_keeps_old_issuance_unattributed_and_blocks_downgrade(pool: PgPo
             "proof_version"
         ]
     );
+    for invalid in [Uuid::nil(), offer] {
+        let err = sqlx::query(
+            "insert into go_native_input_probes(issuance_id,request_id,format_version) values($1,$2,1)")
+            .bind(offer).bind(invalid).execute(&pool).await.unwrap_err();
+        assert_eq!(
+            err.as_database_error().unwrap().code().as_deref(),
+            Some("23514")
+        );
+    }
     assert!(rows(&pool).await.is_empty());
     assert!(matches!(
         n.issue(ticket).await,

@@ -3,7 +3,7 @@
 use super::*;
 use crate::config::LimitsConfig;
 use crate::go_native_approval::lifecycle::grant::{
-    NativeInputGrantBinding, issue_native_input_grant_in_tx,
+    GrantProbe, NativeInputGrantBinding, issue_native_input_grant_in_tx,
     validate_native_input_grant_enqueue_in_tx,
 };
 use crate::go_native_approval::reservation::OperationKey;
@@ -298,13 +298,7 @@ impl PersistedInputReadinessTicket {
         };
         let mut tx = crate::db::begin(pool).await?;
         let outcome = issue_native_input_grant_in_tx(
-            &mut tx,
-            &registry,
-            control,
-            key,
-            &binding,
-            issuance_id,
-            limits,
+            &mut tx, &registry, control, key, &binding, &ticket, limits,
         )
         .await;
         match outcome {
@@ -430,9 +424,9 @@ impl PersistedInputGrant {
             binding,
             issuance_id,
         } = self;
-        if !ticket.persisted_ready_for_scope(&binding) {
+        let Some(probe) = ticket.persisted_probe(&binding) else {
             return Err(NativeGrantError::StaleScope);
-        }
+        };
         let Some(command) = binding.decode_command() else {
             return Err(NativeGrantError::InvalidTarget);
         };
@@ -444,13 +438,7 @@ impl PersistedInputGrant {
         };
         let mut tx = crate::db::begin(pool).await?;
         let deadline = match validate_native_input_grant_enqueue_in_tx(
-            &mut tx,
-            &registry,
-            control,
-            key,
-            &binding,
-            issuance_id,
-            limits,
+            &mut tx, &registry, control, key, &binding, probe, limits,
         )
         .await
         {
@@ -593,6 +581,16 @@ impl ReadyReadinessTicket {
         }
     }
 
+    pub(crate) fn persisted_probe(&self, binding: &NativeInputGrantBinding) -> Option<GrantProbe> {
+        if !self.persisted_ready_for_scope(binding) {
+            return None;
+        }
+        Some(GrantProbe {
+            issuance_id: self.offer,
+            request_id: self.guard.request.parse().ok()?,
+        })
+    }
+
     fn persisted_ready_for_scope(&self, binding: &NativeInputGrantBinding) -> bool {
         self.persisted_ready_until(binding, None)
     }
@@ -631,7 +629,13 @@ impl ReadyReadinessTicket {
             return false;
         };
         slot.target == target
+            && valid_probe(&slot.wire)
             && slot.wire.request_id == self.guard.request
+            && slot.wire.request_id != self.offer.to_string()
+            && slot.wire.command_id == binding.command_id.to_string()
+            && slot.wire.execution_id == binding.execution.to_string()
+            && slot.wire.execution_generation == binding.execution_generation
+            && slot.wire.dispatch_attempt == binding.attempt
             && slot.persisted.as_ref() == Some(binding)
             && slot.original.as_ref() == Some(&binding.command_bytes)
             && slot.deadline > Instant::now()

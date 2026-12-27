@@ -609,7 +609,7 @@ pub async fn materialize_native_input_issue_in_tx(
     limits: &LimitsConfig,
 ) -> Result<Option<NativeIssueOutcome>, NativeInputError> {
     Ok(
-        materialize_with_deadline(tx, registry, control, key, issuance_id, limits)
+        materialize_with_deadline(tx, registry, control, key, issuance_id, limits, None)
             .await?
             .map(|(outcome, _)| outcome),
     )
@@ -623,6 +623,7 @@ async fn materialize_with_deadline(
     key: OperationKey<'_>,
     issuance_id: Uuid,
     limits: &LimitsConfig,
+    grant: Option<grant::GrantCheck<'_>>,
 ) -> Result<Option<(NativeIssueOutcome, tokio::time::Instant)>, NativeInputError> {
     let command = key.command;
     let Some(Kind::GoNativeInput(body)) = command.kind.as_ref() else {
@@ -656,8 +657,13 @@ async fn materialize_with_deadline(
         else {
             return Ok(None);
         };
-        // Слот и оба события уже записаны. Отказ после ожидания счётчика
-        // откатывает их вместе с намерением, включая низкоуровневый вызов.
+        // Проверка журналов и свежести должна идти после всех ожиданий,
+        // включая уникальный индекс пробы. Отказ откатывает и оба события.
+        if let Some(grant) = grant
+            && !grant.verify(&mut savepoint, control, key, outcome).await?
+        {
+            return Ok(None);
+        }
         Ok(decision
             .confirm(&mut savepoint)
             .await?
