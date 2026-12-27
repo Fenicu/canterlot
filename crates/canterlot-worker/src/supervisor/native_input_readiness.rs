@@ -443,6 +443,14 @@ impl Supervisor {
         };
         #[cfg(test)]
         let before_verification = self.input_readiness.before_verification.take();
+        #[cfg(all(feature = "test-seams", feature = "fault-injection"))]
+        let barrier = offer.reconcile.then(|| {
+            (
+                config.data_dir.join(format!("verify-{}", key.0)),
+                offer.id.clone(),
+                offer.through,
+            )
+        });
         self.input_readiness.preparation = Some(Preparation {
             offer,
             digest,
@@ -453,6 +461,12 @@ impl Supervisor {
                 #[cfg(test)]
                 if let Some(gate) = before_verification {
                     gate.await.map_err(|_| "test_verification_cancelled")?;
+                }
+                #[cfg(all(feature = "test-seams", feature = "fault-injection"))]
+                if let Some((path, id, through)) = barrier {
+                    hold_verification(&path, &id, through)
+                        .await
+                        .map_err(|_| "test_verification_cancelled")?;
                 }
                 attachments.verify(&transmission.files).await?;
                 Self::recheck_native_binding(config, &binding).await?;
@@ -568,6 +582,30 @@ impl Supervisor {
         })
         .await
     }
+}
+
+// Внешний стенд принимает сигнал от самого процесса сопровождения.
+// Сокет живёт внутри будущего проверки: отзыв подготовки закрывает его
+// без отдельного сообщения и не мешает чтению управления.
+#[cfg(all(feature = "test-seams", feature = "fault-injection"))]
+async fn hold_verification(
+    path: &std::path::Path,
+    offer: &str,
+    through: u64,
+) -> std::io::Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut gate = match tokio::net::UnixStream::connect(path).await {
+        Ok(stream) => stream,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    gate.write_all(Uuid::parse_str(offer).expect("issued offer").as_bytes())
+        .await?;
+    gate.write_u64(through).await?;
+    if gate.read_u8().await? != 1 {
+        return Err(std::io::ErrorKind::InvalidData.into());
+    }
+    Ok(())
 }
 
 // Помним только последнее намерение. Для более ранних предложений
