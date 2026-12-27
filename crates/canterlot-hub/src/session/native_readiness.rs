@@ -164,6 +164,13 @@ pub enum NativeGrantError {
     Enqueue(#[from] NativeCommandEnqueueError),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IssueCommitMode {
+    Normal,
+    RollbackForTest,
+    LostAckForTest,
+}
+
 /// Ожидание пробы сохранённого ввода; сам билет остаётся привязан к точной
 /// сохранённой команде и её области.
 #[doc(hidden)]
@@ -210,6 +217,49 @@ impl PersistedInputReadinessTicket {
         control: ExecutionControl,
         limits: &LimitsConfig,
     ) -> Result<PersistedInputGrant, NativeGrantError> {
+        self.issue_with_mode(pool, control, limits, IssueCommitMode::Normal)
+            .await
+    }
+
+    #[doc(hidden)]
+    pub async fn test_rollback_issue(
+        self,
+        pool: &PgPool,
+        control: ExecutionControl,
+        limits: &LimitsConfig,
+    ) -> Result<(), NativeGrantError> {
+        match self
+            .issue_with_mode(pool, control, limits, IssueCommitMode::RollbackForTest)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[doc(hidden)]
+    pub async fn test_lost_ack_issue(
+        self,
+        pool: &PgPool,
+        control: ExecutionControl,
+        limits: &LimitsConfig,
+    ) -> Result<(), NativeGrantError> {
+        match self
+            .issue_with_mode(pool, control, limits, IssueCommitMode::LostAckForTest)
+            .await
+        {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn issue_with_mode(
+        self,
+        pool: &PgPool,
+        control: ExecutionControl,
+        limits: &LimitsConfig,
+        mode: IssueCommitMode,
+    ) -> Result<PersistedInputGrant, NativeGrantError> {
         let Self { ticket, binding } = self;
         if ticket.guard.persisted.as_ref() != Some(&binding) {
             return Err(NativeGrantError::NotPersisted);
@@ -247,13 +297,23 @@ impl PersistedInputReadinessTicket {
                     let _ = tx.rollback().await;
                     return Err(NativeGrantError::StaleScope);
                 }
-                match tx.commit().await {
-                    Ok(()) => Ok(PersistedInputGrant {
-                        ticket,
-                        binding,
-                        issuance_id,
-                    }),
-                    Err(_) => Err(NativeGrantError::Ambiguous),
+                match mode {
+                    IssueCommitMode::RollbackForTest => {
+                        tx.rollback().await?;
+                        Err(NativeGrantError::Refused)
+                    }
+                    IssueCommitMode::LostAckForTest => {
+                        let _ = tx.commit().await;
+                        Err(NativeGrantError::Ambiguous)
+                    }
+                    IssueCommitMode::Normal => match tx.commit().await {
+                        Ok(()) => Ok(PersistedInputGrant {
+                            ticket,
+                            binding,
+                            issuance_id,
+                        }),
+                        Err(_) => Err(NativeGrantError::Ambiguous),
+                    },
                 }
             }
             Ok(Some(crate::go_native_approval::lifecycle::NativeIssueOutcome::AlreadyIssued)) => {
@@ -351,6 +411,56 @@ impl PersistedInputGrant {
         };
         drop(wake);
         result
+    }
+
+    #[doc(hidden)]
+    pub async fn test_rollback_enqueue(
+        self,
+        pool: &PgPool,
+        control: ExecutionControl,
+        limits: &LimitsConfig,
+    ) -> Result<(), NativeGrantError> {
+        let Self {
+            ticket,
+            binding,
+            issuance_id,
+        } = self;
+        if !ticket.persisted_ready_for_scope(&binding) {
+            return Err(NativeGrantError::StaleScope);
+        }
+        let Some(command) = binding.decode_command() else {
+            return Err(NativeGrantError::InvalidTarget);
+        };
+        let registry = ticket.guard.registry.clone();
+        let key = OperationKey {
+            conversation: binding.conversation,
+            operation_id: binding.operation,
+            command: &command,
+        };
+        let mut tx = crate::db::begin(pool).await?;
+        let valid = validate_native_input_grant_enqueue_in_tx(
+            &mut tx,
+            &registry,
+            control,
+            key,
+            &binding,
+            issuance_id,
+            limits,
+        )
+        .await;
+        let valid = match valid {
+            Ok(value) => value,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error.into());
+            }
+        };
+        if !valid {
+            let _ = tx.rollback().await;
+            return Err(NativeGrantError::Refused);
+        }
+        let _ = tx.rollback().await;
+        Err(NativeGrantError::Refused)
     }
 }
 
@@ -987,67 +1097,42 @@ impl Registry {
         credential: &[u8],
         delivery: &GoNativeInputDelivery,
     ) -> bool {
-        if !valid_control_delivery(delivery) {
+        if !valid_control_delivery(delivery) || lease.is_revoked() || lease.cancel.is_cancelled() {
             return false;
         }
         let wire = delivery
             .correlation
             .as_ref()
             .expect("validated correlation");
-        let Ok(execution) = Uuid::parse_str(&wire.execution_id) else {
-            return false;
-        };
         let Ok(offer) = Uuid::parse_str(&delivery.offer_id) else {
             return false;
         };
-        let len = delivery
-            .command
-            .as_ref()
-            .expect("validated command")
-            .encode_to_vec()
-            .len();
-        if len == 0 {
-            return false;
-        }
-        let mut entries = self.entries.lock().expect("session registry lock");
-        let Some(entry) = entries.get_mut(&lease.machine_id) else {
-            return false;
-        };
-        if entry.key != lease.key
-            || entry.info.connection_id != lease.connection_id
-            || entry.credential != credential
-            || lease.is_revoked()
-            || lease.cancel.is_cancelled()
-        {
-            return false;
-        }
-        let Some(slot) = entry.readiness.get(&execution) else {
-            return false;
-        };
-        let target = slot.target;
         let command = delivery.command.as_ref().expect("validated command");
-        if target.scope.machine != lease.machine_id
-            || target.scope.connection != lease.connection_id
-            || target.command.to_string() != wire.command_id
-            || target.execution != execution
-            || target.generation != wire.execution_generation
-            || target.attempt != wire.dispatch_attempt
-            || command.command_id != target.command.to_string()
-            || command.execution_id != target.execution.to_string()
-            || command.execution_generation != target.generation
-            || command.dispatch_attempt != target.attempt
-            || slot.wire != *wire
-            || !matches!(slot.phase, Phase::Attempted(id) if id == offer)
-            || slot.deadline <= Instant::now()
-            || entry
-                .data
-                .as_ref()
-                .is_none_or(|(key, _)| *key != slot.data_key)
-            || !self.readiness_current(entry, target.scope)
-        {
-            return false;
-        }
-        true
+        let command_bytes = command.encode_to_vec();
+        let verified = self
+            .with_readiness_slot(lease, credential, wire, |entry, execution| {
+                let Some(slot) = entry.readiness.get(&execution) else {
+                    return false;
+                };
+                let target = slot.target;
+                let Some(persisted) = slot.persisted.as_ref() else {
+                    return false;
+                };
+                target.scope.machine == lease.machine_id
+                    && target.scope.connection == lease.connection_id
+                    && target.command.to_string() == wire.command_id
+                    && target.execution == execution
+                    && target.generation == wire.execution_generation
+                    && target.attempt == wire.dispatch_attempt
+                    && command.command_id == target.command.to_string()
+                    && command.execution_id == target.execution.to_string()
+                    && command.execution_generation == target.generation
+                    && command.dispatch_attempt == target.attempt
+                    && persisted.command_bytes == command_bytes
+                    && matches!(slot.phase, Phase::Attempted(id) if id == offer)
+            })
+            .unwrap_or(false);
+        verified && !lease.is_revoked() && !lease.cancel.is_cancelled()
     }
 
     pub(crate) fn receive_readiness_reply(

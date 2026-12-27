@@ -1491,10 +1491,11 @@ impl WorkerControl for HubGrpc {
                                             _delivery,
                                         )
                                         .await;
-                                        if delivered {
+                                        if delivered && !state.shutdown.is_cancelled() {
+                                            let mut allowed = true;
                                             #[cfg(feature = "fault-injection")]
                                             {
-                                                let _ = tokio::select! {
+                                                allowed = tokio::select! {
                                                     biased;
                                                     _ = state.shutdown.cancelled() => false,
                                                     _ = lease.cancel.cancelled() => false,
@@ -1503,11 +1504,13 @@ impl WorkerControl for HubGrpc {
                                                     ) => true,
                                                 };
                                             }
-                                            state.registry.verify_attempted_delivery(
-                                                &lease,
-                                                &authenticated.credential,
-                                                _delivery,
-                                            )
+                                            allowed
+                                                && !state.shutdown.is_cancelled()
+                                                && state.registry.verify_attempted_delivery(
+                                                    &lease,
+                                                    &authenticated.credential,
+                                                    _delivery,
+                                                )
                                         } else {
                                             false
                                         }

@@ -168,7 +168,7 @@ async fn verify_grant_identity_in_tx(
     if scope != expected_scope
         || !valid_grant_binding(binding)
         || !key_matches_binding(key, binding)
-        || issuance_id.is_some_and(Uuid::is_nil)
+        || issuance_id.is_some_and(|id| id.is_nil())
     {
         return Ok(false);
     }
@@ -493,8 +493,7 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
     if !valid_grant_binding(&binding) || !key_matches_binding(key, &binding) {
         return Ok(None);
     }
-    let Some(proof) =
-        prove_execution_in_tx(&mut **tx, registry, control, command_binding, limits).await?
+    let Some(proof) = prove_execution_in_tx(tx, registry, control, command_binding, limits).await?
     else {
         return Ok(None);
     };
@@ -518,7 +517,7 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
         return Ok(None);
     }
     let gate = super::prepare_gates_in_tx(
-        &mut **tx,
+        tx,
         registry,
         control,
         key,
