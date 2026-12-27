@@ -22,6 +22,8 @@ use tokio_util::sync::CancellationToken;
 const LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) struct Baseline {
+    pub(super) data: Option<tokio::sync::watch::Receiver<bool>>,
+    pub(super) deadline: Instant,
     cj: JournalCursor,
     agreed: [String; 3],
     pub(super) retired: CancellationToken,
@@ -221,10 +223,66 @@ impl Drop for Source {
     }
 }
 
-// Вызовы принадлежат будущему обработчику Control. Обычный try_probe
-// не включает сверку даже при расширенном Attached.
-#[cfg_attr(not(test), allow(dead_code))]
 impl NativeHubLink {
+    // Копию версии Data никогда не продвигаем. Даже два слитых уведомления
+    // об обрыве и восстановлении оставляют исходный замер недействительным.
+    pub(crate) fn original_data_live(&self) -> bool {
+        self.original_data
+            .as_ref()
+            .is_none_or(|data| matches!(data.has_changed(), Ok(false)))
+    }
+
+    // До отзыва надо пройти очередь обычных команд этого актора. Разрешение
+    // остаётся у сообщения даже при отмене ожидания, чтобы за зависшим
+    // актором не накапливались новые барьеры.
+    pub(crate) async fn input_barrier(&self, request: &Request) -> bool {
+        let Some(probe) = request
+            .observation
+            .as_ref()
+            .and_then(|key| key.correlation.as_ref())
+        else {
+            return false;
+        };
+        let Ok(id) = Uuid::parse_str(&probe.execution_id) else {
+            return false;
+        };
+        let (reply, result) = oneshot::channel();
+        {
+            let routes = self
+                .shared
+                .native_probe_routes
+                .lock()
+                .expect("probe routes lock");
+            let Some(route) = routes.get(&id) else {
+                return false;
+            };
+            let Some(socket) = &route.socket else {
+                return false;
+            };
+            let Some(actor) = route.registration.upgrade() else {
+                return false;
+            };
+            let Ok(permit) = socket.budget.clone().try_acquire_owned() else {
+                return false;
+            };
+            if actor
+                .send(Msg::InputBarrier {
+                    epoch: route.epoch,
+                    permit,
+                    reply,
+                })
+                .is_err()
+            {
+                return false;
+            }
+        }
+        result.await.is_ok()
+    }
+
+    pub(crate) fn issued_input(&self, request: &Request) -> bool {
+        self.source(request).is_some()
+    }
+
     pub(crate) async fn try_reconcilable_probe(
         &self,
         request: GoNativeInputProbe,
@@ -232,6 +290,7 @@ impl NativeHubLink {
         offered: &[String],
         accepted: &[String],
     ) {
+        let deadline = Instant::now() + LIMIT;
         let Some(dispatch) = self.dispatch.as_ref().filter(|d| d.is_live()) else {
             return;
         };
@@ -263,13 +322,19 @@ impl NativeHubLink {
             && self.shared.hub_go_native_execution.load(Ordering::SeqCst)
         {
             let job = self.shared.store.call(|slot| Ok(open(slot)?.cj_cursor()?));
-            let Ok(Ok(cj)) = timeout_at(Instant::now() + LIMIT, job).await else {
+            let Ok(Ok(cj)) = timeout_at(deadline, job).await else {
                 return;
             };
-            if socket.closed.is_cancelled() || !dispatch.is_live() {
+            if socket.closed.is_cancelled()
+                || !dispatch.is_live()
+                || !self.original_data_live()
+                || Instant::now() >= deadline
+            {
                 return;
             }
             Some(Box::new(Baseline {
+                data: self.original_data.clone(),
+                deadline,
                 cj,
                 // До обращения к хранилищу проверены оба списка Control.
                 agreed: capabilities(),

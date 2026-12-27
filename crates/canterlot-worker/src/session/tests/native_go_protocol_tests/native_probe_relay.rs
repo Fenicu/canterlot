@@ -556,7 +556,9 @@ async fn reply_to_offer(
     .unwrap();
 }
 
-async fn next_readiness_reply(hub: &mut support::ProtocolHub) -> GoNativeInputReadinessReply {
+pub(super) async fn next_readiness_reply(
+    hub: &mut support::ProtocolHub,
+) -> GoNativeInputReadinessReply {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let support::Observed::Control(message) = hub.event().await
@@ -621,7 +623,7 @@ async fn next_ipc(peer: &mut tokio::net::UnixStream) -> control_to_supervisor::M
     .expect("IPC progress barrier")
 }
 
-async fn seed_attached_owner(
+pub(super) async fn seed_attached_owner(
     store: crate::session_store::StoreClient,
     start: Command,
     journal: Uuid,

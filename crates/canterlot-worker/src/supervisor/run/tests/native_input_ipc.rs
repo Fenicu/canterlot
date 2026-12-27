@@ -10,7 +10,10 @@ use canterlot_proto::{
 use tokio::net::UnixStream;
 
 async fn fixture() -> Fixture {
-    let mut f = Fixture::new();
+    start_fixture(Fixture::new()).await
+}
+
+async fn start_fixture(mut f: Fixture) -> Fixture {
     let s = &mut f.supervisor;
     s.sj = Sj::create(&s.exec_dir).unwrap();
     s.record(Body::JournalOpened(JournalOpened {
@@ -752,3 +755,6 @@ async fn g2_596_loop_observes_only_preceding_frames() {
 async fn g2_596_loop_stalled_scan_allows_relay_stop_and_exit() {
     loop_case(true, true).await;
 }
+
+#[path = "native_input_control.rs"]
+mod control;

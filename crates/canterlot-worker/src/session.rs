@@ -53,6 +53,8 @@ mod data;
 mod go_catalog;
 mod go_native;
 mod go_poll;
+#[cfg(feature = "test-seams")]
+mod input_audit;
 
 /// Код выхода, когда хранилище снова доступно для записи: служба должна
 /// перезапустить воркер штатно, чтобы восстановление после сбоя прошло целиком.
@@ -1166,6 +1168,10 @@ pub struct Worker {
     pub(super) machine_send_gate: Option<std::sync::Arc<MachineSendGate>>,
     /// Выпускные рубильники: в бою всегда [`ReleaseGates::RELEASE`].
     release: ReleaseGates,
+    #[cfg(feature = "test-seams")]
+    input_reconciliation: bool,
+    #[cfg(feature = "test-seams")]
+    control_opened: bool,
     config: WorkerConfig,
     config_path: Option<PathBuf>,
     store: StoreThread,
@@ -1221,6 +1227,8 @@ pub struct Worker {
     go_poll_test_start: Option<go_poll::NamedGoPollStart>,
     #[cfg(all(test, feature = "test-seams"))]
     install_test_actor: Option<InstallTestActor>,
+    #[cfg(all(test, feature = "test-seams"))]
+    audit_events: Option<mpsc::Sender<input_audit::Event>>,
     #[cfg(feature = "test-seams")]
     legacy_go_status_watch: Option<tokio::sync::watch::Sender<Option<bool>>>,
     #[cfg(feature = "test-seams")]
@@ -1681,6 +1689,10 @@ impl Worker {
             #[cfg(test)]
             machine_send_gate: None,
             release: ReleaseGates::RELEASE,
+            #[cfg(feature = "test-seams")]
+            input_reconciliation: false,
+            #[cfg(feature = "test-seams")]
+            control_opened: false,
             config,
             store: StoreThread::new(store),
             state: watch::channel(SessionState::Disconnected).0,
@@ -1698,6 +1710,8 @@ impl Worker {
             go_poll_test_start: None,
             #[cfg(all(test, feature = "test-seams"))]
             install_test_actor: None,
+            #[cfg(all(test, feature = "test-seams"))]
+            audit_events: None,
             #[cfg(feature = "test-seams")]
             legacy_go_status_watch: None,
             #[cfg(feature = "test-seams")]
@@ -1734,6 +1748,14 @@ impl Worker {
     #[cfg(feature = "test-seams")]
     pub fn with_release_gates(mut self, gates: ReleaseGates) -> Self {
         self.release = gates;
+        self
+    }
+
+    /// Отдельный выбор сверки только для первого синтетического соединения.
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn with_input_reconciliation_for_tests(mut self) -> Self {
+        self.input_reconciliation = true;
         self
     }
 
@@ -2274,6 +2296,13 @@ impl Worker {
                 drain.await;
                 let _ = drained.send(true);
             })));
+        }
+        #[cfg(feature = "test-seams")]
+        if self.input_reconciliation
+            && self.release == ReleaseGates::tests_with_go_native_execution()
+        {
+            manager.set_release_gates(self.release);
+            manager.set_input_reconciliation_for_tests(self.release);
         }
         #[cfg(all(test, feature = "test-seams"))]
         if let Some(install) = self.install_test_actor.take() {
@@ -3146,6 +3175,17 @@ impl Worker {
             && native_go_authorization.is_some()
         {
             optional_capabilities.push(CAPABILITY_GO_NATIVE_INPUT_READY_V1.to_owned());
+            #[cfg(feature = "test-seams")]
+            if !self.control_opened
+                && self.release == ReleaseGates::tests_with_go_native_execution()
+                && self
+                    .manager
+                    .as_ref()
+                    .unwrap()
+                    .input_reconciliation_enabled()
+            {
+                optional_capabilities.push(input_audit::CAP.to_owned());
+            }
         }
         optional_capabilities.extend(fork_at_capabilities(
             &self.config,
@@ -3197,7 +3237,17 @@ impl Worker {
         let mut data = WorkerDataClient::with_interceptor(data, auth)
             .max_decoding_message_size(MAX_MESSAGE_BYTES)
             .max_encoding_message_size(MAX_MESSAGE_BYTES);
-        let (tx, rx) = mpsc::channel(1);
+        // Ещё одно место только на тестовом Control. Замер не занимает последнее.
+        #[cfg(feature = "test-seams")]
+        let capacity = 1 + usize::from(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|c| c == input_audit::CAP),
+        );
+        #[cfg(not(feature = "test-seams"))]
+        let capacity = 1;
+        let (tx, rx) = mpsc::channel(capacity);
         let (data_tx, data_rx) = mpsc::channel(8);
         let (mut inbound, data_inbound, accepted) = timeout(self.config.timers.handshake, async {
             hello.machine_time_ms = crate::machine::now_ms();
@@ -3346,6 +3396,10 @@ impl Worker {
             connection_id,
             native_go_authorization.filter(|_| native_go_enabled),
         );
+        #[cfg(feature = "test-seams")]
+        {
+            self.control_opened = true;
+        }
         let native_probe_enabled = native_go_enabled
             && hello
                 .optional_capabilities
@@ -3749,6 +3803,24 @@ impl Worker {
         let session_state = self.state.clone();
         let manager = self.manager.as_ref().unwrap();
         let (data_state, mut data_attached) = watch::channel(true);
+        #[cfg(feature = "test-seams")]
+        let native_hub_link = {
+            let mut link = native_hub_link;
+            link.original_data = Some(data_attached.clone());
+            link
+        };
+        #[cfg(feature = "test-seams")]
+        let mut audit = input_audit::Lane::new(
+            &native_hub_link,
+            &tx,
+            &hello.optional_capabilities,
+            &accepted.capabilities,
+            native_probe_enabled,
+        );
+        #[cfg(all(test, feature = "test-seams"))]
+        {
+            audit.events.clone_from(&self.audit_events);
+        }
         let (activate_data, data_active) = watch::channel(false);
         let data_loop = data::run(
             data::Stream {
@@ -4286,6 +4358,17 @@ impl Worker {
                     }
                 }
             }
+            // Здесь видны и вынутая на запись команда, и последующая
+            // передача исполнению. Пустая очередь сама по себе их не исключает.
+            #[cfg(feature = "test-seams")]
+            audit.advance(
+                reconciled
+                    && operation.is_none()
+                    && execution_operation.is_none()
+                    && replay.is_empty()
+                    && commands.is_empty()
+                    && !native_retry_due,
+            );
             if operation.is_none() {
                 if let Some(up_to) = store_ack.take() {
                     operation = Some(Box::pin(self.store.call(move |slot| {
@@ -4428,7 +4511,15 @@ impl Worker {
             } else {
                 None
             };
+            #[cfg(feature = "test-seams")]
+            let audit_busy = audit.busy();
+            #[cfg(not(feature = "test-seams"))]
+            let audit_busy = false;
             tokio::select! {
+                () = async {
+                    #[cfg(feature = "test-seams")]
+                    audit.progress().await;
+                }, if audit_busy => {}
                 () = cj_grown.notified() => {
                     dirty = true;
                 }
@@ -4440,9 +4531,17 @@ impl Worker {
                 message = inbound.message(), if commands.len() < 32 => {
                     let message = message.map_err(status_error)?.ok_or(WorkerError::Transport)?;
                     match message.msg {
-                        Some(control_down::Msg::GoNativeInputReconcileRequest(_)) => {}
+                        Some(control_down::Msg::GoNativeInputReconcileRequest(_request)) => {
+                            #[cfg(feature = "test-seams")]
+                            audit.submit(_request);
+                            #[cfg(all(test, feature = "test-seams"))]
+                            audit.received(commands.len(), operation.is_some(), execution_operation.is_some());
+                        }
                         Some(control_down::Msg::GoNativeInputProbe(probe)) => {
                             if native_probe_enabled {
+                                #[cfg(feature = "test-seams")]
+                                audit.probe(probe);
+                                #[cfg(not(feature = "test-seams"))]
                                 native_hub_link.try_probe(probe, &tx);
                             }
                         }
@@ -4630,7 +4729,11 @@ impl Worker {
                                 precheck_next = Some(request);
                             }
                         }
-                        Some(control_down::Msg::Command(command)) => { commands.push_back(command); }
+                        Some(control_down::Msg::Command(command)) => {
+                            #[cfg(feature = "test-seams")]
+                            audit.command();
+                            commands.push_back(command);
+                        }
                         Some(control_down::Msg::RunnersAssigned(list)) if runners_bridge.is_some() => {
                             runners_bridge.as_ref().unwrap().on_assigned(list);
                         }
@@ -5391,3 +5494,5 @@ fn status_error(status: Status) -> WorkerError {
 
 #[cfg(test)]
 mod tests;
+#[cfg(all(test, feature = "test-seams"))]
+pub(crate) use tests::native_go_protocol_tests::input_audit::ControlPeer;

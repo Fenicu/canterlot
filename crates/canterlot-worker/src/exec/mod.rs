@@ -44,11 +44,11 @@ mod ipc_caps;
 mod lost;
 pub(crate) mod maintenance;
 mod manager;
-#[cfg(all(test, feature = "test-seams"))]
-pub(crate) use manager::install_probe_test_actor;
 #[cfg(feature = "test-seams")]
 #[doc(hidden)]
 pub use manager::native_probe::NativeInputWitness;
+#[cfg(all(test, feature = "test-seams"))]
+pub(crate) use manager::{install_paired_actor, install_probe_test_actor};
 
 mod procfs;
 mod spawn;
@@ -1297,6 +1297,8 @@ impl Shared {
 }
 
 pub(crate) struct NativeHubLink {
+    #[cfg(feature = "test-seams")]
+    pub(crate) original_data: Option<watch::Receiver<bool>>,
     shared: Arc<Shared>,
     pub dispatch: Option<NativeDispatch>,
 }
@@ -1899,7 +1901,15 @@ impl ExecutionManager {
             .shared
             .input_reconciliation
             .lock()
-            .expect("reconciliation gate") = gates.go_native_execution().then_some(gates);
+            .expect("reconciliation gate") = (gates
+            == canterlot_proto::release::ReleaseGates::tests_with_go_native_execution())
+        .then_some(gates);
+    }
+
+    #[cfg(feature = "test-seams")]
+    pub(crate) fn input_reconciliation_enabled(&self) -> bool {
+        self.shared.input_reconciliation_gates(true)
+            == canterlot_proto::release::ReleaseGates::tests_with_go_native_execution()
     }
 
     /// Согласование именованного Go текущим соединением с хабом: без него ни
@@ -1940,6 +1950,8 @@ impl ExecutionManager {
         *current = dispatch.clone();
         self.set_hub_go_native_execution(dispatch.is_some());
         NativeHubLink {
+            #[cfg(feature = "test-seams")]
+            original_data: None,
             shared: self.shared.clone(),
             dispatch,
         }

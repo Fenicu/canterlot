@@ -599,7 +599,12 @@ impl Actor {
             let mut reply = reply;
             let mut trace = trace;
             if reply.go_native_input_reconcile_v1 == Some(true)
-                && original.baseline.is_some()
+                && original.baseline.as_ref().is_some_and(|b| {
+                    tokio::time::Instant::now() < b.deadline
+                        && b.data
+                            .as_ref()
+                            .is_none_or(|data| matches!(data.has_changed(), Ok(false)))
+                })
                 && attachment.replies.socket.is_some()
                 && self
                     .shared
