@@ -1424,15 +1424,44 @@ pub async fn establish_start(
         },
     )
     .expect("live control for established proof");
-    let established_now = established(&pool, &hub, control_now, key).await;
+    let eligibility = {
+        let mut tx = pool.begin().await.unwrap();
+        let eligible = testkit::check_native_reserved_eligibility_in_tx(
+            &mut tx,
+            &hub.registry,
+            control_now,
+            key,
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap()
+        .is_some();
+        tx.rollback().await.unwrap();
+        eligible
+    };
     assert!(
-        established_now,
-        "actual authenticated worker and supervisor history must establish Start; \
-         journal_loss_checkpoints={loss_checkpoints:?}; facts={established_facts:?}; \
-         cj_cursor={:?}; sj_cursor={:?}",
-        cursor_row(&pool, machine_id, cj_journal).await,
-        cursor_row(&pool, machine_id, sj_journal).await,
+        eligibility,
+        "live reservation eligibility must hold before the established predicate"
     );
+    let authority = {
+        let mut tx = pool.begin().await.unwrap();
+        let valid = testkit::revalidate_native_authority_in_tx(
+            &mut tx,
+            &hub.registry,
+            control_now,
+            key,
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        valid
+    };
+    assert!(
+        authority,
+        "live reservation authority must hold before the established predicate"
+    );
+    let established_now = established(&pool, &hub, control_now, key).await;
     assert!(
         !established(&pool, &hub, control, key).await,
         "stale registration control must not establish Start"
@@ -1583,4 +1612,12 @@ pub async fn establish_start(
     drop(store);
     hub.shutdown.send(()).unwrap();
     timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
+    let final_cj_cursor = cursor_row(&pool, machine_id, cj_journal).await;
+    let final_sj_cursor = cursor_row(&pool, machine_id, sj_journal).await;
+    assert!(
+        established_now,
+        "actual authenticated worker and supervisor history must establish Start; \
+         journal_loss_checkpoints={loss_checkpoints:?}; facts={established_facts:?}; \
+         cj_cursor={final_cj_cursor:?}; sj_cursor={final_sj_cursor:?}"
+    );
 }
