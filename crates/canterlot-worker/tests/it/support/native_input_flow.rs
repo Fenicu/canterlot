@@ -829,7 +829,11 @@ async fn probe_negative_ready_tickets(est: &Established<'_>, input: &SubmittedIn
     );
 }
 
-async fn commit_original_issue(est: &Established<'_>, input: &SubmittedInput) -> CommittedIssue {
+async fn commit_original_issue(
+    est: &Established<'_>,
+    input: &SubmittedInput,
+    winning: &ReadyReadinessTicket,
+) -> CommittedIssue {
     let draft = &input.draft;
     let key = testkit::NativeOperationKey {
         conversation: est.conversation,
@@ -837,6 +841,10 @@ async fn commit_original_issue(est: &Established<'_>, input: &SubmittedInput) ->
         command: &input.persisted,
     };
     let issue_control = control_for(est, est.connection);
+    assert!(
+        winning.is_current(),
+        "winning Ready identity must survive eligibility check before issuance"
+    );
     let mut tx = est.pool.begin().await.unwrap();
     let eligible = testkit::check_native_reserved_eligibility_in_tx(
         &mut tx,
@@ -871,6 +879,10 @@ async fn commit_original_issue(est: &Established<'_>, input: &SubmittedInput) ->
     .unwrap();
     assert_eq!(issued, Some(testkit::NativeIssueOutcome::Issued));
     tx.commit().await.unwrap();
+    assert!(
+        winning.is_current(),
+        "winning Ready identity must survive original Issued commit"
+    );
     let intent: (Uuid, i32, Uuid, Uuid, String, Uuid, Uuid) = sqlx::query_as(
         "select issuance_id,dispatch_attempt,connection_id,control_incarnation,
                 report_generation::text,restore_generation,source_profile_id
@@ -954,6 +966,10 @@ async fn commit_original_issue(est: &Established<'_>, input: &SubmittedInput) ->
         replay_issue,
         Some(testkit::NativeIssueOutcome::AlreadyIssued)
     );
+    assert!(
+        winning.is_current(),
+        "AlreadyIssued replay must not create fresh Ready authority"
+    );
     assert_eq!(
         conversation_counts(&est.pool, est.conversation).await,
         issued_counts
@@ -983,6 +999,7 @@ async fn commit_original_issue(est: &Established<'_>, input: &SubmittedInput) ->
         operation_image(&est.pool, draft.command).await,
         image_after_issue
     );
+    assert!(winning.is_current());
     CommittedIssue {
         image: image_after_issue,
     }
@@ -992,6 +1009,7 @@ async fn deliver_committed_issue(
     est: &Established<'_>,
     input: &SubmittedInput,
     issue: &CommittedIssue,
+    winning: ReadyReadinessTicket,
 ) {
     let draft = &input.draft;
     assert_eq!(
@@ -1001,15 +1019,11 @@ async fn deliver_committed_issue(
     assert_eq!(operation_image(&est.pool, draft.command).await, issue.image);
     assert_eq!(input_row(&est.pool, draft.input).await.state, "dispatched");
     assert!((est.prompts)().is_empty());
-    let winning = probe(
-        &est.hub,
-        &est.credential,
-        readiness_target(input, est),
-        &input.persisted,
-    )
-    .await
-    .unwrap();
-    assert!(winning.is_current());
+    assert!(
+        winning.is_current(),
+        "winning Ready identity must survive issuance and replay controls"
+    );
+    let blocked = est.hub.faults.pause_next(Point::BeforeCommandSend);
     winning
         .enqueue_test_input(draft.operation, &est.credential, input.persisted.clone())
         .unwrap();
@@ -1018,8 +1032,30 @@ async fn deliver_committed_issue(
         winning.enqueue_test_input(draft.operation, &est.credential, input.persisted.clone()),
         Err(StaleScope)
     );
-    assert_eq!(operation_image(&est.pool, draft.command).await, issue.image);
+    let resume = timeout(WAIT, blocked)
+        .await
+        .expect("delivery BeforeCommandSend barrier")
+        .unwrap();
+    assert!(
+        !resume.is_closed(),
+        "delivery BeforeCommandSend barrier was cancelled before release"
+    );
+    // Кадр ещё удерживается до передачи воркеру: приём и запись не начались.
     assert_eq!(input_row(&est.pool, draft.input).await.state, "dispatched");
+    assert_eq!(
+        slot(&est.pool, est.conversation).await,
+        ("dispatching".into(), Some(draft.input), Some(1))
+    );
+    assert_eq!(operation_image(&est.pool, draft.command).await, issue.image);
+    assert!(facts(&est.pool, draft.command).await.is_empty());
+    assert!(input_facts(&est.pool, draft.command).await.is_empty());
+    assert_eq!(
+        input_record_counts(&est.hub, &input.input_command_id),
+        (0, 0)
+    );
+    assert!((est.prompts)().is_empty());
+    assert_eq!((est.launches)(), 1);
+    resume.send(()).unwrap();
 }
 
 async fn wait_input_completed(
@@ -1719,8 +1755,19 @@ pub async fn exercise_native_input(
     let est = establish_start_fixture(pool, config, pin, spec, &prompts, &launches).await;
     let input = submit_direct_input(&est).await;
     probe_negative_ready_tickets(&est, &input).await;
-    let issue = commit_original_issue(&est, &input).await;
-    deliver_committed_issue(&est, &input, &issue).await;
+    // Билет победы нужен до материализации выдачи, вне SQL-блокировок;
+    // один и тот же билет проходит выдачу и расходуется на отправку один раз.
+    let winning = probe(
+        &est.hub,
+        &est.credential,
+        readiness_target(&input, &est),
+        &input.persisted,
+    )
+    .await
+    .unwrap();
+    assert!(winning.is_current());
+    let issue = commit_original_issue(&est, &input, &winning).await;
+    deliver_committed_issue(&est, &input, &issue, winning).await;
     let settled = settle_and_reflect(&est, &input, &issue).await;
     reconnect_and_stop(est, &input, &settled).await;
 }
