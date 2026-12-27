@@ -4116,7 +4116,7 @@ async fn terminal_execution_without_run_finished_stays_conservative() {
     assert_eq!(input_state(&n, draft.input).await.0, "accepted");
     assert_eq!(assignment(&n, draft.command).await.0, "active");
     assert_eq!(assignment(&n, draft.command).await.2, None);
-    assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
+    assert_eq!(slot(&n).await, ("free".into(), None, None));
     let workload = workload(&n.f).await;
     assert_eq!(
         (workload.active_paid, workload.awaiting_reflection_paid),

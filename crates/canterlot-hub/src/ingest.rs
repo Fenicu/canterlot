@@ -728,7 +728,7 @@ impl Ingest {
                     JournalKind::Cj,
                     journal_id,
                     seq,
-                    &intents,
+                    intents,
                     body,
                     now,
                     correlation_id,
