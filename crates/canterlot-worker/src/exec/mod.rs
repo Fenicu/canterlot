@@ -1311,6 +1311,8 @@ impl Shared {
 }
 
 pub(crate) struct NativeHubLink {
+    #[cfg(feature = "fault-injection")]
+    pub(crate) probe_trace: Option<crate::fault_injection::SessionProbe>,
     #[cfg(feature = "test-seams")]
     pub(crate) original_data: Option<watch::Receiver<bool>>,
     shared: Arc<Shared>,
@@ -1970,6 +1972,8 @@ impl ExecutionManager {
         *current = dispatch.clone();
         self.set_hub_go_native_execution(dispatch.is_some());
         NativeHubLink {
+            #[cfg(feature = "fault-injection")]
+            probe_trace: None,
             #[cfg(feature = "test-seams")]
             original_data: None,
             shared: self.shared.clone(),

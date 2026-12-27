@@ -585,6 +585,17 @@ async fn g2_622_opencode_http_start_settles_first_paid_input() {
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn g2_631_opencode_http_start_settles_with_occupied_control_slot() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpSettleWithControlBackpressure,
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn g2_622_opencode_http_start_and_http_input_settle_once() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(pool, crate::native_input::InputPath::HttpInput).await;

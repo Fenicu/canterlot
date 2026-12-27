@@ -26,6 +26,8 @@ pub use reconciliation::NativeInputWitness;
 
 use super::{Actor, Deliver, ExecError, LocalFile, Msg, down, native_key, open, try_send_frame};
 use crate::exec::{NativeDispatch, NativeHubLink, Shared};
+#[cfg(feature = "fault-injection")]
+use crate::fault_injection::{NativeReadinessStage, SessionProbe};
 use canterlot_proto::{
     go_native_input_readiness::{
         CAPABILITY_GO_NATIVE_INPUT_READY_V1, valid_control_delivery, valid_ipc_delivery,
@@ -125,8 +127,19 @@ pub(super) struct Probe {
     dispatch: NativeDispatch,
     reply_to: mpsc::Sender<ControlUp>,
     ingress: Option<tokio::sync::OwnedSemaphorePermit>,
+    #[cfg(feature = "fault-injection")]
+    trace: Option<SessionProbe>,
     #[cfg(feature = "test-seams")]
     baseline: Option<Box<transport::Baseline>>,
+}
+
+#[cfg(feature = "fault-injection")]
+impl Probe {
+    fn trace(&self, stage: NativeReadinessStage) {
+        if let Some(trace) = &self.trace {
+            trace.native_readiness_stage(&self.request.request_id, stage);
+        }
+    }
 }
 
 pub(super) type ReplyGate = Arc<Replies>;
@@ -218,6 +231,8 @@ impl NativeHubLink {
                 dispatch: dispatch.clone(),
                 reply_to: reply_to.clone(),
                 ingress: Some(permit),
+                #[cfg(feature = "fault-injection")]
+                trace: self.probe_trace.clone(),
                 #[cfg(feature = "test-seams")]
                 baseline: None,
             }));
@@ -524,6 +539,12 @@ impl Actor {
         attachment.pending = None;
         attachment.last_request = Some(probe.request.request_id.clone());
         let sent = try_send_frame(link, down::Msg::GoNativeInputProbe(probe.request.clone()));
+        #[cfg(feature = "fault-injection")]
+        probe.trace(if sent == Ok(true) {
+            NativeReadinessStage::IpcSent
+        } else {
+            NativeReadinessStage::IpcNotSent
+        });
         if sent == Ok(true) {
             let probe = Arc::new(probe);
             *gate = Some(ReplyExpectation {
@@ -545,6 +566,8 @@ impl Actor {
         original: Arc<Probe>,
         reply: GoNativeInputReadinessReply,
     ) {
+        #[cfg(feature = "fault-injection")]
+        original.trace(NativeReadinessStage::ReplyMatched);
         let actors = self.shared.actors.lock().expect("actors lock");
         let current = self
             .shared
@@ -631,8 +654,18 @@ impl Actor {
         let ready = (reply.status == Status::ProbeReady as i32).then(|| reply.offer_id.clone());
         // При ответе Ready публикация и проверка предложения синхронизированы.
         let mut available = attachment.ready.lock().expect("offer lock");
-        let Ok(permit) = original.reply_to.try_reserve() else {
-            return;
+        let permit = match original.reply_to.try_reserve() {
+            Ok(permit) => permit,
+            Err(_error) => {
+                #[cfg(feature = "fault-injection")]
+                original.trace(match _error {
+                    mpsc::error::TrySendError::Full(()) => NativeReadinessStage::ReplyBackpressured,
+                    mpsc::error::TrySendError::Closed(()) => {
+                        NativeReadinessStage::ReplyControlClosed
+                    }
+                });
+                return;
+            }
         };
         #[cfg(feature = "test-seams")]
         if original.baseline.as_ref().is_some_and(|b| b.data.is_some())
@@ -640,6 +673,8 @@ impl Actor {
         {
             return;
         }
+        #[cfg(feature = "fault-injection")]
+        original.trace(NativeReadinessStage::ReplyQueued);
         permit.send(ControlUp {
             msg: Some(control_up::Msg::GoNativeInputReadinessReply(reply)),
         });

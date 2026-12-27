@@ -315,6 +315,8 @@ impl NativeHubLink {
             dispatch: dispatch.clone(),
             reply_to: reply_to.clone(),
             ingress: Some(permit),
+            #[cfg(feature = "fault-injection")]
+            trace: self.probe_trace.clone(),
             baseline,
         }));
     }

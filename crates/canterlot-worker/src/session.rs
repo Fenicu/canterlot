@@ -3801,10 +3801,17 @@ impl Worker {
         let session_state = self.state.clone();
         let manager = self.manager.as_ref().unwrap();
         let (data_state, mut data_attached) = watch::channel(true);
-        #[cfg(feature = "test-seams")]
+        #[cfg(any(feature = "test-seams", feature = "fault-injection"))]
         let native_hub_link = {
             let mut link = native_hub_link;
-            link.original_data = Some(data_attached.clone());
+            #[cfg(feature = "test-seams")]
+            {
+                link.original_data = Some(data_attached.clone());
+            }
+            #[cfg(feature = "fault-injection")]
+            {
+                link.probe_trace = Some(self.probe.clone());
+            }
             link
         };
         #[cfg(feature = "test-seams")]
@@ -4537,6 +4544,8 @@ impl Worker {
                         }
                         Some(control_down::Msg::GoNativeInputProbe(probe)) => {
                             if native_probe_enabled {
+                                #[cfg(feature = "fault-injection")]
+                                self.probe.native_probe_received(&probe.request_id, &tx).await;
                                 #[cfg(feature = "test-seams")]
                                 audit.probe(probe);
                                 #[cfg(not(feature = "test-seams"))]

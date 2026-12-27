@@ -14,9 +14,75 @@ pub struct SessionProbe {
     sends: Arc<Mutex<Vec<Instant>>>,
     acks: Arc<Mutex<Vec<std::time::Duration>>>,
     data_attaches: Arc<AtomicU64>,
+    native_readiness: Arc<Mutex<NativeReadinessTrace>>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NativeReadinessStage {
+    ControlReceived,
+    ControlSlotHeld,
+    IpcSent,
+    IpcNotSent,
+    ReplyMatched,
+    ReplyBackpressured,
+    ReplyControlClosed,
+    ReplyQueued,
+}
+
+#[derive(Default)]
+struct NativeReadinessTrace {
+    hold_next: bool,
+    held: Option<(
+        String,
+        tokio::sync::mpsc::OwnedPermit<canterlot_proto::worker::v1::ControlUp>,
+    )>,
+    stages: Vec<(String, NativeReadinessStage)>,
 }
 
 impl SessionProbe {
+    pub fn hold_control_slot_for_next_native_probe(&self) {
+        let mut trace = self.native_readiness.lock().unwrap();
+        assert!(!trace.hold_next && trace.held.is_none());
+        trace.hold_next = true;
+    }
+
+    pub(crate) async fn native_probe_received(
+        &self,
+        request: &str,
+        control: &tokio::sync::mpsc::Sender<canterlot_proto::worker::v1::ControlUp>,
+    ) {
+        self.native_readiness_stage(request, NativeReadinessStage::ControlReceived);
+        let hold = std::mem::take(&mut self.native_readiness.lock().unwrap().hold_next);
+        if hold && let Ok(permit) = control.clone().reserve_owned().await {
+            self.native_readiness.lock().unwrap().held = Some((request.to_owned(), permit));
+            self.native_readiness_stage(request, NativeReadinessStage::ControlSlotHeld);
+        }
+    }
+
+    pub(crate) fn native_readiness_stage(&self, request: &str, stage: NativeReadinessStage) {
+        let mut trace = self.native_readiness.lock().unwrap();
+        push(&mut trace.stages, (request.to_owned(), stage));
+        if matches!(
+            stage,
+            NativeReadinessStage::ReplyBackpressured
+                | NativeReadinessStage::ReplyControlClosed
+                | NativeReadinessStage::ReplyQueued
+        ) && trace.held.as_ref().is_some_and(|(id, _)| id == request)
+        {
+            trace.held.take();
+        }
+    }
+
+    pub fn native_readiness_stages(&self, request: &str) -> Vec<NativeReadinessStage> {
+        self.native_readiness
+            .lock()
+            .unwrap()
+            .stages
+            .iter()
+            .filter_map(|(id, stage)| (id == request).then_some(*stage))
+            .collect()
+    }
+
     pub(crate) fn data_attached(&self) {
         self.data_attaches.fetch_add(1, Ordering::Relaxed);
     }
