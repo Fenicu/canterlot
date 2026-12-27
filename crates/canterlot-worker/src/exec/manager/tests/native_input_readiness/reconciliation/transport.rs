@@ -708,3 +708,16 @@ async fn g2_597_requires_unchanged_paid_binding_and_non_owner_text() {
         f.close().await;
     }
 }
+
+#[tokio::test]
+async fn g2_600_catalog_gate_never_requests_an_audit() {
+    let mut f = text_fixture().await;
+    let flag = attach(
+        &mut f,
+        ReleaseGates::tests_with_native_input_and_catalog(),
+        capabilities(),
+    )
+    .await;
+    f.close().await;
+    assert_eq!(flag, None, "catalog gate requested a negotiated Attach");
+}

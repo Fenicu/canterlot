@@ -3562,6 +3562,8 @@ mod native_go_protocol_tests {
     }
 
     #[cfg(feature = "test-seams")]
+    mod input_audit;
+    #[cfg(feature = "test-seams")]
     mod native_probe_relay;
 
     #[tokio::test(flavor = "current_thread")]
