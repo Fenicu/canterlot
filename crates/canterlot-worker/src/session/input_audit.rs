@@ -64,9 +64,9 @@ impl<'a> Lane<'a> {
         }
     }
 
-    pub(super) fn probe(&mut self, probe: GoNativeInputProbe) {
+    pub(super) fn probe(&mut self, probe: GoNativeInputProbe, reply_to: &mpsc::Sender<ControlUp>) {
         if !self.enabled || !self.link.original_data_live() {
-            self.link.try_probe(probe, self.tx);
+            self.link.try_probe(probe, reply_to);
         } else if self.probing.is_none() && valid_probe(&probe) {
             self.probing = Some(Box::pin(self.link.try_reconcilable_probe(
                 probe,

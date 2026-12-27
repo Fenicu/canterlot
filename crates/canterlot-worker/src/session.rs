@@ -24,7 +24,7 @@ use tokio::{
     sync::{mpsc, watch},
     time::{Instant, sleep, sleep_until, timeout},
 };
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_stream::{StreamExt, wrappers::ReceiverStream};
 use tonic::{
     Request, Status,
     metadata::{Ascii, MetadataValue},
@@ -3246,6 +3246,18 @@ impl Worker {
         #[cfg(not(feature = "test-seams"))]
         let capacity = 1;
         let (tx, rx) = mpsc::channel(capacity);
+        // Актор отдаёт ответ без ожидания. Heartbeat и отчёты не должны
+        // занимать его место в очереди того же соединения.
+        let (readiness_tx, readiness_rx) = if hello
+            .optional_capabilities
+            .iter()
+            .any(|cap| cap == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+        {
+            let (send, receive) = mpsc::channel(1);
+            (Some(send), Some(receive))
+        } else {
+            (None, None)
+        };
         let (data_tx, data_rx) = mpsc::channel(8);
         let (mut inbound, data_inbound, accepted) = timeout(self.config.timers.handshake, async {
             hello.machine_time_ms = crate::machine::now_ms();
@@ -3257,11 +3269,16 @@ impl Worker {
                 self.config.timers.handshake,
             )
             .await?;
-            let mut inbound = control
-                .control(ReceiverStream::new(rx))
-                .await
-                .map_err(status_error)?
-                .into_inner();
+            let main = ReceiverStream::new(rx);
+            let reply = match readiness_rx {
+                Some(replies) => {
+                    control
+                        .control(main.merge(ReceiverStream::new(replies)))
+                        .await
+                }
+                None => control.control(main).await,
+            };
+            let mut inbound = reply.map_err(status_error)?.into_inner();
             let mut accepted = match inbound
                 .message()
                 .await
@@ -3407,6 +3424,7 @@ impl Worker {
                 .capabilities
                 .iter()
                 .any(|cap| cap == CAPABILITY_GO_NATIVE_INPUT_READY_V1);
+        let readiness_tx = readiness_tx.filter(|_| native_probe_enabled);
         let native_enabled = self.release.go_declarations()
             && !self.config.go_profiles.is_empty()
             && hello
@@ -4543,13 +4561,13 @@ impl Worker {
                             audit.received(commands.len(), operation.is_some(), execution_operation.is_some());
                         }
                         Some(control_down::Msg::GoNativeInputProbe(probe)) => {
-                            if native_probe_enabled {
+                            if let Some(reply_to) = &readiness_tx {
                                 #[cfg(feature = "fault-injection")]
                                 self.probe.native_probe_received(&probe.request_id, &tx).await;
                                 #[cfg(feature = "test-seams")]
-                                audit.probe(probe);
+                                audit.probe(probe, reply_to);
                                 #[cfg(not(feature = "test-seams"))]
-                                native_hub_link.try_probe(probe, &tx);
+                                native_hub_link.try_probe(probe, reply_to);
                             }
                         }
                         Some(control_down::Msg::GoNativeInputDelivery(delivery)) => {
