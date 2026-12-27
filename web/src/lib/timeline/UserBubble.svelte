@@ -118,7 +118,7 @@
   import type { Stage } from '#lib/ui/stage-track.js';
   import type { ChatStore } from '#lib/stores/chat.svelte.js';
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
-  import type { InputView } from '#lib/stores/inputs.js';
+  import { isRetryableInput, type InputView } from '#lib/stores/inputs.js';
   import { STEER_RETURNED_LABEL, retryAsNew, returnToDraft, sendNow, sendNowCaption, steerInterruptsStep, steerSupported } from '#lib/timeline/QueueActions.js';
   import { editInput, editInputCaption } from '#lib/timeline/QueueActions.js';
   import { deliveryIndex, deliveryLabel } from '#lib/timeline/present.js';
@@ -829,7 +829,7 @@
     <p class="reason">Отправка не подтверждена, повторяю</p>
     <div class="actions"><Button onclick={() => getRuntime().journal.retryNow(input.key)}>Повторить сейчас</Button></div>
   {/if}
-  {#if input.state === 'acceptance_unconfirmed' && !rewound}
+  {#if isRetryableInput(input) && !rewound}
     <div class="actions">
       <Button
         onclick={() => {

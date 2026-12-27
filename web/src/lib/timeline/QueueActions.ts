@@ -7,7 +7,7 @@ import { errorText, REASON_TEXT, type ErrorReason } from "#lib/api/errors.js";
 import { ApiError, NetworkError } from "#lib/api/http.js";
 import { intents } from "#lib/ops/intent.js";
 import { returnToComposer } from "#lib/composer/returned.js";
-import { freshInput, placeInput } from "#lib/stores/inputs.js";
+import { findInputById, freshInput, isRetryableInput, placeInput } from "#lib/stores/inputs.js";
 
 export interface CancelDeps {
   clientCancel?: (
@@ -78,6 +78,12 @@ export interface RetryDeps {
   confirm?: (message: string) => boolean | Promise<boolean>;
 }
 
+function currentRetryInput(chat: ChatStore, source: InputView): InputView | null {
+  if (!source.id) return null;
+  const latest = findInputById(chat.inputs.values(), source.id);
+  return isRetryableInput(latest) && latest.id === source.id ? latest : null;
+}
+
 /**
  * Повторная отправка неподтверждённого сообщения как нового.
  * Создаёт новый ключ идемпотентности и передаёт retry_of, указывающий на предыдущий ввод (A4 G10).
@@ -86,6 +92,11 @@ export async function retryAsNew(
   input: InputView,
   deps?: RetryDeps,
 ): Promise<void> {
+  if (deps) {
+    if (!currentRetryInput(deps.chat, input)) return;
+  } else if (!isRetryableInput(input)) {
+    return;
+  }
   const warning =
     "Действие может быть выполнено повторно. Отправить как новое сообщение?";
   const confirmed = deps?.confirm
@@ -97,28 +108,33 @@ export async function retryAsNew(
   if (!confirmed) return;
   if (!deps) return;
 
+  // Пока открыто подтверждение, состояние доставки могло измениться: начинаем
+  // операцию и локальный пузырь только по актуальному вводу из карты чата.
+  const latest = currentRetryInput(deps.chat, input);
+  if (!latest) return;
+
   const newKey = crypto.randomUUID();
-  const retryTarget = input.id ?? input.key;
+  const retryTarget = latest.id;
 
   const body = {
     // У первого ввода ветки перед сообщением идёт история: без неё агент не узнал бы разговор.
-    content: (input.preface === undefined ? [input.text] : [input.preface, input.text]).map(
+    content: (latest.preface === undefined ? [latest.text] : [latest.preface, latest.text]).map(
       (text) => ({ type: "text" as const, text }),
     ),
-    attachment_ids: input.attachments.map((a) => a.attachment_id),
+    attachment_ids: latest.attachments.map((a) => a.attachment_id),
     retry_of: retryTarget,
   };
 
   const localInput = freshInput(
     newKey,
-    input.text,
+    latest.text,
     Date.now(),
-    input.attachments,
+    latest.attachments,
   );
   localInput.retryOf = retryTarget;
-  if (input.preface !== undefined) {
-    localInput.preface = input.preface;
-    localInput.parts = [input.preface, input.text];
+  if (latest.preface !== undefined) {
+    localInput.preface = latest.preface;
+    localInput.parts = [latest.preface, latest.text];
   }
   deps.chat.inputs.set(newKey, localInput);
 
