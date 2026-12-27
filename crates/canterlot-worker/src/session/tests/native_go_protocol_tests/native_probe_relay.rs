@@ -647,6 +647,13 @@ pub(super) async fn seed_attached_owner(
             };
             assert!(store.reserve_native_start_preparation(&start, admission)?);
             let mut owner = Ownership {
+                exec_dir: store
+                    .data_dir()
+                    .join("executions")
+                    .join(&start.execution_id)
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
                 execution_id: start.execution_id.clone(),
                 generation: start.execution_generation,
                 conversation_id: operation.start.as_ref().unwrap().conversation_id.clone(),

@@ -292,25 +292,37 @@ async fn g2_600_later_stop_does_not_wait_for_pending_scan() {
     .unwrap();
 }
 
-#[tokio::test]
-async fn g2_600_lost_response_and_replacement_links_never_prove() {
-    timeout(Duration::from_secs(20), async {
-        for replacement in [None, Some(true), Some(false)] {
-            let mut pair = Pair::start(true).await;
-            pair.begin().await;
-            if let Some(data) = replacement {
-                pair.worker.replace(data).await;
-            } else {
-                pair.worker.finished().await;
-            }
-            finish_scan(&mut pair.f).await;
-            pair.worker.audit(&pair.request).await;
-            pair.worker.received(false).await;
-            pair.close().await;
+async fn lost_response(replacement: Option<bool>) {
+    timeout(Duration::from_secs(10), async {
+        let mut pair = Pair::start(true).await;
+        pair.begin().await;
+        if let Some(data) = replacement {
+            pair.worker.replace(data).await;
+        } else {
+            pair.worker.finished().await;
         }
+        finish_scan(&mut pair.f).await;
+        pair.worker.audit(&pair.request).await;
+        pair.worker.received(false).await;
+        pair.close().await;
     })
     .await
     .unwrap();
+}
+
+#[tokio::test]
+async fn g2_600_lost_response_cannot_be_retried() {
+    lost_response(None).await;
+}
+
+#[tokio::test]
+async fn g2_600_replaced_data_loses_pending_proof() {
+    lost_response(Some(true)).await;
+}
+
+#[tokio::test]
+async fn g2_600_replaced_control_loses_pending_proof() {
+    lost_response(Some(false)).await;
 }
 
 #[tokio::test]
