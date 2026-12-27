@@ -1049,10 +1049,61 @@ async fn deliver_committed_issue(
     resume.send(()).unwrap();
 }
 
+// Оба журнала идут независимо. После простоя SJ задерживаем сначала
+// запись CJ, затем уже подготовленный ответ на ту же запись.
+async fn hold_storage_ack(
+    est: &Established<'_>,
+    draft: &InputDraft,
+    resume_cj: tokio::sync::oneshot::Sender<()>,
+) -> tokio::sync::oneshot::Sender<()> {
+    let cj = est.cj_journal.to_string();
+    let command = draft.command.to_string();
+    let seq = est
+        .hub
+        .faults
+        .batches()
+        .into_iter()
+        .filter(|batch| batch.journal_id == cj)
+        .flat_map(|batch| batch.records)
+        .find(|r| {
+            r.stored_command
+                .as_ref()
+                .is_some_and(|(id, attempt)| id == &command && *attempt == 1)
+        })
+        .expect("held CJ batch contains the issued input")
+        .seq;
+    let stored = i64::try_from(seq).unwrap();
+    assert!(facts(&est.pool, draft.command).await.is_empty());
+    assert!(
+        cursor_row(&est.pool, est.machine_id, est.cj_journal)
+            .await
+            .unwrap()
+            .1
+            < stored
+    );
+    assert!(!acknowledged(&est.hub, &cj, stored));
+
+    let ack = est.hub.faults.pause_next(Point::BeforeAckSend);
+    resume_cj.send(()).unwrap();
+    let resume_ack = ack.await.expect("held storage acknowledgement");
+    assert_eq!(
+        facts(&est.pool, draft.command).await,
+        vec![("stored".to_owned(), est.cj_journal, stored)]
+    );
+    assert!(est.hub.faults.acks().iter().any(|a| {
+        !a.dropped && a.range.journal_id == cj && a.range.up_to_seq >= seq && a.committed_seq >= seq
+    }));
+    assert!(!acknowledged(&est.hub, &cj, stored));
+    resume_ack
+}
+
 async fn wait_input_completed(
     est: &Established<'_>,
     draft: &InputDraft,
+    resume_cj: tokio::sync::oneshot::Sender<()>,
 ) -> Vec<(String, Uuid, i64)> {
+    let mut storage = Some(resume_cj);
+    let mut ack = None;
     let mut polls = 0u32;
     let mut observed = None;
     until(
@@ -1106,6 +1157,24 @@ async fn wait_input_completed(
                             && !*closed
                             && !*discarded
                     });
+            if done && storage.is_some() {
+                // Точка задержки ACK общая. Сначала пропускаем все ответы
+                // вплоть до простоя SJ, чтобы остановить именно ответ CJ.
+                let committed = cursor.as_ref().unwrap().1;
+                if acknowledged(&est.hub, &est.sj_journal.to_string(), committed) {
+                    let resume = hold_storage_ack(est, draft, storage.take().unwrap()).await;
+                    ack = Some((resume, done));
+                }
+                return false;
+            }
+            if let Some((resume, before_storage)) = ack.take() {
+                resume.send(()).unwrap();
+                assert_eq!(
+                    (before_storage, done),
+                    (false, false),
+                    "settlement returned early (before CJ storage, before covering CJ ACK)"
+                );
+            }
             if done {
                 observed = Some(facts_now);
                 return true;
@@ -1144,10 +1213,11 @@ async fn settle_and_reflect(
     est: &Established<'_>,
     input: &SubmittedInput,
     issue: &CommittedIssue,
+    resume_cj: tokio::sync::oneshot::Sender<()>,
 ) -> SettledSnapshot {
     let draft = &input.draft;
     let input_command_id = &input.input_command_id;
-    let completed_facts = wait_input_completed(est, draft).await;
+    let completed_facts = wait_input_completed(est, draft, resume_cj).await;
     assert_eq!((est.prompts)(), vec![NATIVE_INPUT_PROMPT.to_owned()]);
     assert_eq!((est.launches)(), 1);
     assert_eq!(est.guard.members().len(), 1);
@@ -1751,7 +1821,12 @@ pub async fn exercise_native_input(
     let winning = probe_persisted(&est, &input).await;
     assert!(winning.is_current());
     let (issue, grant) = commit_original_issue(&est, &input, winning).await;
+    let storage = est.hub.faults.pause_next(Point::BeforeCjCommit);
     deliver_committed_issue(&est, &input, &issue, grant).await;
-    let settled = settle_and_reflect(&est, &input, &issue).await;
+    let resume_cj = timeout(WAIT, storage)
+        .await
+        .expect("CJ storage barrier")
+        .unwrap();
+    let settled = settle_and_reflect(&est, &input, &issue, resume_cj).await;
     reconnect_and_stop(est, &input, &settled).await;
 }
