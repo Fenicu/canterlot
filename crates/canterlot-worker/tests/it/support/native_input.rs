@@ -19,7 +19,7 @@ use canterlot_hub::{
     go_policy,
     go_usage::{
         self, AuthenticatedConnection, PollReplyTrust, PollStart, PollStartRequest,
-        RecordedPollReply,
+        PublishedSnapshot, RecordedPollReply,
     },
     machines,
     session::{
@@ -65,6 +65,12 @@ use crate::support::{Behavior, Observed, ProtocolHub, TempSecrets, seed_npm_cach
 #[path = "pilot.rs"]
 mod pilot;
 use pilot::{WAIT, ms, until};
+
+pub const NATIVE_INPUT_PROMPT: &str = "synthetic native hub input";
+
+#[path = "native_input_flow.rs"]
+mod flow;
+pub use flow::exercise_native_input;
 
 fn frame(command: Command) -> ControlDown {
     ControlDown {
@@ -625,16 +631,20 @@ fn assert_start_evidence(
 fn spawn_registered_worker(
     config: WorkerConfig,
     root: &Path,
+    session: Option<SessionProbe>,
 ) -> (
     watch::Sender<bool>,
     watch::Receiver<SessionState>,
     tokio::task::JoinHandle<Result<(), WorkerError>>,
 ) {
     let store = WorkerStore::open(&config.data_dir).unwrap();
-    let worker = Worker::new(config, store)
+    let mut worker = Worker::new(config, store)
         .with_runtime_dir(root.join("rt"))
         .with_go_catalog_source(Arc::new(UnsupportedCatalogDiscovery))
         .with_release_gates(ReleaseGates::tests_with_native_input_and_catalog());
+    if let Some(session) = session {
+        worker = worker.with_session_probe(session);
+    }
     let state = worker.state();
     let (shutdown, rx) = watch::channel(false);
     let task = tokio::spawn(worker.run(rx));
@@ -723,6 +733,82 @@ fn usage_window(percent: u32, reset: DateTime<Utc>) -> GoUsagePollWindow {
     }
 }
 
+async fn publish_named_poll(
+    pool: &PgPool,
+    owner: Uuid,
+    machine_id: Uuid,
+    connection_id: Uuid,
+    restore: Uuid,
+    binding: &GoNativeExecutionBinding,
+    percents: [u32; 3],
+) -> PublishedSnapshot {
+    let started: DateTime<Utc> = sqlx::query_scalar("select statement_timestamp()")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    go_usage::request_poll_in_tx(&mut tx, owner, &binding.usage_source, started)
+        .await
+        .unwrap();
+    let request = PollStartRequest {
+        owner_id: owner,
+        account: binding.usage_source.clone(),
+        connection: AuthenticatedConnection {
+            machine_id,
+            connection_id,
+        },
+        restore_generation: restore,
+        reply_deadline: started + TimeDelta::minutes(1),
+    };
+    let poll = match go_usage::start_poll_in_tx(&mut tx, &request, started)
+        .await
+        .unwrap()
+    {
+        PollStart::Started(poll) => poll,
+        other => panic!("synthetic named poll did not start: {other:?}"),
+    };
+    tx.commit().await.unwrap();
+    let wire = poll.to_wire();
+    let reply = GoUsagePollResult {
+        account: wire.account,
+        profile_id: wire.profile_id,
+        binding_revision: wire.binding_revision,
+        attempt: wire.attempt,
+        restore_generation: wire.restore_generation,
+        connection_id: wire.connection_id,
+        success: Some(GoUsagePollSuccess {
+            fetched_at_ms: u64::try_from(started.timestamp_millis()).unwrap(),
+            rolling: Some(usage_window(percents[0], started + TimeDelta::hours(4))),
+            weekly: Some(usage_window(percents[1], started + TimeDelta::days(6))),
+            monthly: Some(usage_window(percents[2], started + TimeDelta::days(20))),
+        }),
+        failure: None,
+    };
+    let mut tx = pool.begin().await.unwrap();
+    let recorded = go_usage::record_reply_in_tx(
+        &mut tx,
+        PollReplyTrust {
+            owner_id: owner,
+            connection: AuthenticatedConnection {
+                machine_id,
+                connection_id,
+            },
+            restore_generation: restore,
+            hub_received_at: started,
+            next_due_at: started,
+        },
+        &reply,
+    )
+    .await
+    .unwrap();
+    let snapshot = match recorded {
+        RecordedPollReply::Published { snapshot, .. } => *snapshot,
+        other => panic!("synthetic named poll did not publish: {other:?}"),
+    };
+    tx.commit().await.unwrap();
+    snapshot
+}
+
 async fn seed_paid_usage(
     pool: &PgPool,
     owner: Uuid,
@@ -766,70 +852,16 @@ async fn seed_paid_usage(
     .unwrap();
 
     // Синтетический успешный именованный замер через настоящие переходы опроса.
-    let started: DateTime<Utc> = sqlx::query_scalar("select statement_timestamp()")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    let mut tx = pool.begin().await.unwrap();
-    go_usage::request_poll_in_tx(&mut tx, owner, &binding.usage_source, started)
-        .await
-        .unwrap();
-    let request = PollStartRequest {
-        owner_id: owner,
-        account: binding.usage_source.clone(),
-        connection: AuthenticatedConnection {
-            machine_id,
-            connection_id,
-        },
-        restore_generation: restore,
-        reply_deadline: started + TimeDelta::minutes(1),
-    };
-    let poll = match go_usage::start_poll_in_tx(&mut tx, &request, started)
-        .await
-        .unwrap()
-    {
-        PollStart::Started(poll) => poll,
-        other => panic!("synthetic named poll did not start: {other:?}"),
-    };
-    tx.commit().await.unwrap();
-    let wire = poll.to_wire();
-    let reply = GoUsagePollResult {
-        account: wire.account,
-        profile_id: wire.profile_id,
-        binding_revision: wire.binding_revision,
-        attempt: wire.attempt,
-        restore_generation: wire.restore_generation,
-        connection_id: wire.connection_id,
-        success: Some(GoUsagePollSuccess {
-            fetched_at_ms: u64::try_from(started.timestamp_millis()).unwrap(),
-            rolling: Some(usage_window(5, started + TimeDelta::hours(4))),
-            weekly: Some(usage_window(25, started + TimeDelta::days(6))),
-            monthly: Some(usage_window(55, started + TimeDelta::days(20))),
-        }),
-        failure: None,
-    };
-    let mut tx = pool.begin().await.unwrap();
-    let recorded = go_usage::record_reply_in_tx(
-        &mut tx,
-        PollReplyTrust {
-            owner_id: owner,
-            connection: AuthenticatedConnection {
-                machine_id,
-                connection_id,
-            },
-            restore_generation: restore,
-            hub_received_at: started,
-            next_due_at: started,
-        },
-        &reply,
+    let snapshot = publish_named_poll(
+        pool,
+        owner,
+        machine_id,
+        connection_id,
+        restore,
+        binding,
+        [5, 25, 55],
     )
-    .await
-    .unwrap();
-    let snapshot = match recorded {
-        RecordedPollReply::Published { snapshot, .. } => *snapshot,
-        other => panic!("synthetic named poll did not publish: {other:?}"),
-    };
-    tx.commit().await.unwrap();
+    .await;
     assert_eq!(snapshot.owner_id, owner);
     assert_eq!(snapshot.machine_id, machine_id);
     assert_eq!(snapshot.connection_id, connection_id);
@@ -1025,14 +1057,46 @@ async fn assert_healthy_start_cursors(
     losses
 }
 
-pub async fn establish_start(
+struct Established<'a> {
+    hub: TestHub,
+    pool: PgPool,
+    config: WorkerConfig,
+    guard: ProcessGuard,
+    #[allow(dead_code)]
+    secrets: TempSecrets,
+    owner: Uuid,
+    machine_id: Uuid,
+    credential: Vec<u8>,
+    binding: GoNativeExecutionBinding,
+    conversation: Uuid,
+    execution: Uuid,
+    start: Command,
+    start_operation: Uuid,
+    cj_journal: Uuid,
+    sj_journal: Uuid,
+    restore: Uuid,
+    connection: Uuid,
+    control_now: approval::ExecutionControl,
+    established_now: bool,
+    established_facts: Vec<(String, Uuid, i64)>,
+    loss_checkpoints: Vec<(Uuid, i64, i64)>,
+    image: serde_json::Value,
+    session: SessionProbe,
+    shutdown: watch::Sender<bool>,
+    state: watch::Receiver<SessionState>,
+    task: tokio::task::JoinHandle<Result<(), WorkerError>>,
+    prompts: &'a (dyn Fn() -> Vec<String> + 'a),
+    launches: &'a (dyn Fn() -> usize + 'a),
+}
+
+async fn establish_start_fixture<'a>(
     pool: PgPool,
     mut config: WorkerConfig,
     mut pin: GoNativeExecutionBinding,
     spec: &StartSpec,
-    prompts: impl Fn() -> Vec<String>,
-    launches: impl Fn() -> usize,
-) {
+    prompts: &'a (dyn Fn() -> Vec<String> + 'a),
+    launches: &'a (dyn Fn() -> usize + 'a),
+) -> Established<'a> {
     let hub = testkit::spawn_test_hub_with(
         pool.clone(),
         TestHubOptions {
@@ -1046,6 +1110,7 @@ pub async fn establish_start(
     let secrets = TempSecrets::new();
     let owner = hub.installation.owner_id;
     let machine = machines::add(&pool, owner, "fixture").await.unwrap();
+    let credential = Sha256::digest(machine.token.as_bytes()).to_vec();
     let machine_id = machine.machine_id;
     config.machine_id = machine_id;
     config.installation_id = hub.installation.installation_id;
@@ -1070,7 +1135,7 @@ pub async fn establish_start(
     let restore = config.restore_generation;
 
     let (registration_shutdown, mut registration_state, registration_task) =
-        spawn_registered_worker(config.clone(), &root);
+        spawn_registered_worker(config.clone(), &root, None);
     wait_live(&mut registration_state, "native registration live").await;
     let (connection_id, candidate) = wait_live_catalog(
         &hub,
@@ -1224,7 +1289,7 @@ pub async fn establish_start(
             .await
             .unwrap();
     assert!(!unapproved_exists);
-    assert!(prompts().is_empty());
+    assert!((prompts)().is_empty());
 
     let control = approval::ExecutionControl::capture(&hub.registry, scope)
         .expect("live registration control before reservation");
@@ -1325,8 +1390,8 @@ pub async fn establish_start(
     assert!(!established(&pool, &hub, control, key).await);
     let image = operation_image(&pool, command_id).await;
     assert_eq!(guard.members().len(), 0);
-    assert_eq!(launches(), 0);
-    assert!(prompts().is_empty());
+    assert_eq!((launches)(), 0);
+    assert!((prompts)().is_empty());
 
     stop_worker(registration_shutdown, registration_task).await;
     until("registration connection gone", async || {
@@ -1336,8 +1401,8 @@ pub async fn establish_start(
 
     bootstrap(&config, &root, start.clone()).await;
     assert_eq!(guard.members().len(), 1);
-    assert_eq!(launches(), 1);
-    assert!(prompts().is_empty());
+    assert_eq!((launches)(), 1);
+    assert!((prompts)().is_empty());
     assert!(hub.registry.session_info(machine_id).is_none());
     assert!(facts(&pool, command_id).await.is_empty());
     assert!(!established(&pool, &hub, control, key).await);
@@ -1354,7 +1419,9 @@ pub async fn establish_start(
 
     let cj_pause = hub.faults.pause_next(Point::BeforeCjCommit);
     let sj_pause = hub.faults.pause_next(Point::BeforeSjCommit);
-    let (shutdown, mut state, task) = spawn_registered_worker(config.clone(), &root);
+    let session = SessionProbe::default();
+    let (shutdown, mut state, task) =
+        spawn_registered_worker(config.clone(), &root, Some(session.clone()));
     let cj_release = timeout(WAIT, cj_pause)
         .await
         .expect("CJ commit barrier")
@@ -1364,8 +1431,8 @@ pub async fn establish_start(
         "CJ pause receiver was cancelled before release"
     );
     assert!(facts(&pool, command_id).await.is_empty());
-    assert_eq!(launches(), 1);
-    assert!(prompts().is_empty());
+    assert_eq!((launches)(), 1);
+    assert!((prompts)().is_empty());
     cj_release.send(()).unwrap();
     let sj_release = timeout(WAIT, sj_pause)
         .await
@@ -1495,9 +1562,86 @@ pub async fn establish_start(
     .unwrap();
     assert_eq!(counts, (1, 1, 0));
     assert_eq!(guard.members().len(), 1);
-    assert_eq!(launches(), 1);
-    assert!(prompts().is_empty());
+    assert_eq!((launches)(), 1);
+    assert!((prompts)().is_empty());
 
+    Established {
+        hub,
+        pool,
+        config,
+        guard,
+        secrets,
+        owner,
+        machine_id,
+        credential,
+        binding,
+        conversation,
+        execution,
+        start,
+        start_operation: operation,
+        cj_journal,
+        sj_journal,
+        restore,
+        connection: live_connection,
+        control_now,
+        established_now,
+        established_facts,
+        loss_checkpoints,
+        image,
+        session,
+        shutdown,
+        state,
+        task,
+        prompts,
+        launches,
+    }
+}
+
+pub async fn establish_start(
+    pool: PgPool,
+    config: WorkerConfig,
+    pin: GoNativeExecutionBinding,
+    spec: &StartSpec,
+    prompts: impl Fn() -> Vec<String>,
+    launches: impl Fn() -> usize,
+) {
+    let est = establish_start_fixture(pool, config, pin, spec, &prompts, &launches).await;
+    let Established {
+        hub,
+        pool,
+        config,
+        guard,
+        secrets: _secrets,
+        owner,
+        machine_id,
+        credential: _credential,
+        binding,
+        conversation,
+        execution,
+        start,
+        start_operation: operation,
+        cj_journal,
+        sj_journal,
+        restore,
+        connection: live_connection,
+        control_now,
+        established_now,
+        established_facts,
+        loss_checkpoints,
+        image,
+        session: _session,
+        shutdown,
+        mut state,
+        task,
+        prompts,
+        launches,
+    } = est;
+    let command_id = start.command_id.parse::<Uuid>().unwrap();
+    let key = testkit::NativeOperationKey {
+        conversation,
+        operation_id: operation,
+        command: &start,
+    };
     let cursors_before = (
         cursor_row(&pool, machine_id, cj_journal).await,
         cursor_row(&pool, machine_id, sj_journal).await,
@@ -1515,7 +1659,7 @@ pub async fn establish_start(
         owner,
         machine_id,
         restore,
-        &pin,
+        &binding,
         "replayed native profile",
     )
     .await;
