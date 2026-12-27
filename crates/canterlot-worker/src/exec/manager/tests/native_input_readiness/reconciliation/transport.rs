@@ -64,7 +64,13 @@ async fn probe(f: &mut Fixture, flag: Option<bool>) -> Option<GoNativeInputDeliv
     let (tx, mut rx) = mpsc::channel(1);
     let correlation = f.correlation();
     f.control
-        .try_reconcilable_probe(correlation.clone(), &tx, &capabilities(), &capabilities())
+        .try_reconcilable_probe(
+            correlation.clone(),
+            &tx,
+            &capabilities(),
+            &capabilities(),
+            NativeHubLink::input_deadline(),
+        )
         .await;
     let native_probe::Ingress::Probe(request) = f.ingress().await else {
         panic!("probe not admitted");
@@ -186,8 +192,14 @@ async fn ready() -> (Fixture, GoNativeInputDelivery, Request) {
 }
 
 async fn observe(link: &NativeHubLink, req: &Request) -> Option<Reply> {
-    link.observe_native_input(req, &capabilities(), &capabilities())
-        .await
+    link.observe_native_input(
+        req,
+        &capabilities(),
+        &capabilities(),
+        link.issued_input(req)?,
+        NativeHubLink::input_deadline(),
+    )
+    .await
 }
 
 async fn run_actor<T>(actor: &mut Actor, task: impl std::future::Future<Output = T>) -> T {
@@ -615,13 +627,25 @@ async fn g2_597_missing_negotiation_and_old_peers_cannot_upgrade() {
     let caps = capabilities();
     assert!(
         f.control
-            .observe_native_input(&req, &caps, &caps[..2])
+            .observe_native_input(
+                &req,
+                &caps,
+                &caps[..2],
+                f.control.issued_input(&req).unwrap(),
+                NativeHubLink::input_deadline()
+            )
             .await
             .is_none()
     );
     assert!(
         f.control
-            .observe_native_input(&req, &caps[..2], &caps)
+            .observe_native_input(
+                &req,
+                &caps[..2],
+                &caps,
+                f.control.issued_input(&req).unwrap(),
+                NativeHubLink::input_deadline()
+            )
             .await
             .is_none()
     );
@@ -707,4 +731,27 @@ async fn g2_597_requires_unchanged_paid_binding_and_non_owner_text() {
         assert!(f.no_frame());
         f.close().await;
     }
+}
+
+#[tokio::test]
+async fn g2_600_catalog_gate_never_requests_an_audit() {
+    let mut f = text_fixture().await;
+    let flag = attach(
+        &mut f,
+        ReleaseGates::tests_with_native_input_and_catalog(),
+        capabilities(),
+    )
+    .await;
+    f.close().await;
+    assert_eq!(flag, None, "catalog gate requested a negotiated Attach");
+}
+
+#[tokio::test]
+async fn g2_600_manager_gate_must_also_be_native_only() {
+    let f = text_fixture().await;
+    f.manager
+        .set_release_gates(ReleaseGates::tests_with_native_input_and_catalog());
+    f.manager.set_input_reconciliation_for_tests(ENABLED);
+    assert!(!f.manager.input_reconciliation_enabled());
+    f.close().await;
 }

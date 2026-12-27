@@ -3262,7 +3262,7 @@ fn named_go_outcome_is_validated_before_enqueue() {
     );
 }
 
-mod native_go_protocol_tests {
+pub(crate) mod native_go_protocol_tests {
     use super::support;
     use crate::session::{SessionState, Worker};
     use crate::store::WorkerStore;
@@ -3561,6 +3561,8 @@ mod native_go_protocol_tests {
         assert_eq!(reason, "local_native_machine_mismatch");
     }
 
+    #[cfg(feature = "test-seams")]
+    pub(crate) mod input_audit;
     #[cfg(feature = "test-seams")]
     mod native_probe_relay;
 

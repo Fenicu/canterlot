@@ -22,9 +22,21 @@ use tokio_util::sync::CancellationToken;
 const LIMIT: Duration = Duration::from_secs(2);
 
 pub(super) struct Baseline {
+    pub(super) data: Option<tokio::sync::watch::Receiver<bool>>,
+    pub(super) deadline: Instant,
     cj: JournalCursor,
     agreed: [String; 3],
     pub(super) retired: CancellationToken,
+}
+
+impl Baseline {
+    pub(super) fn expired(&self) -> bool {
+        Instant::now() >= self.deadline
+            || self
+                .data
+                .as_ref()
+                .is_some_and(|data| !matches!(data.has_changed(), Ok(false)))
+    }
 }
 
 // Только эти три возможности нужны для повторной проверки согласования.
@@ -198,7 +210,8 @@ impl Actor {
     }
 }
 
-struct Source {
+pub(crate) struct Source {
+    registration: mpsc::WeakUnboundedSender<Msg>,
     socket: Arc<Socket>,
     ingress: mpsc::Sender<Ingress>,
     original: Arc<Probe>,
@@ -206,7 +219,7 @@ struct Source {
     witness: NativeInputWitness,
     sj: JournalCursor,
     epoch: u64,
-    _permit: tokio::sync::OwnedSemaphorePermit,
+    permit: Arc<tokio::sync::OwnedSemaphorePermit>,
 }
 
 impl Drop for Source {
@@ -221,17 +234,30 @@ impl Drop for Source {
     }
 }
 
-// Вызовы принадлежат будущему обработчику Control. Обычный try_probe
-// не включает сверку даже при расширенном Attached.
-#[cfg_attr(not(test), allow(dead_code))]
 impl NativeHubLink {
+    // Копию версии Data никогда не продвигаем. Даже два слитых уведомления
+    // об обрыве и восстановлении оставляют исходный замер недействительным.
+    pub(crate) fn original_data_live(&self) -> bool {
+        self.original_data
+            .as_ref()
+            .is_none_or(|data| matches!(data.has_changed(), Ok(false)))
+    }
+
+    pub(crate) fn input_deadline() -> Instant {
+        Instant::now() + LIMIT
+    }
+
     pub(crate) async fn try_reconcilable_probe(
         &self,
         request: GoNativeInputProbe,
         reply_to: &mpsc::Sender<ControlUp>,
         offered: &[String],
         accepted: &[String],
+        deadline: Instant,
     ) {
+        if Instant::now() >= deadline {
+            return;
+        }
         let Some(dispatch) = self.dispatch.as_ref().filter(|d| d.is_live()) else {
             return;
         };
@@ -263,13 +289,19 @@ impl NativeHubLink {
             && self.shared.hub_go_native_execution.load(Ordering::SeqCst)
         {
             let job = self.shared.store.call(|slot| Ok(open(slot)?.cj_cursor()?));
-            let Ok(Ok(cj)) = timeout_at(Instant::now() + LIMIT, job).await else {
+            let Ok(Ok(cj)) = timeout_at(deadline, job).await else {
                 return;
             };
-            if socket.closed.is_cancelled() || !dispatch.is_live() {
+            if socket.closed.is_cancelled()
+                || !dispatch.is_live()
+                || !self.original_data_live()
+                || Instant::now() >= deadline
+            {
                 return;
             }
             Some(Box::new(Baseline {
+                data: self.original_data.clone(),
+                deadline,
                 cj,
                 // До обращения к хранилищу проверены оба списка Control.
                 agreed: capabilities(),
@@ -287,7 +319,7 @@ impl NativeHubLink {
         }));
     }
 
-    fn source(&self, request: &Request) -> Option<Source> {
+    pub(crate) fn issued_input(&self, request: &Request) -> Option<Source> {
         let dispatch = self.dispatch.as_ref().filter(|d| d.is_live())?;
         let key = request.observation.as_ref()?;
         let probe = key.correlation.as_ref()?;
@@ -308,14 +340,19 @@ impl NativeHubLink {
         {
             return None;
         }
+        let sj = ready.trace.ready_sj.as_ref()?;
+        if sj.journal_id != key.sj_journal_id {
+            return None;
+        }
         Some(Source {
-            _permit: socket.budget.clone().try_acquire_owned().ok()?,
+            registration: route.registration.clone(),
+            permit: Arc::new(socket.budget.clone().try_acquire_owned().ok()?),
             socket,
             ingress: route.send.clone(),
             original: ready.original.clone(),
             wrapper: ready.trace.pinned.clone()?,
             witness: NativeInputWitness(Arc::downgrade(&ready.trace.identity)),
-            sj: ready.trace.ready_sj.clone()?,
+            sj: sj.clone(),
             epoch: route.epoch,
         })
     }
@@ -328,9 +365,12 @@ impl NativeHubLink {
         request: &Request,
         offered: &[String],
         accepted: &[String],
+        source: Source,
+        deadline: Instant,
     ) -> Option<Reply> {
-        let deadline = Instant::now() + LIMIT;
-        let source = self.source(request)?;
+        if !self.dispatch.as_ref()?.same_link(&source.original.dispatch) {
+            return None;
+        }
         let baseline = source.original.baseline.as_ref()?;
         tokio::select! {
             biased;
@@ -350,6 +390,28 @@ impl NativeHubLink {
         accepted: &[String],
         deadline: Instant,
     ) -> Option<Reply> {
+        if Instant::now() >= deadline || !self.original_data_live() {
+            return None;
+        }
+        // На живом Control после очередей сеанса проходим очередь обычных
+        // команд актора. Разрешение остаётся и у сообщения до обработки,
+        // чтобы при таймаутах за зависшим актором не росла очередь барьеров.
+        if self.original_data.is_some() {
+            let (reply, result) = oneshot::channel();
+            source
+                .registration
+                .upgrade()?
+                .send(Msg::InputBarrier {
+                    epoch: source.epoch,
+                    permit: source.permit.clone(),
+                    reply,
+                })
+                .ok()?;
+            result.await.ok()?;
+            if Instant::now() >= deadline || !self.original_data_live() {
+                return None;
+            }
+        }
         let key = request.observation.as_ref()?;
         let baseline = source.original.baseline.as_ref()?;
         let ready = GoNativeInputReadinessReply {
@@ -395,6 +457,9 @@ impl NativeHubLink {
             return None;
         }
         drop(delivery);
+        if Instant::now() >= deadline {
+            return None;
+        }
         let (retired, cut) = reconciliation::retire(
             self.shared.clone(),
             source.witness.clone(),
@@ -411,7 +476,8 @@ impl NativeHubLink {
             binding_sha256: issuance.binding_digest.clone(),
             delivery_sha256: issuance.delivery_digest.clone(),
         };
-        if !covers(&initial, &baseline.cj)
+        if Instant::now() >= deadline
+            || !covers(&initial, &baseline.cj)
             || issuance.probe != source.original.request
             || issuance.offer_id != key.offer_id
             || issuance.command_digest != request.command_sha256
@@ -436,6 +502,9 @@ impl NativeHubLink {
             })))
             .ok()?;
         let response = receive.await.ok()?;
+        if Instant::now() >= deadline {
+            return None;
+        }
         let (retired, cut) = retired.recheck(self.shared.clone(), issuance).await?;
         let mut reply = Reply {
             observation: Some(key.clone()),

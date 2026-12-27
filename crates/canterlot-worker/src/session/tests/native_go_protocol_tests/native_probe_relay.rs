@@ -556,7 +556,9 @@ async fn reply_to_offer(
     .unwrap();
 }
 
-async fn next_readiness_reply(hub: &mut support::ProtocolHub) -> GoNativeInputReadinessReply {
+pub(super) async fn next_readiness_reply(
+    hub: &mut support::ProtocolHub,
+) -> GoNativeInputReadinessReply {
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             if let support::Observed::Control(message) = hub.event().await
@@ -621,7 +623,7 @@ async fn next_ipc(peer: &mut tokio::net::UnixStream) -> control_to_supervisor::M
     .expect("IPC progress barrier")
 }
 
-async fn seed_attached_owner(
+pub(super) async fn seed_attached_owner(
     store: crate::session_store::StoreClient,
     start: Command,
     journal: Uuid,
@@ -645,6 +647,13 @@ async fn seed_attached_owner(
             };
             assert!(store.reserve_native_start_preparation(&start, admission)?);
             let mut owner = Ownership {
+                exec_dir: store
+                    .data_dir()
+                    .join("executions")
+                    .join(&start.execution_id)
+                    .to_str()
+                    .unwrap()
+                    .to_owned(),
                 execution_id: start.execution_id.clone(),
                 generation: start.execution_generation,
                 conversation_id: operation.start.as_ref().unwrap().conversation_id.clone(),

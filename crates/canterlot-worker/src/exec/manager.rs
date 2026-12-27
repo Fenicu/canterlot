@@ -66,6 +66,12 @@ const MAX_ACTOR_RESTARTS: u32 = 3;
 
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Msg {
+    #[cfg(feature = "test-seams")]
+    InputBarrier {
+        epoch: u64,
+        permit: Arc<tokio::sync::OwnedSemaphorePermit>,
+        reply: tokio::sync::oneshot::Sender<()>,
+    },
     Command(Command),
     NativeCommand(Command, super::NativeDispatch),
     SjAck(u64),
@@ -3537,6 +3543,19 @@ impl Actor {
 
     async fn on_msg(&mut self, message: Msg) -> Result<(), ExecError> {
         match message {
+            #[cfg(feature = "test-seams")]
+            Msg::InputBarrier {
+                epoch,
+                permit,
+                reply,
+            } => {
+                drop(permit);
+                if self.attachment_epoch == epoch && self.link.is_some() && self.waiting.is_empty()
+                {
+                    let _ = reply.send(());
+                }
+                Ok(())
+            }
             Msg::MachineShutdown { deadline, reply } => {
                 // Отзываем право загрузки сразу, не ждём её завершения перед Stop.
                 self.invalidate_input_offer(None);
@@ -5734,23 +5753,8 @@ pub(crate) fn install_probe_test_actor(
     caps: Vec<String>,
     started: Option<Uuid>,
 ) -> crate::session_store::StoreClient {
-    let Some(Kind::GoNativeStart(operation)) = start.kind else {
-        panic!("probe fixture requires native start");
-    };
-    let id = Uuid::parse_str(&start.execution_id).unwrap();
-    let (sender, receiver) = mpsc::unbounded_channel();
-    let shared = manager.shared();
-    let mut actor = Actor::new(shared.clone(), id, start.execution_generation, receiver);
-    actor.native_binding = operation.binding;
-    if started.is_some() {
-        let conversation = operation.start.unwrap().conversation_id.parse().unwrap();
-        tests::catalog_execution(&shared, id, conversation, start.execution_generation);
-        actor.cli_started = true;
-    }
-    actor.registration = Some(sender.downgrade());
-    shared.actors.lock().unwrap().insert(id, sender);
     let (read, write) = socket.into_split();
-    actor.relink(spawn::Linked {
+    let linked = spawn::Linked {
         read,
         write,
         attached: canterlot_proto::worker::ipc::Attached {
@@ -5760,8 +5764,59 @@ pub(crate) fn install_probe_test_actor(
             ipc_capabilities: caps,
             ..Default::default()
         },
-    });
+    };
+    install_attached_actor(manager.shared(), start, started.is_some(), linked, None)
+}
+
+#[cfg(all(test, feature = "test-seams"))]
+pub(crate) async fn install_paired_actor(
+    shared: Arc<Shared>,
+    start: Command,
+    socket: &Path,
+    secret: &[u8],
+) {
+    let (linked, attach) = spawn::connect_attach_negotiated(
+        socket,
+        secret,
+        start.execution_id.parse().unwrap(),
+        start.execution_generation,
+        Some(std::process::id()),
+        None,
+        shared.input_reconciliation_gates(true),
+    )
+    .await
+    .unwrap();
+    linked.write.writable().await.unwrap();
+    install_attached_actor(shared, start, true, linked, attach);
+}
+
+#[cfg(all(test, feature = "test-seams"))]
+fn install_attached_actor(
+    shared: Arc<Shared>,
+    start: Command,
+    started: bool,
+    linked: spawn::Linked,
+    attach: Option<bool>,
+) -> crate::session_store::StoreClient {
+    let Some(Kind::GoNativeStart(operation)) = start.kind else {
+        panic!("probe fixture requires native start");
+    };
+    let id = Uuid::parse_str(&start.execution_id).unwrap();
+    let (sender, receiver) = mpsc::unbounded_channel();
+    let mut actor = Actor::new(shared.clone(), id, start.execution_generation, receiver);
+    actor.native_binding = operation.binding;
+    if started {
+        let conversation = operation.start.unwrap().conversation_id.parse().unwrap();
+        tests::catalog_execution(&shared, id, conversation, start.execution_generation);
+        actor.cli_started = true;
+    }
+    actor.registration = Some(sender.downgrade());
+    shared.actors.lock().unwrap().insert(id, sender);
+    actor.relink_negotiated(linked, attach);
     shared.tasks.lock().unwrap().push(tokio::spawn(async move {
+        if attach.is_some() {
+            actor.apply_hub().await.unwrap();
+        }
         actor.main_loop().await.unwrap();
     }));
     shared.store.clone()

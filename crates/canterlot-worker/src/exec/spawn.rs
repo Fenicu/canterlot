@@ -309,7 +309,15 @@ pub(super) async fn connect_attach_negotiated(
     wait: Option<Duration>,
     gates: canterlot_proto::release::ReleaseGates,
 ) -> Result<(Linked, Option<bool>), ExecError> {
-    let reconcile = (cfg!(feature = "test-seams") && gates.go_native_execution()).then_some(true);
+    #[cfg(feature = "test-seams")]
+    let reconcile = (gates
+        == canterlot_proto::release::ReleaseGates::tests_with_go_native_execution())
+    .then_some(true);
+    #[cfg(not(feature = "test-seams"))]
+    let reconcile = {
+        let _ = gates;
+        None
+    };
     let started = tokio::time::Instant::now();
     let connect = async {
         loop {
