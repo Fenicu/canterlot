@@ -721,3 +721,13 @@ async fn g2_600_catalog_gate_never_requests_an_audit() {
     f.close().await;
     assert_eq!(flag, None, "catalog gate requested a negotiated Attach");
 }
+
+#[tokio::test]
+async fn g2_600_manager_gate_must_also_be_native_only() {
+    let f = text_fixture().await;
+    f.manager
+        .set_release_gates(ReleaseGates::tests_with_native_input_and_catalog());
+    f.manager.set_input_reconciliation_for_tests(ENABLED);
+    assert!(!f.manager.input_reconciliation_enabled());
+    f.close().await;
+}

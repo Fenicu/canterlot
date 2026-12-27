@@ -343,3 +343,28 @@ async fn g2_600_unaccepted_control_keeps_legacy_ready_and_stop() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn g2_600_interrupted_pending_offer_cannot_restart_with_fresh_nonce() {
+    timeout(Duration::from_secs(10), async {
+        let mut pair = Pair::start(true).await;
+        let mut blocker = pair.manual(Frame::Stop);
+        blocker.execution_id = Uuid::new_v4().to_string();
+        pair.worker.send(Hub::Command(blocker.clone())).await;
+        pair.worker.stored(&blocker).await;
+        pair.worker.audit(&pair.request).await;
+        assert!(pair.worker.received(true).await.2);
+        let stop = pair.manual(Frame::Stop);
+        pair.worker.send(Hub::Command(stop.clone())).await;
+        pair.request.observation.as_mut().unwrap().observation_id = Uuid::new_v4().to_string();
+        pair.worker.audit(&pair.request).await;
+        pair.worker.received(false).await;
+        pair.worker.gate.notify_one();
+        pair.worker.stored(&stop).await;
+        pair.worker.gate.notify_one();
+        pair.step(Frame::Stop).await;
+        pair.close().await;
+    })
+    .await
+    .unwrap();
+}
