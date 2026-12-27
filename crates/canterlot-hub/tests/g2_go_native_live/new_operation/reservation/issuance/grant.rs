@@ -19,10 +19,11 @@ use prost::Message;
 use sha2::{Digest, Sha256};
 use sqlx::PgPool;
 
-const GRANT_OFFERS: [&str; 5] = [
+const GRANT_OFFERS: [&str; 6] = [
     PILOT,
     V1,
     NATIVE,
+    CAPABILITY_GO_NATIVE_EXECUTION_V1,
     CAPABILITY_DATA_INCARNATION_V1,
     CAPABILITY_GO_NATIVE_INPUT_READY_V1,
 ];
@@ -580,12 +581,181 @@ fn delivered_wrappers(frames: &[pb::ControlDown]) -> usize {
         .count()
 }
 
+fn ordinary_marker(execution: Uuid) -> (Uuid, pb::ControlDown) {
+    let id = Uuid::now_v7();
+    (
+        id,
+        pb::ControlDown {
+            msg: Some(pb::control_down::Msg::Command(pb::Command {
+                command_id: id.to_string(),
+                execution_id: execution.to_string(),
+                execution_generation: 1,
+                dispatch_attempt: 1,
+                kind: Some(pb::command::Kind::StopExecution(pb::StopExecution {
+                    force: false,
+                })),
+            })),
+        },
+    )
+}
+
+async fn send_marker(n: &GrantNative) -> Uuid {
+    let (id, marker) = ordinary_marker(n.execution);
+    n.g.f
+        .hub
+        .registry
+        .command_sender(n.g.f.machine.machine_id)
+        .unwrap()
+        .try_send(marker)
+        .unwrap();
+    id
+}
+
+async fn drain_until_marker(peer: &mut Peer, marker_id: Uuid) -> Vec<pb::ControlDown> {
+    let mut frames = Vec::new();
+    loop {
+        let frame = next_down(peer).await;
+        let done = matches!(
+            frame.msg.as_ref(),
+            Some(pb::control_down::Msg::Command(pb::Command { command_id, .. }))
+                if command_id.parse::<Uuid>().ok() == Some(marker_id)
+        );
+        frames.push(frame);
+        if done {
+            return frames;
+        }
+    }
+}
+
+async fn assert_control_alive(peer: &mut Peer, seq: u64) {
+    let frames = heartbeat_until_ack(peer, seq).await;
+    assert_eq!(
+        delivered_wrappers(&frames),
+        0,
+        "heartbeat liveness must not carry a delayed wrapper"
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum GrantMutation {
     None,
     Cancel,
     Stop,
     PauseStop,
+}
+
+async fn input_row(n: &GrantNative, input_id: Uuid) -> (String, bool, i64) {
+    sqlx::query_as("select state,cancel_requested,input_seq from inputs where id=$1")
+        .bind(input_id)
+        .fetch_one(&n.g.f.pool)
+        .await
+        .unwrap()
+}
+
+async fn pending_target_controls(n: &GrantNative, command_id: Uuid) -> Vec<(String, Uuid, String)> {
+    sqlx::query_as(
+        "select kind,target_command_id,coalesce(payload->>'target_dispatch_attempt','')
+           from commands
+          where target_command_id=$1 and delivery_state<>'completed'
+            and kind in ('cancel_input','withdraw_input')
+          order by id",
+    )
+    .bind(command_id)
+    .fetch_all(&n.g.f.pool)
+    .await
+    .unwrap()
+}
+
+async fn settle_mutation_postcondition(
+    n: &GrantNative,
+    draft: &GrantDraft,
+    mutation: GrantMutation,
+) {
+    let input = input_row(n, draft.input).await;
+    assert_eq!(input.0, "dispatched", "{mutation:?}");
+    let slot: (String, Option<Uuid>, Option<i32>) = sqlx::query_as(
+        "select run_slot,run_slot_input_id,run_slot_attempt from queue_state where conversation_id=$1",
+    )
+    .bind(n.conversation)
+    .fetch_one(&n.g.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        slot,
+        ("dispatching".into(), Some(draft.input), Some(1)),
+        "{mutation:?}"
+    );
+    let intent_count: i64 =
+        sqlx::query_scalar("select count(*) from go_native_transfer_intents where command_id=$1")
+            .bind(draft.command)
+            .fetch_one(&n.g.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(intent_count, 1, "{mutation:?}");
+    let assignment: String =
+        sqlx::query_scalar("select state from quota_turn_assignments where turn_id=$1")
+            .bind(draft.command)
+            .fetch_one(&n.g.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(assignment, "assigned", "{mutation:?}");
+    match mutation {
+        GrantMutation::None => {
+            assert!(!input.1, "no cancellation");
+            assert!(pending_target_controls(n, draft.command).await.is_empty());
+        }
+        GrantMutation::Cancel => {
+            assert!(input.1, "cancel_requested must commit");
+            let controls = pending_target_controls(n, draft.command).await;
+            assert_eq!(controls.len(), 1, "exact cancel control: {controls:?}");
+            assert_eq!(controls[0].0, "cancel_input");
+            assert_eq!(controls[0].2, "1");
+        }
+        GrantMutation::Stop => {
+            assert!(!input.1);
+            let controls = pending_target_controls(n, draft.command).await;
+            assert_eq!(controls.len(), 1, "exact withdraw control: {controls:?}");
+            assert_eq!(controls[0].0, "withdraw_input");
+            assert_eq!(controls[0].2, "1");
+            let stop_seq: Option<i64> =
+                sqlx::query_scalar("select owner_stop_input_seq from executions where id=$1")
+                    .bind(n.execution)
+                    .fetch_one(&n.g.f.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(stop_seq, Some(input.2));
+        }
+        GrantMutation::PauseStop => {
+            assert!(!input.1);
+            let pauses: serde_json::Value = sqlx::query_scalar(
+                "select pause_reasons from queue_state where conversation_id=$1",
+            )
+            .bind(n.conversation)
+            .fetch_one(&n.g.f.pool)
+            .await
+            .unwrap();
+            assert!(
+                pauses.to_string().contains("user_stop"),
+                "pause must commit: {pauses}"
+            );
+            let controls = pending_target_controls(n, draft.command).await;
+            assert_eq!(
+                controls.len(),
+                1,
+                "pause stop withdraw target: {controls:?}"
+            );
+            assert_eq!(controls[0].0, "withdraw_input");
+            let stopping: bool = sqlx::query_scalar(
+                "select exists(select 1 from commands where execution_id=$1
+                    and kind='stop_execution' and delivery_state<>'completed')",
+            )
+            .bind(n.execution)
+            .fetch_one(&n.g.f.pool)
+            .await
+            .unwrap();
+            assert!(stopping);
+        }
+    }
 }
 
 async fn mutate_after_issue(n: &GrantNative, draft: &GrantDraft, mutation: GrantMutation) {
@@ -616,10 +786,13 @@ async fn mutate_after_issue(n: &GrantNative, draft: &GrantDraft, mutation: Grant
             )
             .await
             .unwrap();
-            assert!(matches!(
-                outcome,
-                canterlot_hub::delivery::control::StopOutcome::Requested { .. }
-            ));
+            let canterlot_hub::delivery::control::StopOutcome::Requested {
+                withdraw_command_id: Some(_),
+                ..
+            } = outcome
+            else {
+                panic!("Stop must create exact withdraw target: {outcome:?}");
+            };
         }
         GrantMutation::PauseStop => {
             let outcome = request_stop_execution(
@@ -639,101 +812,31 @@ async fn mutate_after_issue(n: &GrantNative, draft: &GrantDraft, mutation: Grant
             ));
         }
     }
+    settle_mutation_postcondition(n, draft, mutation).await;
+}
+
+async fn shutdown(n: GrantNative) {
+    let GrantNative { g, .. } = n;
+    let GrantFixture { f, .. } = g;
+    let Fixture {
+        hub,
+        pool: _,
+        machine: _,
+        peer,
+    } = f;
+    drop(peer);
+    hub.shutdown.send(()).unwrap();
+    timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
 }
 
 #[cfg(feature = "fault-injection")]
-#[tokio::test]
-async fn persisted_grant_cancel_stop_or_pause_before_dequeue_prevents_wrapper() {
-    for mutation in [
-        GrantMutation::None,
-        GrantMutation::Cancel,
-        GrantMutation::Stop,
-        GrantMutation::PauseStop,
-    ] {
-        let pool = testkit::db().await;
-        let mut n = GrantNative::new(pool).await;
-        let draft = n.draft("synthetic grant dequeue");
-        n.submit(&draft).await;
-        let ticket = n.ready_ticket(&draft).await;
-        assert!(ticket.is_current(), "{mutation:?}: ready ticket current");
-        let issuance = Uuid::now_v7();
-        n.issue_low_level(&draft, issuance).await;
-        let resume =
-            n.g.f
-                .hub
-                .faults
-                .pause_next(canterlot_hub::fault_injection::Point::BeforeCommandSend);
-        ticket
-            .enqueue_test_input(
-                draft.operation,
-                &n.credential(),
-                n.key_command(draft.command).await,
-            )
-            .unwrap();
-        let resume = timeout(WAIT, resume).await.unwrap().unwrap();
-        mutate_after_issue(&n, &draft, mutation).await;
-        resume.send(()).unwrap();
-        let frames = heartbeat_until_ack(&mut n.g.f.peer, 100).await;
-        let wrappers = delivered_wrappers(&frames);
-        if mutation == GrantMutation::None {
-            assert_eq!(
-                wrappers, 1,
-                "positive control must deliver exactly one wrapper"
-            );
-        } else {
-            assert_eq!(
-                wrappers, 0,
-                "{mutation:?} committed before dequeue must send no wrapper"
-            );
-        }
-    }
-}
-
-#[cfg(feature = "fault-injection")]
-#[tokio::test]
-async fn persisted_grant_after_issue_before_enqueue_rejects_invalidation() {
-    for mutation in [
-        GrantMutation::None,
-        GrantMutation::Cancel,
-        GrantMutation::Stop,
-        GrantMutation::PauseStop,
-    ] {
-        let pool = testkit::db().await;
-        let mut n = GrantNative::new(pool).await;
-        let draft = n.draft("synthetic grant enqueue");
-        n.submit(&draft).await;
-        let ticket = n.ready_ticket(&draft).await;
-        let issuance = Uuid::now_v7();
-        n.issue_low_level(&draft, issuance).await;
-        mutate_after_issue(&n, &draft, mutation).await;
-        let command = n.key_command(draft.command).await;
-        let enqueued = ticket.enqueue_test_input(draft.operation, &n.credential(), command);
-        if mutation == GrantMutation::None {
-            assert!(enqueued.is_ok(), "positive control enqueue must succeed");
-            let frames = heartbeat_until_ack(&mut n.g.f.peer, 200).await;
-            assert_eq!(delivered_wrappers(&frames), 1);
-        } else {
-            assert!(
-                enqueued.is_err(),
-                "{mutation:?} committed after A must reject enqueue before wrapper"
-            );
-            let frames = heartbeat_until_ack(&mut n.g.f.peer, 200).await;
-            assert_eq!(delivered_wrappers(&frames), 0);
-        }
-    }
-}
-
-#[cfg(feature = "fault-injection")]
-#[tokio::test]
-async fn persisted_grant_positive_control_delivers_one_wrapper() {
-    let pool = testkit::db().await;
+async fn run_dequeue_case(pool: PgPool, mutation: GrantMutation) {
     let mut n = GrantNative::new(pool).await;
-    let draft = n.draft("synthetic grant positive dequeue");
+    let draft = n.draft("synthetic grant dequeue");
     n.submit(&draft).await;
     let ticket = n.ready_ticket(&draft).await;
-    assert!(ticket.is_current());
-    let issuance = Uuid::now_v7();
-    n.issue_low_level(&draft, issuance).await;
+    assert!(ticket.is_current(), "{mutation:?}: ready ticket current");
+    n.issue_low_level(&draft, Uuid::now_v7()).await;
     let resume =
         n.g.f
             .hub
@@ -747,28 +850,108 @@ async fn persisted_grant_positive_control_delivers_one_wrapper() {
         )
         .unwrap();
     let resume = timeout(WAIT, resume).await.unwrap().unwrap();
+    mutate_after_issue(&n, &draft, mutation).await;
+    let marker = send_marker(&n).await;
     resume.send(()).unwrap();
-    let frames = heartbeat_until_ack(&mut n.g.f.peer, 300).await;
-    assert_eq!(delivered_wrappers(&frames), 1);
+    let frames = drain_until_marker(&mut n.g.f.peer, marker).await;
+    let wrappers = delivered_wrappers(&frames);
+    assert_control_alive(&mut n.g.f.peer, 100).await;
+    if mutation == GrantMutation::None {
+        assert_eq!(
+            wrappers, 1,
+            "positive control must deliver exactly one wrapper"
+        );
+    } else {
+        assert_eq!(
+            wrappers, 0,
+            "{mutation:?} committed before dequeue must send no wrapper"
+        );
+    }
+    shutdown(n).await;
+}
+
+#[cfg(feature = "fault-injection")]
+async fn run_after_issue_case(pool: PgPool, mutation: GrantMutation) {
+    let mut n = GrantNative::new(pool).await;
+    let draft = n.draft("synthetic grant enqueue");
+    n.submit(&draft).await;
+    let ticket = n.ready_ticket(&draft).await;
+    n.issue_low_level(&draft, Uuid::now_v7()).await;
+    mutate_after_issue(&n, &draft, mutation).await;
+    let command = n.key_command(draft.command).await;
+    let enqueued = ticket.enqueue_test_input(draft.operation, &n.credential(), command);
+    let marker = send_marker(&n).await;
+    let frames = drain_until_marker(&mut n.g.f.peer, marker).await;
+    let wrappers = delivered_wrappers(&frames);
+    assert_control_alive(&mut n.g.f.peer, 200).await;
+    if mutation == GrantMutation::None {
+        assert!(enqueued.is_ok(), "positive control enqueue must succeed");
+        assert_eq!(wrappers, 1);
+    } else {
+        assert!(
+            enqueued.is_err(),
+            "{mutation:?} committed after A must reject enqueue before wrapper: {enqueued:?}"
+        );
+        assert_eq!(
+            wrappers, 0,
+            "{mutation:?} committed after A must reject enqueue before wrapper"
+        );
+    }
+    shutdown(n).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn persisted_grant_dequeue_positive_control_delivers_one_wrapper() {
+    let pool = testkit::db().await;
+    run_dequeue_case(pool, GrantMutation::None).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn persisted_grant_dequeue_cancel_prevents_wrapper() {
+    let pool = testkit::db().await;
+    run_dequeue_case(pool, GrantMutation::Cancel).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn persisted_grant_dequeue_stop_prevents_wrapper() {
+    let pool = testkit::db().await;
+    run_dequeue_case(pool, GrantMutation::Stop).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn persisted_grant_dequeue_pause_stop_prevents_wrapper() {
+    let pool = testkit::db().await;
+    run_dequeue_case(pool, GrantMutation::PauseStop).await;
 }
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
 async fn persisted_grant_after_issue_positive_control_enqueues() {
     let pool = testkit::db().await;
-    let mut n = GrantNative::new(pool).await;
-    let draft = n.draft("synthetic grant positive enqueue");
-    n.submit(&draft).await;
-    let ticket = n.ready_ticket(&draft).await;
-    let issuance = Uuid::now_v7();
-    n.issue_low_level(&draft, issuance).await;
-    ticket
-        .enqueue_test_input(
-            draft.operation,
-            &n.credential(),
-            n.key_command(draft.command).await,
-        )
-        .unwrap();
-    let frames = heartbeat_until_ack(&mut n.g.f.peer, 400).await;
-    assert_eq!(delivered_wrappers(&frames), 1);
+    run_after_issue_case(pool, GrantMutation::None).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn persisted_grant_after_issue_cancel_rejects_enqueue() {
+    let pool = testkit::db().await;
+    run_after_issue_case(pool, GrantMutation::Cancel).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn persisted_grant_after_issue_stop_rejects_enqueue() {
+    let pool = testkit::db().await;
+    run_after_issue_case(pool, GrantMutation::Stop).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn persisted_grant_after_issue_pause_stop_rejects_enqueue() {
+    let pool = testkit::db().await;
+    run_after_issue_case(pool, GrantMutation::PauseStop).await;
 }
