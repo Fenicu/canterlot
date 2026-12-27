@@ -640,12 +640,17 @@ fn spawn_registered_worker(
     config: WorkerConfig,
     root: &Path,
     session: Option<SessionProbe>,
+    inbox: Option<StoreProbe>,
 ) -> (
     watch::Sender<bool>,
     watch::Receiver<SessionState>,
     tokio::task::JoinHandle<Result<(), WorkerError>>,
 ) {
     let store = WorkerStore::open(&config.data_dir).unwrap();
+    let store = match inbox {
+        Some(probe) => store.with_probe(probe),
+        None => store,
+    };
     let mut worker = Worker::new(config, store)
         .with_runtime_dir(root.join("rt"))
         .with_go_catalog_source(Arc::new(UnsupportedCatalogDiscovery));
@@ -1104,6 +1109,199 @@ struct Established<'a> {
     launches: &'a (dyn Fn() -> usize + 'a),
 }
 
+enum StartDelivery {
+    Replay {
+        original: Box<Command>,
+        issuance: Uuid,
+    },
+    Owner(Box<testkit::NativeStartTicket>),
+}
+
+// Только повтор воспроизводит заранее записанный запуск с известным
+// идентификатором исполнения и раздельной фиксацией намерения.
+async fn reserve_replay(
+    pool: &PgPool,
+    hub: &TestHub,
+    scope: approval::Scope,
+    operation: Uuid,
+    binding: &GoNativeExecutionBinding,
+    spec: &StartSpec,
+    prompts: &dyn Fn() -> Vec<String>,
+) -> (Uuid, Command, Uuid) {
+    let owner = scope.owner;
+    let machine_id = scope.machine;
+    let control = approval::ExecutionControl::capture(&hub.registry, scope).unwrap();
+    let conversation = testkit::seed_conversation(pool, owner, machine_id).await;
+    sqlx::query("update conversations set harness=$2, model=$3, workdir=$4 where id=$1")
+        .bind(conversation)
+        .bind(&binding.harness)
+        .bind(&binding.model)
+        .bind(spec.workdir.to_str().unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+    let execution = spec.execution_id;
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'created')",
+    )
+    .bind(execution)
+    .bind(conversation)
+    .execute(pool)
+    .await
+    .unwrap();
+    let start = Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        execution_id: execution.to_string(),
+        execution_generation: 1,
+        kind: Some(Kind::GoNativeStart(GoNativeStart {
+            binding: Some(binding.clone()),
+            start: Some(StartExecution {
+                conversation_id: conversation.to_string(),
+                harness: binding.harness.clone(),
+                model: binding.model.clone(),
+                permission_mode: spec.permission_mode.clone(),
+                effort: if binding.harness == "pi" {
+                    spec.effort.clone()
+                } else {
+                    String::new()
+                },
+                workdir: spec.workdir.to_str().unwrap().into(),
+                instructions: Some(Instructions {
+                    mode: "clean".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        })),
+    };
+    assert!(valid_command(&start));
+    let key = testkit::NativeOperationKey {
+        conversation,
+        operation_id: operation,
+        command: &start,
+    };
+
+    let mut unapproved = start.clone();
+    unapproved.command_id = Uuid::now_v7().to_string();
+    let Some(Kind::GoNativeStart(body)) = &mut unapproved.kind else {
+        unreachable!()
+    };
+    body.binding.as_mut().unwrap().approval_request_id = Uuid::now_v7().to_string();
+    let mut tx = pool.begin().await.unwrap();
+    let refused = testkit::reserve_native_in_tx(
+        &mut tx,
+        &hub.registry,
+        control,
+        testkit::NativeOperationKey {
+            conversation,
+            operation_id: Uuid::now_v7(),
+            command: &unapproved,
+        },
+        testkit::OperationAuthority::DirectOwner { owner },
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        refused.is_none(),
+        "an unapproved native Start must be refused before delivery"
+    );
+    tx.rollback().await.unwrap();
+    let unapproved_exists: bool =
+        sqlx::query_scalar("select exists(select 1 from commands where id=$1)")
+            .bind(unapproved.command_id.parse::<Uuid>().unwrap())
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    assert!(!unapproved_exists);
+    assert!((prompts)().is_empty());
+
+    assert_eq!(
+        approval::ExecutionControl::capture(&hub.registry, scope),
+        Some(control)
+    );
+    let mut tx = pool.begin().await.unwrap();
+    let reserved = testkit::reserve_native_in_tx(
+        &mut tx,
+        &hub.registry,
+        control,
+        key,
+        testkit::OperationAuthority::DirectOwner { owner },
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap()
+    .expect("exact native Start reservation");
+    assert!(reserved.assignment.is_none());
+    tx.commit().await.unwrap();
+    assert!(!established(pool, hub, control, key).await);
+    let issuance_id = Uuid::now_v7();
+    let mut tx = pool.begin().await.unwrap();
+    let intent = testkit::record_native_transfer_intent_in_tx(
+        &mut tx,
+        &hub.registry,
+        control,
+        key,
+        issuance_id,
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        intent,
+        Some(testkit::TransferIntentResult::Recorded),
+        "exact committed Start must record its single transfer intent"
+    );
+    tx.commit().await.unwrap();
+    (conversation, start, issuance_id)
+}
+
+async fn reserve_owner_start(
+    pool: &PgPool,
+    hub: &TestHub,
+    request: &testkit::NativeStartRequest<'_>,
+) -> testkit::NativeStartTicket {
+    let limits = LimitsConfig::default();
+    let reserve = async |gates, choice: &testkit::NativeStartRequest<'_>| {
+        testkit::reserve_native_start(pool, &hub.registry, gates, choice, &limits)
+            .await
+            .unwrap()
+    };
+    let enabled = ReleaseGates::tests_with_go_native_execution();
+    assert!(reserve(ReleaseGates::RELEASE, request).await.is_none());
+    let unapproved = testkit::NativeStartRequest {
+        approval_request_id: Uuid::now_v7(),
+        ..*request
+    };
+    assert!(reserve(enabled, &unapproved).await.is_none());
+    let ticket = reserve(enabled, request)
+        .await
+        .expect("approved owner Start");
+    assert!(reserve(enabled, request).await.is_none());
+    assert_eq!(ticket.execution().generation, 1);
+    ticket
+}
+
+fn assert_single_start(
+    faults: &canterlot_hub::fault_injection::Faults,
+    start: &Command,
+    connection: Uuid,
+) {
+    let kind = start.kind.as_ref().map(std::mem::discriminant);
+    let sent: Vec<_> = faults
+        .commands()
+        .into_iter()
+        .filter(|trace| trace.kind == kind || trace.command_id == start.command_id)
+        .collect();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].kind, kind);
+    assert_eq!(sent[0].command_id, start.command_id);
+    assert_eq!(sent[0].connection_id, connection);
+    assert_eq!(sent[0].dispatch_attempt, start.dispatch_attempt);
+    assert_eq!(sent[0].encoded_len, start.encoded_len());
+}
+
 async fn establish_start_fixture<'a>(
     path: StartPath,
     pool: PgPool,
@@ -1151,12 +1349,14 @@ async fn establish_start_fixture<'a>(
     let restore = config.restore_generation;
 
     let initial = SessionProbe::default();
+    let inbox = StoreProbe::default();
     let (registration_shutdown, mut registration_state, registration_task) =
         spawn_registered_worker(
             path,
             config.clone(),
             &root,
             (path != StartPath::Replay).then(|| initial.clone()),
+            (path != StartPath::Replay).then(|| inbox.clone()),
         );
     wait_live(&mut registration_state, "native registration live").await;
     if path != StartPath::Replay {
@@ -1174,6 +1374,7 @@ async fn establish_start_fixture<'a>(
         for cap in [
             "exec_v1",
             "pilot_v1",
+            canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1,
             CAPABILITY_DATA_INCARNATION_V1,
             CAPABILITY_GO_NATIVE_EXECUTION_V1,
             CAPABILITY_GO_NATIVE_INPUT_READY_V1,
@@ -1268,112 +1469,56 @@ async fn establish_start_fixture<'a>(
     assert!(valid_binding(&binding));
     seed_paid_usage(&pool, owner, machine_id, connection_id, restore, &binding).await;
 
-    let conversation = testkit::seed_conversation(&pool, owner, machine_id).await;
-    sqlx::query("update conversations set harness=$2, model=$3, workdir=$4 where id=$1")
-        .bind(conversation)
-        .bind(&binding.harness)
-        .bind(&binding.model)
-        .bind(spec.workdir.to_str().unwrap())
-        .execute(&pool)
-        .await
-        .unwrap();
-    let execution = spec.execution_id;
-    sqlx::query(
-        "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'created')",
-    )
-    .bind(execution)
-    .bind(conversation)
-    .execute(&pool)
-    .await
-    .unwrap();
-    let start = Command {
-        command_id: Uuid::now_v7().to_string(),
-        dispatch_attempt: 1,
-        execution_id: execution.to_string(),
-        execution_generation: 1,
-        kind: Some(Kind::GoNativeStart(GoNativeStart {
-            binding: Some(binding.clone()),
-            start: Some(StartExecution {
-                conversation_id: conversation.to_string(),
-                harness: binding.harness.clone(),
-                model: binding.model.clone(),
-                permission_mode: spec.permission_mode.clone(),
-                effort: if binding.harness == "pi" {
-                    spec.effort.clone()
-                } else {
-                    String::new()
-                },
-                workdir: spec.workdir.to_str().unwrap().into(),
-                instructions: Some(Instructions {
-                    mode: "clean".into(),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            }),
-        })),
-    };
-    assert!(valid_command(&start));
     let operation = Uuid::now_v7();
-    let key = testkit::NativeOperationKey {
-        conversation,
-        operation_id: operation,
-        command: &start,
-    };
-
-    let control = approval::ExecutionControl::capture(&hub.registry, scope)
-        .expect("live registration control");
-    let mut unapproved = start.clone();
-    unapproved.command_id = Uuid::now_v7().to_string();
-    let Some(Kind::GoNativeStart(body)) = &mut unapproved.kind else {
-        unreachable!()
-    };
-    body.binding.as_mut().unwrap().approval_request_id = Uuid::now_v7().to_string();
-    let mut tx = pool.begin().await.unwrap();
-    let refused = testkit::reserve_native_in_tx(
-        &mut tx,
-        &hub.registry,
-        control,
-        testkit::NativeOperationKey {
-            conversation,
-            operation_id: Uuid::now_v7(),
-            command: &unapproved,
-        },
-        testkit::OperationAuthority::DirectOwner { owner },
-        &LimitsConfig::default(),
-    )
-    .await
-    .unwrap();
-    assert!(
-        refused.is_none(),
-        "an unapproved native Start must be refused before delivery"
-    );
-    tx.rollback().await.unwrap();
-    let unapproved_exists: bool =
-        sqlx::query_scalar("select exists(select 1 from commands where id=$1)")
-            .bind(unapproved.command_id.parse::<Uuid>().unwrap())
-            .fetch_one(&pool)
-            .await
-            .unwrap();
-    assert!(!unapproved_exists);
-    assert!((prompts)().is_empty());
-
     let control = approval::ExecutionControl::capture(&hub.registry, scope)
         .expect("live registration control before reservation");
-    let mut tx = pool.begin().await.unwrap();
-    let reserved = testkit::reserve_native_in_tx(
-        &mut tx,
-        &hub.registry,
-        control,
-        key,
-        testkit::OperationAuthority::DirectOwner { owner },
-        &LimitsConfig::default(),
-    )
-    .await
-    .unwrap()
-    .expect("exact native Start reservation");
-    assert!(reserved.assignment.is_none());
-    tx.commit().await.unwrap();
-    let command_id = start.command_id.parse::<Uuid>().unwrap();
+    let workdir = spec.workdir.canonicalize().unwrap();
+    // OpenCode публикует отсутствие варианта как «default». Пустая
+    // строка из старого журнала не является выбором из каталога.
+    let effort = if binding.harness == "pi" {
+        spec.effort.as_str()
+    } else {
+        "default"
+    };
+    let request = testkit::NativeStartRequest {
+        scope,
+        operation_id: operation,
+        approval_request_id: receipt.request_id,
+        profile: &pin.profile_name,
+        harness: &pin.harness,
+        model: &pin.model,
+        effort,
+        permission_mode: &spec.permission_mode,
+        workdir: workdir.to_str().unwrap(),
+    };
+    let (conversation, execution, command_id, delivery) = if path == StartPath::Replay {
+        let (conversation, start, issuance) =
+            reserve_replay(&pool, &hub, scope, operation, &binding, spec, prompts).await;
+        (
+            conversation,
+            spec.execution_id,
+            start.command_id.parse::<Uuid>().unwrap(),
+            StartDelivery::Replay {
+                original: Box::new(start),
+                issuance,
+            },
+        )
+    } else {
+        assert_eq!(hub.faults.hellos().len(), 1);
+        assert!(
+            candidate
+                .models
+                .iter()
+                .any(|m| m.model == request.model && m.efforts.iter().any(|e| e == effort))
+        );
+        let ticket = reserve_owner_start(&pool, &hub, &request).await;
+        (
+            ticket.conversation(),
+            ticket.execution().execution_id,
+            ticket.execution().command_id,
+            StartDelivery::Owner(Box::new(ticket)),
+        )
+    };
     let command_row: (String, Option<String>, i32, String, Option<Uuid>, i64) = sqlx::query_as(
         "select kind, payload->>'native_command', dispatch_attempt, delivery_state,
                     execution_id, execution_generation
@@ -1389,8 +1534,6 @@ async fn establish_start_fixture<'a>(
     assert_eq!(command_row.4, Some(execution));
     assert_eq!(command_row.5, 1);
     let encoded = command_row.1.expect("native command payload");
-    let expected = STANDARD.encode(start.encode_to_vec());
-    assert_eq!(encoded, expected);
     let payload_exact: bool = sqlx::query_scalar(
         "select payload = jsonb_build_object('native_command',$2::text)
            from commands where id=$1",
@@ -1401,8 +1544,36 @@ async fn establish_start_fixture<'a>(
     .await
     .unwrap();
     assert!(payload_exact);
-    let decoded = Command::decode(STANDARD.decode(encoded.as_bytes()).unwrap().as_slice()).unwrap();
-    assert_eq!(decoded.encode_to_vec(), start.encode_to_vec());
+    let start = Command::decode(STANDARD.decode(encoded.as_bytes()).unwrap().as_slice()).unwrap();
+    assert!(valid_command(&start));
+    assert_eq!(start.command_id, command_id.to_string());
+    assert_eq!(start.execution_id, execution.to_string());
+    assert_eq!(start.execution_generation, 1);
+    assert_eq!(start.dispatch_attempt, 1);
+    assert_eq!(STANDARD.encode(start.encode_to_vec()), encoded);
+    let Some(Kind::GoNativeStart(body)) = &start.kind else {
+        panic!("wrong reserved command kind");
+    };
+    assert_eq!(body.binding.as_ref(), Some(&binding));
+    if let StartDelivery::Replay { original, .. } = &delivery {
+        assert_eq!(original.encode_to_vec(), start.encode_to_vec());
+    } else {
+        let launch = body.start.as_ref().unwrap();
+        assert_eq!(launch.conversation_id, conversation.to_string());
+        assert_eq!(launch.harness, request.harness);
+        assert_eq!(launch.model, request.model);
+        assert_eq!(launch.effort, request.effort);
+        assert_eq!(launch.permission_mode, request.permission_mode);
+        assert_eq!(launch.workdir, request.workdir);
+        assert_eq!(launch.instructions.as_ref().unwrap().mode, "clean");
+        assert!(launch.native_conversation_id.is_empty());
+        assert!(launch.fork_recipe.is_none() && launch.worktree.is_none());
+    }
+    let key = testkit::NativeOperationKey {
+        conversation,
+        operation_id: operation,
+        command: &start,
+    };
     let reservation: (Uuid, Vec<u8>, Uuid, Option<Uuid>, bool) = sqlx::query_as(
         "select operation_id, binding, conversation_id, input_id, start_anchor
            from go_native_reservations where command_id=$1",
@@ -1416,25 +1587,6 @@ async fn establish_start_fixture<'a>(
     assert_eq!(reservation.2, conversation);
     assert!(reservation.3.is_none());
     assert!(reservation.4);
-    assert!(!established(&pool, &hub, control, key).await);
-    let issuance_id = Uuid::now_v7();
-    let mut tx = pool.begin().await.unwrap();
-    let intent = testkit::record_native_transfer_intent_in_tx(
-        &mut tx,
-        &hub.registry,
-        control,
-        key,
-        issuance_id,
-        &LimitsConfig::default(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        intent,
-        Some(testkit::TransferIntentResult::Recorded),
-        "exact committed Start must record its single transfer intent"
-    );
-    tx.commit().await.unwrap();
     let intent_row: (Uuid, i32, Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
         "select issuance_id,dispatch_attempt,connection_id,control_incarnation,
                 restore_generation,source_profile_id
@@ -1444,7 +1596,10 @@ async fn establish_start_fixture<'a>(
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(intent_row.0, issuance_id);
+    if let StartDelivery::Replay { issuance, .. } = &delivery {
+        assert_eq!(intent_row.0, *issuance);
+    }
+    assert!(!intent_row.0.is_nil());
     assert_eq!(intent_row.1, 1);
     assert_eq!(intent_row.2, connection_id);
     assert_eq!(intent_row.3, control.incarnation());
@@ -1459,8 +1614,112 @@ async fn establish_start_fixture<'a>(
     assert_eq!((launches)(), 0);
     assert!((prompts)().is_empty());
 
-    let (live_connection, sj_journal, session, shutdown, state, task) = if path == StartPath::Replay
-    {
+    let connected = if let StartDelivery::Owner(ticket) = delivery {
+        let mut tx = pool.begin().await.unwrap();
+        let eligible = testkit::check_native_reserved_eligibility_in_tx(
+            &mut tx,
+            &hub.registry,
+            control,
+            key,
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap()
+        .expect("eligible issued Start");
+        let (live, _) = hub
+            .registry
+            .test_readiness_scope(owner, machine_id, connection_id, restore)
+            .unwrap();
+        assert_eq!(live, eligible.scope);
+        assert_eq!(live.incarnation, control.incarnation());
+        tx.rollback().await.unwrap();
+        assert_eq!(hub.registry.connection_id(machine_id), Some(connection_id));
+        let dequeue = hub.faults.pause_next(Point::BeforeCommandSend);
+        let mut stored =
+            inbox.hold_after(canterlot_worker::fault_injection::StoreAppendPoint::Inbox);
+        ticket.enqueue().unwrap();
+
+        // Следующий heartbeat обрабатывает тот же читатель Control уже после
+        // решения о выдаче. Так отличаем отброшенный запуск от задержки журналов.
+        let resume = timeout(WAIT, dequeue).await.unwrap().unwrap();
+        let before = hub
+            .registry
+            .session_info(machine_id)
+            .unwrap()
+            .last_heartbeat;
+        assert!(hub.faults.commands().is_empty());
+        resume.send(()).unwrap();
+        until("Start sent or next heartbeat after dequeue", async || {
+            !hub.faults.commands().is_empty()
+                || hub.registry.session_info(machine_id).is_some_and(|info| {
+                    info.connection_id == connection_id && info.last_heartbeat > before
+                })
+        })
+        .await;
+        if hub.faults.commands().is_empty() {
+            stop_worker(registration_shutdown, registration_task).await;
+            hub.shutdown.send(()).unwrap();
+            timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
+            assert!(guard.members().is_empty());
+            assert!(prompts().is_empty());
+            assert!(facts(&pool, command_id).await.is_empty());
+            panic!("Control consumed Start without sending it before the next heartbeat");
+        }
+
+        // Сравниваем байты на принимающей стороне до возможной очистки
+        // inbox после квитанции. Содержание запуска определяет только хаб.
+        timeout(WAIT, stored.reached())
+            .await
+            .expect("worker Start inbox");
+        let journal =
+            canterlot_journal::Journal::open_read_only(&config.data_dir.join("inbox")).unwrap();
+        assert!(!journal.incomplete());
+        assert_eq!(journal.last_seq(), 1);
+        let records = journal.read_from(1, usize::MAX).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].payload, start.encode_to_vec());
+        stored.release();
+
+        // Не принимаем запуск после потери канала даже при успешной
+        // последующей доставке журналов с теми же идентификаторами.
+        until("original Start history or connection loss", async || {
+            hub.registry.connection_id(machine_id) != Some(connection_id)
+                || initial.data_attaches() != 1
+                || start_evidence(&facts(&pool, command_id).await).is_some()
+        })
+        .await;
+        assert_single_start(&hub.faults, &start, connection_id);
+        if hub.registry.connection_id(machine_id) != Some(connection_id)
+            || initial.data_attaches() != 1
+        {
+            stop_worker(registration_shutdown, registration_task).await;
+            hub.shutdown.send(()).unwrap();
+            timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
+            guard.cleanup();
+            assert!(guard.members().is_empty());
+            assert!(prompts().is_empty());
+            let store = WorkerStore::open(&config.data_dir).unwrap();
+            let receipt = store
+                .command_state(&start.command_id)
+                .unwrap()
+                .expect("original Start receipt");
+            assert_eq!(receipt.class, ReceiptClass::Stored);
+            assert_eq!(receipt.attempt, start.dispatch_attempt);
+            panic!("original Control/Data lost after one authenticated Start with Stored receipt");
+        }
+        let sj = start_evidence(&facts(&pool, command_id).await)
+            .unwrap()
+            .running
+            .0;
+        (
+            connection_id,
+            sj,
+            initial,
+            registration_shutdown,
+            registration_state,
+            registration_task,
+        )
+    } else {
         stop_worker(registration_shutdown, registration_task).await;
         until("registration connection gone", async || {
             hub.registry.session_info(machine_id).is_none()
@@ -1489,7 +1748,7 @@ async fn establish_start_fixture<'a>(
         let sj_pause = hub.faults.pause_next(Point::BeforeSjCommit);
         let session = SessionProbe::default();
         let (shutdown, mut state, task) =
-            spawn_registered_worker(path, config.clone(), &root, Some(session.clone()));
+            spawn_registered_worker(path, config.clone(), &root, Some(session.clone()), None);
         let cj_release = timeout(WAIT, cj_pause)
             .await
             .expect("CJ commit barrier")
@@ -1543,102 +1802,8 @@ async fn establish_start_fixture<'a>(
         );
         sj_release.send(()).unwrap();
         (live_connection, sj_journal, session, shutdown, state, task)
-    } else {
-        // Как и у двойника, отправитель запуска принадлежит стенду. Здесь
-        // кадр идёт через исходный Control только после фиксации выдачи.
-        let mut tx = pool.begin().await.unwrap();
-        let eligible = testkit::check_native_reserved_eligibility_in_tx(
-            &mut tx,
-            &hub.registry,
-            control,
-            key,
-            &LimitsConfig::default(),
-        )
-        .await
-        .unwrap()
-        .expect("eligible issued Start");
-        let (live, _) = hub
-            .registry
-            .test_readiness_scope(owner, machine_id, connection_id, restore)
-            .unwrap();
-        assert_eq!(live, eligible.scope);
-        assert_eq!(live.incarnation, control.incarnation());
-        let sender = hub.registry.command_sender(machine_id).unwrap();
-        assert_eq!(hub.registry.connection_id(machine_id), Some(connection_id));
-        let launch = frame(start.clone());
-        assert!(launch.encoded_len() <= canterlot_proto::limits::MAX_MESSAGE_BYTES);
-        let dequeue = hub.faults.pause_next(Point::BeforeCommandSend);
-        sender.try_send(launch).unwrap();
-        tx.rollback().await.unwrap();
-
-        // Следующий heartbeat обрабатывает тот же читатель Control уже после
-        // решения о выдаче. Так отличаем отброшенный запуск от задержки журналов.
-        let resume = timeout(WAIT, dequeue).await.unwrap().unwrap();
-        let before = hub.registry.session_info(machine_id).unwrap().last_heartbeat;
-        assert!(hub.faults.commands().is_empty());
-        resume.send(()).unwrap();
-        until("heartbeat after Start dequeue", async || {
-            hub.registry.session_info(machine_id).is_some_and(|info| {
-                info.connection_id == connection_id && info.last_heartbeat > before
-            })
-        })
-        .await;
-        if hub.faults.commands().is_empty() {
-            stop_worker(registration_shutdown, registration_task).await;
-            hub.shutdown.send(()).unwrap();
-            timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
-            assert!(guard.members().is_empty());
-            assert!(prompts().is_empty());
-            assert!(facts(&pool, command_id).await.is_empty());
-            panic!("Control consumed Start without sending it before the next heartbeat");
-        }
-
-        // Не принимаем запуск после потери канала даже при успешной
-        // последующей доставке журналов с теми же идентификаторами.
-        until("original Start history or connection loss", async || {
-            sender.is_closed()
-                || initial.data_attaches() != 1
-                || start_evidence(&facts(&pool, command_id).await).is_some()
-        })
-        .await;
-        let sent = hub
-            .faults
-            .commands()
-            .into_iter()
-            .filter(|trace| trace.command_id == start.command_id)
-            .collect::<Vec<_>>();
-        assert_eq!(sent.len(), 1);
-        assert_eq!(sent[0].connection_id, connection_id);
-        assert_eq!(sent[0].dispatch_attempt, start.dispatch_attempt);
-        if sender.is_closed() || initial.data_attaches() != 1 {
-            stop_worker(registration_shutdown, registration_task).await;
-            hub.shutdown.send(()).unwrap();
-            timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
-            guard.cleanup();
-            assert!(guard.members().is_empty());
-            assert!(prompts().is_empty());
-            let store = WorkerStore::open(&config.data_dir).unwrap();
-            let receipt = store
-                .command_state(&start.command_id)
-                .unwrap()
-                .expect("original Start receipt");
-            assert_eq!(receipt.class, ReceiptClass::Stored);
-            assert_eq!(receipt.attempt, start.dispatch_attempt);
-            panic!("original Control/Data lost after one authenticated Start with Stored receipt");
-        }
-        let sj = start_evidence(&facts(&pool, command_id).await)
-            .unwrap()
-            .running
-            .0;
-        (
-            connection_id,
-            sj,
-            initial,
-            registration_shutdown,
-            registration_state,
-            registration_task,
-        )
     };
+    let (live_connection, sj_journal, session, shutdown, state, task) = connected;
     let evidence = wait_start_evidence(&pool, command_id, machine_id, execution, sj_journal).await;
     let established_facts = facts(&pool, command_id).await;
     assert_start_evidence(&established_facts, evidence, cj_journal, sj_journal);
@@ -1701,6 +1866,19 @@ async fn establish_start_fixture<'a>(
         );
     } else {
         assert_eq!(control_now, control);
+        assert_eq!(hub.faults.hellos().len(), 1);
+        assert_eq!(inbox.duplicate_count(), 0);
+        let launched = hub
+            .registry
+            .session_info(machine_id)
+            .unwrap()
+            .last_heartbeat;
+        until("heartbeat after authenticated launch", async || {
+            hub.registry.session_info(machine_id).is_some_and(|info| {
+                info.connection_id == connection_id && info.last_heartbeat > launched
+            })
+        })
+        .await;
         assert_eq!(session.data_attaches(), 1);
         assert!(established_now);
     }
@@ -1719,11 +1897,12 @@ async fn establish_start_fixture<'a>(
     };
     assert!(!established(&pool, &hub, control_now, stale_operation_key).await);
     assert_eq!(operation_image(&pool, command_id).await, image);
-    let counts: (i64, i64, i64) = sqlx::query_as(
+    let counts: (i64, i64, i64, i64) = sqlx::query_as(
         "select
            (select count(*) from go_native_reservations where execution_id=$1 and start_anchor),
            (select count(*) from go_native_transfer_intents where command_id=$2),
-           (select count(*) from inputs where conversation_id=$3)",
+           (select count(*) from inputs where conversation_id=$3),
+           (select count(*) from quota_turn_assignments where conversation_id=$3)",
     )
     .bind(execution)
     .bind(command_id)
@@ -1731,7 +1910,7 @@ async fn establish_start_fixture<'a>(
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(counts, (1, 1, 0));
+    assert_eq!(counts, (1, 1, 0, 0));
     assert_eq!(guard.members().len(), 1);
     assert_eq!((launches)(), 1);
     assert!((prompts)().is_empty());
@@ -1928,6 +2107,9 @@ pub async fn establish_start(
     drop(store);
     hub.shutdown.send(()).unwrap();
     timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
+    if path != StartPath::Replay {
+        assert_single_start(&hub.faults, &start, live_connection);
+    }
     let final_cj_cursor = cursor_row(&pool, machine_id, cj_journal).await;
     let final_sj_cursor = cursor_row(&pool, machine_id, sj_journal).await;
     assert!(

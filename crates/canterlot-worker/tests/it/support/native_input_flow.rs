@@ -1870,8 +1870,13 @@ pub async fn exercise_native_input(
         &launches,
     )
     .await;
+    let faults = est.hub.faults.clone();
+    let start = est.start.clone();
+    let connection = est.connection;
     if path.observes() {
-        return observation::exercise(est, path).await;
+        observation::exercise(est, path).await;
+        assert_single_start(&faults, &start, connection);
+        return;
     }
     let input = submit_direct_input(&est).await;
     probe_negative_ready_tickets(&est, &input).await;
@@ -1893,4 +1898,7 @@ pub async fn exercise_native_input(
         assert_eq!(settled.runs.len(), 1);
     }
     reconnect_and_stop(est, &input, &settled).await;
+    if path == InputPath::OriginalSettle {
+        assert_single_start(&faults, &start, connection);
+    }
 }
