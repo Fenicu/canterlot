@@ -149,7 +149,11 @@ impl OwnerInput {
 
     async fn put_draft(&self, client: &TestClient, text: &str) {
         let path = self.url("draft");
-        let revision = client.send(Method::GET, &path, None, None).await.json()["revision"].clone();
+        let revision = client
+            .send(Method::GET, &path, None, None)
+            .await
+            .json::<Value>()["revision"]
+            .clone();
         let response = client
             .send(
                 Method::PUT,
@@ -258,8 +262,8 @@ async fn delivered(harness: &'static str, pool: PgPool) {
         String::from_utf8_lossy(&a.body)
     );
     assert_eq!(b.status.as_u16(), 201);
-    let response = a.json();
-    assert_eq!(response, b.json());
+    let response = a.json::<Value>();
+    assert_eq!(response, b.json::<Value>());
     assert_eq!(response["input_seq"], 1);
     assert_eq!(response["state"], "queued");
     assert_eq!(response["go_account"], MAIN.1);
@@ -293,7 +297,7 @@ async fn delivered(harness: &'static str, pool: PgPool) {
         client
             .send(Method::GET, &draft_path, None, None)
             .await
-            .json()["text"],
+            .json::<Value>()["text"],
         ""
     );
     let last_draft: Value = sqlx::query_scalar(
@@ -325,7 +329,7 @@ async fn delivered(harness: &'static str, pool: PgPool) {
         client
             .send(Method::POST, &path, Some("paid-input"), Some(body(TEXT)))
             .await
-            .json(),
+            .json::<Value>(),
         response
     );
     assert_eq!(
@@ -345,7 +349,7 @@ async fn delivered(harness: &'static str, pool: PgPool) {
         client
             .send(Method::GET, &draft_path, None, None)
             .await
-            .json()["text"],
+            .json::<Value>()["text"],
         "Synthetic next draft"
     );
     assert_eq!(native.counts().await, (1, 1, 1, 1, 1));
@@ -376,7 +380,10 @@ async fn owner_input_http_release_off_does_not_fall_through() {
         )
         .await;
     assert_eq!(result.status.as_u16(), 409);
-    assert_eq!(result.json()["error"]["code"], "capability_missing");
+    assert_eq!(
+        result.json::<Value>()["error"]["code"],
+        "capability_missing"
+    );
     assert_eq!(native.counts().await, (0, 0, 0, 0, 0));
     native.assert_no_input_frame().await;
 }
