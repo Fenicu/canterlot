@@ -1,7 +1,9 @@
 use super::*;
+use canterlot_hub::go_native_approval::PaidOperationFacts;
 
 const RENAMED: &str = "usage-renamed";
 const INDEPENDENT: &str = "usage-independent";
+const NATIVE_INDEPENDENT: &str = "native-independent";
 const MAIN_PROFILE: u128 = 10;
 const MAIN_REVISION: u128 = 20;
 const INDEPENDENT_PROFILE: u128 = 50;
@@ -9,6 +11,7 @@ const INDEPENDENT_REVISION: u128 = 60;
 const REPLACEMENT_PROFILE: u128 = 310;
 const REPLACEMENT_REVISION: u128 = 320;
 const ROTATED_REVISION: u128 = 21;
+const RESTORED_REVISION: u128 = 22;
 
 fn declaration(account: &str, profile: Uuid, revision: Uuid) -> pb::GoSourceDeclaration {
     pb::GoSourceDeclaration {
@@ -49,19 +52,46 @@ fn catalog_of(entries: Vec<pb::GoNativeCatalogEntry>) -> pb::GoNativeCatalog {
     }
 }
 
-async fn activate_account(f: &Fixture, account: &str) {
-    sqlx::query(
-        "insert into quota_pair_lifecycle
-           (owner_id,provider,account,mode,origin,converted_at,confirmation_id,polling_machine_id)
-         values($1,'opencode',$2,'named','fresh',clock_timestamp(),$3,$4)",
+async fn confirm_pair(f: &Fixture, account: &str) -> i64 {
+    let now = f.now().await;
+    let trial = f.reading_at(account, now, now).await;
+    let revision: i64 = sqlx::query_scalar(
+        "select account_revision from go_profile_sources where machine_id=$1 and account=$2",
     )
-    .bind(f.scope().owner)
+    .bind(trial.machine_id)
     .bind(account)
-    .bind(Uuid::now_v7())
-    .bind(f.scope().machine)
-    .execute(&f.pool)
+    .fetch_one(&f.pool)
     .await
     .unwrap();
+    let confirmation_id = Uuid::now_v7();
+    let mut tx = f.pool.begin().await.unwrap();
+    quota_lifecycle::confirm_fresh_named_pair_in_tx(
+        &mut tx,
+        f.scope().owner,
+        &trial.pair,
+        &quota_lifecycle::FreshPairConfirmation {
+            confirmation_id,
+            polling_machine_id: trial.machine_id,
+            expected: Some(quota_lifecycle::PairConfirmationExpectation {
+                source_profile_id: Some(trial.profile_id),
+                source_binding_revision: Some(trial.binding_revision),
+                source_account_revision: Some(revision),
+                ..Default::default()
+            }),
+        },
+        f.now().await,
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    sqlx::query_scalar(
+        "select id from go_confirmed_source_pins where owner_id=$1 and confirmation_id=$2",
+    )
+    .bind(f.scope().owner)
+    .bind(confirmation_id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap()
 }
 
 async fn bind_profile(
@@ -105,6 +135,26 @@ async fn bind_profile(
     }
 }
 
+async fn approve_and_poll(
+    f: &Fixture,
+    profile: &str,
+    account: &str,
+) -> pb::GoNativeExecutionBinding {
+    let receipt = f.approve(profile).await;
+    let binding = bind_profile(f, &receipt, profile).await;
+    let now = f.now().await;
+    f.reading_at(account, now, now).await;
+    assert_eq!(f.eligible(profile).await, Eligibility::Fresh(receipt));
+    binding
+}
+
+async fn named_fixture_real(pool: PgPool) -> (Fixture, pb::GoNativeExecutionBinding, i64) {
+    let f = Fixture::new(pool).await;
+    let pin = confirm_pair(&f, MAIN.1).await;
+    let binding = approve_and_poll(&f, MAIN.0, MAIN.1).await;
+    (f, binding, pin)
+}
+
 async fn set_monthly(f: &Fixture, monthly: f64) {
     sqlx::query(
         "update owners set routing_policy=jsonb_set(
@@ -124,6 +174,20 @@ async fn check_at(f: &Fixture, binding: &pb::GoNativeExecutionBinding, monthly: 
     let decision = native(f, &mut tx, binding).await;
     tx.rollback().await.unwrap();
     decision
+}
+
+fn denied_facts(decision: Decision, context: &str) -> PaidOperationFacts {
+    match decision {
+        Decision::Denied(Denial::NonPositiveHeadroom(facts)) => *facts,
+        other => panic!("{context}: {other:?}"),
+    }
+}
+
+fn paid_facts(decision: Decision, context: &str) -> PaidOperationFacts {
+    match decision {
+        Decision::Paid { facts, .. } => *facts,
+        other => panic!("{context}: {other:?}"),
+    }
 }
 
 struct OldTurn {
@@ -199,13 +263,8 @@ async fn rename_source(
         catalog_of(vec![paid_entry(MAIN.0, 0, account)]),
     )
     .await;
-    activate_account(f, account).await;
-    let receipt = f.approve(MAIN.0).await;
-    let binding = bind_profile(f, &receipt, MAIN.0).await;
-    let now = f.now().await;
-    f.reading_at(account, now, now).await;
-    assert_eq!(f.eligible(MAIN.0).await, Eligibility::Fresh(receipt));
-    binding
+    let _pin = confirm_pair(f, account).await;
+    approve_and_poll(f, MAIN.0, account).await
 }
 
 fn operation_key<'a>(conversation: Uuid, turn: &'a OldTurn) -> testkit::NativeOperationKey<'a> {
@@ -248,10 +307,22 @@ async fn reserved_current(f: &Fixture, turn: &OldTurn) -> bool {
 
 #[tokio::test]
 async fn renamed_same_source_live_uncertain_and_completed_flip_paid_headroom_boundary() {
-    let (mut f, binding_a) = named_fixture(testkit::db().await).await;
-    // K=5; monthly threshold 65 against 55% used gives margin 10 / 11 at 65 / 66.
+    let (mut f, binding_a, old_pin) = named_fixture_real(testkit::db().await).await;
+    // K=5; порог месяца 65 при расходе 55% даёт запас 10 / 11 при 65 / 66.
     policy(&f, 100.0, 65.0, 5).await;
     let old = reserve_paid(&f, &binding_a).await;
+    let provenance: (Option<i64>, i32) = sqlx::query_as(
+        "select confirmed_source_pin_id,
+                num_nonnulls(completion_machine_id,completion_profile_id,
+                             completion_binding_revision,completion_account_revision,
+                             completion_activation_epoch,completion_restore_generation)
+           from quota_turn_assignments where turn_id=$1",
+    )
+    .bind(old.command_id())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(provenance, (Some(old_pin), 6));
     mark_uncertain(&f, &old).await;
     let binding_b = rename_source(
         &mut f,
@@ -261,10 +332,10 @@ async fn renamed_same_source_live_uncertain_and_completed_flip_paid_headroom_bou
     )
     .await;
 
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) = check_at(&f, &binding_b, 65.0).await
-    else {
-        panic!("renamed source omitted live uncertain paid work");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_b, 65.0).await,
+        "renamed source omitted live uncertain paid work",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -282,17 +353,18 @@ async fn renamed_same_source_live_uncertain_and_completed_flip_paid_headroom_bou
         ),
         (10.0, 5, 1, 0.0)
     );
-    let Decision::Paid { facts, .. } = check_at(&f, &binding_b, 66.0).await else {
-        panic!("margin 11 must admit one renamed-source obligation");
-    };
+    let facts = paid_facts(
+        check_at(&f, &binding_b, 66.0).await,
+        "margin 11 must admit one renamed-source obligation",
+    );
     assert_eq!(facts.workload.active_paid, 1);
     assert_eq!((facts.headroom.unobserved, facts.headroom.score), (1, 1.0));
 
     complete(&f, &old).await;
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) = check_at(&f, &binding_b, 65.0).await
-    else {
-        panic!("renamed source omitted unreflected completion");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_b, 65.0).await,
+        "renamed source omitted unreflected completion",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -302,11 +374,42 @@ async fn renamed_same_source_live_uncertain_and_completed_flip_paid_headroom_bou
         (0, 0, 1)
     );
     assert_eq!((facts.headroom.unobserved, facts.headroom.score), (1, 0.0));
-    let Decision::Paid { facts, .. } = check_at(&f, &binding_b, 66.0).await else {
-        panic!("margin 11 must admit one unreflected completion");
-    };
+    let facts = paid_facts(
+        check_at(&f, &binding_b, 66.0).await,
+        "margin 11 must admit one unreflected completion",
+    );
     assert_eq!(facts.workload.awaiting_reflection_paid, 1);
     assert_eq!((facts.headroom.unobserved, facts.headroom.score), (1, 1.0));
+
+    let now = f.now().await;
+    f.reading_at(RENAMED, now, now).await;
+    let old_completion: (i64, i64) = sqlx::query_as(
+        "select count(*), coalesce(sum(outstanding_paid),0)::bigint
+           from go_completed_paid_workload
+          where owner_id=$1 and account=$2 and source_profile_id=$3",
+    )
+    .bind(f.scope().owner)
+    .bind(MAIN.1)
+    .bind(Uuid::from_u128(MAIN_PROFILE))
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        old_completion,
+        (1, 1),
+        "polling the renamed label must not retire original-account completion"
+    );
+    let facts = denied_facts(
+        check_at(&f, &binding_b, 65.0).await,
+        "polling the renamed label erased old completion from verification",
+    );
+    assert_eq!(
+        (
+            facts.workload.active_paid,
+            facts.workload.awaiting_reflection_paid
+        ),
+        (0, 1)
+    );
     let assignments: i64 =
         sqlx::query_scalar("select count(*) from quota_turn_assignments where owner_id=$1")
             .bind(f.scope().owner)
@@ -318,7 +421,7 @@ async fn renamed_same_source_live_uncertain_and_completed_flip_paid_headroom_bou
 
 #[tokio::test]
 async fn renamed_same_source_purged_work_counts_once_across_new_reservation_purge() {
-    let (mut f, binding_a) = named_fixture(testkit::db().await).await;
+    let (mut f, binding_a, _) = named_fixture_real(testkit::db().await).await;
     policy(&f, 100.0, 65.0, 5).await;
     let old = reserve_paid(&f, &binding_a).await;
     assert_eq!(
@@ -347,10 +450,10 @@ async fn renamed_same_source_purged_work_counts_once_across_new_reservation_purg
     )
     .await;
 
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) = check_at(&f, &binding_b, 65.0).await
-    else {
-        panic!("renamed source lost purged work of its own profile");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_b, 65.0).await,
+        "renamed source lost purged work of its own profile",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -360,16 +463,17 @@ async fn renamed_same_source_purged_work_counts_once_across_new_reservation_purg
         (1, 1, 0)
     );
     assert_eq!((facts.headroom.unobserved, facts.headroom.score), (1, 0.0));
-    let Decision::Paid { facts, .. } = check_at(&f, &binding_b, 66.0).await else {
-        panic!("margin 11 must admit one purged obligation");
-    };
+    let facts = paid_facts(
+        check_at(&f, &binding_b, 66.0).await,
+        "margin 11 must admit one purged obligation",
+    );
     assert_eq!((facts.workload.active_paid, facts.headroom.score), (1, 1.0));
 
     let fresh = reserve_paid(&f, &binding_b).await;
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) = check_at(&f, &binding_b, 66.0).await
-    else {
-        panic!("purged plus live work must be two obligations");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_b, 66.0).await,
+        "purged plus live work must be two obligations",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -419,10 +523,10 @@ async fn renamed_same_source_purged_work_counts_once_across_new_reservation_purg
             (RENAMED.to_owned(), Some(Uuid::from_u128(MAIN_PROFILE)), 1),
         ]
     );
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) = check_at(&f, &binding_b, 70.0).await
-    else {
-        panic!("two purged obligations must exhaust margin 15");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_b, 70.0).await,
+        "two purged obligations must exhaust margin 15",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -439,9 +543,10 @@ async fn renamed_same_source_purged_work_counts_once_across_new_reservation_purg
         ),
         (15.0, 2, 0.0)
     );
-    let Decision::Paid { facts, .. } = check_at(&f, &binding_b, 71.0).await else {
-        panic!("margin 16 must admit two obligations");
-    };
+    let facts = paid_facts(
+        check_at(&f, &binding_b, 71.0).await,
+        "margin 16 must admit two obligations",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -454,7 +559,7 @@ async fn renamed_same_source_purged_work_counts_once_across_new_reservation_purg
 
 #[tokio::test]
 async fn renamed_same_source_rechecks_reservation_and_transfer_intent_without_leaks() {
-    let (mut f, binding_a) = named_fixture(testkit::db().await).await;
+    let (mut f, binding_a, _) = named_fixture_real(testkit::db().await).await;
     policy(&f, 100.0, 65.0, 5).await;
     let old = reserve_paid(&f, &binding_a).await;
     mark_uncertain(&f, &old).await;
@@ -509,10 +614,10 @@ async fn renamed_same_source_rechecks_reservation_and_transfer_intent_without_le
         command,
     };
 
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) = check_at(&f, &binding_b, 66.0).await
-    else {
-        panic!("new turn must add one future unit on top of both obligations");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_b, 66.0).await,
+        "new turn must add one future unit on top of both obligations",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -566,7 +671,7 @@ async fn renamed_same_source_rechecks_reservation_and_transfer_intent_without_le
         Some(testkit::TransferIntentResult::AlreadyRecorded)
     );
     let mut tx = f.pool.begin().await.unwrap();
-    let replay = reserve(&f, &mut tx, conversation, operation, &command)
+    let replay = reserve(&f, &mut tx, conversation, fresh.operation, &fresh.command)
         .await
         .expect("exact replay");
     assert_eq!(replay.command_id, fresh.command_id());
@@ -580,10 +685,10 @@ async fn renamed_same_source_rechecks_reservation_and_transfer_intent_without_le
     assert_eq!(current_count, 1);
 
     complete(&f, &fresh).await;
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) = check_at(&f, &binding_b, 66.0).await
-    else {
-        panic!("completed reservation still awaits reflection alongside old uncertain work");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_b, 66.0).await,
+        "completed reservation still awaits reflection alongside old uncertain work",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -594,10 +699,10 @@ async fn renamed_same_source_rechecks_reservation_and_transfer_intent_without_le
     );
     let now = f.now().await;
     f.reading_at(RENAMED, now, now).await;
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) = check_at(&f, &binding_b, 65.0).await
-    else {
-        panic!("reflecting poll must retire only the new completion, keeping the old obligation");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_b, 65.0).await,
+        "reflecting poll must retire only the new completion, keeping the old obligation",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -607,9 +712,10 @@ async fn renamed_same_source_rechecks_reservation_and_transfer_intent_without_le
         (1, 1, 0)
     );
     assert_eq!((facts.headroom.unobserved, facts.headroom.score), (1, 0.0));
-    let Decision::Paid { facts, .. } = check_at(&f, &binding_b, 66.0).await else {
-        panic!("margin 11 must admit after reflecting the new completion");
-    };
+    let facts = paid_facts(
+        check_at(&f, &binding_b, 66.0).await,
+        "margin 11 must admit after reflecting the new completion",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -622,11 +728,42 @@ async fn renamed_same_source_rechecks_reservation_and_transfer_intent_without_le
 }
 
 #[tokio::test]
-async fn same_account_replacement_keeps_live_and_completed_obligations_by_label() {
-    let (mut f, binding_a) = named_fixture(testkit::db().await).await;
+async fn same_account_rotation_and_replacement_keep_obligations_by_label() {
+    let (mut f, binding_a, _) = named_fixture_real(testkit::db().await).await;
     policy(&f, 100.0, 65.0, 5).await;
     let old = reserve_paid(&f, &binding_a).await;
     mark_uncertain(&f, &old).await;
+
+    f.report(
+        "rotate-binding",
+        declarations_for(&[(
+            MAIN.1,
+            Uuid::from_u128(MAIN_PROFILE),
+            Uuid::from_u128(ROTATED_REVISION),
+        )]),
+        catalog_of(vec![paid_entry(MAIN.0, 0, MAIN.1)]),
+    )
+    .await;
+    let binding_rotated = approve_and_poll(&f, MAIN.0, MAIN.1).await;
+    let facts = denied_facts(
+        check_at(&f, &binding_rotated, 65.0).await,
+        "rotated binding omitted live work under the same pair",
+    );
+    assert_eq!(
+        (
+            facts.workload.active_paid,
+            facts.workload.uncertain_paid,
+            facts.workload.awaiting_reflection_paid
+        ),
+        (1, 1, 0)
+    );
+    assert_eq!((facts.headroom.unobserved, facts.headroom.score), (1, 0.0));
+    let facts = paid_facts(
+        check_at(&f, &binding_rotated, 66.0).await,
+        "margin 11 must admit rotated-binding work",
+    );
+    assert_eq!((facts.workload.active_paid, facts.headroom.score), (1, 1.0));
+
     f.report(
         "replace-profile",
         declarations_for(&[(
@@ -637,17 +774,11 @@ async fn same_account_replacement_keeps_live_and_completed_obligations_by_label(
         catalog_of(vec![paid_entry(MAIN.0, 0, MAIN.1)]),
     )
     .await;
-    let receipt = f.approve(MAIN.0).await;
-    let binding_new = bind_profile(&f, &receipt, MAIN.0).await;
-    let now = f.now().await;
-    f.reading_at(MAIN.1, now, now).await;
-    assert_eq!(f.eligible(MAIN.0).await, Eligibility::Fresh(receipt));
-
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
-        check_at(&f, &binding_new, 65.0).await
-    else {
-        panic!("same-account replacement omitted live work under the pair label");
-    };
+    let binding_new = approve_and_poll(&f, MAIN.0, MAIN.1).await;
+    let facts = denied_facts(
+        check_at(&f, &binding_new, 65.0).await,
+        "same-account replacement omitted live work under the pair label",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -657,17 +788,17 @@ async fn same_account_replacement_keeps_live_and_completed_obligations_by_label(
         (1, 1, 0)
     );
     assert_eq!((facts.headroom.unobserved, facts.headroom.score), (1, 0.0));
-    let Decision::Paid { facts, .. } = check_at(&f, &binding_new, 66.0).await else {
-        panic!("margin 11 must admit same-account replacement work");
-    };
+    let facts = paid_facts(
+        check_at(&f, &binding_new, 66.0).await,
+        "margin 11 must admit same-account replacement work",
+    );
     assert_eq!((facts.workload.active_paid, facts.headroom.score), (1, 1.0));
 
     complete(&f, &old).await;
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
-        check_at(&f, &binding_new, 65.0).await
-    else {
-        panic!("same-account replacement omitted unreflected completion by label");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_new, 65.0).await,
+        "same-account replacement omitted unreflected completion by label",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -675,9 +806,10 @@ async fn same_account_replacement_keeps_live_and_completed_obligations_by_label(
         ),
         (0, 1)
     );
-    let Decision::Paid { facts, .. } = check_at(&f, &binding_new, 66.0).await else {
-        panic!("margin 11 must admit completion by label");
-    };
+    let facts = paid_facts(
+        check_at(&f, &binding_new, 66.0).await,
+        "margin 11 must admit completion by label",
+    );
     assert_eq!(
         (
             facts.workload.awaiting_reflection_paid,
@@ -687,25 +819,35 @@ async fn same_account_replacement_keeps_live_and_completed_obligations_by_label(
     );
 
     f.report(
-        "rotate-original-profile",
+        "restore-original-profile",
         declarations_for(&[(
             MAIN.1,
             Uuid::from_u128(MAIN_PROFILE),
-            Uuid::from_u128(ROTATED_REVISION),
+            Uuid::from_u128(RESTORED_REVISION),
         )]),
         catalog_of(vec![paid_entry(MAIN.0, 0, MAIN.1)]),
     )
     .await;
     let now = f.now().await;
     f.reading_at(MAIN.1, now, now).await;
-    let receipt = f.approve(MAIN.0).await;
-    let binding_rotated = bind_profile(&f, &receipt, MAIN.0).await;
-    let now = f.now().await;
-    f.reading_at(MAIN.1, now, now).await;
-    assert_eq!(f.eligible(MAIN.0).await, Eligibility::Fresh(receipt));
-    let Decision::Paid { facts, .. } = check_at(&f, &binding_rotated, 65.0).await else {
-        panic!("reflecting poll must retire the completion exactly once");
-    };
+    let pending: i64 = sqlx::query_scalar(
+        "select coalesce(sum(outstanding_paid),0)::bigint
+           from go_completed_paid_workload where owner_id=$1 and account=$2",
+    )
+    .bind(f.scope().owner)
+    .bind(MAIN.1)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        pending, 0,
+        "matching original-profile poll must retire completion"
+    );
+    let binding_restored = approve_and_poll(&f, MAIN.0, MAIN.1).await;
+    let facts = paid_facts(
+        check_at(&f, &binding_restored, 65.0).await,
+        "reflecting poll must retire the completion exactly once",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -736,27 +878,15 @@ async fn renamed_source_ignores_unproven_old_label_and_independent_profile_work(
         ]),
         catalog_of(vec![
             paid_entry(MAIN.0, 0, MAIN.1),
-            paid_entry("native-independent", 1, INDEPENDENT),
+            paid_entry(NATIVE_INDEPENDENT, 1, INDEPENDENT),
         ]),
     )
     .await;
+    let _main_pin = confirm_pair(&f, MAIN.1).await;
+    let _independent_pin = confirm_pair(&f, INDEPENDENT).await;
     policy(&f, 100.0, 65.0, 5).await;
-    let main_receipt = f.approve(MAIN.0).await;
-    let binding_main = bind_profile(&f, &main_receipt, MAIN.0).await;
-    activate_account(&f, MAIN.1).await;
-    let now = f.now().await;
-    f.reading_at(MAIN.1, now, now).await;
-    assert_eq!(f.eligible(MAIN.0).await, Eligibility::Fresh(main_receipt));
-
-    let independent_receipt = f.approve("native-independent").await;
-    let binding_independent = bind_profile(&f, &independent_receipt, "native-independent").await;
-    activate_account(&f, INDEPENDENT).await;
-    let now = f.now().await;
-    f.reading_at(INDEPENDENT, now, now).await;
-    assert_eq!(
-        f.eligible("native-independent").await,
-        Eligibility::Fresh(independent_receipt)
-    );
+    let binding_main = approve_and_poll(&f, MAIN.0, MAIN.1).await;
+    let binding_independent = approve_and_poll(&f, NATIVE_INDEPENDENT, INDEPENDENT).await;
     let _independent_turn = reserve_paid(&f, &binding_independent).await;
 
     let mut tx = f.pool.begin().await.unwrap();
@@ -777,11 +907,10 @@ async fn renamed_source_ignores_unproven_old_label_and_independent_profile_work(
     .await
     .unwrap();
     assert_eq!(fields, 0, "control: old writer left no source identity");
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
-        check_at(&f, &binding_main, 65.0).await
-    else {
-        panic!("same-label unproven assignment must stay counted");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_main, 65.0).await,
+        "same-label unproven assignment must stay counted",
+    );
     assert_eq!((facts.workload.active_paid, facts.headroom.score), (1, 0.0));
 
     f.report(
@@ -800,23 +929,17 @@ async fn renamed_source_ignores_unproven_old_label_and_independent_profile_work(
         ]),
         catalog_of(vec![
             paid_entry(MAIN.0, 0, RENAMED),
-            paid_entry("native-independent", 1, INDEPENDENT),
+            paid_entry(NATIVE_INDEPENDENT, 1, INDEPENDENT),
         ]),
     )
     .await;
-    activate_account(&f, RENAMED).await;
-    let renamed_receipt = f.approve(MAIN.0).await;
-    let binding_renamed = bind_profile(&f, &renamed_receipt, MAIN.0).await;
-    let now = f.now().await;
-    f.reading_at(RENAMED, now, now).await;
-    assert_eq!(
-        f.eligible(MAIN.0).await,
-        Eligibility::Fresh(renamed_receipt)
-    );
+    let _renamed_pin = confirm_pair(&f, RENAMED).await;
+    let binding_renamed = approve_and_poll(&f, MAIN.0, RENAMED).await;
 
-    let Decision::Paid { facts, .. } = check_at(&f, &binding_renamed, 61.0).await else {
-        panic!("unproven old-label or independent-profile work was charged to renamed source");
-    };
+    let facts = paid_facts(
+        check_at(&f, &binding_renamed, 61.0).await,
+        "unproven old-label or independent-profile work was charged to renamed source",
+    );
     assert_eq!(
         (
             facts.workload.active_paid,
@@ -828,13 +951,24 @@ async fn renamed_source_ignores_unproven_old_label_and_independent_profile_work(
         ),
         (0, 0, 0, 6.0, 0, 1.0)
     );
-    let Decision::Denied(Denial::NonPositiveHeadroom(facts)) =
-        check_at(&f, &binding_independent, 61.0).await
-    else {
-        panic!("independent live work must still count on its own binding");
-    };
+    let facts = denied_facts(
+        check_at(&f, &binding_independent, 61.0).await,
+        "independent live work must still count on its own binding",
+    );
     assert_eq!(
         (facts.workload.active_paid, facts.headroom.score),
         (1, -4.0)
+    );
+    let base = quota_turns::turn_workload_in_tx(
+        &mut *f.pool.acquire().await.unwrap(),
+        f.scope().owner,
+        &QuotaPair::new("opencode", RENAMED).unwrap(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        base,
+        quota_turns::TurnWorkload::default(),
+        "managed base workload must not change"
     );
 }
