@@ -1007,3 +1007,98 @@ async fn mixed_cj_preserves_managed_storage_and_skips_orphan_native_commands() {
     assert_eq!(h.facts(&h.start).await, [("stored".into(), h.cj, 3)]);
     assert_eq!(h.image().await, before);
 }
+
+#[tokio::test]
+async fn cj_changed_replay_disputes_storage_without_replacing_it() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    check_launch(&h, true).await;
+    h.commit(
+        JournalKind::Cj,
+        h.cj,
+        1,
+        vec![rejected(&h.start.command_id, 1)],
+    )
+    .await;
+    assert!(
+        !h.established().await,
+        "conflicting CJ digest left Start eligible"
+    );
+    let facts = h.facts(&h.start).await;
+    assert!(facts.contains(&("stored".into(), h.cj, 1)));
+    assert!(!facts.iter().any(|(fact, _, _)| fact == "rejected"));
+}
+
+#[tokio::test]
+async fn sj_changed_replay_disputes_running_without_replacing_it() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let sj = Uuid::now_v7();
+    h.stored_start().await;
+    h.commit(JournalKind::Sj, sj, 1, launch(h.execution)).await;
+    assert!(h.established().await);
+    h.commit(JournalKind::Sj, sj, 3, vec![closed(h.execution)])
+        .await;
+    assert!(
+        !h.established().await,
+        "conflicting SJ digest left Start eligible"
+    );
+    assert_eq!(h.execution_state().await, "running");
+    assert!(h.facts(&h.start).await.contains(&("running".into(), sj, 3)));
+}
+
+async fn journal_during_intent(h: &History, cj_first: bool) {
+    let mut observer = h.f.pool.acquire().await.unwrap();
+    let mut writer = h.f.pool.begin().await.unwrap();
+    let holder = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *writer)
+        .await
+        .unwrap();
+    assert_eq!(
+        record_intent(&h.f, &mut writer, h.control(), h.key(), Uuid::now_v7()).await,
+        Some(testkit::TransferIntentResult::Recorded)
+    );
+    let sj = Uuid::now_v7();
+    let first = async {
+        if cj_first {
+            h.stored_start().await;
+        } else {
+            h.commit(JournalKind::Sj, sj, 1, launch(h.execution)).await;
+        }
+    };
+    let publish = async {
+        wait_for_issuance_lock(
+            &mut observer,
+            holder,
+            None,
+            "select %from queue_state q%for update of q",
+        )
+        .await;
+        writer.commit().await.unwrap();
+    };
+    tokio::join!(first, publish);
+    if cj_first {
+        h.commit(JournalKind::Sj, sj, 1, launch(h.execution)).await;
+    } else {
+        h.stored_start().await;
+    }
+    assert_eq!(h.execution_state().await, "running");
+    assert!(
+        !h.established().await,
+        "intent committed after receipt arrived"
+    );
+}
+
+#[tokio::test]
+async fn cj_must_see_original_intent_before_waiting_for_queue() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, false).await;
+    journal_during_intent(&h, true).await;
+}
+
+#[tokio::test]
+async fn sj_must_see_original_intent_before_waiting_for_queue() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, false).await;
+    journal_during_intent(&h, false).await;
+}
