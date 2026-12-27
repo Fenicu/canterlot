@@ -5180,6 +5180,18 @@ async fn healthy_metadata_replacement_keeps_native_input_blocked_by_real_cj_loss
         n.submit(&other).await,
         Err(NativeInputError::Refused)
     ));
+    let n = report_cj(n, 9).await;
+    assert_eq!(journal_report(&n, n.cj).await, Some((9, 1)));
+    assert_eq!(
+        journal_stop(&n, n.cj).await,
+        Some(("cj".into(), 2, "storage_lost_data".into()))
+    );
+    assert_eq!(journal_cursor(&n, n.cj).await, Some(1));
+    assert!(matches!(
+        n.submit(&other).await,
+        Err(NativeInputError::Refused)
+    ));
+
     n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![cancel_won(&id, 1)])
         .await;
     assert_eq!(control_state(&n, cancel_command_id).await.0, "pending");
@@ -5191,17 +5203,10 @@ async fn healthy_metadata_replacement_keeps_native_input_blocked_by_real_cj_loss
     );
     assert_eq!(workload(&n.f).await.active_paid, 1);
     let events = input_events(&n, draft.input).await;
-
-    let n = report_cj(n, 9).await;
-    assert_eq!(journal_report(&n, n.cj).await, Some((9, 2)));
     assert_eq!(
         journal_stop(&n, n.cj).await,
         Some(("cj".into(), 2, "storage_lost_data".into()))
     );
-    assert!(matches!(
-        n.submit(&other).await,
-        Err(NativeInputError::Refused)
-    ));
     n.commit_ingest(JournalKind::Cj, n.cj, 3, vec![cancel_won(&id, 1)])
         .await;
     assert_eq!(control_state(&n, cancel_command_id).await.0, "pending");
@@ -5222,6 +5227,10 @@ async fn healthy_metadata_replacement_keeps_native_input_blocked_by_real_cj_loss
     .await
     .unwrap();
     assert_eq!(unissued, 0);
+    assert_eq!(
+        journal_stop(&n, n.cj).await,
+        Some(("cj".into(), 2, "storage_lost_data".into()))
+    );
     assert_eq!(journal_stop(&n, sj).await, None);
 }
 
@@ -5259,12 +5268,15 @@ async fn healthy_metadata_replacement_keeps_native_completion_blocked_by_real_sj
     assert_eq!(assignment(&n, draft.command).await.0, "active");
     assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
     assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 0);
-    let runs: i64 = sqlx::query_scalar("select count(*) from runs where input_command_id=$1")
-        .bind(draft.command)
-        .fetch_one(&n.f.pool)
-        .await
-        .unwrap();
-    assert_eq!(runs, 0);
+    let runs: (i64, i64) = sqlx::query_as(
+        "select count(*),count(*) filter (where finished_at is not null)
+           from runs where input_command_id=$1",
+    )
+    .bind(draft.command)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(runs, (1, 0));
 
     let n = report_sj(n, sj, 9).await;
     assert_eq!(journal_report(&n, sj).await, Some((9, 6)));
@@ -5283,12 +5295,15 @@ async fn healthy_metadata_replacement_keeps_native_completion_blocked_by_real_sj
     assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
     assert_eq!(workload(&n.f).await.active_paid, 1);
     assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 0);
-    let runs: i64 = sqlx::query_scalar("select count(*) from runs where input_command_id=$1")
-        .bind(draft.command)
-        .fetch_one(&n.f.pool)
-        .await
-        .unwrap();
-    assert_eq!(runs, 0);
+    let runs: (i64, i64) = sqlx::query_as(
+        "select count(*),count(*) filter (where finished_at is not null)
+           from runs where input_command_id=$1",
+    )
+    .bind(draft.command)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(runs, (1, 0));
 }
 
 #[tokio::test]

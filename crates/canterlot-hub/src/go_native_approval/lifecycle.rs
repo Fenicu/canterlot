@@ -1355,11 +1355,12 @@ async fn valid_native_cj_journal_in_tx(
                      and (l.machine_id<>j.machine_id
                           or l.last_intact_seq<l.committed_seq))
                and not exists(select 1 from journal_stops s
-                   where s.journal_id=j.journal_id)
+                   where s.journal_id=j.journal_id and s.reason=$3)
         )",
     )
     .bind(machine_id)
     .bind(journal_id)
+    .bind(crate::ingest::STORAGE_LOST_DATA)
     .fetch_one(conn)
     .await
 }
@@ -1390,7 +1391,8 @@ async fn intent_matches_for_input_in_tx(
 
 /// Отчёт журнала — потеря, кроме чистого CJ на уровне курсора или выше на
 /// момент отчёта. Сохранённую пару отчёта не сверяем с сегодняшним курсором;
-/// отчёт SJ и любой неснятый стоп блокируют консервативно.
+/// отчёт SJ и стоп потери хранилища блокируют консервативно. Обычная остановка
+/// записи не потеря: повтор после обновления применяется до снятия стопа range_ack.
 async fn journal_lost_in_tx(
     conn: &mut PgConnection,
     journal_id: Uuid,
@@ -1404,10 +1406,12 @@ async fn journal_lost_in_tx(
                    or c.machine_id is distinct from l.machine_id
                    or l.last_intact_seq < l.committed_seq)
          ) or exists(
-            select 1 from journal_stops s where s.journal_id = $1
+            select 1 from journal_stops s
+            where s.journal_id = $1 and s.reason = $2
          )",
     )
     .bind(journal_id)
+    .bind(crate::ingest::STORAGE_LOST_DATA)
     .fetch_one(conn)
     .await
 }
