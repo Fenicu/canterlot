@@ -1228,6 +1228,8 @@ pub struct Worker {
     go_poll_test_start: Option<go_poll::NamedGoPollStart>,
     #[cfg(all(test, feature = "test-seams"))]
     install_test_actor: Option<InstallTestActor>,
+    #[cfg(all(test, feature = "test-seams", feature = "fault-injection"))]
+    pause_test_readiness: Option<mpsc::Receiver<ControlUp>>,
     #[cfg(all(test, feature = "test-seams"))]
     audit_events: Option<mpsc::Sender<input_audit::Event>>,
     #[cfg(feature = "test-seams")]
@@ -1711,6 +1713,8 @@ impl Worker {
             go_poll_test_start: None,
             #[cfg(all(test, feature = "test-seams"))]
             install_test_actor: None,
+            #[cfg(all(test, feature = "test-seams", feature = "fault-injection"))]
+            pause_test_readiness: None,
             #[cfg(all(test, feature = "test-seams"))]
             audit_events: None,
             #[cfg(feature = "test-seams")]
@@ -3245,12 +3249,14 @@ impl Worker {
         let (tx, rx) = mpsc::channel(capacity);
         // Актор отдаёт ответ без ожидания. Heartbeat и отчёты не должны
         // занимать его место в очереди того же соединения.
+        // MAX_PROBES на хабе допускает 16 одновременных проб разных исполнений машины.
+        const READINESS_REPLY_CAPACITY: usize = 16;
         let (readiness_tx, readiness_rx) = if hello
             .optional_capabilities
             .iter()
             .any(|cap| cap == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
         {
-            let (send, receive) = mpsc::channel(1);
+            let (send, receive) = mpsc::channel(READINESS_REPLY_CAPACITY);
             (Some(send), Some(receive))
         } else {
             (None, None)
@@ -3269,9 +3275,17 @@ impl Worker {
             let main = ReceiverStream::new(rx);
             let reply = match readiness_rx {
                 Some(replies) => {
-                    control
-                        .control(main.merge(ReceiverStream::new(replies)))
-                        .await
+                    let replies = ReceiverStream::new(replies);
+                    // Тест держит чтение Ready до закрытия пустого потока.
+                    #[cfg(all(test, feature = "test-seams", feature = "fault-injection"))]
+                    let replies = ReceiverStream::new(
+                        self.pause_test_readiness.take().unwrap_or_else(|| {
+                            let (_, receive) = mpsc::channel(1);
+                            receive
+                        }),
+                    )
+                    .chain(replies);
+                    control.control(main.merge(replies)).await
                 }
                 None => control.control(main).await,
             };
