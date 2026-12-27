@@ -3902,21 +3902,28 @@ impl Ingest {
 
     async fn clear_journal_stop(
         &self,
+        machine_id: Uuid,
         journal_id: &str,
         up_to_seq: u64,
     ) -> Result<(), IngestError> {
         let journal_id = parse_id(journal_id)?;
         let up_to_seq = i64::try_from(up_to_seq).map_err(|_| IngestError::InvalidRecord)?;
-        let machine: Option<Uuid> = sqlx::query_scalar(
-            "delete from journal_stops where journal_id = $1 and seq <= $2 returning machine_id",
+        // Поздний пакет может пройти место стопа, но не восстановить хранилище.
+        // Причину проверяем в самом DELETE на случай одновременной сверки.
+        let cleared = sqlx::query(
+            "delete from journal_stops
+             where journal_id = $1 and seq <= $2 and machine_id = $3 and reason <> $4",
         )
         .bind(journal_id)
         .bind(up_to_seq)
-        .fetch_optional(&self.pool)
-        .await?;
-        let Some(machine_id) = machine else {
+        .bind(machine_id)
+        .bind(STORAGE_LOST_DATA)
+        .execute(&self.pool)
+        .await?
+        .rows_affected();
+        if cleared == 0 {
             return Ok(());
-        };
+        }
         crate::db::in_tx::<(), IngestError, _>(&self.pool, move |conn| {
             Box::pin(async move {
                 emit_journal_stops(conn, machine_id, Uuid::now_v7())
@@ -3994,7 +4001,7 @@ impl Ingest {
         match outcome {
             IngestOutcome::Committed { up_to_seq } => {
                 if self
-                    .clear_journal_stop(&batch.journal_id, up_to_seq)
+                    .clear_journal_stop(machine_id, &batch.journal_id, up_to_seq)
                     .await
                     .is_err()
                 {
@@ -4034,7 +4041,8 @@ fn is_reused(seq: u64, lost_from: Option<(i64, i64)>) -> bool {
         .is_some_and(|(cut, cursor)| i64::try_from(seq).is_ok_and(|seq| seq > cut && seq <= cursor))
 }
 
-/// Одна строка стопа журнала; `false` — такая же уже стоит.
+/// Первую подтверждённую потерю нельзя заменить ошибкой записи или сдвинуть
+/// повторной сверкой. Обычный стоп уступает место потере в любом порядке записи.
 async fn store_journal_stop(
     conn: &mut PgConnection,
     machine_id: Uuid,
@@ -4050,6 +4058,7 @@ async fn store_journal_stop(
            set seq = excluded.seq, reason = excluded.reason,
                stopped_at = clock_timestamp()
          where journal_stops.machine_id = excluded.machine_id
+           and journal_stops.reason <> $6
            and (journal_stops.seq, journal_stops.reason)
                is distinct from (excluded.seq, excluded.reason)",
     )
@@ -4058,6 +4067,7 @@ async fn store_journal_stop(
     .bind(kind.as_str())
     .bind(seq)
     .bind(reason)
+    .bind(STORAGE_LOST_DATA)
     .execute(&mut *conn)
     .await?
     .rows_affected();
@@ -4127,12 +4137,12 @@ pub(crate) async fn note_truncated_journals(
         let seq = committed_seq
             .checked_add(1)
             .ok_or(IngestError::InvalidRecord)?;
-        // Чужой журнал не заводит строку: машина отвечает только за свои журналы.
+        // До первой записи у CJ ещё нет курсора. Когда он есть, совпадение
+        // имени CJ в рукопожатии другой машины не даёт ей права менять отчёт.
         let owned: bool = sqlx::query_scalar(
-            "select exists(select 1 from journal_cursors
-                            where journal_id = $1 and machine_id = $2)
-                 or exists(select 1 from machines
-                            where id = $2 and cj_journal_id = $1)",
+            "select coalesce(
+                (select machine_id = $2 from journal_cursors where journal_id = $1),
+                exists(select 1 from machines where id = $2 and cj_journal_id = $1))",
         )
         .bind(journal_id)
         .bind(machine_id)
@@ -4141,22 +4151,28 @@ pub(crate) async fn note_truncated_journals(
         if !owned {
             continue;
         }
-        // Последний отчёт — истина: точка может опуститься после отката, а
-        // `greatest` оставил бы старую высокую точку и ложные расхождения.
+        // Для повтора нужна последняя точка, в том числе более низкая после отката.
+        // Если старый хаб уже снял стоп поздним ACK, пара остаётся единственным
+        // свидетельством потери. Чистым отчётом её тогда заменить нельзя.
         sqlx::query(
             "insert into journal_losses
                  (journal_id, machine_id, last_intact_seq, committed_seq)
              values ($1, $2, $3, $4)
              on conflict (journal_id) do update
-               set machine_id = excluded.machine_id,
-                   last_intact_seq = excluded.last_intact_seq,
+               set last_intact_seq = excluded.last_intact_seq,
                    committed_seq = excluded.committed_seq,
-                   reported_at = clock_timestamp()",
+                   reported_at = clock_timestamp()
+             where journal_losses.machine_id = excluded.machine_id
+               and (journal_losses.last_intact_seq >= journal_losses.committed_seq
+                    or excluded.last_intact_seq < excluded.committed_seq
+                    or exists(select 1 from journal_stops
+                               where journal_id = $1 and machine_id = $2 and reason = $5))",
         )
         .bind(journal_id)
         .bind(machine_id)
         .bind(last_intact)
         .bind(committed_seq)
+        .bind(STORAGE_LOST_DATA)
         .execute(&mut *conn)
         .await?;
         if sealed
@@ -4184,8 +4200,8 @@ pub(crate) async fn note_truncated_journals(
     Ok(())
 }
 
-/// Виды журналов машины, приём которых стоит. Запись о стопе живёт вне транзакции пакета,
-/// поэтому истиной остаётся курсор: прошедший её журнал больше не стоит.
+/// Курсор скрывает пройденную ошибку записи даже при сбое до снятия стопа.
+/// Запечатанный журнал остаётся виден независимо от поздних подтверждений.
 pub(crate) async fn stopped_journals(
     conn: &mut PgConnection,
     machine_id: Uuid,
@@ -4193,11 +4209,13 @@ pub(crate) async fn stopped_journals(
     sqlx::query_scalar(
         "select distinct s.kind from journal_stops s
          left join journal_cursors c on c.journal_id = s.journal_id
-         where s.machine_id = $1 and s.seq > coalesce(c.committed_seq, 0)
+         where s.machine_id = $1
+           and (s.reason = $2 or s.seq > coalesce(c.committed_seq, 0))
            and not coalesce(c.discarded, false)
          order by s.kind",
     )
     .bind(machine_id)
+    .bind(STORAGE_LOST_DATA)
     .fetch_all(conn)
     .await
 }
@@ -4212,7 +4230,6 @@ pub(crate) async fn sealed_journals(
         "select distinct s.kind from journal_stops s
          left join journal_cursors c on c.journal_id = s.journal_id
          where s.machine_id = $1 and s.reason = $2
-           and s.seq > coalesce(c.committed_seq, 0)
            and not coalesce(c.discarded, false)
          order by s.kind",
     )
