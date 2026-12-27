@@ -215,3 +215,6 @@ async fn catalog_only_worker_cannot_supply_a_selectable_profile() {
     assert_eq!(main_choice(&rows)["status"], "unsupported");
     assert!(rows.iter().all(|row| row.get("revision").is_none()));
 }
+
+#[path = "owner_pairs.rs"]
+mod owner_pairs;

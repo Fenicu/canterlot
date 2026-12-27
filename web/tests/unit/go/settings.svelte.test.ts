@@ -19,6 +19,7 @@ import {
 const api = vi.hoisted(() => ({
   getGoAccounts: vi.fn(),
   putGoPermissions: vi.fn(),
+  putGoNativePair: vi.fn(),
   putGoSelectionSettings: vi.fn(),
   previewGoConversion: vi.fn(),
   confirmGoConversion: vi.fn(),
@@ -224,6 +225,7 @@ function switchInput(root: ParentNode, label: string): HTMLInputElement {
 beforeEach(() => {
   api.getGoAccounts.mockReset();
   api.putGoPermissions.mockReset();
+  api.putGoNativePair.mockReset();
   api.putGoSelectionSettings.mockReset();
   api.previewGoConversion.mockReset();
   api.confirmGoConversion.mockReset();
@@ -874,5 +876,112 @@ describe('GoAccountsSettings owner management', () => {
     await settle();
     expect(target.textContent?.trim()).toBe('');
     expect(api.getGoAccounts).not.toHaveBeenCalled();
+  });
+});
+
+describe('решение по подготовленному профилю Go', () => {
+  function snapshot(approved = false, allowed = false, online = true, generation = 7) {
+    return {
+      ...settingsView(),
+      native_start_available: true,
+      native_pairs: [{
+        machine_name: 'workstation', harness: 'pi', profile: 'phone-pi', usage_source: 'go-primary',
+        account_revision: 3, generation, approved, delegates_allowed: allowed,
+        delegation_revision: allowed ? 1 : 0,
+        revision: 'private-saved', live_revision: online ? 'private-live' : null,
+      }],
+    };
+  }
+
+  async function click(root: ParentNode, label: string) {
+    const control = button(root, label);
+    expect(control, label).toBeDefined();
+    control!.click();
+    await settle();
+  }
+
+  it('previews the exact pair and reloads confirmed state before offering delegation', async () => {
+    api.getGoAccounts.mockResolvedValueOnce({ data: snapshot() });
+    const answer = deferred<unknown>();
+    api.putGoNativePair.mockReturnValueOnce(answer.promise);
+    const target = await mountSettings();
+    const root = card(target, 'go-primary');
+    expect(root.textContent).toContain('phone-pi');
+    expect(root.textContent).toContain('Поколение пары 7');
+    expect(root.textContent).toContain('Источник go-primary');
+    expect(root.textContent).not.toContain('private-');
+    expect(button(root, 'Разрешить делегатам')).toBeUndefined();
+    await click(root, 'Связать профиль');
+    expect(api.putGoNativePair).not.toHaveBeenCalled();
+    await click(root, 'Отмена');
+    await click(root, 'Связать профиль');
+    await click(root, 'Подтвердить связь');
+    expect(api.putGoNativePair).toHaveBeenCalledExactlyOnceWith(
+      { action: 'confirm', revision: 'private-live' }, expect.any(String),
+    );
+    expect(root.textContent).not.toContain('Связь подтверждена');
+    api.getGoAccounts.mockResolvedValueOnce({ data: snapshot(true) });
+    answer.resolve({ data: null });
+    await vi.waitFor(() => expect(button(root, 'Разрешить делегатам')).toBeDefined());
+    expect(root.textContent).toContain('Связь подтверждена');
+    expect(root.textContent).toContain('Делегатам запрещено');
+    expect(root.textContent).toContain('новый замер');
+    expect(api.putGoPermissions).not.toHaveBeenCalled();
+    expect(card(target, 'owner').textContent).not.toContain('phone-pi');
+  });
+
+  it('refreshes after a lost grant and can revoke then disable the saved pair offline', async () => {
+    api.getGoAccounts.mockResolvedValueOnce({ data: snapshot(true) })
+      .mockResolvedValueOnce({ data: snapshot(true, true, false) })
+      .mockResolvedValueOnce({ data: snapshot(true, false, false) })
+      .mockResolvedValueOnce({ data: snapshot(false, false, false, 8) });
+    api.putGoNativePair.mockRejectedValueOnce(new NetworkError('timeout')).mockResolvedValue({ data: null });
+    const target = await mountSettings();
+    const root = card(target, 'go-primary');
+    await click(root, 'Разрешить делегатам');
+    expect(root.textContent).toContain('Делегатам запрещено');
+    await click(root, 'Подтвердить разрешение');
+    await vi.waitFor(() => expect(button(root, 'Отозвать разрешение')).toBeDefined());
+    expect(root.textContent).toContain('Профиль недоступен');
+    expect(api.putGoNativePair).toHaveBeenCalledTimes(1);
+    await click(root, 'Отозвать разрешение');
+    await click(root, 'Подтвердить отзыв');
+    await vi.waitFor(() => expect(root.textContent).toContain('Делегатам запрещено'));
+    expect(button(root, 'Разрешить делегатам')).toBeUndefined();
+    await click(root, 'Отключить профиль');
+    await click(root, 'Подтвердить отключение');
+    await vi.waitFor(() => expect(root.textContent).toContain('Поколение пары 8'));
+    expect(button(root, 'Связать профиль')).toBeUndefined();
+    expect(api.putGoNativePair.mock.calls.map(([body]) => body)).toEqual([
+      { action: 'grant', revision: 'private-live' },
+      { action: 'revoke', revision: 'private-saved' },
+      { action: 'disable', revision: 'private-saved' },
+    ]);
+    expect(api.putGoPermissions).not.toHaveBeenCalled();
+  });
+
+  it('discards stale confirmation without changing the new pair or the ordinary switches', async () => {
+    api.getGoAccounts.mockResolvedValueOnce({ data: snapshot(true) })
+      .mockResolvedValueOnce({ data: snapshot(false, false, true, 9) });
+    api.putGoNativePair.mockRejectedValueOnce(
+      new ApiError(409, 'go_accounts_conflict', 'RAW', 'browser', 'after_condition', 'c'),
+    );
+    const target = await mountSettings();
+    const root = card(target, 'go-primary');
+    await click(root, 'Разрешить делегатам');
+    await click(root, 'Подтвердить разрешение');
+    await vi.waitFor(() => expect(root.textContent).toContain('Поколение пары 9'));
+    expect(button(root, 'Подтвердить разрешение')).toBeUndefined();
+    expect(button(root, 'Связать профиль')).toBeDefined();
+    expect(target.textContent).not.toContain('RAW');
+    expect(switchInput(root, 'Разрешён делегатам').checked).toBe(false);
+    expect(api.putGoNativePair).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the existing subscription controls when the hub omits native decisions', async () => {
+    const target = await mountSettings();
+    expect(button(target, 'Связать профиль')).toBeUndefined();
+    expect(button(target, 'Разрешить делегатам')).toBeUndefined();
+    expect(switchInput(card(target, 'go-primary'), 'Разрешён делегатам').disabled).toBe(false);
   });
 });

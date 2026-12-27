@@ -1,0 +1,319 @@
+//! Предпросмотр и решения владельца. Сохранённая ревизия позволяет отозвать
+//! доступ без машины. Для включения нужна ещё и точная живая привязка.
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use canterlot_proto::go_native_execution::offers_data_incarnation;
+use serde::{Deserialize, Serialize};
+use sqlx::{Postgres, Transaction};
+use utoipa::ToSchema;
+use uuid::Uuid;
+
+use super::{
+    ApprovalError, GenerationRow, Outcome, Preview, Scope, authority, confirm_in_tx,
+    disable_locked, load_active_approval, load_generation, lock_machine_in_tx, preview_in_tx,
+    proof,
+};
+use crate::{go_usage, idempotency, session::Registry};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GoNativePairView {
+    pub machine_name: String,
+    pub harness: String,
+    pub profile: String,
+    pub usage_source: String,
+    pub generation: i64,
+    pub account_revision: i64,
+    pub approved: bool,
+    pub delegates_allowed: bool,
+    pub delegation_revision: i64,
+    /// Для отзыва или отключения сохранённого решения.
+    pub revision: String,
+    /// Для подтверждения или выдачи разрешения. Не означает допуск к оплате.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_revision: Option<String>,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GoNativePairAction {
+    Confirm,
+    Disable,
+    Grant,
+    Revoke,
+}
+
+#[derive(Clone, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct GoNativePairDecision {
+    pub action: GoNativePairAction,
+    pub revision: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct Target {
+    machine_id: Uuid,
+    machine_name: String,
+    #[sqlx(flatten)]
+    row: GenerationRow,
+}
+
+async fn targets(
+    tx: &mut Transaction<'_, Postgres>,
+    owner: Uuid,
+    restore: Uuid,
+) -> Result<Vec<Target>, sqlx::Error> {
+    sqlx::query_as(
+        "select g.*, m.name as machine_name from go_native_pair_generations g
+           join machines m on m.id=g.machine_id and m.owner_id=g.owner_id
+          where g.owner_id=$1 and g.restore_generation=$2 and g.state <> 'invalid'
+          order by g.usage_source, m.name, g.harness, g.profile_name, g.machine_id",
+    )
+    .bind(owner)
+    .bind(restore)
+    .fetch_all(&mut **tx)
+    .await
+}
+
+struct Snapshot {
+    view: GoNativePairView,
+    preview: Option<Preview>,
+    change: Option<authority::DelegationChange>,
+}
+
+impl Snapshot {
+    fn matches(&self, decision: &GoNativePairDecision) -> bool {
+        use GoNativePairAction::*;
+        match decision.action {
+            Confirm | Grant => self.view.live_revision.as_ref() == Some(&decision.revision),
+            Disable | Revoke => self.view.revision == decision.revision,
+        }
+    }
+}
+
+impl Target {
+    async fn live(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        registry: &Registry,
+        owner: Uuid,
+        revision: &str,
+    ) -> Result<Option<(Preview, String)>, ApprovalError> {
+        let machine = self.machine_id;
+        let row = &self.row;
+        let Some(control) = registry.connection_id(machine) else {
+            return Ok(None);
+        };
+        let scope = Scope {
+            owner,
+            machine,
+            control,
+            restore: row.restore_generation,
+        };
+        if row.state != "ready"
+            || !registry
+                .capabilities_for_connection(machine, control)
+                .is_some_and(|caps| offers_data_incarnation(&caps))
+        {
+            return Ok(None);
+        }
+        let Some(activation) =
+            go_usage::load_named_activation_in_tx(tx, owner, &row.usage_source).await?
+        else {
+            return Ok(None);
+        };
+        let Some(epoch) =
+            proof::verified_activation_in_tx(tx, scope, &row.usage_source, &activation).await?
+        else {
+            return Ok(None);
+        };
+        if !go_usage::has_unique_poll_declaration_in_tx(tx, owner, &row.usage_source, machine)
+            .await?
+        {
+            return Ok(None);
+        }
+        let Some(preview) = preview_in_tx(tx, registry, scope, &row.profile_name).await? else {
+            return Ok(None);
+        };
+        let binding = &preview.binding;
+        if binding.pair_generation != row.generation || !row.matches_binding(binding) {
+            return Ok(None);
+        }
+        let incarnation = binding.control_incarnation;
+        let Some(credential) =
+            registry.control_credential_for_incarnation(machine, control, incarnation)
+        else {
+            return Ok(None);
+        };
+        if !crate::machines::credential_active(tx, machine, &credential).await? {
+            return Ok(None);
+        }
+        let live = idempotency::request_hash(
+            "go_native_live_pair",
+            &(revision, control, incarnation, epoch),
+        );
+        Ok(Some((preview, URL_SAFE_NO_PAD.encode(live))))
+    }
+
+    async fn snapshot(
+        &self,
+        tx: &mut Transaction<'_, Postgres>,
+        registry: &Registry,
+        owner: Uuid,
+        check_live: bool,
+    ) -> Result<Snapshot, ApprovalError> {
+        let row = &self.row;
+        let approval =
+            load_active_approval(tx, owner, self.machine_id, &row.harness, &row.profile_name)
+                .await?
+                .filter(|saved| {
+                    saved.pair_generation == row.generation
+                        && saved.restore_generation == row.restore_generation
+                        && row.matches_pins(&saved.pins())
+                });
+        let mut change = None;
+        let mut delegates_allowed = false;
+        let mut delegation_revision = 0;
+        if let Some(saved) = &approval {
+            let state = authority::read_in_tx(tx, owner, saved.request_id)
+                .await?
+                .ok_or_else(|| sqlx::Error::Protocol("missing native approval".into()))?;
+            delegation_revision = state.revision;
+            delegates_allowed = state.grant_id.is_some();
+            change = Some(authority::DelegationChange {
+                owner,
+                approval_id: saved.request_id,
+                expected_revision: state.revision,
+            });
+        }
+        // Внешняя ссылка не содержит идентификаторов. В её расчёт входят обе
+        // стороны пары и точное решение, в том числе повторное при тех же метках.
+        let saved = idempotency::request_hash(
+            "go_native_saved_pair",
+            &(
+                owner,
+                self.machine_id,
+                &self.machine_name,
+                row.restore_generation,
+                &row.harness,
+                &row.profile_name,
+                row.generation,
+                row.native_profile_id,
+                row.native_revision,
+                &row.usage_source,
+                row.source_profile_id,
+                row.source_binding_revision,
+                row.account_revision,
+                approval.as_ref().map(|saved| saved.request_id),
+                delegation_revision,
+            ),
+        );
+        let revision = URL_SAFE_NO_PAD.encode(saved);
+        let (preview, live_revision) = if check_live {
+            self.live(tx, registry, owner, &revision).await?.unzip()
+        } else {
+            (None, None)
+        };
+        let view = GoNativePairView {
+            machine_name: self.machine_name.clone(),
+            harness: row.harness.clone(),
+            profile: row.profile_name.clone(),
+            usage_source: row.usage_source.clone(),
+            generation: row.generation,
+            account_revision: row.account_revision,
+            approved: approval.is_some(),
+            delegates_allowed,
+            delegation_revision,
+            revision,
+            live_revision,
+        };
+        Ok(Snapshot {
+            view,
+            preview,
+            change,
+        })
+    }
+}
+
+pub(crate) async fn inventory_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    owner: Uuid,
+    restore: Uuid,
+) -> Result<Vec<GoNativePairView>, ApprovalError> {
+    let mut views = Vec::new();
+    for target in targets(tx, owner, restore).await? {
+        views.push(target.snapshot(tx, registry, owner, true).await?.view);
+    }
+    Ok(views)
+}
+
+pub(crate) async fn decide_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    owner: Uuid,
+    restore: Uuid,
+    decision: &GoNativePairDecision,
+) -> Result<bool, ApprovalError> {
+    use GoNativePairAction::*;
+    let enabling = matches!(decision.action, Confirm | Grant);
+    crate::conversations::lock_owner(tx, owner).await?;
+    for mut target in targets(tx, owner, restore).await? {
+        if !target
+            .snapshot(tx, registry, owner, enabling)
+            .await?
+            .matches(decision)
+        {
+            continue;
+        }
+        // Первый поиск только определяет машину. Повторяем проверку под теми
+        // же замками, что и при выдаче полномочий.
+        let machine = target.machine_id;
+        if !lock_machine_in_tx(tx, owner, machine).await? {
+            return Ok(false);
+        }
+        go_usage::legacy_drain::lock_owner_in_tx(tx, owner).await?;
+        let Some(row) = load_generation(
+            tx,
+            owner,
+            machine,
+            &target.row.harness,
+            &target.row.profile_name,
+            true,
+        )
+        .await?
+        else {
+            return Ok(false);
+        };
+        if row.restore_generation != restore || row.state == "invalid" {
+            return Ok(false);
+        }
+        if enabling {
+            go_usage::lock_poll_pair_in_tx(tx, owner, &row.usage_source).await?;
+        }
+        target.machine_name =
+            sqlx::query_scalar("select name from machines where owner_id=$1 and id=$2")
+                .bind(owner)
+                .bind(machine)
+                .fetch_one(&mut **tx)
+                .await?;
+        target.row = row;
+        let current = target.snapshot(tx, registry, owner, enabling).await?;
+        if !current.matches(decision) {
+            return Ok(false);
+        }
+        return match (decision.action, current.preview, current.change) {
+            (Confirm, Some(preview), None) => Ok(matches!(
+                confirm_in_tx(tx, registry, owner, &preview, Uuid::now_v7()).await?,
+                Outcome::Applied(_)
+            )),
+            (Disable, _, Some(_)) => disable_locked(tx, owner, machine, &target.row).await,
+            (Grant, Some(preview), Some(change)) => {
+                Ok(authority::grant_in_tx(tx, registry, &preview, change)
+                    .await?
+                    .is_some())
+            }
+            (Revoke, _, Some(change)) => Ok(authority::revoke_in_tx(tx, change).await?.is_some()),
+            _ => Ok(false),
+        };
+    }
+    Ok(false)
+}

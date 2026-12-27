@@ -15,6 +15,10 @@ use uuid::Uuid;
 
 use crate::config::LimitsConfig;
 use crate::go_native_approval::choices::{self, GoNativeChoice};
+use crate::go_native_approval::{
+    ApprovalError,
+    owner::{self, GoNativePairView},
+};
 use crate::go_policy::{self, GoPolicyError};
 use crate::go_usage::{self, WindowStatus};
 use crate::quota_identity::QuotaPair;
@@ -291,6 +295,9 @@ pub struct GoAccountsView {
     /// Только GET при открытом выпускном рубильнике нативного запуска.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_choices: Option<Vec<GoNativeChoice>>,
+    /// Предпросмотры профилей и сохранённые решения доступны только владельцу.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_pairs: Option<Vec<GoNativePairView>>,
     /// Хаб принимает явное создание по отдельному маршруту при открытом рубильнике.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_start_available: Option<bool>,
@@ -622,6 +629,7 @@ async fn inventory_in_tx(
     };
     Ok(GoAccountsView {
         native_choices,
+        native_pairs: None,
         native_start_available: native.map(|_| true),
         turn_cost: GoTurnCostView {
             turn_cost: turn_cost.turn_cost,
@@ -1075,7 +1083,14 @@ pub(crate) async fn owner_inventory(
 ) -> Result<GoAccountsView, GoSourcesError> {
     let mut tx =
         crate::db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
-    let view = inventory_in_tx(&mut tx, native, owner_id, now, limits).await?;
+    let mut view = inventory_in_tx(&mut tx, native, owner_id, now, limits).await?;
+    if let Some((registry, restore)) = native {
+        view.native_pairs = Some(
+            owner::inventory_in_tx(&mut tx, registry, owner_id, restore)
+                .await
+                .map_err(|ApprovalError::Db(error)| error)?,
+        );
+    }
     tx.commit().await?;
     Ok(view)
 }

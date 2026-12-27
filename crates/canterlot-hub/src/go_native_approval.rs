@@ -22,6 +22,7 @@ use crate::session::{EffectiveNativeSource, Registry};
 pub(crate) mod authority;
 pub mod choices;
 mod eligibility;
+pub mod owner;
 pub use eligibility::{
     NewOperationDecision, NewOperationDenial, PaidOperationFacts, check_new_operation_in_tx,
 };
@@ -844,8 +845,17 @@ pub async fn preview(
         return Ok(None);
     }
     let mut conn = pool.acquire().await?;
+    preview_in_tx(&mut conn, registry, scope, profile).await
+}
+
+async fn preview_in_tx(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    scope: Scope,
+    profile: &str,
+) -> Result<Option<Preview>, ApprovalError> {
     let Some((candidate, incarnation)) =
-        resolve_live_candidate_with_incarnation(&mut conn, registry, scope, profile).await?
+        resolve_live_candidate_with_incarnation(conn, registry, scope, profile).await?
     else {
         return Ok(None);
     };
@@ -853,7 +863,7 @@ pub async fn preview(
         return Ok(None);
     }
     let Some(row) = load_generation(
-        &mut conn,
+        conn,
         scope.owner,
         scope.machine,
         &candidate.harness,
@@ -882,6 +892,21 @@ pub async fn confirm(
     preview: &Preview,
     request_id: Uuid,
 ) -> Result<Outcome, ApprovalError> {
+    let mut tx = crate::db::begin(pool).await?;
+    let result = confirm_in_tx(&mut tx, registry, owner, preview, request_id).await?;
+    if result != Outcome::Rejected {
+        tx.commit().await?;
+    }
+    Ok(result)
+}
+
+async fn confirm_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    registry: &Registry,
+    owner: Uuid,
+    preview: &Preview,
+    request_id: Uuid,
+) -> Result<Outcome, ApprovalError> {
     if owner.is_nil()
         || request_id.is_nil()
         || !preview.binding.validate()
@@ -889,21 +914,19 @@ pub async fn confirm(
     {
         return Ok(Outcome::Rejected);
     }
-    let mut tx = crate::db::begin(pool).await?;
-    crate::conversations::lock_owner(&mut tx, owner).await?;
-    if let Some(existing) = load_approval_by_request(&mut tx, request_id).await? {
+    crate::conversations::lock_owner(tx, owner).await?;
+    if let Some(existing) = load_approval_by_request(tx, request_id).await? {
         if existing.matches_binding(&preview.binding) {
             let receipt = existing.receipt()?;
-            tx.commit().await?;
             return Ok(Outcome::Replay(receipt));
         }
         return Ok(Outcome::Rejected);
     }
-    if !lock_machine_in_tx(&mut tx, owner, preview.binding.machine).await? {
+    if !lock_machine_in_tx(tx, owner, preview.binding.machine).await? {
         return Ok(Outcome::Rejected);
     }
     let Some(row) = load_generation(
-        &mut tx,
+        tx,
         owner,
         preview.binding.machine,
         &preview.binding.harness,
@@ -917,26 +940,22 @@ pub async fn confirm(
     if row.generation != preview.binding.pair_generation || !row.matches_binding(&preview.binding) {
         return Ok(Outcome::Rejected);
     }
-    if !validate_live_preview(&mut tx, registry, &preview.binding).await? {
+    if !validate_live_preview(tx, registry, &preview.binding).await? {
         return Ok(Outcome::Rejected);
     }
 
-    crate::go_usage::lock_poll_pair_in_tx(&mut tx, owner, &preview.binding.pins.usage_source)
-        .await?;
-    let attempt_floor = match crate::go_usage::load_poll_state_in_tx(
-        &mut tx,
-        owner,
-        &preview.binding.pins.usage_source,
-    )
-    .await?
-    {
-        Some(state) => state.latest_attempt,
-        None => 0,
-    };
+    crate::go_usage::lock_poll_pair_in_tx(tx, owner, &preview.binding.pins.usage_source).await?;
+    let attempt_floor =
+        match crate::go_usage::load_poll_state_in_tx(tx, owner, &preview.binding.pins.usage_source)
+            .await?
+        {
+            Some(state) => state.latest_attempt,
+            None => 0,
+        };
     // После ожидания замка пары и чтения попытки заново сверяем живое
     // воплощение, поколение и все закрепления до первого изменения состояния.
     let Some(row_after) = load_generation(
-        &mut tx,
+        tx,
         owner,
         preview.binding.machine,
         &preview.binding.harness,
@@ -949,15 +968,15 @@ pub async fn confirm(
     };
     if row_after.generation != preview.binding.pair_generation
         || !row_after.matches_binding(&preview.binding)
-        || !validate_live_preview(&mut tx, registry, &preview.binding).await?
+        || !validate_live_preview(tx, registry, &preview.binding).await?
     {
         return Ok(Outcome::Rejected);
     }
     let floor = i64::try_from(attempt_floor)
         .map_err(|_| sqlx::Error::Protocol("poll attempt out of range".to_owned()))?;
-    let now = transaction_now_in_tx(&mut tx).await?;
+    let now = transaction_now_in_tx(tx).await?;
     revoke_active_approvals(
-        &mut tx,
+        tx,
         owner,
         preview.binding.machine,
         &preview.binding.harness,
@@ -989,9 +1008,8 @@ pub async fn confirm(
     .bind(preview.binding.pins.account_revision)
     .bind(preview.binding.pair_generation)
     .bind(floor)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
     Ok(Outcome::Applied(ApprovalReceipt {
         request_id,
         attempt_floor,
@@ -1178,32 +1196,36 @@ pub async fn disable(
     if !row.matches_candidate(&candidate) || row.restore_generation != scope.restore {
         return Ok(false);
     }
-    let now = transaction_now_in_tx(&mut tx).await?;
+    let disabled = disable_locked(&mut tx, scope.owner, scope.machine, &row).await?;
+    tx.commit().await?;
+    Ok(disabled)
+}
+
+/// Вызывающий уже сверил цель под замками владельца, машины и поколения.
+/// Отзыв сохранённого решения не требует живого соединения.
+async fn disable_locked(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    machine: Uuid,
+    row: &GenerationRow,
+) -> Result<bool, ApprovalError> {
+    let now = transaction_now_in_tx(conn).await?;
     let changed = sqlx::query(
         "update go_native_pair_generations
             set generation=generation+1, updated_at=$5
           where owner_id=$1 and machine_id=$2 and harness=$3 and profile_name=$4",
     )
-    .bind(scope.owner)
-    .bind(scope.machine)
-    .bind(&candidate.harness)
-    .bind(&candidate.profile_name)
+    .bind(owner)
+    .bind(machine)
+    .bind(&row.harness)
+    .bind(&row.profile_name)
     .bind(now)
-    .execute(&mut *tx)
+    .execute(&mut *conn)
     .await?;
     if changed.rows_affected() != 1 {
         return Ok(false);
     }
-    revoke_active_approvals(
-        &mut tx,
-        scope.owner,
-        scope.machine,
-        &candidate.harness,
-        &candidate.profile_name,
-        now,
-    )
-    .await?;
-    tx.commit().await?;
+    revoke_active_approvals(conn, owner, machine, &row.harness, &row.profile_name, now).await?;
     Ok(true)
 }
 

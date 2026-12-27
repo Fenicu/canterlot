@@ -1144,6 +1144,7 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
     });
     let mut go_confirm_changed = go_confirm.clone();
     go_confirm_changed["expected"]["snapshot_attempt"] = json!(999);
+    let native_pair_path = "/api/v1/go-accounts/native-pair";
     let native_start_path = "/api/v1/conversations/go-native";
     let native_start = json!({
         "machine_id": machine, "label": "go-cover", "revision": "A".repeat(43),
@@ -1796,6 +1797,8 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
     // Успешная запись и повтор проверяются в native_http_opencode и
     // native_http_pi с подлинным Control. Здесь проверяем выпускной маршрут.
     assert!(fixtures.insert(("POST".into(), native_start_path.into())));
+    // Подтверждение и точный повтор по живому профилю проверяет owner_pairs.
+    assert!(fixtures.insert(("PUT".into(), native_pair_path.into())));
     let without: Vec<_> = mutating.difference(&fixtures).collect();
     assert!(
         without.is_empty(),
@@ -1816,6 +1819,23 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
             .unwrap()
     };
     let error_code = |r: &TestResponse| r.json::<Value>()["error"]["code"].clone();
+    let pair_key = "whole_api_native_pair";
+    let pair_body = json!({"action":"confirm","revision":"Z".repeat(43)});
+    let missing = client
+        .send(Method::PUT, native_pair_path, None, Some(pair_body.clone()))
+        .await;
+    assert_eq!(missing.status, 400);
+    let closed = client
+        .send(
+            Method::PUT,
+            native_pair_path,
+            Some(pair_key),
+            Some(pair_body),
+        )
+        .await;
+    assert_eq!(closed.status, 409);
+    assert_eq!(error_code(&closed), "capability_missing");
+    assert_eq!(keys(pair_key).await, 0);
     let native_key = "whole_api_native_start";
     let missing_key = client
         .send(
@@ -1874,7 +1894,7 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
         assert_eq!(keys(&key).await, 1, "{route}: key after the conflict");
         checked.insert(route, first.status.as_u16());
     }
-    assert_eq!(checked.len() + 1, mutating.len());
+    assert_eq!(checked.len() + 2, mutating.len());
 }
 
 #[test]

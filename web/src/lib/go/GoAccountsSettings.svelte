@@ -11,9 +11,11 @@
     getGoAccounts,
     goAccountsUnavailable,
     previewGoConversion,
+    putGoNativePair,
     putGoPermissions,
     putGoSelectionSettings
   } from '#lib/go/api.js';
+  import GoNativePair from './GoNativePair.svelte';
   import { goControlsEnabled } from '#lib/go/release.js';
   import {
     GO_CONFIRM_STALE_NOTICE,
@@ -33,7 +35,8 @@
     GoConversionKind,
     GoConversionPreviewView,
     GoLegacyScopeView,
-    GoMachineOption
+    GoMachineOption,
+    GoNativePairDecision
   } from './types.js';
 
   let {
@@ -57,7 +60,7 @@
 
   interface ActiveOperation {
     id: number;
-    kind: 'load' | 'preview' | 'permission' | 'turn-cost' | 'confirm';
+    kind: 'native' | 'load' | 'preview' | 'permission' | 'turn-cost' | 'confirm';
     label: string;
   }
 
@@ -70,6 +73,7 @@
   let turnError = $state('');
   let accountErrors = $state<Record<string, string>>({});
   let success = $state('');
+  let pairWarning = $state('');
   let conversion = $state<ConversionState | null>(null);
   let activeOp = $state<ActiveOperation | null>(null);
 
@@ -189,6 +193,7 @@
       initial && !view ? 'Загружаю подписки Go…' : 'Обновляю данные…'
     );
     if (!op) return;
+    pairWarning = '';
     if (initial) loading = true;
     success = '';
     try {
@@ -203,6 +208,33 @@
     if (!enabled) return;
     void loadView(true);
   });
+
+  async function savePair(body: GoNativePairDecision): Promise<void> {
+    if (unavailable) return;
+    const op = beginOperation('native', 'Сверяю решение по профилю…');
+    if (!op) return;
+    pairWarning = '';
+    success = '';
+    try {
+      const scope = `go-native-pair:${body.action}:${body.revision}`;
+      try {
+        await intents.run(scope, (key) => putGoNativePair(body, key));
+      } catch (error) {
+        if (error instanceof ApiError && error.code === 'go_accounts_conflict') {
+          pairWarning = 'Пара или права изменились. Проверьте данные перед новым подтверждением.';
+        } else if (error instanceof NetworkError) {
+          pairWarning = 'Ответ на запрос не получен. Проверьте сохранённое решение.';
+        } else {
+          pairWarning = 'Не удалось изменить доступ к профилю. Проверьте сохранённое решение.';
+        }
+      }
+      // Даже точный повтор возвращает квитанцию прошлого решения. Действующее
+      // состояние показываем только по заново прочитанному обзору.
+      await performLoad();
+    } finally {
+      endOperation(op);
+    }
+  }
 
   function setAccountError(account: string, message: string): void {
     accountErrors = { ...accountErrors, [account]: message };
@@ -585,6 +617,7 @@
 
     {#if activeOp}<p class="note" role="status" data-go-busy>{activeOp.label}</p>{/if}
     {#if success}<p class="status" role="status" data-go-success>{success}</p>{/if}
+    {#if pairWarning}<p class="warning" role="alert">{pairWarning}</p>{/if}
     {#if loadError}
       <div class="load-error">
         <p class="error" role="alert">{loadError}</p>
@@ -599,6 +632,9 @@
     {#if view}
       <div class="cards">
         {#each view.accounts as account (account.account)}
+          {@const pairs = view.native_start_available === true
+            ? view.native_pairs?.filter((pair) => pair.usage_source === account.account) ?? []
+            : []}
           {@const poll = goPollSummary(account, Date.now())}
           {@const kind = goConversionKind(account)}
           <article class="card account-card" data-go-account={account.account} data-status={account.status}>
@@ -607,7 +643,7 @@
               <span class="badge">{goStatusText(account.status)}</span>
             </div>
             <p class="line">
-              Режим: {account.lifecycle.mode === 'named' ? 'Именованная подписка' : 'Прежний вход'} · {poll.evidence}
+              Режим: {account.lifecycle.mode === 'named' ? 'Именованная подписка' : 'Прежний вход'} · {pairs.length && account.evidence === 'none' ? 'Нет данных опроса' : poll.evidence}
             </p>
             <p class="line" data-go-freshness={poll.freshness}>
               {poll.freshnessText}{poll.lastGood ? ` · ${poll.lastGood}` : ''}
@@ -617,7 +653,7 @@
             {/if}
             <p class="line">Опрашивает: {poll.poller ?? 'не назначен'}</p>
             <p class="line">
-              Расходуют: {poll.consumers.length > 0 ? poll.consumers.join(', ') : 'нет объявленных харнессов'}
+              {pairs.length ? 'Управляемый запуск' : 'Расходуют'}: {poll.consumers.length > 0 ? poll.consumers.join(', ') : 'нет объявленных харнессов'}
             </p>
             {#if poll.failure}
               <p class="line warning" data-go-poll-failure>Ошибка опроса: {poll.failure}</p>
@@ -632,6 +668,12 @@
               </ul>
             {/if}
 
+            {#each pairs as pair (pair)}
+              <GoNativePair {pair} blocked={unavailable || surfaceBusy} onsave={savePair} />
+            {/each}
+            {#if pairs.length}
+              <p class="note">Переключатели ниже относятся к управляемому запуску. Они не дают доступа к подготовленным профилям.</p>
+            {/if}
             <div class="switches">
               <label class="switch-row">
                 <span>

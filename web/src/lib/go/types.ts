@@ -1,6 +1,8 @@
 import type { components } from '#lib/api/generated/openapi.js';
 
 export type GoAccountsView = components['schemas']['GoAccountsView'];
+export type GoNativePairView = components['schemas']['GoNativePairView'];
+export type GoNativePairDecision = components['schemas']['GoNativePairDecision'];
 export type GoNativeChoice = components['schemas']['GoNativeChoice'];
 export type GoAccountView = components['schemas']['GoAccountView'];
 export type GoAccountStatus = components['schemas']['GoAccountStatus'];

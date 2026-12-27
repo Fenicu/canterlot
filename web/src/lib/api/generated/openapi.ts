@@ -1813,6 +1813,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/go-accounts/native-pair": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["put__api_v1_go_accounts_native_pair"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/go-accounts/{account}/permissions": {
         parameters: {
             query?: never;
@@ -4633,6 +4649,8 @@ export interface components {
             accounts: components["schemas"]["GoAccountView"][];
             /** @description Только GET при открытом выпускном рубильнике нативного запуска. */
             native_choices?: components["schemas"]["GoNativeChoice"][] | null;
+            /** @description Предпросмотры профилей и сохранённые решения доступны только владельцу. */
+            native_pairs?: components["schemas"]["GoNativePairView"][] | null;
             /** @description Хаб принимает явное создание по отдельному маршруту при открытом рубильнике. */
             native_start_available?: boolean | null;
             notice: string;
@@ -4791,6 +4809,30 @@ export interface components {
         };
         /** @enum {string} */
         GoNativeChoiceStatus: "unsupported" | "source_unavailable" | "unapproved" | "awaiting_measurement" | "measured" | "known_free";
+        /** @enum {string} */
+        GoNativePairAction: "confirm" | "disable" | "grant" | "revoke";
+        GoNativePairDecision: {
+            action: components["schemas"]["GoNativePairAction"];
+            revision: string;
+        };
+        GoNativePairView: {
+            /** Format: int64 */
+            account_revision: number;
+            approved: boolean;
+            delegates_allowed: boolean;
+            /** Format: int64 */
+            delegation_revision: number;
+            /** Format: int64 */
+            generation: number;
+            harness: string;
+            /** @description Для подтверждения или выдачи разрешения. Не означает допуск к оплате. */
+            live_revision?: string | null;
+            machine_name: string;
+            profile: string;
+            /** @description Для отзыва или отключения сохранённого решения. */
+            revision: string;
+            usage_source: string;
+        };
         /** @enum {string} */
         GoPairLifecycleMode: "legacy" | "named";
         GoPairLifecycleView: {
@@ -15332,6 +15374,65 @@ export interface operations {
                 };
             };
             /** @description Негодная цель */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_go_accounts_native_pair: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoNativePairDecision"];
+            };
+        };
+        responses: {
+            /** @description Решение владельца записано. Текущее состояние возвращает обзор */
+            204: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Пара или решение изменились либо нативный запуск закрыт */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Некорректная ревизия */
             422: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */

@@ -8,6 +8,10 @@ use super::{
     extract::{ApiJson, ApiPath},
 };
 use crate::{
+    go_native_approval::{
+        ApprovalError,
+        owner::{self, GoNativePairDecision},
+    },
     go_policy::GoPolicyError,
     go_sources::{
         self, GoAccountPermissionsBody, GoAccountPermissionsView, GoAccountsView,
@@ -16,7 +20,7 @@ use crate::{
     },
     idempotency,
 };
-use axum::{Json, extract::State};
+use axum::{Json, extract::State, http::StatusCode};
 use chrono::Utc;
 use serde::Serialize;
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -24,6 +28,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(read))
+        .routes(routes!(put_native_pair))
         .routes(routes!(put_permissions))
         .routes(routes!(put_turn_cost))
         .routes(routes!(preview_conversion))
@@ -220,4 +225,52 @@ async fn confirm_conversion(
     )
     .await?;
     Ok(Json(outcome.value))
+}
+
+#[utoipa::path(
+    put, path="/api/v1/go-accounts/native-pair", tag="limits",
+    params(("Idempotency-Key"=String,Header)), request_body=GoNativePairDecision,
+    responses(
+        (status=204,description="Решение владельца записано. Текущее состояние возвращает обзор"),
+        (status=409,description="Пара или решение изменились либо нативный запуск закрыт",body=super::error::ErrorEnvelope),
+        (status=422,description="Некорректная ревизия",body=super::error::ErrorEnvelope)
+    )
+)]
+async fn put_native_pair(
+    State(s): State<AppState>,
+    o: Owner,
+    IdempotencyKey(key): IdempotencyKey,
+    ApiJson(body): ApiJson<GoNativePairDecision>,
+) -> Result<StatusCode, ApiError> {
+    if !s.release.go_native_execution() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
+    if body.revision.len() != 43 {
+        return Err(map_error(GoSourcesError::Invalid("revision")));
+    }
+    let actor = o.owner_id;
+    let registry = s.registry.clone();
+    let restore = s.installation.restore_generation;
+    let request = body.clone();
+    idempotency::run_with_transaction(
+        &s.pool,
+        actor,
+        &key,
+        "put_go_native_pair",
+        &request,
+        None,
+        move |tx| {
+            Box::pin(async move {
+                if !owner::decide_in_tx(tx, &registry, actor, restore, &body)
+                    .await
+                    .map_err(|ApprovalError::Db(error)| ApiError::from(error))?
+                {
+                    return Err(map_error(GoSourcesError::Stale("native_pair_changed")));
+                }
+                Ok(())
+            })
+        },
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }

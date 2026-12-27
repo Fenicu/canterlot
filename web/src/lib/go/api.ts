@@ -3,6 +3,7 @@ import type {
   GoAccountPermissionsBody,
   GoAccountPermissionsView,
   GoAccountsView,
+  GoNativePairDecision,
   GoConversionConfirmBody,
   GoConversionPreviewBody,
   GoConversionPreviewView,
@@ -18,6 +19,13 @@ function encodedAccount(account: string): string {
 
 export function getGoAccounts(opts?: RequestOptions): Promise<HttpResponse<GoAccountsView>> {
   return http('GET', GO_BASE, undefined, opts);
+}
+
+export function putGoNativePair(
+  body: GoNativePairDecision,
+  key: string,
+): Promise<HttpResponse<void>> {
+  return http('PUT', `${GO_BASE}/native-pair`, body, { idempotencyKey: key });
 }
 
 export function putGoPermissions(

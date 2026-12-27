@@ -11222,6 +11222,105 @@
         }
       }
     },
+    "/api/v1/go-accounts/native-pair": {
+      "put": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "put__api_v1_go_accounts_native_pair",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GoNativePairDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Решение владельца записано. Текущее состояние возвращает обзор",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "409": {
+            "description": "Пара или решение изменились либо нативный запуск закрыт",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Некорректная ревизия",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/go-accounts/{account}/permissions": {
       "put": {
         "tags": [
@@ -25371,6 +25470,16 @@
             },
             "description": "Только GET при открытом выпускном рубильнике нативного запуска."
           },
+          "native_pairs": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/GoNativePairView"
+            },
+            "description": "Предпросмотры профилей и сохранённые решения доступны только владельцу."
+          },
           "native_start_available": {
             "type": [
               "boolean",
@@ -25950,6 +26059,89 @@
           "measured",
           "known_free"
         ]
+      },
+      "GoNativePairAction": {
+        "type": "string",
+        "enum": [
+          "confirm",
+          "disable",
+          "grant",
+          "revoke"
+        ]
+      },
+      "GoNativePairDecision": {
+        "type": "object",
+        "required": [
+          "action",
+          "revision"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/GoNativePairAction"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "GoNativePairView": {
+        "type": "object",
+        "required": [
+          "machine_name",
+          "harness",
+          "profile",
+          "usage_source",
+          "generation",
+          "account_revision",
+          "approved",
+          "delegates_allowed",
+          "delegation_revision",
+          "revision"
+        ],
+        "properties": {
+          "account_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "approved": {
+            "type": "boolean"
+          },
+          "delegates_allowed": {
+            "type": "boolean"
+          },
+          "delegation_revision": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "generation": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "live_revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Для подтверждения или выдачи разрешения. Не означает допуск к оплате."
+          },
+          "machine_name": {
+            "type": "string"
+          },
+          "profile": {
+            "type": "string"
+          },
+          "revision": {
+            "type": "string",
+            "description": "Для отзыва или отключения сохранённого решения."
+          },
+          "usage_source": {
+            "type": "string"
+          }
+        }
       },
       "GoPairLifecycleMode": {
         "type": "string",
