@@ -4,7 +4,7 @@ import NewSession from '#lib/screens/sessions/NewSession.svelte';
 import { ApiError } from '#lib/api/http.js';
 import type { GoAccountsView } from '#lib/go/types.js';
 import type { ListRow } from '#lib/stores/list.svelte.js';
-import { M1, MODEL, twoAccountsView } from './fixtures.js';
+import { M1, M2, MODEL, MODEL_ALT, twoAccountsView } from './fixtures.js';
 
 const DEEPSEEK_TITLE = 'DeepSeek V4.1 Flash';
 
@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   run: vi.fn(),
   goto: vi.fn(async () => undefined),
   state: {
+    secondMachine: false,
     ambientModels: [] as { id: string; title: string; efforts: string[] }[],
     claudeModels: [{ id: 'opus', title: 'Opus', efforts: ['low', 'high'] }],
     previous: null as Partial<ListRow> | null
@@ -47,12 +48,12 @@ vi.mock('#lib/api/config.js', () => ({ loadConfig: vi.fn(async () => ({ defaults
 vi.mock('#lib/app/browser.js', () => ({
   browserRuntime: async () => ({
     machines: {
-      items: new Map([
+      items: new Map((mocks.state.secondMachine ? [M1, M2] : [M1]).map((id) =>
         [
-          M1,
+          id,
           {
-            id: M1,
-            name: 'workstation',
+            id,
+            name: id === M1 ? 'workstation' : 'machine-b',
             availability: 'ready',
             home_dir: '/srv/demo',
             capabilities: ['pilot_v1'],
@@ -80,8 +81,8 @@ vi.mock('#lib/app/browser.js', () => ({
               }
             ]
           }
-        ]
-      ])
+        ] as const
+      ))
     },
     list: {
       presets: [],
@@ -215,6 +216,7 @@ beforeEach(() => {
   vi.useFakeTimers();
   mocks.bodies.length = 0;
   mocks.state.ambientModels = [];
+  mocks.state.secondMachine = false;
   mocks.state.previous = null;
   mocks.getGoAccounts.mockReset();
   mocks.getGoAccounts.mockResolvedValue({ data: twoAccountsView() satisfies GoAccountsView });
@@ -769,4 +771,158 @@ describe('sessions/new Go picker', () => {
     expect(target.textContent).toContain('Прежний путь: именованный профиль Go не выбран.');
   });
 
+});
+
+describe('manual native Go profile preview', () => {
+  const native = (target: HTMLElement) => selectOf(target, 'Профиль Go');
+  const create = (target: HTMLElement) => button(target, 'Создать');
+  const row = {
+    label: 'go-primary', machine_id: M1, harness: 'opencode', model: MODEL,
+    effort: 'high', status: 'measured', revision: 'binding-a'
+  };
+  function inventory(revision = row.revision) {
+    return {
+      data: {
+        ...twoAccountsView(),
+        native_choices: [
+          { ...row, revision },
+          { ...row, label: 'other-machine', machine_id: M2 },
+          { ...row, label: 'other-harness', harness: 'pi' },
+          { ...row, label: 'other-effort', effort: 'medium' },
+          { ...row, label: 'other-model', model: MODEL_ALT },
+          ...['unapproved', 'source_unavailable', 'awaiting_measurement', 'unsupported', 'unknown']
+            .map((status) => ({ ...row, label: status, status, revision: undefined }))
+        ]
+      }
+    };
+  }
+  async function ready(second = false) {
+    mocks.state.secondMachine = second;
+    mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium', 'high'] }];
+    mocks.getGoAccounts.mockResolvedValue(inventory());
+    const target = await open();
+    if (second) await choose(selectOf(target, 'Машина'), M1);
+    await pick(target, 'opencode');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    return target;
+  }
+
+  it('only previews exact measured pairs, keeps reasons visible and never creates managed intent from the same label', async () => {
+    const target = await ready();
+    const select = native(target);
+    expect(select).not.toBeNull();
+    expect(select!.value).toBe('');
+    expect([...select!.options].filter((o) => !o.disabled).map((o) => o.value)).toEqual(['', row.revision]);
+    expect(select!.options).toHaveLength(7);
+    expect(target.textContent).toContain('Нет подтверждения владельца');
+    expect(target.textContent).toContain('Источник лимитов недоступен');
+    expect(target.textContent).toContain('Нужен свежий замер');
+    expect(target.textContent).toContain('Воркер не поддерживает');
+    expect(target.textContent).toContain('Нет данных');
+    expect(create(target).disabled).toBe(false);
+    await choose(native(target), row.revision);
+    expect(native(target)!.value).toBe(row.revision);
+    expect(target.textContent).toContain('Запуск с профилем пока недоступен');
+    expect(create(target).disabled).toBe(true);
+    create(target).click();
+    await settle();
+    expect(mocks.bodies).toEqual([]);
+    button(target, 'Сбросить выбор профиля').click();
+    await settle();
+    await choose(pickerSelect(target), 'explicit:go-primary');
+    expect(native(target)!.disabled).toBe(true);
+    create(target).click();
+    await settle();
+    expect(mocks.bodies[0]?.go_intent).toEqual({ kind: 'explicit', account: row.label });
+    expect(JSON.stringify(mocks.bodies)).not.toContain(row.revision);
+  });
+
+  it.each(['machine', 'harness', 'model', 'effort'])('requires a new choice after a change of %s, even on return', async (part) => {
+    const target = await ready(part === 'machine');
+    await choose(native(target), row.revision);
+    if (part === 'harness') {
+      await pick(target, 'pi');
+      await pick(target, 'opencode');
+    } else {
+      const [label, other, original] = part === 'machine' ? ['Машина', M2, M1]
+        : part === 'model' ? ['Модель', MODEL_ALT, MODEL] : ['Усилие', 'medium', 'high'];
+      await choose(selectOf(target, label!), other!);
+      await choose(selectOf(target, label!), original!);
+    }
+    expect(target.textContent).toContain('Выбор профиля устарел');
+    expect(native(target)?.value ?? '').toBe('');
+    expect(create(target).disabled).toBe(true);
+    expect(mocks.bodies).toEqual([]);
+  });
+
+  it('does not restore a choice from a late refresh after binding replacement', async () => {
+    const target = await ready();
+    await choose(native(target), row.revision);
+    const earlier = Promise.withResolvers<unknown>();
+    mocks.getGoAccounts.mockReturnValueOnce(earlier.promise).mockResolvedValueOnce(inventory('binding-b'));
+    button(target, 'Обновить профили').click();
+    await settle();
+    button(target, 'Обновить профили').click();
+    await settle();
+    earlier.resolve(inventory());
+    await settle();
+    expect(native(target)!.value).toBe('');
+    expect([...native(target)!.options].map((o) => o.value)).toContain('binding-b');
+    expect(target.textContent).toContain('Выбор профиля устарел');
+    expect(create(target).disabled).toBe(true);
+    expect(mocks.bodies).toEqual([]);
+  });
+
+  it('never submits a native-only model as ambient and fails closed on an old response', async () => {
+    mocks.getGoAccounts.mockResolvedValueOnce({ data: {
+      ...twoAccountsView(), accounts: [], native_choices: [row]
+    } });
+    const target = await open();
+    await pick(target, 'opencode');
+    expect([...selectOf(target, 'Модель')!.options].map((o) => o.value)).toContain(MODEL);
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    expect(create(target).disabled).toBe(true);
+    await choose(native(target), row.revision);
+    button(target, 'Обновить профили').click();
+    await settle();
+    expect(native(target)).toBeNull();
+    expect(target.textContent).toContain('Выбор профиля устарел');
+    expect(create(target).disabled).toBe(true);
+    expect(mocks.bodies).toEqual([]);
+  });
+
+  it('invalidates a selected profile when the latest refresh fails and requires explicit reselection', async () => {
+    const target = await ready();
+    await choose(native(target), row.revision);
+    mocks.getGoAccounts.mockRejectedValueOnce(new Error('offline'));
+    button(target, 'Обновить профили').click();
+    await settle();
+    expect(native(target)!.disabled).toBe(true);
+    expect(target.textContent).toContain('Не удалось обновить профили');
+    button(target, 'Обновить профили').click();
+    await settle();
+    expect(native(target)!.value).toBe('');
+    expect(target.textContent).toContain('Выбор профиля устарел');
+    expect(create(target).disabled).toBe(true);
+    await choose(native(target), row.revision);
+    expect(native(target)!.value).toBe(row.revision);
+    expect(target.textContent).not.toContain('Выбор профиля устарел');
+    await pick(target, 'auto');
+    expect(native(target)).toBeNull();
+    expect(create(target).disabled).toBe(true);
+    expect(mocks.bodies).toEqual([]);
+  });
+
+  it('keeps the native preview hidden for old responses and Auto', async () => {
+    const target = await open();
+    await pick(target, 'opencode');
+    await choose(selectOf(target, 'Модель'), MODEL);
+    await choose(selectOf(target, 'Усилие'), 'high');
+    expect(native(target)).toBeNull();
+    expect(target.textContent).not.toContain('Обновить профили');
+    await pick(target, 'auto');
+    expect(native(target)).toBeNull();
+  });
 });

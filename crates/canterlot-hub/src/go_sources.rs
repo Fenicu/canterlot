@@ -14,6 +14,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::config::LimitsConfig;
+use crate::go_native_approval::choices::{self, GoNativeChoice};
 use crate::go_policy::{self, GoPolicyError};
 use crate::go_usage::{self, WindowStatus};
 use crate::quota_identity::QuotaPair;
@@ -287,6 +288,9 @@ pub struct GoAccountView {
 pub struct GoAccountsView {
     pub turn_cost: GoTurnCostView,
     pub accounts: Vec<GoAccountView>,
+    /// Только GET при открытом выпускном рубильнике нативного запуска.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_choices: Option<Vec<GoNativeChoice>>,
     pub notice: String,
 }
 
@@ -539,6 +543,7 @@ type RuleRow = (
 
 async fn inventory_in_tx(
     conn: &mut PgConnection,
+    native: Option<(&crate::session::Registry, Uuid)>,
     owner_id: Uuid,
     now: DateTime<Utc>,
     limits: &LimitsConfig,
@@ -592,13 +597,28 @@ async fn inventory_in_tx(
             .map(|item| item.account),
     );
     let mut out = Vec::new();
+    let mut readings = BTreeMap::new();
     for account in accounts {
         if !valid_account(&account) {
             continue;
         }
-        out.push(account_view_in_tx(conn, owner_id, &account, now, &names, limits).await?);
+        let (view, reading) =
+            account_view_in_tx(conn, owner_id, &account, now, &names, limits).await?;
+        out.push(view);
+        if native.is_some()
+            && let Some(reading) = reading
+        {
+            readings.insert(account, reading);
+        }
     }
+    let native_choices = match native {
+        Some((registry, restore)) => {
+            Some(choices::inventory_in_tx(conn, registry, owner_id, restore, &readings).await?)
+        }
+        None => None,
+    };
     Ok(GoAccountsView {
+        native_choices,
         turn_cost: GoTurnCostView {
             turn_cost: turn_cost.turn_cost,
             revision: turn_cost.revision,
@@ -615,7 +635,7 @@ async fn account_view_in_tx(
     now: DateTime<Utc>,
     names: &BTreeMap<Uuid, String>,
     limits: &LimitsConfig,
-) -> Result<GoAccountView, GoSourcesError> {
+) -> Result<(GoAccountView, Option<quota_lifecycle::CurrentGoSnapshot>), GoSourcesError> {
     let permission = go_policy::load_account_permissions_in_tx(&mut *conn, owner_id, account)
         .await
         .map_err(|_| GoSourcesError::Invalid("account_permissions"))?;
@@ -1006,7 +1026,7 @@ async fn account_view_in_tx(
         (GoPairLifecycleMode::Legacy, true) => GoAccountEvidenceView::Trial,
         (GoPairLifecycleMode::Legacy, false) => GoAccountEvidenceView::None,
     };
-    Ok(GoAccountView {
+    let view = GoAccountView {
         account: account.to_owned(),
         status,
         evidence,
@@ -1029,7 +1049,8 @@ async fn account_view_in_tx(
         legacy_scopes,
         windows,
         poll,
-    })
+    };
+    Ok((view, strict.ok()))
 }
 
 pub async fn inventory(
@@ -1038,9 +1059,19 @@ pub async fn inventory(
     now: DateTime<Utc>,
     limits: &LimitsConfig,
 ) -> Result<GoAccountsView, GoSourcesError> {
+    owner_inventory(pool, owner_id, now, limits, None).await
+}
+
+pub(crate) async fn owner_inventory(
+    pool: &PgPool,
+    owner_id: Uuid,
+    now: DateTime<Utc>,
+    limits: &LimitsConfig,
+    native: Option<(&crate::session::Registry, Uuid)>,
+) -> Result<GoAccountsView, GoSourcesError> {
     let mut tx =
         crate::db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
-    let view = inventory_in_tx(&mut tx, owner_id, now, limits).await?;
+    let view = inventory_in_tx(&mut tx, native, owner_id, now, limits).await?;
     tx.commit().await?;
     Ok(view)
 }
@@ -1795,7 +1826,7 @@ pub async fn confirm_conversion_in_tx(
             .await?;
         }
     }
-    inventory_in_tx(&mut *conn, owner_id, now, limits).await
+    inventory_in_tx(&mut *conn, None, owner_id, now, limits).await
 }
 
 #[allow(dead_code, reason = "Читатели проекции появятся в следующем срезе")]

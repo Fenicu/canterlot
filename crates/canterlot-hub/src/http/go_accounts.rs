@@ -84,9 +84,17 @@ struct PermissionsWrite {
 #[utoipa::path(get,path="/api/v1/go-accounts",tag="limits",responses((status=200,description="Источники, права и готовность именованных пар OpenCode Go",body=GoAccountsView)))]
 async fn read(State(s): State<AppState>, o: Owner) -> Result<Json<GoAccountsView>, ApiError> {
     Ok(Json(
-        go_sources::inventory(&s.pool, o.owner_id, Utc::now(), &s.limits)
-            .await
-            .map_err(map_error)?,
+        go_sources::owner_inventory(
+            &s.pool,
+            o.owner_id,
+            Utc::now(),
+            &s.limits,
+            s.release
+                .go_native_execution()
+                .then_some((&s.registry, s.installation.restore_generation)),
+        )
+        .await
+        .map_err(map_error)?,
     ))
 }
 
