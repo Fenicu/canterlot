@@ -800,9 +800,17 @@ async fn mutated_established_launch_and_binding_are_refused() {
             }
             "invalid_generation" => {
                 let changed = sqlx::query(
-                    "update go_native_pair_generations set state='invalid' where owner_id=$1",
+                    "update go_native_pair_generations set state='invalid'
+                      where owner_id=$1 and machine_id=$2 and harness=$3
+                        and native_profile_id=$4 and source_profile_id=$5
+                        and generation=$6",
                 )
                 .bind(n.owner())
+                .bind(n.f.scope().machine)
+                .bind(&n.binding.harness)
+                .bind(Uuid::parse_str(&n.binding.native_profile_id).unwrap())
+                .bind(Uuid::parse_str(&n.binding.source_profile_id).unwrap())
+                .bind(n.binding.pair_generation)
                 .execute(&mut *tx)
                 .await
                 .unwrap()
@@ -1140,6 +1148,54 @@ async fn last_paid_slot_contention_rechecks_locked_eligibility_and_spends_once()
         .await
         .unwrap();
     tx.commit().await.unwrap();
+
+    // Второй установленный запуск того же владельца: соперничество идёт по
+    // общему платному лимиту, а не по занятой очереди одного разговора.
+    let (other_conversation, other_execution) = target(&n.f, &n.binding).await;
+    let other_start = start_command(other_conversation, other_execution, &n.binding, "");
+    let other_operation = Uuid::now_v7();
+    let control_n = control(&n);
+    let mut tx = n.f.pool.begin().await.unwrap();
+    assert!(
+        reserve(
+            &n.f,
+            &mut tx,
+            other_conversation,
+            other_operation,
+            &other_start
+        )
+        .await
+        .expect("second start reservation")
+        .assignment
+        .is_none()
+    );
+    assert_eq!(
+        record_intent(
+            &n.f,
+            &mut tx,
+            control_n,
+            testkit::NativeOperationKey {
+                conversation: other_conversation,
+                operation_id: other_operation,
+                command: &other_start,
+            },
+            Uuid::now_v7(),
+        )
+        .await,
+        Some(testkit::TransferIntentResult::Recorded)
+    );
+    tx.commit().await.unwrap();
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        2,
+        vec![stored(&other_start.command_id, 1)],
+    )
+    .await;
+    let other_sj = Uuid::now_v7();
+    n.commit_ingest(JournalKind::Sj, other_sj, 1, launch(other_execution))
+        .await;
+
     let winner = Draft::new("synthetic winner");
     let loser = Draft::new("synthetic loser");
     let mut holding = n.f.pool.begin().await.unwrap();
@@ -1165,22 +1221,13 @@ async fn last_paid_slot_contention_rechecks_locked_eligibility_and_spends_once()
     let observer_pool = super::locks::dedicated_pool(&n.f.pool, 1).await;
     let mut observer = observer_pool.acquire().await.unwrap();
     let waiter = async {
-        let request = NativeInputRequest {
-            owner: n.owner(),
-            conversation: n.conversation,
-            execution: n.execution,
-            execution_generation: 1,
-            binding: &loser_binding,
-            operation_id: loser.operation,
-            command_id: loser.command,
-            input_id: loser.input,
-            idempotency_key: &loser.key,
-            content: &loser.content,
-            received_at: loser.received,
-            correlation_id: loser.correlation,
-            origin: None,
-            authority: testkit::OperationAuthority::DirectOwner { owner: n.owner() },
-        };
+        let request = loser.request_owned_with_authority(
+            n.owner(),
+            other_conversation,
+            other_execution,
+            &loser_binding,
+            testkit::OperationAuthority::DirectOwner { owner: n.owner() },
+        );
         let result = testkit::submit_native_input_in_tx(
             &mut waiter_tx,
             &n.f.hub.registry,
@@ -1216,9 +1263,19 @@ async fn last_paid_slot_contention_rechecks_locked_eligibility_and_spends_once()
             .await
             .unwrap();
     assert_eq!(native_inputs, 1);
+    let other_inputs: i64 =
+        sqlx::query_scalar("select count(*) from inputs where conversation_id=$1")
+            .bind(other_conversation)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        other_inputs, 0,
+        "the refused contender leaves no queue entry"
+    );
     let assignments: i64 =
-        sqlx::query_scalar("select count(*) from quota_turn_assignments where conversation_id=$1")
-            .bind(n.conversation)
+        sqlx::query_scalar("select count(*) from quota_turn_assignments where owner_id=$1")
+            .bind(n.owner())
             .fetch_one(&n.f.pool)
             .await
             .unwrap();
@@ -1686,13 +1743,16 @@ async fn stop_pause_and_cancel_with_native_slot_commit_and_keep_exact_target() {
         draft.command.to_string()
     );
     assert_eq!(withdraw_row.2["target_dispatch_attempt"], 1);
-    let pause: serde_json::Value =
-        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
-            .bind(n.conversation)
+    let owner_stop: bool =
+        sqlx::query_scalar("select owner_stop_requested from executions where id=$1")
+            .bind(n.execution)
             .fetch_one(&n.f.pool)
             .await
             .unwrap();
-    assert!(pause.to_string().contains("user_stop"));
+    assert!(
+        owner_stop,
+        "Stop marks the live execution before worker ack"
+    );
     assert_eq!(
         slot(&n).await,
         ("dispatching".into(), Some(draft.input), Some(1))
@@ -1722,6 +1782,13 @@ async fn stop_pause_and_cancel_with_native_slot_commit_and_keep_exact_target() {
         }
         other => panic!("stop execution must commit: {other:?}"),
     }
+    let pause: serde_json::Value =
+        sqlx::query_scalar("select pause_reasons from queue_state where conversation_id=$1")
+            .bind(n.conversation)
+            .fetch_one(&n.f.pool)
+            .await
+            .unwrap();
+    assert!(pause.to_string().contains("user_stop"));
 
     let cancel = cancel_input(
         &n.f.pool,
@@ -1767,7 +1834,7 @@ async fn issue_waits_for_stop_and_sees_pause() {
         .unwrap();
     sqlx::query(
         "update queue_state set pause_reasons='[{\"reason\":\"user_stop\"}]'::jsonb
-          where conversation_id=$1 for update",
+          where conversation_id=$1",
     )
     .bind(n.conversation)
     .execute(&mut *writer)
@@ -2066,7 +2133,7 @@ async fn cj_rejection_after_issue_keeps_paid_charge_conservative() {
 }
 
 #[tokio::test]
-async fn native_journal_excludes_adopted_foreign_changed_and_disputed_work() {
+async fn native_journal_excludes_adopted_foreign_and_changed_work() {
     // Приписанный, чужого поколения и пришедший через CJ конец не учитывается.
     let n = Native::new(testkit::db().await).await;
     let sj = n.sj.unwrap();
@@ -2118,9 +2185,23 @@ async fn native_journal_excludes_adopted_foreign_changed_and_disputed_work() {
     assert_eq!(assignment(&n, draft.command).await.0, "active");
     assert_eq!(slot(&n).await, ("running".into(), Some(draft.input), None));
     assert_eq!(n.snapshot().await.facts, before.facts);
+}
 
-    // Изменённый повтор на позиции приёма оспаривает исходное свидетельство и
-    // закрывает последующее завершение без возврата расхода.
+#[tokio::test]
+async fn changed_last_record_dispute_blocks_native_completion_conservatively() {
+    let n = Native::new(testkit::db().await).await;
+    let sj = n.sj.unwrap();
+    let draft = Draft::new("synthetic disputed");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+        .await;
+    n.commit_ingest(JournalKind::Sj, sj, 4, vec![transmission(&id, 1)])
+        .await;
+    n.commit_ingest(JournalKind::Sj, sj, 5, vec![accepted(&id, 1)])
+        .await;
+    let before = n.snapshot().await;
     let mut changed_accept = accepted(&id, 1);
     if let Body::InputAccepted(fact) = &mut changed_accept {
         fact.machine_time_ms = 99;
@@ -2140,10 +2221,11 @@ async fn native_journal_excludes_adopted_foreign_changed_and_disputed_work() {
     .await
     .unwrap();
     assert!(disputed);
+    assert_eq!(n.snapshot().await.facts, before.facts + 1);
     n.commit_ingest(
         JournalKind::Sj,
         sj,
-        8,
+        6,
         vec![run_finished(n.execution, draft.command, false)],
     )
     .await;
@@ -2420,10 +2502,17 @@ async fn native_settles_historical_evidence_after_rights_change() {
     .await;
     assert_eq!(assignment(&n, draft.command).await.0, "completed");
     assert_eq!(slot(&n).await, ("free".into(), None, None));
-    let source: (Uuid, Uuid, Uuid, Uuid, Option<i64>) = sqlx::query_as(
+    let source: (Uuid, Uuid, Uuid, Uuid) = sqlx::query_as(
         "select completion_machine_id,completion_profile_id,completion_activation_epoch,
-                completion_restore_generation,confirmed_source_pin_id
+                completion_restore_generation
            from quota_turn_assignments where turn_id=$1",
+    )
+    .bind(draft.command)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    let epoch: Uuid = sqlx::query_scalar(
+        "select activation_epoch from go_native_reservations where command_id=$1",
     )
     .bind(draft.command)
     .fetch_one(&n.f.pool)
@@ -2434,8 +2523,8 @@ async fn native_settles_historical_evidence_after_rights_change() {
         source.1,
         n.binding.source_profile_id.parse::<Uuid>().unwrap()
     );
+    assert_eq!(source.2, epoch);
     assert_eq!(source.3, n.f.scope().restore);
-    assert!(source.4.is_some_and(|id| id > 0));
     let before = workload(&n.f).await;
     assert_eq!(
         (before.active_paid, before.awaiting_reflection_paid),
