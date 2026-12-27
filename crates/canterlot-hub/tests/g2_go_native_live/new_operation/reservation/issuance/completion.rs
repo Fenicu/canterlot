@@ -312,8 +312,32 @@ async fn restore_during_queue_wait_invalidates_new_charge() {
     let mut blocker = f.pool.begin().await.unwrap();
     let mut tx = f.pool.begin().await.unwrap();
     let waiter = locks::pid(&mut tx).await;
+    let mut contender = f.pool.begin().await.unwrap();
+    let contender_pid = locks::pid(&mut contender).await;
     let mut observer = f.pool.acquire().await.unwrap();
     let holder = locks::hold_queue(&mut blocker, conversation).await;
+    let competing = async move {
+        let open = sqlx::query_scalar::<_, bool>(locks::QUEUE_NOT_CLOSED)
+            .bind(conversation)
+            .fetch_one(&mut *contender)
+            .await
+            .unwrap();
+        contender.rollback().await.unwrap();
+        open
+    };
+    tokio::pin!(competing);
+    let contender_observed = locks::wait_for_queue(
+        &mut observer,
+        contender_pid,
+        holder,
+        conversation,
+        "contender_queue",
+        locks::QUEUE_NOT_CLOSED,
+        &mut competing,
+    )
+    .await
+    .unwrap_or_else(|open| panic!("controlled queue contender completed early (open={open})"));
+    assert!(contender_observed.matched());
     let admission = async {
         let cmd = input(conversation, execution, &binding);
         let result = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &cmd).await;
@@ -321,17 +345,37 @@ async fn restore_during_queue_wait_invalidates_new_charge() {
         result
     };
     tokio::pin!(admission);
-    if let Err(result) = locks::wait(&mut observer, waiter, holder, "queue", &mut admission).await {
+    let observed = locks::wait_for_queue(
+        &mut observer,
+        waiter,
+        holder,
+        conversation,
+        "admission_queue",
+        locks::QUEUE_NOT_CLOSED,
+        &mut admission,
+    )
+    .await
+    .unwrap_or_else(|result| {
         panic!(
             "admission completed before the queue lock (reserved={})",
             result.is_some()
-        );
-    }
+        )
+    });
+    assert!(observed.matched());
+    assert_ne!(
+        observed.blockers,
+        [holder],
+        "admission waiter did not wait behind an earlier queue waiter"
+    );
     sqlx::query("update installation set restore_generation=gen_random_uuid()")
         .execute(&mut *blocker)
         .await
         .unwrap();
     blocker.commit().await.unwrap();
+    let open = timeout(WAIT, competing)
+        .await
+        .expect("controlled queue contender after holder release");
+    assert!(open);
     let result = timeout(WAIT, admission)
         .await
         .expect("admission after restore");
