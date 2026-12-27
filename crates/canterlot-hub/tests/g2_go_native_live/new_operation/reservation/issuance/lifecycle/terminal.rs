@@ -294,6 +294,18 @@ async fn loss_or_a_second_sj_close_without_retirement_cannot_free_the_slot() {
         assignment(&n, draft.command).await,
         ("assigned".into(), None, None)
     );
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        3,
+        vec![ended(&n, "failed", "supervisor_died")],
+    )
+    .await;
+    assert_retired(&n, &draft, 3, "failed").await;
+    assert_eq!(
+        assignment(&n, draft.command).await,
+        ("assigned".into(), None, None)
+    );
 }
 
 #[tokio::test]
@@ -524,8 +536,8 @@ async fn cj_cancel_and_sj_closure_serialize_on_the_same_queue() {
     let mut observer = n.f.pool.acquire().await.unwrap();
     let sj_pool = locks::dedicated_pool(&n.f.pool, 1).await;
     let cj_pool = locks::dedicated_pool(&n.f.pool, 1).await;
-    let sj_pid = locks::pid(&mut *sj_pool.acquire().await.unwrap()).await;
-    let cj_pid = locks::pid(&mut *cj_pool.acquire().await.unwrap()).await;
+    let sj_pid = locks::pid(&mut sj_pool.acquire().await.unwrap()).await;
+    let cj_pid = locks::pid(&mut cj_pool.acquire().await.unwrap()).await;
     let credential = Sha256::digest(n.f.machine.token.as_bytes());
     let machine = n.f.scope().machine;
     let sj_ingest = Ingest::new(sj_pool);
