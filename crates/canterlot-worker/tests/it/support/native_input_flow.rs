@@ -219,10 +219,7 @@ async fn input_facts(pool: &PgPool, command_id: Uuid) -> Vec<(String, Uuid, i64)
     .unwrap()
 }
 
-async fn runs_for_conversation(
-    pool: &PgPool,
-    conversation: Uuid,
-) -> Vec<(Uuid, Uuid, Uuid, Option<String>, bool, i32, bool)> {
+async fn runs_for_conversation(pool: &PgPool, conversation: Uuid) -> Vec<RunRow> {
     sqlx::query_as(
         "select input_command_id,execution_id,conversation_id,outcome,
                 finished_at is not null,finish_count,forced_close
@@ -250,7 +247,7 @@ async fn load_poll_state(
     binding: &GoNativeExecutionBinding,
 ) -> go_usage::PollState {
     let mut conn = pool.acquire().await.unwrap();
-    go_usage::load_poll_state_in_tx(&mut *conn, owner, &binding.usage_source)
+    go_usage::load_poll_state_in_tx(&mut conn, owner, &binding.usage_source)
         .await
         .unwrap()
         .expect("named poll state")
@@ -361,10 +358,10 @@ fn record_at(
     seq: u64,
 ) -> Option<canterlot_hub::fault_injection::RecordTrace> {
     for batch in hub.faults.batches() {
-        if batch.journal_id == journal_id {
-            if let Some(record) = batch.records.into_iter().find(|record| record.seq == seq) {
-                return Some(record);
-            }
+        if batch.journal_id == journal_id
+            && let Some(record) = batch.records.into_iter().find(|record| record.seq == seq)
+        {
+            return Some(record);
         }
     }
     None
@@ -415,6 +412,16 @@ struct CommittedIssue {
 }
 
 type CursorSnapshot = Option<(String, i64, Option<Uuid>, bool, bool)>;
+type RunRow = (Uuid, Uuid, Uuid, Option<String>, bool, i32, bool);
+type ReservationRow = (
+    Uuid,
+    Vec<u8>,
+    Uuid,
+    Option<Uuid>,
+    bool,
+    Option<Uuid>,
+    Option<Uuid>,
+);
 
 struct SettledSnapshot {
     counts: ConversationCounts,
@@ -427,7 +434,7 @@ struct SettledSnapshot {
     poll: go_usage::PollState,
     assignment: AssignmentRow,
     input: InputRow,
-    runs: Vec<(Uuid, Uuid, Uuid, Option<String>, bool, i32, bool)>,
+    runs: Vec<RunRow>,
     prompts: Vec<String>,
     launches: usize,
     supervisors: Vec<(u32, u64)>,
@@ -536,15 +543,7 @@ async fn submit_direct_input(est: &Established<'_>) -> SubmittedInput {
     assert_eq!(persisted.encode_to_vec(), expected.encode_to_vec());
     assert_eq!(persisted.command_id, input_command_id);
 
-    let reservation: (
-        Uuid,
-        Vec<u8>,
-        Uuid,
-        Option<Uuid>,
-        bool,
-        Option<Uuid>,
-        Option<Uuid>,
-    ) = sqlx::query_as(
+    let reservation: ReservationRow = sqlx::query_as(
         "select operation_id,binding,conversation_id,input_id,start_anchor,
                     target_command_id,running_command_id
                from go_native_reservations where command_id=$1",
