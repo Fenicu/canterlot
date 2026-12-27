@@ -1592,6 +1592,26 @@ async fn sample_backend_lock(
     .unwrap()
 }
 
+async fn sample_refresh_queue_lock(
+    conn: &mut sqlx::PgConnection,
+    pid: i32,
+) -> Option<(Vec<i32>, String, Option<String>, Option<String>)> {
+    sqlx::query_as(
+        "select pg_blocking_pids(pid),
+                case regexp_replace(query, '\\s+', ' ', 'g')
+                  when 'select conversation_id from queue_state where conversation_id=$1 for update'
+                    then 'queue'
+                  else 'other' end,
+                wait_event_type, wait_event
+           from pg_stat_activity
+          where pid=$1 and datname=current_database()",
+    )
+    .bind(pid)
+    .fetch_optional(&mut *conn)
+    .await
+    .unwrap()
+}
+
 async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: bool) {
     let (f, binding) = named_fixture(pool).await;
     let (conversation, execution) = target(&f, &binding).await;
@@ -1604,6 +1624,16 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
         .unwrap();
     let waiter: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *waiter_tx)
+        .await
+        .unwrap();
+    // Отдельный пул из одного соединения закрепляет точный PID проекции активности.
+    let refresh_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(f.pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let refresh_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&refresh_pool)
         .await
         .unwrap();
     // Фоновая проекция активности берёт очередь раньше разговора. Заранее держим
@@ -1624,10 +1654,9 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
         &canterlot_hub::config::ActivityConfig::default(),
     );
     let stale_after = canterlot_hub::config::MachinesConfig::default().metrics_stale_after;
-    let activity_pool = f.pool.clone();
-    let activity = tokio::spawn(async move {
+    let refresh = tokio::spawn(async move {
         canterlot_hub::activity::refresh_live(
-            &activity_pool,
+            &refresh_pool,
             conversation,
             &thresholds,
             stale_after,
@@ -1636,26 +1665,31 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
         )
         .await
     });
-    // Фоновая проекция активности тоже берёт очередь до разговора. Дожидаемся её
-    // входа в ожидание, чтобы гонка с ней была воспроизводимой, а не случайной.
-    observe_backend(async || {
-        sqlx::query_scalar::<_, i32>(
-            "select pid from pg_stat_activity
-              where datname=current_database()
-                and ((query like 'select * from queue_state%for update'
-                      and $2=any(pg_blocking_pids(pid)))
-                  or (query like 'select %from conversations%for no key update'
-                      and $1=any(pg_blocking_pids(pid))))
-                limit 1",
-        )
-        .bind(holder)
-        .bind(waiter)
-        .fetch_optional(&f.pool)
-        .await
-        .unwrap()
-    })
-    .await
-    .expect("activity projection must wait behind the fixture locks");
+    tokio::pin!(refresh);
+    // Ждём именно закреплённый процесс на запросе очереди прямо за ожидающим:
+    // соседний процесс или другой запрос не могут подтвердить эту гонку.
+    let refresh_wait = tokio::select! {
+        result = &mut refresh => {
+            let outcome = match result {
+                Ok(Ok(_)) => "completed",
+                Ok(Err(_)) => "db_error",
+                Err(_) => "join_error",
+            };
+            panic!("activity projection {outcome} before waiting on queue behind waiter {waiter}");
+        }
+        wait = observe_backend(async || {
+            let (blockers, stage, wait_type, wait_event) =
+                sample_refresh_queue_lock(&mut observer, refresh_pid).await?;
+            (blockers == [waiter]
+                && stage == "queue"
+                && wait_type.as_deref() == Some("Lock")
+                && wait_event.is_some())
+                .then_some(())
+        }) => wait,
+    };
+    refresh_wait.unwrap_or_else(|| {
+        panic!("refresh {refresh_pid} did not wait on queue held by waiter {waiter}")
+    });
     let command = start_command(conversation, execution, &binding, "");
     let command_id: Uuid = command.command_id.parse().unwrap();
     let operation = Uuid::now_v7();
@@ -1673,11 +1707,8 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
         lock = observe_backend(async || {
             // Снимок активности читается отдельным запросом вне транзакций участников.
             // Текст запроса используется только для закрытой метки этапа.
-            let Some((blockers, stage, wait_type, wait_event)) =
-                sample_backend_lock(&mut *observer, waiter).await
-            else {
-                return None;
-            };
+            let (blockers, stage, wait_type, wait_event) =
+                sample_backend_lock(&mut observer, waiter).await?;
             // Состояние запроса и список блокировщиков могут обновиться между чтениями.
             if blockers == [holder]
                 && stage == "conversation"
@@ -1705,7 +1736,7 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
                     let mut next = Vec::new();
                     for blocker in &blockers {
                         if let Some((next_blockers, next_stage, _, _)) =
-                            sample_backend_lock(&mut *observer, *blocker).await
+                            sample_backend_lock(&mut observer, *blocker).await
                         {
                             next.push((*blocker, next_stage, next_blockers));
                         }
@@ -1752,7 +1783,7 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
     );
     // Фиксируем и отказ, чтобы откат теста не скрыл частичную запись.
     waiter_tx.commit().await.unwrap();
-    activity
+    refresh
         .await
         .expect("activity projection task")
         .expect("concurrent activity projection");
