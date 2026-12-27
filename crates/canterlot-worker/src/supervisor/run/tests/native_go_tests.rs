@@ -1543,3 +1543,7 @@ async fn review_336_native_steer_rejects_replaced_or_missing_attachment() {
 #[cfg(feature = "test-seams")]
 #[path = "native_input_recovery.rs"]
 mod recovery;
+
+#[cfg(feature = "test-seams")]
+#[path = "native_input_ipc.rs"]
+mod reconcile_ipc;
