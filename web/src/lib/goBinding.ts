@@ -81,7 +81,7 @@ export function goScopeFor(
 /** Объявленные именованные модели добавляются к каталогу и не теряют его усилия. */
 export function mergeGoModels<T extends GoModelLike>(
   base: readonly T[],
-  declared: readonly GoDeclaredModel[]
+  declared: readonly Pick<GoDeclaredModel, 'model' | 'efforts'>[]
 ): T[] {
   if (declared.length === 0) return [...base];
   const rows = base.map((item) => ({ ...item, efforts: [...item.efforts] }));

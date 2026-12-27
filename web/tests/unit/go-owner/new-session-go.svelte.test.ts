@@ -48,17 +48,12 @@ vi.mock('#lib/api/config.js', () => ({ loadConfig: vi.fn(async () => ({ defaults
 vi.mock('#lib/app/browser.js', () => ({
   browserRuntime: async () => ({
     machines: {
-      items: new Map([
-        ...(mocks.state.secondMachine ? [[M2, {
-          id: M2, name: 'machine-b', availability: 'ready', home_dir: '/srv/demo',
-          capabilities: ['pilot_v1'], harnesses: [{ id: 'opencode', title: 'OpenCode',
-            provider: 'opencode', permission_modes: ['owner'], models: mocks.state.ambientModels }]
-        }] as const] : []),
+      items: new Map((mocks.state.secondMachine ? [M1, M2] : [M1]).map((id) =>
         [
-          M1,
+          id,
           {
-            id: M1,
-            name: 'workstation',
+            id,
+            name: id === M1 ? 'workstation' : 'machine-b',
             availability: 'ready',
             home_dir: '/srv/demo',
             capabilities: ['pilot_v1'],
@@ -86,8 +81,8 @@ vi.mock('#lib/app/browser.js', () => ({
               }
             ]
           }
-        ]
-      ])
+        ] as const
+      ))
     },
     list: {
       presets: [],
@@ -894,6 +889,28 @@ describe('manual native Go profile preview', () => {
     await settle();
     expect(native(target)).toBeNull();
     expect(target.textContent).toContain('Выбор профиля устарел');
+    expect(create(target).disabled).toBe(true);
+    expect(mocks.bodies).toEqual([]);
+  });
+
+  it('invalidates a selected profile when the latest refresh fails and requires explicit reselection', async () => {
+    const target = await ready();
+    await choose(native(target), row.revision);
+    mocks.getGoAccounts.mockRejectedValueOnce(new Error('offline'));
+    button(target, 'Обновить профили').click();
+    await settle();
+    expect(native(target)!.disabled).toBe(true);
+    expect(target.textContent).toContain('Не удалось обновить профили');
+    button(target, 'Обновить профили').click();
+    await settle();
+    expect(native(target)!.value).toBe('');
+    expect(target.textContent).toContain('Выбор профиля устарел');
+    expect(create(target).disabled).toBe(true);
+    await choose(native(target), row.revision);
+    expect(native(target)!.value).toBe(row.revision);
+    expect(target.textContent).not.toContain('Выбор профиля устарел');
+    await pick(target, 'auto');
+    expect(native(target)).toBeNull();
     expect(create(target).disabled).toBe(true);
     expect(mocks.bodies).toEqual([]);
   });

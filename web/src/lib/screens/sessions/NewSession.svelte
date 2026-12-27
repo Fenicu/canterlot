@@ -18,6 +18,8 @@
   import { authApi } from '#lib/auth/api.js';
   import { ApiError } from '#lib/api/http.js';
   import { catalogTitles, type RouteDecision } from '#lib/routing/decision.js';
+  import NativeGoPicker from '#lib/go/NativeGoPicker.svelte';
+  import { nativeCatalog, nativeChoicesFor, selectionMatches, type NativeSelection } from '#lib/go/native.js';
   import GoSubscriptionPicker from '#lib/go/GoSubscriptionPicker.svelte';
   import { getGoAccounts, goAccountsUnavailable } from '#lib/go/api.js';
   import { goControlsEnabled } from '#lib/go/release.js';
@@ -74,6 +76,7 @@
   let touched = $state(false);
   let goView = $state<GoAccountsView | null>(null);
   let goChoice = $state<GoChoice>({ kind: 'absent' });
+  let nativeSelection = $state.raw<NativeSelection | 'stale' | null>(null);
   let goLoading = $state(false);
   let goUnavailable = $state(false);
   let goEpoch = 0;
@@ -94,8 +97,9 @@
       ? goDeclaredModels(goView, machineId, harness)
       : []
   );
+  const nativeRows = $derived(goEnabled ? nativeCatalog(goView, machineId, harness) : []);
   const mergedGoModels = $derived(mergeGoModels(baseModels, declaredGo));
-  const models = $derived.by(() => {
+  const launchModels = $derived.by(() => {
     if (
       goEnabled &&
       goChoice.kind !== 'absent' &&
@@ -108,6 +112,10 @@
     }
     return mergedGoModels;
   });
+  // Модели профилей видны в списке, но не расширяют каталог обычного запуска.
+  const models = $derived(mergeGoModels(launchModels,
+    nativeRows.map((row) => ({ model: row.model, efforts: [row.effort] }))
+  ));
   const efforts = $derived(models.find((item) => item.id === modelId)?.efforts ?? []);
   const auto = $derived(harness === AUTO_HARNESS);
   const permissions = $derived(auto ? autoPermissions(harnesses) : (selectedHarness?.permission_modes ?? []));
@@ -153,6 +161,16 @@
       ? goScopeFor(machineId, harness, modelId, effort)
       : null
   );
+  const nativeChoices = $derived(nativeChoicesFor(nativeRows, directGoScope));
+  // При смене цели даже возврат к прежней паре требует нового явного выбора.
+  // До сброса нельзя молча отправить форму через другой вход или «Авто».
+  $effect(() => {
+    if (nativeSelection && nativeSelection !== 'stale' &&
+        (goUnavailable || !selectionMatches(nativeSelection, nativeChoices))) {
+      nativeSelection = 'stale';
+    }
+  });
+
   const directNamedOnly = $derived(
     directGoScope !== null &&
       declaredGo.some((entry) => entry.model === modelId) &&
@@ -253,7 +271,15 @@
     model.resumeText = resume;
     model.resumeNativeId = resumeNativeId;
     model.goChoice = effectiveGoChoice;
-    model.effortsOverride = auto ? null : (models.find((item) => item.id === modelId)?.efforts ?? null);
+    model.effortsOverride = auto ? null : (launchModels.find((item) => item.id === modelId)?.efforts ?? null);
+    if (nativeSelection) {
+      return { ok: false as const, reason: nativeSelection === 'stale'
+        ? 'Выбор профиля устарел. Сбросьте его или выберите профиль заново.'
+        : 'Запуск с профилем пока недоступен' };
+    }
+    if (nativeChoices.length && !directOfferCount && !ambientSupports(baseModels, modelId, effort)) {
+      return { ok: false as const, reason: 'Эта модель с выбранным усилием есть только в профиле Go. Запуск с профилем пока недоступен.' };
+    }
     const basic = model.canSubmit;
     if (!basic.ok) return basic;
     if (goProblem) return { ok: false as const, reason: goProblem };
@@ -365,7 +391,7 @@
   async function loadGoView(): Promise<void> {
     if (!goEnabled) return;
     const epoch = ++goEpoch;
-    if (goView === null) goLoading = true;
+    goLoading = true;
     try {
       const response = await getGoAccounts();
       if (epoch !== goEpoch) return;
@@ -373,12 +399,8 @@
       goUnavailable = false;
     } catch (err) {
       if (epoch !== goEpoch) return;
-      if (goAccountsUnavailable(err)) {
-        goView = null;
-        goUnavailable = true;
-      } else if (goView === null) {
-        goUnavailable = true;
-      }
+      if (goAccountsUnavailable(err)) goView = null;
+      goUnavailable = true;
     } finally {
       if (epoch === goEpoch) goLoading = false;
     }
@@ -429,7 +451,7 @@
   });
 
   $effect(() => {
-    const current = models.find((item) => item.id === modelId);
+    const current = launchModels.find((item) => item.id === modelId);
     untrack(() => {
       if (current && isGoCandidate(harness, current.id)) {
         const same =
@@ -588,7 +610,7 @@
             routeDecision = next;
           }}
         />
-        {#if routePickerScope}
+        {#if routePickerScope && !nativeSelection}
           <div class="go-choice" data-go-choice-block>
             <GoSubscriptionPicker
               enabled={goEnabled}
@@ -606,7 +628,18 @@
         {/if}
       {:else}
         <ModelPickers {models} {harness} disabled={!selectedHarness} bind:modelId bind:effort />
-        {#if directGoScope && (goChoice.kind !== 'absent' || directOfferCount > 0)}
+        {#if nativeChoices.length}
+          <NativeGoPicker
+            rows={nativeChoices}
+            selected={nativeSelection === 'stale' ? null : nativeSelection}
+            disabled={goChoice.kind !== 'absent' || creating || Boolean(pending)}
+            loading={goLoading}
+            unavailable={goUnavailable}
+            refresh={loadGoView}
+            choose={(value) => { nativeSelection = value; }}
+          />
+        {/if}
+        {#if !nativeSelection && directGoScope && (goChoice.kind !== 'absent' || directOfferCount > 0)}
           <div class="go-choice" data-go-choice-block>
             <GoSubscriptionPicker
               enabled={goEnabled}
@@ -621,6 +654,9 @@
           </div>
         {/if}
       {/if}
+    {/if}
+    {#if nativeSelection}
+      <Button variant="text" onclick={() => { nativeSelection = null; }}>Сбросить выбор профиля</Button>
     {/if}
     {#if permissionOptions.length > 0}
       <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={auto ? undefined : permissionPickerHint(permission, provider, selectedHarness?.sandbox_unavailable)} />
