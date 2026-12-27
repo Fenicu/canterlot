@@ -843,10 +843,11 @@ async fn authenticated_named_go_limits_reach_opencode_mcp() {
             .iter()
             .find(|row| row["account"] == account)
             .unwrap();
-        for (((label, key), historical), remaining) in [
-            ("five-hour", "five_hour"),
-            ("weekly", "weekly"),
-            ("monthly", "monthly"),
+        // Оба замера сохранены после сбоя. Срок сброса прошёл только у коротких окон.
+        for (((label, key, reset), historical), remaining) in [
+            ("five-hour", "five_hour", "reset already passed at"),
+            ("weekly", "weekly", "reset at"),
+            ("monthly", "monthly", "reset at"),
         ]
         .into_iter()
         .zip(historical)
@@ -856,7 +857,7 @@ async fn authenticated_named_go_limits_reach_opencode_mcp() {
             let history = if historical { " (historical)" } else { "" };
             assert!(
                 line.contains(&format!(
-                    "{label} window {remaining}% remaining{history}, reset at {at}"
+                    "{label} window had {remaining}% remaining{history}, {reset} {at}"
                 )),
                 "{line}"
             );
