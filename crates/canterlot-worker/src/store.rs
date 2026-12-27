@@ -24,6 +24,9 @@ use uuid::Uuid;
 use crate::ownership::OwnershipStore;
 
 mod native;
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub use native::NativeInputObservation;
 use native::{NATIVE_IDENTITY_VERSION, NativeAssignment, NativeCommandKind};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -193,6 +196,8 @@ impl NativeGoLocalOptInAuthorized {
 #[doc(hidden)]
 #[derive(Clone, Copy)]
 pub struct NativeGoAdmissionAuthorized {
+    #[cfg(feature = "test-seams")]
+    opening: Uuid,
     journal: JournalId,
     restore_generation: Uuid,
 }
@@ -1170,6 +1175,10 @@ fn run_before_reader_floor_lock_hook() {
 fn run_before_reader_floor_lock_hook() {}
 
 pub struct WorkerStore {
+    // Квитанция не хранит предложение. Повторное открытие, даже с тем же
+    // UUID журнала, не может подтвердить непрерывность старого допуска.
+    #[cfg(feature = "test-seams")]
+    opening: Uuid,
     #[cfg(feature = "fault-injection")]
     probe: Option<crate::fault_injection::StoreProbe>,
     poisoned: bool,
@@ -1313,6 +1322,8 @@ impl WorkerStore {
         };
         let hub = disk.hub;
         let mut store = Self {
+            #[cfg(feature = "test-seams")]
+            opening: Uuid::now_v7(),
             #[cfg(feature = "fault-injection")]
             probe,
             poisoned: false,
@@ -2989,6 +3000,21 @@ impl WorkerStore {
         self.reserve_native_handoff_inner(command, authorization, false)
     }
 
+    fn pending_native_input_controls(&self, command: &Command) -> Result<Vec<Command>, StoreError> {
+        Ok(self
+            .stored_commands()?
+            .into_iter()
+            .filter(|pending| {
+                pending.execution_id == command.execution_id
+                    && pending.execution_generation == command.execution_generation
+                    && (matches!(pending.kind, Some(command::Kind::StopExecution(_)))
+                        || input_control_target(pending).is_some_and(|(target, attempt, _)| {
+                            target == command.command_id && attempt == command.dispatch_attempt
+                        }))
+            })
+            .collect())
+    }
+
     fn reserve_native_handoff_inner(
         &mut self,
         command: &Command,
@@ -3007,18 +3033,7 @@ impl WorkerStore {
             .clone();
         // Порядок задаётся приёмом в inbox, даже если актор ещё не обработал управление.
         if matches!(command.kind, Some(command::Kind::GoNativeInput(_))) {
-            let controls = self
-                .stored_commands()?
-                .into_iter()
-                .filter(|pending| {
-                    pending.execution_id == command.execution_id
-                        && pending.execution_generation == command.execution_generation
-                        && (matches!(pending.kind, Some(command::Kind::StopExecution(_)))
-                            || input_control_target(pending).is_some_and(|(target, attempt, _)| {
-                                target == command.command_id && attempt == command.dispatch_attempt
-                            }))
-                })
-                .collect::<Vec<_>>();
+            let controls = self.pending_native_input_controls(command)?;
             if !controls.is_empty() {
                 return Ok(Some(NativeHandoffReservation::PendingInputControls(
                     controls,
@@ -4425,6 +4440,8 @@ impl WorkerStore {
             outcome,
             admission: match outcome {
                 NamedGoLocalOptInOutcome::Activated => Some(NativeGoAdmissionAuthorized {
+                    #[cfg(feature = "test-seams")]
+                    opening: self.opening,
                     journal: self.cj.id(),
                     restore_generation: self
                         .hub

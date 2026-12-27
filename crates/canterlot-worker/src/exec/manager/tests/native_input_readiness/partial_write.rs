@@ -8,7 +8,7 @@ use prost::Message as _;
 use rustix::net::sockopt::{set_socket_send_buffer_size, socket_send_buffer_size};
 use tokio::io::AsyncReadExt;
 
-async fn bounded_fixture() -> (Fixture, usize) {
+pub(super) async fn bounded_fixture() -> (Fixture, usize) {
     let mut fixture = Fixture::start().await;
     let Some(Kind::GoNativeInput(operation)) = fixture.input.kind.as_mut() else {
         unreachable!();
@@ -90,7 +90,7 @@ async fn assert_no_replay(fixture: &mut Fixture, offer: GoNativeInputDelivery) {
     assert_socket_empty(&fixture.peer);
 }
 
-async fn reopen(mut fixture: Fixture) -> Fixture {
+pub(super) async fn reopen(mut fixture: Fixture) -> Fixture {
     let (config, path) = fixture.manager.shared.native_config.get().unwrap().clone();
     let admission = fixture.control.dispatch.as_ref().unwrap().admission;
     drop(fixture.actor);
