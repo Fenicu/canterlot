@@ -16,89 +16,32 @@ use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use std::future::Future;
 
-const OWNER_LOCK: &str =
-    "select pg_advisory_xact_lock(hashtextextended('canterlot:attributes:'||$1::text,0))";
 const MATERIALIZE_QUEUE: &str = "select * from queue_state where conversation_id=$1 for update";
 const STOP_QUEUE: &str = "select q.* from queue_state q join conversations c on c.id = q.conversation_id where q.conversation_id = $1 and c.owner_id = $2 for update of q";
 
-#[derive(Debug, sqlx::FromRow)]
-struct LockSample {
-    blockers: Vec<i32>,
-    reaches_holder: bool,
-    chain_lock_waits: bool,
-    query: String,
-    wait_event_type: Option<String>,
-    wait_event: Option<String>,
-}
-
-impl LockSample {
-    async fn read(observer: &mut PgConnection, waiter: i32, holder: i32) -> Self {
-        sqlx::query_as(
-            "with recursive reach(pid) as (
-                select unnest(pg_blocking_pids($1))
-                union
-                select unnest(pg_blocking_pids(r.pid))
-                  from reach r
-                  join pg_stat_activity a
-                    on a.pid=r.pid and a.datname=current_database()
-                 where r.pid<>$1
-             )
-             select pg_blocking_pids($1) as blockers,
-                    exists(select 1 from reach where pid=$2) as reaches_holder,
-                    not exists(
-                      select 1 from reach r
-                        join pg_stat_activity a
-                          on a.pid=r.pid and a.datname=current_database()
-                       where r.pid<>$2
-                         and (a.wait_event_type is distinct from 'Lock' or a.wait_event is null)
-                    ) as chain_lock_waits,
-                    regexp_replace(query, '\\s+', ' ', 'g') as query,
-                    wait_event_type, wait_event
-               from pg_stat_activity
-              where pid=$1 and datname=current_database()",
-        )
-        .bind(waiter)
-        .bind(holder)
-        .fetch_optional(observer)
-        .await
-        .unwrap_or_else(|_| panic!("lock observation failed for waiter {waiter}"))
-        .unwrap_or_else(|| panic!("waiter {waiter} disappeared"))
-    }
-
-    fn matches(&self, holder: i32, expected: &str) -> bool {
-        !self.blockers.is_empty()
-            && self.reaches_holder
-            && self.chain_lock_waits
-            && (self.blockers == [holder] || self.blockers.iter().all(|pid| *pid != holder))
-            && self.query == expected
-            && self.wait_event_type.as_deref() == Some("Lock")
-            && self.wait_event.is_some()
-    }
-}
-
-async fn wait_exact_lock<F: Future>(
+async fn wait_queue_exact<F: Future>(
     observer: &mut PgConnection,
     waiter: i32,
     holder: i32,
+    conversation: Uuid,
     stage: &'static str,
     expected_query: &'static str,
     operation: F,
 ) -> Result<(), F::Output> {
-    let mut last = None;
     tokio::select! {
         result = operation => {
-            eprintln!("waiter {waiter} finished before {stage} lock held by {holder}; last observation {last:?}");
+            eprintln!("waiter {waiter} finished before {stage} queue lock held by {holder}");
             Err(result)
         },
-        lock = observe_backend(async || {
-            let sample = LockSample::read(observer, waiter, holder).await;
-            let matches = sample.matches(holder, expected_query);
-            last = Some(sample);
-            matches.then_some(())
-        }) => {
-            lock.unwrap_or_else(|| panic!(
-                "waiter {waiter} missed {stage} lock held by {holder}; last observation {last:?}"
-            ));
+        barrier = super::wait_for_issuance_lock(
+            observer,
+            waiter,
+            holder,
+            conversation,
+            stage,
+            expected_query,
+        ) => {
+            let _ = barrier;
             Ok(())
         }
     }
@@ -1263,16 +1206,9 @@ async fn last_paid_slot_contention_rechecks_locked_eligibility_and_spends_once()
         result
     };
     tokio::pin!(waiter);
-    wait_exact_lock(
-        &mut observer,
-        waiter_pid,
-        holder,
-        "owner",
-        OWNER_LOCK,
-        &mut waiter,
-    )
-    .await
-    .expect("waiter blocked on owner");
+    super::locks::wait(&mut observer, waiter_pid, holder, "owner", &mut waiter)
+        .await
+        .expect("waiter blocked on owner");
     holding.commit().await.unwrap();
     let result = timeout(WAIT, waiter).await.unwrap();
     assert!(
@@ -1892,10 +1828,11 @@ async fn issue_waits_for_stop_and_sees_pause() {
         result
     };
     tokio::pin!(waiter);
-    wait_exact_lock(
+    wait_queue_exact(
         &mut observer,
         waiter_pid,
         holder,
+        n.conversation,
         "issue_queue",
         MATERIALIZE_QUEUE,
         &mut waiter,
@@ -1946,6 +1883,30 @@ async fn stop_waits_for_issue_and_keeps_occupied_slot() {
     let mut observer = observer_pool.acquire().await.unwrap();
     let owner = n.owner();
     let conversation = n.conversation;
+    // Контролируемый первый ожидающий той же строки: Stop встаёт вторым и
+    // обязан доказать одношаговое ожидание tuple/XID до держателя строки.
+    let mut earlier_tx = n.f.pool.begin().await.unwrap();
+    let earlier_pid = super::locks::pid(&mut earlier_tx).await;
+    let earlier = async {
+        let _row = sqlx::query(MATERIALIZE_QUEUE)
+            .bind(conversation)
+            .fetch_one(&mut *earlier_tx)
+            .await
+            .unwrap();
+        earlier_tx.rollback().await.unwrap();
+    };
+    tokio::pin!(earlier);
+    wait_queue_exact(
+        &mut observer,
+        earlier_pid,
+        holder,
+        conversation,
+        "earlier_queue",
+        MATERIALIZE_QUEUE,
+        &mut earlier,
+    )
+    .await
+    .expect("earlier contender blocked on queue");
     let stopper = request_stop(
         &waiter_pool,
         owner,
@@ -1954,10 +1915,11 @@ async fn stop_waits_for_issue_and_keeps_occupied_slot() {
         Uuid::now_v7(),
     );
     tokio::pin!(stopper);
-    wait_exact_lock(
+    wait_queue_exact(
         &mut observer,
         waiter_pid,
         holder,
+        conversation,
         "stop_queue",
         STOP_QUEUE,
         &mut stopper,
@@ -1965,6 +1927,9 @@ async fn stop_waits_for_issue_and_keeps_occupied_slot() {
     .await
     .expect("stop blocked on queue");
     writer.commit().await.unwrap();
+    timeout(WAIT, earlier)
+        .await
+        .expect("earlier contender release");
     let outcome = timeout(WAIT, stopper).await.unwrap().unwrap();
     let StopOutcome::Requested {
         withdraw_command_id: Some(withdraw),
@@ -2744,16 +2709,9 @@ async fn concurrent_identical_native_submits_serialize_to_one_replayed_effect() 
         result
     };
     tokio::pin!(waiter);
-    wait_exact_lock(
-        &mut observer,
-        waiter_pid,
-        holder,
-        "owner",
-        OWNER_LOCK,
-        &mut waiter,
-    )
-    .await
-    .expect("waiter blocked on owner");
+    super::locks::wait(&mut observer, waiter_pid, holder, "owner", &mut waiter)
+        .await
+        .expect("waiter blocked on owner");
     holding.commit().await.unwrap();
     let second = timeout(WAIT, waiter).await.unwrap().unwrap();
     assert!(second.replayed);
@@ -2818,16 +2776,9 @@ async fn concurrent_changed_native_submit_returns_conflict() {
         result
     };
     tokio::pin!(waiter);
-    wait_exact_lock(
-        &mut observer,
-        waiter_pid,
-        holder,
-        "owner",
-        OWNER_LOCK,
-        &mut waiter,
-    )
-    .await
-    .expect("waiter blocked on owner");
+    super::locks::wait(&mut observer, waiter_pid, holder, "owner", &mut waiter)
+        .await
+        .expect("waiter blocked on owner");
     holding.commit().await.unwrap();
     let conflict = timeout(WAIT, waiter).await.unwrap();
     assert!(
