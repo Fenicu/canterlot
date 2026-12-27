@@ -219,6 +219,8 @@ struct SessionEntry {
     queue: std::sync::Weak<Mutex<native_queue::Queue>>,
     #[cfg(any(test, feature = "testkit"))]
     readiness: HashMap<Uuid, native_readiness::ProbeSlot>,
+    #[cfg(feature = "testkit")]
+    proof_control: Option<native_readiness::ProofControl>,
     info: SessionInfo,
     key: Uuid,
     commands: mpsc::Sender<ControlDown>,
@@ -3681,6 +3683,8 @@ impl Registry {
             queue: Default::default(),
             #[cfg(any(test, feature = "testkit"))]
             readiness: HashMap::new(),
+            #[cfg(feature = "testkit")]
+            proof_control: None,
             info: SessionInfo {
                 machine_id,
                 connection_id,

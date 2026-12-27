@@ -426,7 +426,9 @@ async fn verify_dispatched_state_in_tx(
     Ok(!competing)
 }
 
+#[derive(Clone, Copy)]
 pub(crate) struct GrantProbe {
+    pub(crate) proof: bool,
     pub(crate) issuance_id: Uuid,
     pub(crate) request_id: Uuid,
 }
@@ -495,13 +497,14 @@ impl GrantCheck<'_> {
                 let inserted = sqlx::query(
                     "insert into go_native_input_probes
                         (issuance_id,request_id,format_version,proof_version)
-                     select $1,$2,1,null
+                     select $1,$2,1,$3
                       where not exists(select from go_native_transfer_intents where issuance_id=$2)
                         and not exists(select from go_native_input_probes where request_id=$1)
                      on conflict do nothing",
                 )
                 .bind(issuance_id)
                 .bind(self.probe.request_id)
+                .bind(self.probe.proof.then_some(1_i16))
                 .execute(&mut **tx)
                 .await?;
                 if inserted.rows_affected() != 1 {
@@ -530,11 +533,12 @@ impl GrantCheck<'_> {
             "select p.request_id from go_native_input_probes p
                join go_native_transfer_intents i using(issuance_id)
               where i.issuance_id=$1 and i.command_id=$2
-                and p.format_version=1 and p.proof_version is null
+                and p.format_version=1 and p.proof_version is not distinct from $3
               for share",
         )
         .bind(issuance_id)
         .bind(binding.command_id)
+        .bind(self.probe.proof.then_some(1_i16))
         .fetch_optional(&mut **tx)
         .await?;
         Ok(request == Some(self.probe.request_id))
@@ -706,76 +710,16 @@ pub(crate) async fn validate_native_input_dequeue_in_tx(
     if !valid_control_delivery(delivery) {
         return Ok(None);
     }
-    let Some(command) = delivery.command.as_ref() else {
+    let Some((binding, probe)) = registry.queued_grant(control_scope(control), delivery) else {
         return Ok(None);
-    };
-    let Some(Kind::GoNativeInput(body)) = command.kind.as_ref() else {
-        return Ok(None);
-    };
-    let Some(input) = body.input.as_ref() else {
-        return Ok(None);
-    };
-    let Some(correlation) = delivery.correlation.as_ref() else {
-        return Ok(None);
-    };
-    let (
-        Ok(command_id),
-        Ok(execution),
-        Ok(conversation),
-        Ok(input_id),
-        Ok(issuance_id),
-        Ok(request_id),
-    ) = (
-        command.command_id.parse::<Uuid>(),
-        command.execution_id.parse::<Uuid>(),
-        input.conversation_id.parse::<Uuid>(),
-        input.input_id.parse::<Uuid>(),
-        delivery.offer_id.parse(),
-        correlation.request_id.parse(),
-    )
-    else {
-        return Ok(None);
-    };
-    let operation: Option<Uuid> = sqlx::query_scalar(
-        "select r.operation_id from go_native_reservations r
-           join commands c on c.id=r.command_id
-          where c.id=$1 and c.kind='go_native_input'",
-    )
-    .bind(command_id)
-    .fetch_optional(&mut **tx)
-    .await?;
-    let Some(operation) = operation else {
-        return Ok(None);
-    };
-    let binding = NativeInputGrantBinding {
-        scope: control_scope(control),
-        conversation,
-        operation,
-        execution,
-        execution_generation: command.execution_generation,
-        command_id,
-        input_id,
-        attempt: command.dispatch_attempt,
-        command_bytes: command.encode_to_vec(),
     };
     let key = OperationKey {
-        conversation,
-        operation_id: operation,
-        command,
+        conversation: binding.conversation,
+        operation_id: binding.operation,
+        command: delivery.command.as_ref().expect("validated delivery"),
     };
-    validate_native_input_grant_enqueue_in_tx(
-        tx,
-        registry,
-        control,
-        key,
-        &binding,
-        GrantProbe {
-            issuance_id,
-            request_id,
-        },
-        limits,
-    )
-    .await
+    validate_native_input_grant_enqueue_in_tx(tx, registry, control, key, &binding, probe, limits)
+        .await
 }
 
 /// Узнать, относится ли кадр к сохранённой нативной команде. Нужен только

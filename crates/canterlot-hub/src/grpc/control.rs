@@ -793,6 +793,8 @@ impl WorkerControl for HubGrpc {
             let Some(acceptance) = state.registry.accept_control(&lease, &accepted.capabilities) else {
                 return;
             };
+            #[cfg(feature = "testkit")]
+            state.registry.remember_proof_control(&lease, &hello);
             accepted.data_incarnation = acceptance.data_incarnation.map(|id| id.to_string());
             let reply = HelloReply { result: Some(hello_reply::Result::Accepted(accepted)) };
             let go_usage_enabled = negotiated(

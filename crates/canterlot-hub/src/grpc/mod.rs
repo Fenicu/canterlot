@@ -1060,6 +1060,15 @@ impl HubGrpc {
                 .any(|capability| capability == CAPABILITY_GO_NATIVE_INPUT_READY_V1)
         {
             capabilities.push(CAPABILITY_GO_NATIVE_INPUT_READY_V1.to_owned());
+            #[cfg(feature = "testkit")]
+            {
+                use canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1 as PROOF;
+                if hello.stream_kind == StreamKind::Control as i32
+                    && hello.optional_capabilities.iter().any(|cap| cap == PROOF)
+                {
+                    capabilities.push(PROOF.to_owned());
+                }
+            }
         }
         if !capabilities
             .iter()
@@ -1419,6 +1428,40 @@ mod tests {
             connection
         );
         grpc.accepted_capabilities(&hello)
+    }
+
+    #[cfg(feature = "testkit")]
+    #[tokio::test]
+    async fn hub_reconciliation_requires_original_control_and_all_prerequisites() {
+        use canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1 as PROOF;
+        let enabled = grpc(true);
+        for incomplete in [
+            &[NATIVE, DATA, PROOF][..],
+            &[READY, DATA, PROOF],
+            &[READY, NATIVE, PROOF],
+            &[READY, NATIVE, DATA],
+        ] {
+            assert!(
+                !accepted_control_offer(&enabled, incomplete)
+                    .iter()
+                    .any(|s| s == PROOF)
+            );
+        }
+        let full = [NATIVE, DATA, READY, PROOF];
+        assert!(
+            !accepted_control_offer(&grpc(false), &full)
+                .iter()
+                .any(|s| s == PROOF)
+        );
+        assert!(
+            !enabled
+                .accepted_capabilities(&Hello {
+                    stream_kind: StreamKind::Data as i32,
+                    ..offer(&full)
+                })
+                .iter()
+                .any(|s| s == PROOF)
+        );
     }
 
     #[tokio::test]
