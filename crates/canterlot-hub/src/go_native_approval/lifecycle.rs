@@ -21,7 +21,7 @@ use super::authority::OperationAuthority;
 use super::journal::established_in_tx;
 use super::reservation::OperationKey;
 use super::reservation::issuance::{
-    PaidValidity, ReservedEligibility, TransferIntentResult, check_reserved_eligibility_in_tx,
+    ReservedEligibility, ReservedPrice, TransferIntentResult, check_reserved_eligibility_in_tx,
     record_transfer_intent_in_tx,
 };
 use super::{ApprovalError, ExecutionControl, prove_execution_in_tx};
@@ -33,8 +33,7 @@ use crate::events::{self, NewEvent, Scope};
 use crate::idempotency::{self, Begin};
 use crate::model::{InputState, PauseReason, RunSlot};
 use crate::quota_lifecycle::GO_SUBSCRIPTION;
-use crate::quota_turns;
-use crate::quota_turns::{TurnBilling, TurnState};
+use crate::quota_turns::{self, TurnBilling, TurnState};
 use crate::session::Registry;
 
 pub(crate) mod grant;
@@ -60,6 +59,14 @@ pub(crate) async fn native_owner_access(
     .bind(conversation)
     .fetch_optional(pool)
     .await
+}
+
+fn input_billing(binding: &GoNativeExecutionBinding) -> Option<TurnBilling> {
+    match GoPricing::try_from(binding.pricing).ok()? {
+        GoPricing::Free => Some(TurnBilling::Free),
+        GoPricing::Paid => Some(TurnBilling::Paid),
+        GoPricing::Unspecified => None,
+    }
 }
 
 const OPERATION: &str = "submit_native_input";
@@ -272,9 +279,10 @@ async fn submit_native_input_inner(
     let Some(anchor) = start_binding(&start_command) else {
         return Err(NativeInputError::Refused);
     };
-    if !valid_native_fixed_operation(&anchor, req.binding)
-        || req.binding.pricing != GoPricing::Paid as i32
-    {
+    if anchor.pricing != req.binding.pricing {
+        return Err(NativeInputError::Invalid("request"));
+    }
+    if !valid_native_fixed_operation(&anchor, req.binding) {
         return Err(NativeInputError::Refused);
     }
     let start_key = OperationKey {
@@ -388,7 +396,7 @@ async fn submit_native_input_inner(
         return Err(NativeInputError::Refused);
     };
     if reservation.command_id != req.command_id
-        || assignment.billing != TurnBilling::Paid
+        || Some(assignment.billing) != input_billing(req.binding)
         || assignment.state != TurnState::Assigned
         || assignment.conversation_id != req.conversation
         || assignment.harness != req.binding.harness
@@ -538,7 +546,6 @@ fn validate_request(
         || req.authority != (OperationAuthority::DirectOwner { owner: req.owner })
         || req.origin.is_some()
         || !valid_binding(req.binding)
-        || req.binding.pricing != GoPricing::Paid as i32
     {
         return Err(NativeInputError::Invalid("request"));
     }
@@ -585,20 +592,41 @@ enum IssueGate {
 
 struct GrantDecision {
     start: Uuid,
-    paid: PaidValidity,
+    price: ReservedPrice,
 }
 
 impl GrantDecision {
     async fn confirm(
         self,
-        conn: &mut PgConnection,
-    ) -> Result<Option<tokio::time::Instant>, sqlx::Error> {
-        if !super::journal::protect_launch_journals(conn, self.start).await?
-            || !super::journal::protect_start_disputes(conn, self.start).await?
+        tx: &mut Transaction<'_, Postgres>,
+        registry: &Registry,
+        control: ExecutionControl,
+        key: OperationKey<'_>,
+        limits: &LimitsConfig,
+    ) -> Result<Option<tokio::time::Instant>, NativeInputError> {
+        if !super::journal::protect_launch_journals(tx, self.start).await?
+            || !super::journal::protect_start_disputes(tx, self.start).await?
         {
             return Ok(None);
         }
-        self.paid.deadline(conn).await
+        match self.price {
+            ReservedPrice::Paid(paid) => Ok(paid.deadline(tx).await?),
+            ReservedPrice::Free => {
+                // Проверяем текущую цену и ограничения после ожиданий при выдаче.
+                // Билет готовности сохраняет собственную исходную границу времени.
+                let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(15);
+                let current =
+                    check_reserved_eligibility_in_tx(tx, registry, control, key, limits).await?;
+                Ok((matches!(
+                    current,
+                    Some(ReservedEligibility {
+                        price: ReservedPrice::Free,
+                        ..
+                    })
+                ) && deadline > tokio::time::Instant::now())
+                .then_some(deadline))
+            }
+        }
     }
 }
 
@@ -637,10 +665,7 @@ async fn materialize_with_deadline(
     let Some(binding) = body.binding.as_ref().filter(|_| valid_command(command)) else {
         return Ok(None);
     };
-    if issuance_id.is_nil()
-        || key.operation_id.is_nil()
-        || binding.pricing != GoPricing::Paid as i32
-    {
+    if issuance_id.is_nil() || key.operation_id.is_nil() {
         return Ok(None);
     }
     let Ok(execution) = command.execution_id.parse::<Uuid>() else {
@@ -670,7 +695,7 @@ async fn materialize_with_deadline(
             return Ok(None);
         }
         Ok(decision
-            .confirm(&mut savepoint)
+            .confirm(&mut savepoint, registry, control, key, limits)
             .await?
             .map(|deadline| (outcome, deadline)))
     }
@@ -808,8 +833,7 @@ async fn prepare_gates_in_tx(
     let Some(anchor) = start_binding(&start_command) else {
         return Ok(None);
     };
-    if !valid_native_fixed_operation(&anchor, binding) || binding.pricing != GoPricing::Paid as i32
-    {
+    if !valid_native_fixed_operation(&anchor, binding) {
         return Ok(None);
     }
     let start_key = OperationKey {
@@ -947,7 +971,7 @@ async fn prepare_gates_in_tx(
         check_reserved_eligibility_in_tx(&mut *tx, registry, control, key, limits).await?;
     let Some(ReservedEligibility {
         scope: command_scope,
-        paid: Some(paid),
+        price,
     }) = eligibility
     else {
         return Ok(None);
@@ -955,7 +979,7 @@ async fn prepare_gates_in_tx(
     let Ok(start) = start_command.command_id.parse() else {
         return Ok(None);
     };
-    let decision = GrantDecision { start, paid };
+    let decision = GrantDecision { start, price };
     let attempt = i32::try_from(command.dispatch_attempt)
         .map_err(|_| NativeInputError::Invalid("attempt"))?;
     let Ok(source_profile) = binding.source_profile_id.parse::<Uuid>() else {
@@ -1065,19 +1089,17 @@ pub(crate) async fn cancel_queued_native_input_in_tx(
     command_id: Uuid,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
-    let owner: Option<Uuid> = sqlx::query_scalar(
-        "select i.owner_id from inputs i
-          join commands c on c.id=i.command_id
-          join go_native_reservations r on r.command_id=c.id
-         where i.id=$1 and i.command_id=$2 and i.conversation_id=$3
-           and c.kind='go_native_input'",
+    let machine: Option<Uuid> = sqlx::query_scalar(
+        "select r.machine_id from go_native_reservations r
+          join commands c on c.id=r.command_id and c.kind='go_native_input'
+         where r.input_id=$1 and r.command_id=$2 and r.conversation_id=$3",
     )
     .bind(input_id)
     .bind(command_id)
     .bind(conversation_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some(owner) = owner else {
+    let Some(machine) = machine else {
         return Ok(());
     };
     let has_intent: bool = sqlx::query_scalar(
@@ -1098,25 +1120,22 @@ pub(crate) async fn cancel_queued_native_input_in_tx(
     if updated == 0 {
         return Ok(());
     }
-    if !has_intent {
-        let assignment_exists: bool = sqlx::query_scalar(
-            "select exists(select 1 from quota_turn_assignments where turn_id=$1 and owner_id=$2)",
-        )
-        .bind(command_id)
-        .bind(owner)
-        .fetch_one(&mut *conn)
-        .await?;
-        if assignment_exists {
-            let now = sqlx::query_scalar("select clock_timestamp()")
-                .fetch_one(&mut *conn)
-                .await?;
-            quota_turns::cancel_turn_before_transmission_in_tx(conn, owner, command_id, now)
-                .await
-                .map_err(|error| match error {
-                    quota_turns::TurnAssignmentError::Db(error) => error,
-                    _ => sqlx::Error::Protocol("native input cancellation".into()),
-                })?;
-        }
+    if !has_intent
+        && let Some(base) = load_native_input_base_in_tx(conn, machine, command_id).await?
+        && let Some(binding) = base.validated_binding(None)
+        && lock_native_input_assignment(conn, &base, &binding)
+            .await?
+            .is_some()
+    {
+        let now = sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?;
+        quota_turns::cancel_turn_before_transmission_in_tx(conn, base.owner_id, command_id, now)
+            .await
+            .map_err(|error| match error {
+                quota_turns::TurnAssignmentError::Db(error) => error,
+                _ => sqlx::Error::Protocol("native input cancellation".into()),
+            })?;
     }
     events::append(
         conn,
@@ -1293,6 +1312,7 @@ fn native_input_control_spec(body: &Body) -> Option<NativeInputControlSpec> {
 
 #[derive(sqlx::FromRow)]
 struct NativeInputBase {
+    command_id: Uuid,
     owner_id: Uuid,
     conversation_id: Uuid,
     execution_id: Uuid,
@@ -1316,7 +1336,7 @@ async fn load_native_input_base_in_tx(
     command_id: Uuid,
 ) -> Result<Option<NativeInputBase>, sqlx::Error> {
     sqlx::query_as(
-        "select r.owner_id,r.conversation_id,r.execution_id,r.execution_generation,
+        "select c.id as command_id,r.owner_id,r.conversation_id,r.execution_id,r.execution_generation,
                 r.machine_id,r.input_id,r.binding,c.payload->>'native_command' as envelope,
                 c.dispatch_attempt,coalesce(i.state,'queued') as input_state,
                 coalesce(i.content,'[]'::jsonb) as input_content,
@@ -1331,7 +1351,14 @@ async fn load_native_input_base_in_tx(
             and c.delivery_state='native_reserved' and c.machine_id=$2
             and r.machine_id=$2 and r.authority_actor='owner'
             and r.start_anchor=false and r.target_command_id is null
-            and r.running_command_id is null and r.input_id is not null",
+            and r.running_command_id is null and r.input_id is not null
+            and exists(select 1 from go_native_reservations sr
+                join commands sc on sc.id=sr.command_id and sc.kind='go_native_start'
+                    and sc.delivery_state='native_reserved'
+               where sr.start_anchor and sr.authority_actor='owner'
+                 and sr.execution_id=r.execution_id and sr.execution_generation=r.execution_generation
+                 and sr.conversation_id=r.conversation_id and sr.owner_id=r.owner_id
+                 and sr.machine_id=r.machine_id and sr.binding=r.binding)",
     )
     .bind(command_id)
     .bind(machine_id)
@@ -1341,17 +1368,55 @@ async fn load_native_input_base_in_tx(
 
 pub(crate) mod terminal;
 
+impl NativeInputBase {
+    fn validated_binding(&self, attempt: Option<i32>) -> Option<GoNativeExecutionBinding> {
+        let command = self.envelope.as_deref().and_then(decode_native_command)?;
+        let Some(Kind::GoNativeInput(body)) = command.kind.as_ref() else {
+            return None;
+        };
+        let binding = body.binding.as_ref()?;
+        validate_native_input_command(self, binding, &command, attempt).then(|| binding.clone())
+    }
+}
+
+// Журнал применяет результат по привязке уже выданной команды. Поздняя
+// смена текущей цены не меняет историческое назначение.
+async fn lock_native_input_assignment(
+    conn: &mut PgConnection,
+    base: &NativeInputBase,
+    binding: &GoNativeExecutionBinding,
+) -> Result<Option<String>, sqlx::Error> {
+    let Some(billing) = input_billing(binding) else {
+        return Ok(None);
+    };
+    sqlx::query_scalar(
+        "select state from quota_turn_assignments where turn_id=$1 and owner_id=$2
+          and conversation_id=$3 and harness=$4 and subscription=$5 and account=$6
+          and billing=$7 for update",
+    )
+    .bind(base.command_id)
+    .bind(base.owner_id)
+    .bind(base.conversation_id)
+    .bind(&binding.harness)
+    .bind(GO_SUBSCRIPTION)
+    .bind(&binding.usage_source)
+    .bind(billing.as_str())
+    .fetch_optional(conn)
+    .await
+}
+
 fn validate_native_input_command(
     base: &NativeInputBase,
     binding: &GoNativeExecutionBinding,
     command: &Command,
     attempt: Option<i32>,
 ) -> bool {
-    if base.owner_id != base.conv_owner_id
+    if command.command_id != base.command_id.to_string()
+        || base.owner_id != base.conv_owner_id
         || base.machine_id != base.conv_machine_id
         || base.conv_trashed
+        || binding.harness != base.conv_harness
         || binding.target_machine_id != base.machine_id.to_string()
-        || binding.pricing != GoPricing::Paid as i32
         || attempt.is_some_and(|attempt| attempt != base.dispatch_attempt)
         || !valid_command(command)
     {
@@ -1381,14 +1446,9 @@ fn validate_native_input_command(
     let Some(input_id) = base.input_id else {
         return false;
     };
-    if deliver.input_id != input_id.to_string()
-        || deliver.conversation_id != base.conversation_id.to_string()
-        || !command_content_matches(command, &base.input_content.0)
-    {
-        return false;
-    }
-    let _ = &base.conv_harness;
-    true
+    deliver.input_id == input_id.to_string()
+        && deliver.conversation_id == base.conversation_id.to_string()
+        && command_content_matches(command, &base.input_content.0)
 }
 
 async fn valid_native_journal_in_tx(
@@ -1884,21 +1944,9 @@ pub(crate) async fn apply_native_input_control_in_tx(
     let Some(input_id) = base.input_id else {
         return Ok(true);
     };
-    let Some(payload) = base.envelope.as_deref() else {
+    let Some(binding) = base.validated_binding(Some(attempt)) else {
         return Ok(true);
     };
-    let Some(command) = decode_native_command(payload) else {
-        return Ok(true);
-    };
-    let Some(Kind::GoNativeInput(body_input)) = command.kind.as_ref() else {
-        return Ok(true);
-    };
-    let Some(binding) = body_input.binding.as_ref() else {
-        return Ok(true);
-    };
-    if !validate_native_input_command(&base, binding, &command, Some(attempt)) {
-        return Ok(true);
-    }
     let execution_exists: bool = sqlx::query_scalar(
         "select exists(select 1 from executions
           where id=$1 and conversation_id=$2 and generation=$3)",
@@ -1933,7 +1981,7 @@ pub(crate) async fn apply_native_input_control_in_tx(
             spec.command_id,
             base.dispatch_attempt,
             intents,
-            binding,
+            &binding,
         )
         .await?
     {
@@ -1954,34 +2002,9 @@ pub(crate) async fn apply_native_input_control_in_tx(
     let Some(current) = current else {
         return Ok(true);
     };
-    let assignment: Option<(String, String, String, String, Uuid, Uuid, String)> = sqlx::query_as(
-        "select state,billing,subscription,account,owner_id,conversation_id,harness
-           from quota_turn_assignments where turn_id=$1 for update",
-    )
-    .bind(spec.command_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((
-        assignment_state,
-        billing,
-        subscription,
-        account,
-        assign_owner,
-        assign_conv,
-        assign_harness,
-    )) = assignment
-    else {
+    let Some(assignment_state) = lock_native_input_assignment(conn, &base, &binding).await? else {
         return Ok(true);
     };
-    if assign_owner != base.owner_id
-        || assign_conv != base.conversation_id
-        || assign_harness != base.conv_harness
-        || billing != "paid"
-        || subscription != GO_SUBSCRIPTION
-        || account != binding.usage_source
-    {
-        return Ok(true);
-    }
     if !pending_control_matches_in_tx(
         &mut *conn,
         spec.command_id,
@@ -2148,18 +2171,6 @@ pub(crate) async fn apply_native_input_sj_in_tx(
     let Some(input_id) = base.input_id else {
         return Ok(true);
     };
-    let Some(payload) = base.envelope.as_deref() else {
-        return Ok(true);
-    };
-    let Some(command) = decode_native_command(payload) else {
-        return Ok(true);
-    };
-    let Some(Kind::GoNativeInput(body_input)) = command.kind.as_ref() else {
-        return Ok(true);
-    };
-    let Some(binding) = body_input.binding.as_ref() else {
-        return Ok(true);
-    };
     let (attempt_hint, machine_time_ms): (Option<i32>, u64) = match body {
         Body::TransmissionStarted(f) => (Some(f.dispatch_attempt as i32), f.machine_time_ms),
         Body::InputAccepted(f) => (Some(f.dispatch_attempt as i32), f.machine_time_ms),
@@ -2171,9 +2182,9 @@ pub(crate) async fn apply_native_input_sj_in_tx(
         Body::RunFinished(f) => (None, f.machine_time_ms),
         _ => return Ok(true),
     };
-    if !validate_native_input_command(&base, binding, &command, attempt_hint) {
+    let Some(binding) = base.validated_binding(attempt_hint) else {
         return Ok(true);
-    }
+    };
     if !valid_native_journal_in_tx(
         &mut *conn,
         machine_id,
@@ -2193,7 +2204,7 @@ pub(crate) async fn apply_native_input_sj_in_tx(
         command_id,
         base.dispatch_attempt,
         intents,
-        binding,
+        &binding,
     )
     .await?
     {
@@ -2202,34 +2213,9 @@ pub(crate) async fn apply_native_input_sj_in_tx(
     if matches!(base.input_state.as_str(), "queued" | "cancelled") {
         return Ok(true);
     }
-    let assignment: Option<(String, String, String, String, Uuid, Uuid, String)> = sqlx::query_as(
-        "select state,billing,subscription,account,owner_id,conversation_id,harness
-           from quota_turn_assignments where turn_id=$1 for update",
-    )
-    .bind(command_id)
-    .fetch_optional(&mut *conn)
-    .await?;
-    let Some((
-        assignment_state,
-        billing,
-        subscription,
-        account,
-        assign_owner,
-        assign_conv,
-        assign_harness,
-    )) = assignment
-    else {
+    let Some(assignment_state) = lock_native_input_assignment(conn, &base, &binding).await? else {
         return Ok(true);
     };
-    if assign_owner != base.owner_id
-        || assign_conv != base.conversation_id
-        || assign_harness != base.conv_harness
-        || billing != "paid"
-        || subscription != GO_SUBSCRIPTION
-        || account != binding.usage_source
-    {
-        return Ok(true);
-    }
     let mut queue: LockedQueue =
         sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
             .bind(base.conversation_id)
@@ -2697,6 +2683,12 @@ pub(crate) async fn apply_cj_input_receipt_in_tx(
     if !has_intent {
         return Ok(());
     }
+    let Some(binding) = base.validated_binding(Some(attempt)) else {
+        return Ok(());
+    };
+    let Some(assignment) = lock_native_input_assignment(conn, &base, &binding).await? else {
+        return Ok(());
+    };
     if stored {
         let changed = sqlx::query(
             "update inputs set state='on_machine'
@@ -2732,12 +2724,7 @@ pub(crate) async fn apply_cj_input_receipt_in_tx(
     if updated == 0 {
         return Ok(());
     }
-    let assignment: Option<String> =
-        sqlx::query_scalar("select state from quota_turn_assignments where turn_id=$1 for update")
-            .bind(command_id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if assignment.is_some_and(|state| matches!(state.as_str(), "assigned" | "active")) {
+    if matches!(assignment.as_str(), "assigned" | "active") {
         let now = sqlx::query_scalar("select clock_timestamp()")
             .fetch_one(&mut *conn)
             .await?;

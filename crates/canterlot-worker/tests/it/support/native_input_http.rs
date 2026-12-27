@@ -14,6 +14,7 @@ pub(super) async fn create(
     pool: &PgPool,
     request: &testkit::NativeStartRequest<'_>,
     label: &str,
+    free: bool,
 ) -> (Uuid, Uuid, Uuid, Uuid, StartDelivery) {
     let client = owner_client(hub);
     let response = client
@@ -38,7 +39,10 @@ pub(super) async fn create(
         .next()
         .expect("exact worker subscription and launch options");
     assert!(choices.next().is_none());
-    assert_eq!(choice["status"], "measured");
+    assert_eq!(
+        choice["status"],
+        if free { "known_free" } else { "measured" }
+    );
     let body = json!({
         "machine_id": choice["machine_id"], "label": choice["label"],
         "revision": choice["revision"].as_str().unwrap(), "harness": choice["harness"],

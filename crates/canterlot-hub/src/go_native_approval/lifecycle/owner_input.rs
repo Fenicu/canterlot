@@ -210,7 +210,6 @@ async fn accept(
             .instructions
             .as_ref()
             .is_some_and(|instructions| instructions.mode == "clean")
-        || binding.pricing != GoPricing::Paid as i32
     {
         return Err(REFUSED);
     }

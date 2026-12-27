@@ -637,6 +637,7 @@ pub enum StartPath {
     Original,
     Reconcile,
     Http,
+    HttpFree,
     HttpReconcile,
 }
 
@@ -836,6 +837,21 @@ async fn publish_named_poll(
     snapshot
 }
 
+async fn activate_pair(pool: &PgPool, owner: Uuid, machine_id: Uuid, account: &str) {
+    sqlx::query(
+        "insert into quota_pair_lifecycle
+           (owner_id,provider,account,mode,origin,converted_at,confirmation_id,polling_machine_id)
+         values ($1,'opencode',$2,'named','fresh',clock_timestamp(),$3,$4)",
+    )
+    .bind(owner)
+    .bind(account)
+    .bind(Uuid::now_v7())
+    .bind(machine_id)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 async fn seed_paid_usage(
     pool: &PgPool,
     owner: Uuid,
@@ -865,18 +881,7 @@ async fn seed_paid_usage(
         .await
         .unwrap();
     tx.commit().await.unwrap();
-    sqlx::query(
-        "insert into quota_pair_lifecycle
-           (owner_id,provider,account,mode,origin,converted_at,confirmation_id,polling_machine_id)
-         values ($1,'opencode',$2,'named','fresh',clock_timestamp(),$3,$4)",
-    )
-    .bind(owner)
-    .bind(&binding.usage_source)
-    .bind(Uuid::now_v7())
-    .bind(machine_id)
-    .execute(pool)
-    .await
-    .unwrap();
+    activate_pair(pool, owner, machine_id, &binding.usage_source).await;
 
     // Синтетический успешный именованный замер через настоящие переходы опроса.
     let snapshot = publish_named_poll(
@@ -1327,12 +1332,33 @@ async fn establish_start_fixture<'a>(
     prompts: &'a (dyn Fn() -> Vec<String> + 'a),
     launches: &'a (dyn Fn() -> usize + 'a),
 ) -> Established<'a> {
-    let via_http = matches!(path, StartPath::Http | StartPath::HttpReconcile);
+    let via_http = matches!(
+        path,
+        StartPath::Http | StartPath::HttpFree | StartPath::HttpReconcile
+    );
+    let free = path == StartPath::HttpFree;
+    let pricing = if free {
+        // Явная цена стенда для той же модели, которую объявляет дочерний процесс.
+        [(
+            pin.model.clone(),
+            canterlot_hub::config::PriceConfig {
+                input: 0.0,
+                output: 0.0,
+                cache_read: None,
+                cache_write: None,
+            },
+        )]
+        .into_iter()
+        .collect()
+    } else {
+        Default::default()
+    };
     let hub = testkit::spawn_test_hub_with(
         pool.clone(),
         TestHubOptions {
             test_go_native_execution: true,
             http: via_http.then(testkit::test_http_config),
+            pricing,
             ..Default::default()
         },
     )
@@ -1482,10 +1508,18 @@ async fn establish_start_fixture<'a>(
         restore_generation: restore.to_string(),
         target_machine_id: machine_id.to_string(),
         model: pin.model.clone(),
-        pricing: GoPricing::Paid as i32,
+        pricing: if free {
+            GoPricing::Free
+        } else {
+            GoPricing::Paid
+        } as i32,
     };
     assert!(valid_binding(&binding));
-    seed_paid_usage(&pool, owner, machine_id, connection_id, restore, &binding).await;
+    if free {
+        activate_pair(&pool, owner, machine_id, &binding.usage_source).await;
+    } else {
+        seed_paid_usage(&pool, owner, machine_id, connection_id, restore, &binding).await;
+    }
 
     let operation = Uuid::now_v7();
     let control = approval::ExecutionControl::capture(&hub.registry, scope)
@@ -1537,7 +1571,13 @@ async fn establish_start_fixture<'a>(
         if via_http {
             timeout(
                 WAIT,
-                Box::pin(http::create(&hub, &pool, &request, &binding.usage_source)),
+                Box::pin(http::create(
+                    &hub,
+                    &pool,
+                    &request,
+                    &binding.usage_source,
+                    free,
+                )),
             )
             .await
             .expect("owner HTTP Start and replay")

@@ -748,6 +748,13 @@ async fn g2_609_pi_lost_observation_cannot_renew_on_replacement() {
 }
 
 #[cfg(feature = "fault-injection")]
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn authenticated_hub_http_free_native_pi_input_runs_without_paid_poll() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::HttpFreeInput).await;
+}
+
 async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPath) {
     let (bench, local, log) = fixture();
     let mut config = (*local.config).clone();

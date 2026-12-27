@@ -1,8 +1,7 @@
 use super::{
-    GO_SUBSCRIPTION, Kind, LockedQueue, PauseReason, RunSlot, decode_native_command,
-    historical_launch_journal_in_tx, journal_lost_in_tx, load_native_input_base_in_tx,
-    native_input_authority_in_tx, native_launch_journal_in_tx, valid_native_cj_journal_in_tx,
-    validate_native_input_command,
+    GO_SUBSCRIPTION, LockedQueue, PauseReason, RunSlot, historical_launch_journal_in_tx,
+    input_billing, journal_lost_in_tx, load_native_input_base_in_tx, native_input_authority_in_tx,
+    native_launch_journal_in_tx, valid_native_cj_journal_in_tx,
 };
 use crate::blocks::ExecutionRef;
 use sqlx::PgConnection;
@@ -57,29 +56,20 @@ pub(crate) async fn release_in_tx(
     let Some(base) = load_native_input_base_in_tx(conn, run.machine_id, command_id).await? else {
         return Ok(false);
     };
-    let Some(command) = base.envelope.as_deref().and_then(decode_native_command) else {
+    let Some(binding) = base.validated_binding(Some(attempt)) else {
         return Ok(false);
     };
-    let Some(Kind::GoNativeInput(input)) = command.kind.as_ref() else {
-        return Ok(false);
-    };
-    let Some(binding) = input.binding.as_ref() else {
-        return Ok(false);
-    };
-    if command.command_id != command_id.to_string()
-        || !validate_native_input_command(&base, binding, &command, Some(attempt))
-        || !matches!(
-            base.input_state.as_str(),
-            "dispatched" | "on_machine" | "transmitting"
-        )
-    {
+    if !matches!(
+        base.input_state.as_str(),
+        "dispatched" | "on_machine" | "transmitting"
+    ) {
         return Ok(false);
     }
     let Some(authority) = native_input_authority_in_tx(conn, run.machine_id, command_id).await?
     else {
         return Ok(false);
     };
-    if authority.billing != "paid"
+    if input_billing(&binding).is_none_or(|billing| billing.as_str() != authority.billing)
         || authority.subscription != GO_SUBSCRIPTION
         || authority.account != binding.usage_source
     {

@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 use super::cancellation::{Boundary, KEY, cancel_request, receipts};
 
 const CREATE: &str = "/api/v1/conversations/go-native";
-const FREE_MODEL: &str = "opencode-go/beam-free";
+pub(super) const FREE_MODEL: &str = "opencode-go/beam-free";
 
 fn client(f: &Fixture, release: ReleaseGates) -> TestClient {
     let mut state = f.hub.app().clone();
@@ -17,7 +17,7 @@ fn client(f: &Fixture, release: ReleaseGates) -> TestClient {
     TestClient::in_process(router(state))
 }
 
-async fn inventory(owner: &TestClient) -> Vec<Value> {
+pub(super) async fn inventory(owner: &TestClient) -> Vec<Value> {
     let view = owner
         .send(Method::GET, "/api/v1/go-accounts", None, None)
         .await;
@@ -27,13 +27,13 @@ async fn inventory(owner: &TestClient) -> Vec<Value> {
     view["native_choices"].as_array().unwrap().clone()
 }
 
-fn model_choice<'a>(rows: &'a [Value], target: &str) -> &'a Value {
+pub(super) fn model_choice<'a>(rows: &'a [Value], target: &str) -> &'a Value {
     rows.iter()
         .find(|row| row["label"] == MAIN.1 && row["model"] == target && row["effort"] == "low")
         .expect("exact subscription, model and effort in owner inventory")
 }
 
-fn start_body(f: &Fixture, choice: &Value) -> Value {
+pub(super) fn start_body(f: &Fixture, choice: &Value) -> Value {
     json!({
         "machine_id": f.scope().machine, "label": choice["label"], "revision": choice["revision"],
         "harness": choice["harness"], "model": choice["model"], "effort": choice["effort"],
@@ -55,7 +55,7 @@ async fn post(client: &TestClient, key: &str, body: &Value) -> TestResponse {
         .await
 }
 
-async fn free_fixture(pool: PgPool, harness: &str) -> GrantFixture {
+pub(super) async fn free_fixture(pool: PgPool, harness: &str) -> GrantFixture {
     let mut g = GrantFixture::new(pool, &[CAPABILITY_INSTRUCTIONS_V1], None, |_| {}).await;
     let mut report = start_report(harness);
     report.go_native_catalog.as_mut().unwrap().entries[0]

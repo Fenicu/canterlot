@@ -4,7 +4,12 @@ use crate::session::NativeCommandScope;
 
 pub struct ReservedEligibility {
     pub scope: NativeCommandScope,
-    pub(in crate::go_native_approval) paid: Option<PaidValidity>,
+    pub(in crate::go_native_approval) price: ReservedPrice,
+}
+
+pub(in crate::go_native_approval) enum ReservedPrice {
+    Free,
+    Paid(PaidValidity),
 }
 
 // Для уже проверенного замера под замком пары меняется только время.
@@ -211,10 +216,10 @@ pub async fn check_reserved_eligibility_in_tx(
         });
     Ok(still_live.then(|| ReservedEligibility {
         scope: proof.command_scope(),
-        paid: match &proof.measurement {
-            ExecutionMeasurement::Free => None,
+        price: match &proof.measurement {
+            ExecutionMeasurement::Free => ReservedPrice::Free,
             ExecutionMeasurement::Paid(snapshot) => {
-                Some(PaidValidity::new(proof.checked_at, snapshot, limits))
+                ReservedPrice::Paid(PaidValidity::new(proof.checked_at, snapshot, limits))
             }
         },
     }))

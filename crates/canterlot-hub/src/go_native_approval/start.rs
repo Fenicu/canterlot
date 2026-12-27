@@ -20,7 +20,7 @@ use super::{
     reservation::{
         OperationKey, ReservationError,
         issuance::{
-            PaidValidity, TransferIntentResult, check_reserved_eligibility_in_tx,
+            PaidValidity, ReservedPrice, TransferIntentResult, check_reserved_eligibility_in_tx,
             record_transfer_intent_in_tx,
         },
         reserve_in_tx,
@@ -577,7 +577,7 @@ async fn authorize_in_transaction(
     else {
         return Ok(None);
     };
-    let deadline = if let Some(paid) = &eligibility.paid {
+    let deadline = if let ReservedPrice::Paid(paid) = &eligibility.price {
         let Some(paid_deadline) = paid.deadline(&mut tx).await? else {
             return Ok(None);
         };

@@ -103,8 +103,7 @@ fn valid_grant_binding(binding: &NativeInputGrantBinding) -> bool {
     let Some(input) = body.input.as_ref() else {
         return false;
     };
-    binding_in_command.pricing == GoPricing::Paid as i32
-        && !binding.scope.owner.is_nil()
+    !binding.scope.owner.is_nil()
         && !binding.scope.machine.is_nil()
         && !binding.scope.connection.is_nil()
         && !binding.scope.restore.is_nil()
@@ -630,7 +629,6 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
     };
     if conversation != key.conversation
         || key.operation_id.is_nil()
-        || command_binding.pricing != GoPricing::Paid as i32
         || command_binding.target_machine_id != scope.machine.to_string()
         || command_binding.restore_generation != scope.restore.to_string()
         || input.settings.is_some()
@@ -675,7 +673,7 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
         return Ok(None);
     }
     Ok(decision
-        .confirm(tx)
+        .confirm(tx, registry, control, key, limits)
         .await?
         .map(|deadline| (binding, deadline)))
 }
@@ -791,6 +789,9 @@ pub(crate) async fn observation_in_tx(
     let Some(launch) = binding.launch else {
         return Ok(None);
     };
+    if !matches!(decision.price, ReservedPrice::Paid(_)) {
+        return Ok(None);
+    }
     if launch_in_tx(tx, decision.start, scope).await? != Some(launch) {
         return Ok(None);
     }
@@ -819,7 +820,7 @@ pub(crate) async fn observation_in_tx(
         return Ok(None);
     }
     Ok(decision
-        .confirm(tx)
+        .confirm(tx, registry, control, key, limits)
         .await?
         .map(|deadline| (deadline, stored)))
 }

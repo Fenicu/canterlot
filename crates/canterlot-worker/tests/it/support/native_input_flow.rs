@@ -1275,9 +1275,9 @@ async fn journals_acknowledged(
 async fn wait_input_completed(
     est: &Established<'_>,
     draft: &InputDraft,
-    storage: oneshot::Receiver<oneshot::Sender<()>>,
+    mut storage: Option<oneshot::Receiver<oneshot::Sender<()>>>,
 ) -> Vec<(String, Uuid, i64)> {
-    let mut storage = Some(storage);
+    let paid = est.binding.pricing == GoPricing::Paid as i32;
     let mut ack = None;
     let mut polls = 0u32;
     let mut observed = None;
@@ -1311,7 +1311,7 @@ async fn wait_input_completed(
             let settled = input_state.as_deref() == Some("accepted")
                 && assignment
                     .as_ref()
-                    .is_some_and(|(state, seq)| state == "completed" && *seq == Some(1))
+                    .is_some_and(|(state, seq)| state == "completed" && *seq == paid.then_some(1))
                 && slot == ("free".to_owned(), None, None)
                 && runs.len() == 1
                 && runs[0].0 == draft.command
@@ -1394,7 +1394,7 @@ async fn settle_and_reflect(
 ) -> SettledSnapshot {
     let draft = &input.draft;
     let input_command_id = &input.input_command_id;
-    let completed_facts = wait_input_completed(est, draft, storage).await;
+    let completed_facts = wait_input_completed(est, draft, Some(storage)).await;
     assert_eq!((est.prompts)(), vec![NATIVE_INPUT_PROMPT.to_owned()]);
     assert_eq!((est.launches)(), 1);
     assert_eq!(est.guard.members().len(), 1);
@@ -1853,35 +1853,7 @@ async fn reconnect_and_stop(
         settled.runs
     );
 
-    let stop = Command {
-        command_id: Uuid::now_v7().to_string(),
-        dispatch_attempt: 1,
-        execution_id: est.execution.to_string(),
-        execution_generation: 1,
-        kind: Some(Kind::StopExecution(StopExecution { force: true })),
-    };
-    est.hub
-        .registry
-        .command_sender(est.machine_id)
-        .unwrap()
-        .try_send(frame(stop))
-        .unwrap();
-    until("Stop committed and supervisor exited", async || {
-        if !est.guard.members().is_empty() {
-            return false;
-        }
-        sqlx::query_scalar::<_, bool>(
-            "select exists(select 1 from journal_cursors j
-              join executions e on e.id=j.execution_id
-             where e.id=$1 and j.journal_id=$2 and j.closed and e.state='stopped')",
-        )
-        .bind(est.execution)
-        .bind(est.sj_journal)
-        .fetch_one(&est.pool)
-        .await
-        .unwrap()
-    })
-    .await;
+    stop_execution(&est).await;
     let stopped_cursor = cursor_row(&est.pool, est.machine_id, est.sj_journal)
         .await
         .expect("stopped SJ cursor");
@@ -1982,6 +1954,120 @@ async fn reconnect_and_stop(
     assert_eq!(prompts(), vec![NATIVE_INPUT_PROMPT.to_owned()]);
 }
 
+async fn stop_execution(est: &Established<'_>) {
+    let stop = Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        execution_id: est.execution.to_string(),
+        execution_generation: 1,
+        kind: Some(Kind::StopExecution(StopExecution { force: true })),
+    };
+    est.hub
+        .registry
+        .command_sender(est.machine_id)
+        .unwrap()
+        .try_send(frame(stop))
+        .unwrap();
+    until("Stop committed and supervisor exited", async || {
+        if !est.guard.members().is_empty() {
+            return false;
+        }
+        sqlx::query_scalar::<_, bool>(
+            "select exists(select 1 from journal_cursors j
+              join executions e on e.id=j.execution_id
+             where e.id=$1 and j.journal_id=$2 and j.closed and e.state='stopped')",
+        )
+        .bind(est.execution)
+        .bind(est.sj_journal)
+        .fetch_one(&est.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+}
+
+async fn free_http_input(est: Established<'_>) {
+    let client = http::owner_client(&est.hub);
+    let path = format!("/api/v1/conversations/{}/inputs", est.conversation);
+    let key = "synthetic-free-input";
+    let body = serde_json::json!({
+        "content": [{"type":"text", "text":NATIVE_INPUT_PROMPT}], "device_id":"phone"
+    });
+    let post = || client.send(testkit::Method::POST, &path, Some(key), Some(body.clone()));
+    let response = post().await;
+    if response.status.as_u16() != 201 {
+        stop_execution(&est).await;
+        stop_worker(est.shutdown, est.task).await;
+        est.hub.shutdown.send(()).unwrap();
+        timeout(WAIT, est.hub.join).await.unwrap().unwrap().unwrap();
+        assert!(est.guard.members().is_empty());
+        assert!((est.prompts)().is_empty());
+        panic!(
+            "free owner HTTP Input returned {}: {}",
+            response.status,
+            String::from_utf8_lossy(&response.body)
+        );
+    }
+    let receipt: canterlot_hub::delivery::SubmittedInput = response.json();
+    assert_eq!(receipt.input_seq, 1);
+    assert_eq!(receipt.state, InputState::Queued);
+    assert!(receipt.go_confirmed);
+    assert_eq!(
+        receipt.go_account.as_deref(),
+        Some(est.binding.usage_source.as_str())
+    );
+    let draft = InputDraft {
+        command: receipt.command_id,
+        input: receipt.input_id,
+        ..InputDraft::new(NATIVE_INPUT_PROMPT)
+    };
+    let completed = wait_input_completed(&est, &draft, None).await;
+    assert_eq!(completed.len(), 3);
+    assert_eq!(post().await.body, response.body);
+    let command = stored_native_command(&est.pool, draft.command).await;
+    assert_eq!(
+        command,
+        draft.expected_command(est.conversation, est.execution, &est.binding)
+    );
+
+    let charge: (String, String, Option<i64>) = sqlx::query_as(
+        "select billing,state,completion_seq from quota_turn_assignments where turn_id=$1",
+    )
+    .bind(draft.command)
+    .fetch_one(&est.pool)
+    .await
+    .unwrap();
+    assert_eq!(charge, ("free".into(), "completed".into(), None));
+    assert_eq!(
+        workload(&est.pool, est.owner, &est.binding)
+            .await
+            .unobserved_paid(),
+        0
+    );
+    let paid_or_polled: bool = sqlx::query_scalar(
+        "select exists(select 1 from quota_turn_assignments where owner_id=$1 and billing='paid')
+             or exists(select 1 from go_usage_poll_state where owner_id=$1 and latest_attempt>0)",
+    )
+    .bind(est.owner)
+    .fetch_one(&est.pool)
+    .await
+    .unwrap();
+    assert!(!paid_or_polled);
+    assert_eq!(
+        conversation_counts(&est.pool, est.conversation)
+            .await
+            .inputs,
+        1
+    );
+    stop_execution(&est).await;
+    stop_worker(est.shutdown, est.task).await;
+    est.hub.shutdown.send(()).unwrap();
+    timeout(WAIT, est.hub.join).await.unwrap().unwrap().unwrap();
+    assert!(est.guard.members().is_empty());
+    assert_eq!((est.launches)(), 1);
+    assert_eq!((est.prompts)(), vec![NATIVE_INPUT_PROMPT.to_owned()]);
+}
+
 #[path = "native_input_observation.rs"]
 mod observation;
 
@@ -1994,6 +2080,7 @@ pub enum InputPath {
     HttpSettle,
     HttpSettleWithControlBackpressure,
     HttpInput,
+    HttpFreeInput,
     HttpPrevent,
     HttpLose,
 }
@@ -2023,6 +2110,7 @@ pub async fn exercise_native_input(
             InputPath::HttpSettle
             | InputPath::HttpSettleWithControlBackpressure
             | InputPath::HttpInput => StartPath::Http,
+            InputPath::HttpFreeInput => StartPath::HttpFree,
             InputPath::HttpPrevent | InputPath::HttpLose => StartPath::HttpReconcile,
             InputPath::Prevent | InputPath::Lose => StartPath::Reconcile,
         },
@@ -2037,6 +2125,11 @@ pub async fn exercise_native_input(
     let faults = est.hub.faults.clone();
     let start = est.start.clone();
     let connection = est.connection;
+    if path == InputPath::HttpFreeInput {
+        Box::pin(free_http_input(est)).await;
+        assert_single_start(&faults, &start, connection);
+        return;
+    }
     if path.observes() {
         observation::exercise(est, path).await;
         assert_single_start(&faults, &start, connection);
