@@ -489,3 +489,90 @@ async fn admin_resolution_without_confirmed_death_does_not_retire_native_input()
     assert!(!stored_pauses(&n).await.contains(&uncertainty(&draft)));
     assert_eq!(assignment(&n, draft.command).await.0, "assigned");
 }
+
+#[tokio::test]
+async fn cj_cancel_and_sj_closure_serialize_on_the_same_queue() {
+    use super::super::locks;
+
+    let n = Native::new(testkit::db().await).await;
+    let sj = n.sj.unwrap();
+    let draft = issue_input(&n).await;
+    let CancelOutcome::CancelRequested { cancel_command_id } = cancel_input(
+        &n.f.pool,
+        n.owner(),
+        draft.input,
+        "concurrent-terminal-cancel",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap() else {
+        panic!("Cancel must target the issued attempt");
+    };
+    n.commit_ingest(
+        JournalKind::Sj,
+        sj,
+        4,
+        vec![
+            state(n.execution, "stopping"),
+            ended(&n, "failed", "crashed"),
+        ],
+    )
+    .await;
+
+    let mut writer = n.f.pool.begin().await.unwrap();
+    let holder = locks::hold_queue(&mut writer, n.conversation).await;
+    let mut observer = n.f.pool.acquire().await.unwrap();
+    let sj_pool = locks::dedicated_pool(&n.f.pool, 1).await;
+    let cj_pool = locks::dedicated_pool(&n.f.pool, 1).await;
+    let sj_pid = locks::pid(&mut *sj_pool.acquire().await.unwrap()).await;
+    let cj_pid = locks::pid(&mut *cj_pool.acquire().await.unwrap()).await;
+    let credential = Sha256::digest(n.f.machine.token.as_bytes());
+    let machine = n.f.scope().machine;
+    let sj_ingest = Ingest::new(sj_pool);
+    let cj_ingest = Ingest::new(cj_pool);
+    let close_batch = batch(sj, 6, vec![closed(&n, "crashed")]);
+    let cancel_batch = batch(n.cj, 2, vec![cancel_won(&draft.command.to_string(), 1)]);
+    let closing = sj_ingest.apply_batch(machine, &credential, JournalKind::Sj, &close_batch);
+    let cancelling = cj_ingest.apply_batch(machine, &credential, JournalKind::Cj, &cancel_batch);
+    const SJ_QUEUE: &str = "select q.conversation_id from queue_state q join executions e on e.conversation_id = q.conversation_id join conversations c on c.id = q.conversation_id where e.id = $1 and c.machine_id = $2 for update of q";
+    tokio::pin!(closing, cancelling);
+    wait_queue_exact(
+        &mut observer,
+        sj_pid,
+        holder,
+        n.conversation,
+        "sj_terminal_queue",
+        SJ_QUEUE,
+        &mut closing,
+    )
+    .await
+    .expect("SJ closure waits on the exact queue");
+    wait_queue_exact(
+        &mut observer,
+        cj_pid,
+        holder,
+        n.conversation,
+        "cj_cancel_queue",
+        MATERIALIZE_QUEUE,
+        &mut cancelling,
+    )
+    .await
+    .expect("CJ cancellation waits on the exact queue");
+    writer.commit().await.unwrap();
+    let (closed, cancelled) = timeout(WAIT, async { tokio::join!(closing, cancelling) })
+        .await
+        .expect("both journal transactions finish");
+    assert_eq!(closed.unwrap(), IngestOutcome::Committed { up_to_seq: 6 });
+    assert_eq!(
+        cancelled.unwrap(),
+        IngestOutcome::Committed { up_to_seq: 2 }
+    );
+    assert_eq!(slot(&n).await, ("free".into(), None, None));
+    assert!(!stored_pauses(&n).await.contains(&uncertainty(&draft)));
+    assert_eq!(
+        control_state(&n, cancel_command_id).await.1["cancelled"],
+        true
+    );
+    assert_eq!(assignment(&n, draft.command).await.0, "cancelled");
+    assert_eq!(workload(&n.f).await.active_paid, 0);
+}
