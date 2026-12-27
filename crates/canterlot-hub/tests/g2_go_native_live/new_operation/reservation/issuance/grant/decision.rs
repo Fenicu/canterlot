@@ -71,6 +71,10 @@ async fn fixture(pool: &PgPool) -> GrantNative {
 }
 
 async fn publish_stop(n: &GrantNative, journal: Uuid) {
+    publish_from(n, journal, &n.g.f.pool).await;
+}
+
+async fn publish_from(n: &GrantNative, journal: Uuid, pool: &PgPool) {
     let sj = journal == n.sj;
     let seq = if sj {
         4
@@ -86,7 +90,7 @@ async fn publish_stop(n: &GrantNative, journal: Uuid) {
             body: Some(pb::RecordBody { body: None }),
         }],
     };
-    let ingest = Ingest::new(n.g.f.pool.clone());
+    let ingest = Ingest::new(pool.clone());
     let machine = n.g.f.machine.machine_id;
     let credential = n.credential();
     let error = if sj {
@@ -580,5 +584,122 @@ async fn covering_cj_ack_restores_unissued_probe() {
     assert_eq!(ack.up_to_seq, 2);
     assert_eq!(ack.journal_id, n.cj.to_string());
     assert!(probe(&n, &draft, &pool).await);
+    shutdown(n).await;
+}
+
+// Пока приём ждёт счётчик машин, строка стопа уже вставлена, но другим
+// транзакциям ещё не видна. Под очередью выдача не должна ждать приёма.
+async fn publishing(pool: PgPool, related: bool) {
+    let mut n = fixture(&pool).await;
+    let draft = n.draft("publishing");
+    n.submit(&draft).await;
+    let ticket = n.ready_ticket(&draft).await;
+    let journal = if related { n.cj } else { Uuid::now_v7() };
+    let scope = format!("owner:{}:machines", n.owner());
+    sqlx::query("insert into scope_counters(scope,last_seq) values($1,0) on conflict do nothing")
+        .bind(&scope)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    let barrier = Barrier {
+        holder: locks::pid(&mut tx).await,
+        relation: "scope_counters",
+        tuple: sqlx::query_scalar(
+            "select ctid::text from scope_counters where scope=$1 for update",
+        )
+        .bind(scope)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap(),
+        query: "with next_seq as (%insert into scope_counters%",
+        tx,
+    };
+    let sender = clock_pool(&pool, 1).await;
+    let pid = locks::pid(&mut sender.acquire().await.unwrap()).await;
+    let mut observer = pool.acquire().await.unwrap();
+    let issue = async {
+        let waiter = observe_backend(async || barrier.waiter(&mut observer).await).await;
+        assert_eq!(waiter, Some(pid));
+        let result = timeout(WAIT, n.issue(ticket))
+            .await
+            .expect("grant waited for stop");
+        assert_eq!(barrier.waiter(&mut observer).await, Some(pid));
+        barrier.tx.commit().await.unwrap();
+        result
+    };
+    let (result, ()) = tokio::join!(issue, publish_from(&n, journal, &sender));
+    let issued = match result {
+        Ok(_) => true,
+        Err(testkit::NativeGrantError::Refused) => false,
+        Err(error) => panic!("unexpected failure: {error:?}"),
+    };
+    assert_eq!(issued, !related, "decision during stop publication");
+    assert_eq!(grant_counts(&n).await.intents, i64::from(issued));
+    shutdown(n).await;
+}
+
+#[tokio::test]
+async fn same_journal_publication_refuses_issue_without_waiting() {
+    let pool = testkit::db().await;
+    publishing(pool, true).await;
+}
+
+#[tokio::test]
+async fn unrelated_publication_allows_issue_without_waiting() {
+    let pool = testkit::db().await;
+    publishing(pool, false).await;
+}
+
+// Обратный порядок проверяет окно между последним чтением и фиксацией.
+// Даже успешная повторная проверка без общего замка пропустила бы стоп.
+#[tokio::test]
+async fn stop_after_issue_decision_cannot_commit_first() {
+    let pool = testkit::db().await;
+    let n = fixture(&pool).await;
+    let draft = n.draft("commit boundary");
+    n.submit(&draft).await;
+    let command = n.key_command(draft.command).await;
+    let mut tx = pool.begin().await.unwrap();
+    let holder = locks::pid(&mut tx).await;
+    let result = testkit::materialize_native_input_issue_in_tx(
+        &mut tx,
+        &n.g.f.hub.registry,
+        n.control(),
+        testkit::NativeOperationKey {
+            conversation: n.conversation,
+            operation_id: draft.operation,
+            command: &command,
+        },
+        Uuid::now_v7(),
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, Some(testkit::NativeIssueOutcome::Issued));
+    let sender = clock_pool(&pool, 1).await;
+    let pid = locks::pid(&mut sender.acquire().await.unwrap()).await;
+    {
+        let stop = publish_from(&n, n.cj, &sender);
+        tokio::pin!(stop);
+        let blocked = observe_backend(async || {
+            sqlx::query_scalar::<_, i32>(
+                "select pid from pg_stat_activity where datname=current_database() and pid=$1
+                   and wait_event_type='Lock' and pg_blocking_pids(pid)=array[$2]",
+            )
+            .bind(pid)
+            .bind(holder)
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        });
+        tokio::select! {
+            () = &mut stop => panic!("decision lost exclusion before commit"),
+            observed = blocked => assert_eq!(observed, Some(pid)),
+        }
+        tx.commit().await.unwrap();
+        timeout(WAIT, stop).await.unwrap();
+    }
+    assert_after_issue_charge(&n, &draft).await;
     shutdown(n).await;
 }
