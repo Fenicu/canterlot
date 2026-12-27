@@ -578,6 +578,27 @@ async fn g2_616_opencode_owner_start_and_paid_input_settle_on_first_connection()
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn g2_622_opencode_http_start_settles_first_paid_input() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::HttpSettle).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_622_opencode_http_start_records_prevented_handoff() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::HttpPrevent).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_622_opencode_http_start_replacement_cannot_record_handoff() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::HttpLose).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn g2_609_opencode_prevents_exact_handoff_before_intent() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(pool, crate::native_input::InputPath::Prevent).await;

@@ -1,10 +1,12 @@
 //! Отдельный процесс сопровождения удерживает проверку ровно одной команды.
 //! Закрытие его конца сокета означает, что будущее проверки уже уничтожено.
 use super::*;
+use canterlot_hub::testkit::InputObservationCurrency;
 use canterlot_proto::{
     go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1,
     worker::v1::{GoNativeInputDisposition as Disposition, GoNativeInputReceipt as Receipt},
 };
+use serde_json::{Value, json};
 use tokio::{io::AsyncReadExt, net::UnixListener};
 
 async fn idle_checkpoint(est: &Established<'_>) -> u64 {
@@ -74,6 +76,18 @@ async fn assert_pending(est: &Established<'_>, input: &SubmittedInput, issue: &C
             uncertain_paid: 0
         }
     );
+}
+
+async fn observations(pool: &PgPool) -> Vec<Value> {
+    sqlx::query_scalar(
+        "select to_jsonb(o) || jsonb_build_object('request_id',p.request_id,'command_id',i.command_id)
+           from go_native_input_observations o
+           join go_native_input_probes p using(issuance_id)
+           join go_native_transfer_intents i using(issuance_id)",
+    )
+        .fetch_all(pool)
+        .await
+        .unwrap()
 }
 
 pub(super) async fn exercise(mut est: Established<'_>, path: InputPath) {
@@ -149,7 +163,8 @@ pub(super) async fn exercise(mut est: Established<'_>, path: InputPath) {
     );
     drop(held);
     drop(listener);
-    let connection = if path == InputPath::Lose {
+    let mut recorded = None;
+    let connection = if matches!(path, InputPath::Lose | InputPath::HttpLose) {
         // Ответ может находиться в пути или уже ждать получателя. В обоих
         // случаях замена связи до проверки лишает его доказательной силы.
         est.hub.faults.fail_control(tonic::Code::Unavailable);
@@ -178,8 +193,58 @@ pub(super) async fn exercise(mut est: Established<'_>, path: InputPath) {
                 .registry
                 .has_capability(est.machine_id, CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1)
         );
-        assert!(pending.wait().await.is_none());
+        if path == InputPath::HttpLose {
+            assert!(pending.wait_and_record().await.unwrap().is_none());
+        } else {
+            assert!(pending.wait().await.is_none());
+        }
+        assert!(observations(&est.pool).await.is_empty());
         replacement
+    } else if path == InputPath::HttpPrevent {
+        assert!(observations(&est.pool).await.is_empty());
+        let proof = pending.wait_and_record().await.unwrap();
+        if let Some(proof) = proof {
+            assert_eq!(proof.issuance_id(), offer);
+            assert_eq!(
+                proof.revalidate().await.unwrap(),
+                InputObservationCurrency::Current
+            );
+            assert_eq!(control_for(&est, est.connection), est.control_now);
+            assert_eq!(est.session.data_attaches(), 1);
+            // После отзыва подготовки за Stored нет новых записей CJ.
+            // Границу SJ уже подтвердил сам процесс сопровождения.
+            let cj = canterlot_journal::Journal::open_read_only(&est.config.data_dir.join("cj"))
+                .unwrap();
+            assert_eq!(cj.id().0, est.cj_journal);
+            assert!(!cj.incomplete());
+            assert_eq!(cj.last_seq(), u64::try_from(stored[0].2).unwrap());
+            let expected = json!({
+                "command_id": draft.command, "request_id": request,
+                "issuance_id": offer, "observation_id": proof.observation_id(),
+                "receipt": "exact_handoff", "frame_observed": true,
+                "cj_through": cj.last_seq(), "cj_head": cj.last_seq(), "stored_seq": stored[0].2,
+                "sj_through": through, "sj_head": through,
+            });
+            assert_eq!(
+                observations(&est.pool).await.as_slice(),
+                std::slice::from_ref(&expected)
+            );
+            recorded = Some((proof, expected));
+        } else {
+            // До Stop оставляем в отчёте только классы записей и их позиции.
+            let screen: Vec<(bool, i64, String, String)> = sqlx::query_as(
+                "select command_id=$1, seq, class, outcome from go_native_screened_records
+                  order by journal_id, seq",
+            )
+            .bind(draft.command)
+            .fetch_all(&est.pool)
+            .await
+            .unwrap();
+            eprintln!(
+                "missing prevention proof at SJ {through}, screen (input, seq, class, outcome): {screen:?}"
+            );
+        }
+        est.connection
     } else {
         let candidate = pending
             .wait()
@@ -264,6 +329,16 @@ pub(super) async fn exercise(mut est: Established<'_>, path: InputPath) {
     )
     .await;
     heartbeat(&est, connection).await;
+    let was_recorded = recorded.is_some();
+    if let Some((proof, expected)) = recorded {
+        assert_eq!(
+            proof.revalidate().await.unwrap(),
+            InputObservationCurrency::Historical
+        );
+        assert_eq!(observations(&est.pool).await, [expected]);
+    } else {
+        assert!(observations(&est.pool).await.is_empty());
+    }
     assert_eq!(
         input_record_counts(&est.hub, &input.input_command_id),
         (1, 0)
@@ -286,4 +361,9 @@ pub(super) async fn exercise(mut est: Established<'_>, path: InputPath) {
     assert_eq!(receipt.class, ReceiptClass::Stored);
     assert_eq!(receipt.attempt, 1);
     assert!(!receipt.transmitted);
+    assert_eq!(
+        was_recorded,
+        path == InputPath::HttpPrevent,
+        "only an authenticated Prevented handoff on the original connection must be recorded"
+    );
 }
