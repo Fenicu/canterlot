@@ -1442,8 +1442,10 @@ pub async fn start_persisted_native_input_probe(
                 &mut tx, registry, control, key, limits,
             )
             .await;
-        let _ = tx.rollback().await;
-        result?
+        let rolled_back = tx.rollback().await;
+        let binding = result?;
+        rolled_back?;
+        binding
     };
     let Some(binding) = binding else {
         return Ok(None);

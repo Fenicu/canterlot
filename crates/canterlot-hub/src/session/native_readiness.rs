@@ -64,6 +64,16 @@ pub enum ProbeEnded {
     Deadline,
 }
 
+struct QueueWake(Option<std::task::Waker>);
+
+impl Drop for QueueWake {
+    fn drop(&mut self) {
+        if let Some(waker) = self.0.take() {
+            waker.wake();
+        }
+    }
+}
+
 struct ProbeGuard {
     registry: Registry,
     target: ReadinessTarget,
@@ -334,13 +344,12 @@ impl PersistedInputGrant {
                 return Err(error.into());
             }
         };
+        let wake = QueueWake(waiter);
         let result = match tx.commit().await {
             Ok(()) => Ok(()),
             Err(_) => Err(NativeGrantError::Ambiguous),
         };
-        if let Some(waiter) = waiter {
-            waiter.wake();
-        }
+        drop(wake);
         result
     }
 }
@@ -970,6 +979,75 @@ impl Registry {
             true
         })
         .unwrap_or(false)
+    }
+
+    pub(crate) fn verify_attempted_delivery(
+        &self,
+        lease: &ControlLease,
+        credential: &[u8],
+        delivery: &GoNativeInputDelivery,
+    ) -> bool {
+        if !valid_control_delivery(delivery) {
+            return false;
+        }
+        let wire = delivery
+            .correlation
+            .as_ref()
+            .expect("validated correlation");
+        let Ok(execution) = Uuid::parse_str(&wire.execution_id) else {
+            return false;
+        };
+        let Ok(offer) = Uuid::parse_str(&delivery.offer_id) else {
+            return false;
+        };
+        let len = delivery
+            .command
+            .as_ref()
+            .expect("validated command")
+            .encode_to_vec()
+            .len();
+        if len == 0 {
+            return false;
+        }
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&lease.machine_id) else {
+            return false;
+        };
+        if entry.key != lease.key
+            || entry.info.connection_id != lease.connection_id
+            || entry.credential != credential
+            || lease.is_revoked()
+            || lease.cancel.is_cancelled()
+        {
+            return false;
+        }
+        let Some(slot) = entry.readiness.get(&execution) else {
+            return false;
+        };
+        let target = slot.target;
+        let command = delivery.command.as_ref().expect("validated command");
+        if target.scope.machine != lease.machine_id
+            || target.scope.connection != lease.connection_id
+            || target.command.to_string() != wire.command_id
+            || target.execution != execution
+            || target.generation != wire.execution_generation
+            || target.attempt != wire.dispatch_attempt
+            || command.command_id != target.command.to_string()
+            || command.execution_id != target.execution.to_string()
+            || command.execution_generation != target.generation
+            || command.dispatch_attempt != target.attempt
+            || slot.wire != *wire
+            || !matches!(slot.phase, Phase::Attempted(id) if id == offer)
+            || slot.deadline <= Instant::now()
+            || entry
+                .data
+                .as_ref()
+                .is_none_or(|(key, _)| *key != slot.data_key)
+            || !self.readiness_current(entry, target.scope)
+        {
+            return false;
+        }
+        true
     }
 
     pub(crate) fn receive_readiness_reply(

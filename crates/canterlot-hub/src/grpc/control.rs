@@ -29,7 +29,10 @@ fn negotiated(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid, wanted: &s
 /// Окончательное решение по приватному кадру сохранённого ввода: под замками
 /// транзакции проверяем сохранённую власть и только затем переводим билет в
 /// Attempted. Замки БД снимаются до отправки кадра в поток; ожидание ограничено,
-/// чтобы Control продолжал обслуживать heartbeat и Stop.
+/// чтобы Control продолжал обслуживать heartbeat и Stop. Точка линеаризации
+/// решения о попытке — attempt_delivery под удерживаемыми замками БД; после
+/// коммита и до выдачи кадра повторно сверяется живая идентичность попытки.
+#[cfg(any(test, feature = "testkit"))]
 async fn deliver_persisted_native_input(
     state: &HubGrpc,
     lease: &crate::session::ControlLease,
@@ -538,7 +541,7 @@ async fn settle_command(
 enum Next {
     Ack(Option<Result<Option<JournalRangeAck>, Status>>),
     Inbound(Result<Option<ControlUp>, Status>),
-    Command(Option<(ControlDown, bool)>),
+    Command(Option<(ControlDown, crate::session::CommandFrameKind)>),
     /// Пора сверить то, что хаб шлёт по изменению: раннеры несущей и настройку OpenCode.
     Periodic,
     /// Уведомление о смене подтверждённых именованных пар: обновить статус подавления.
@@ -1479,7 +1482,7 @@ impl WorkerControl for HubGrpc {
                             {
                                 let delivered = match _kind {
                                     crate::session::CommandFrameKind::PersistedGrant => {
-                                        deliver_persisted_native_input(
+                                        let delivered = deliver_persisted_native_input(
                                             &state,
                                             &lease,
                                             owner_id,
@@ -1487,16 +1490,39 @@ impl WorkerControl for HubGrpc {
                                             &authenticated.credential,
                                             _delivery,
                                         )
-                                        .await
+                                        .await;
+                                        if delivered {
+                                            #[cfg(feature = "fault-injection")]
+                                            {
+                                                let _ = tokio::select! {
+                                                    biased;
+                                                    _ = state.shutdown.cancelled() => false,
+                                                    _ = lease.cancel.cancelled() => false,
+                                                    _ = state.faults.pause(
+                                                        crate::fault_injection::Point::BeforePrivateDeliveryYield
+                                                    ) => true,
+                                                };
+                                            }
+                                            state.registry.verify_attempted_delivery(
+                                                &lease,
+                                                &authenticated.credential,
+                                                _delivery,
+                                            )
+                                        } else {
+                                            false
+                                        }
                                     }
                                     crate::session::CommandFrameKind::TestTransport => {
-                                        match crate::go_native_approval::lifecycle::grant::delivery_command_is_persisted(
-                                            &state.pool,
-                                            _delivery,
+                                        match tokio::time::timeout(
+                                            std::time::Duration::from_millis(300),
+                                            crate::go_native_approval::lifecycle::grant::delivery_command_is_persisted(
+                                                &state.pool,
+                                                _delivery,
+                                            ),
                                         )
                                         .await
                                         {
-                                            Ok(false) => state.registry.attempt_delivery(
+                                            Ok(Ok(false)) => state.registry.attempt_delivery(
                                                 &lease,
                                                 &authenticated.credential,
                                                 _delivery,

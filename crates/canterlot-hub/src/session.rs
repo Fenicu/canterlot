@@ -319,7 +319,7 @@ pub(crate) struct NativeCatalogRead {
 
 /// Область и версия живого отчёта, закреплённые при выдаче нативной команды.
 #[doc(hidden)]
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct NativeCommandScope {
     pub owner: Uuid,
     pub machine: Uuid,
@@ -330,13 +330,19 @@ pub struct NativeCommandScope {
 }
 
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum NativeCommandEnqueueError {
+    #[error("native command release is disabled")]
     ReleaseDisabled,
+    #[error("invalid native command frame")]
     InvalidFrame,
+    #[error("native command scope is stale")]
     StaleScope,
+    #[error("native command queue is full")]
     Full,
+    #[error("native command queue is closed")]
     Closed,
+    #[error("native command requires the persisted grant consumer")]
     Unauthorized,
 }
 

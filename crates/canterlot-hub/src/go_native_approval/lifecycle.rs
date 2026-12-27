@@ -565,6 +565,13 @@ struct InputGateRow {
 }
 
 #[cfg(any(test, feature = "testkit"))]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum GatePurpose {
+    Issue,
+    Preflight,
+}
+
+#[cfg(any(test, feature = "testkit"))]
 enum IssueGate {
     New { input_id: Uuid, attempt: i32 },
     Already,
@@ -674,6 +681,7 @@ async fn materialize_issue_inner(
         limits,
         &mut queue,
         issuance_id,
+        GatePurpose::Issue,
     )
     .await?;
     let Some(gate) = gate else {
@@ -726,6 +734,7 @@ async fn prepare_gates_in_tx(
     limits: &LimitsConfig,
     queue: &mut LockedQueue,
     issuance_id: Uuid,
+    purpose: GatePurpose,
 ) -> Result<Option<IssueGate>, NativeInputError> {
     let scope = control.scope();
     let Ok(command_id) = command.command_id.parse::<Uuid>() else {
@@ -884,6 +893,9 @@ async fn prepare_gates_in_tx(
         return Ok(None);
     };
     if let Some(existing) = existing {
+        if purpose == GatePurpose::Preflight {
+            return Ok(None);
+        }
         let matches = existing.0 == issuance_id
             && existing.1 == attempt
             && existing.2 == command_scope.connection
@@ -939,6 +951,9 @@ async fn prepare_gates_in_tx(
     .await?;
     if blocked_facts {
         return Ok(None);
+    }
+    if purpose == GatePurpose::Preflight {
+        return Ok(Some(IssueGate::New { input_id, attempt }));
     }
     let recorded =
         record_transfer_intent_in_tx(&mut *tx, registry, control, key, issuance_id, limits).await?;
