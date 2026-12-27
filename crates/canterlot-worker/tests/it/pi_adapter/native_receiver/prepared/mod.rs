@@ -700,6 +700,13 @@ async fn authenticated_hub_persisted_native_pi_input_runs_and_settles() {
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn g2_616_pi_owner_start_and_paid_input_settle_on_first_connection() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::OriginalSettle).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn g2_609_pi_prevents_exact_handoff_before_intent() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(pool, crate::native_input::InputPath::Prevent).await;
@@ -756,7 +763,7 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
         .iter()
         .filter(|row| row["type"] == "prompt")
         .collect();
-    if path != crate::native_input::InputPath::Settle {
+    if path.observes() {
         assert!(prompts.is_empty());
         local.assert_no_key_opens();
         return;

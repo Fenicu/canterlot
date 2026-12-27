@@ -1567,8 +1567,31 @@ async fn establish_start_fixture<'a>(
         assert_eq!(hub.registry.connection_id(machine_id), Some(connection_id));
         let launch = frame(start.clone());
         assert!(launch.encoded_len() <= canterlot_proto::limits::MAX_MESSAGE_BYTES);
+        let dequeue = hub.faults.pause_next(Point::BeforeCommandSend);
         sender.try_send(launch).unwrap();
         tx.rollback().await.unwrap();
+
+        // Следующий heartbeat обрабатывает тот же читатель Control уже после
+        // решения о выдаче. Так отличаем отброшенный запуск от задержки журналов.
+        let resume = timeout(WAIT, dequeue).await.unwrap().unwrap();
+        let before = hub.registry.session_info(machine_id).unwrap().last_heartbeat;
+        assert!(hub.faults.commands().is_empty());
+        resume.send(()).unwrap();
+        until("heartbeat after Start dequeue", async || {
+            hub.registry.session_info(machine_id).is_some_and(|info| {
+                info.connection_id == connection_id && info.last_heartbeat > before
+            })
+        })
+        .await;
+        if hub.faults.commands().is_empty() {
+            stop_worker(registration_shutdown, registration_task).await;
+            hub.shutdown.send(()).unwrap();
+            timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
+            assert!(guard.members().is_empty());
+            assert!(prompts().is_empty());
+            assert!(facts(&pool, command_id).await.is_empty());
+            panic!("Control consumed Start without sending it before the next heartbeat");
+        }
 
         // Не принимаем запуск после потери канала даже при успешной
         // последующей доставке журналов с теми же идентификаторами.

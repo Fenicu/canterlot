@@ -1836,8 +1836,15 @@ mod observation;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InputPath {
     Settle,
+    OriginalSettle,
     Prevent,
     Lose,
+}
+
+impl InputPath {
+    pub fn observes(self) -> bool {
+        matches!(self, Self::Prevent | Self::Lose)
+    }
 }
 
 pub async fn exercise_native_input(
@@ -1850,10 +1857,10 @@ pub async fn exercise_native_input(
     launches: impl Fn() -> usize,
 ) {
     let est = establish_start_fixture(
-        if path == InputPath::Settle {
-            StartPath::Replay
-        } else {
-            StartPath::Reconcile
+        match path {
+            InputPath::Settle => StartPath::Replay,
+            InputPath::OriginalSettle => StartPath::Original,
+            InputPath::Prevent | InputPath::Lose => StartPath::Reconcile,
         },
         pool,
         config,
@@ -1863,7 +1870,7 @@ pub async fn exercise_native_input(
         &launches,
     )
     .await;
-    if path != InputPath::Settle {
+    if path.observes() {
         return observation::exercise(est, path).await;
     }
     let input = submit_direct_input(&est).await;
@@ -1876,5 +1883,14 @@ pub async fn exercise_native_input(
     let storage = est.hub.faults.pause_next(Point::BeforeCjCommit);
     deliver_committed_issue(&est, &input, &issue, grant).await;
     let settled = settle_and_reflect(&est, &input, &issue, storage).await;
+    if path == InputPath::OriginalSettle {
+        heartbeat(&est, est.connection).await;
+        assert_eq!(est.session.data_attaches(), 1);
+        assert_eq!(est.hub.faults.hellos().len(), 1);
+        assert_eq!(settled.counts.assignments, 1);
+        assert_eq!(settled.counts.start_intents, 1);
+        assert_eq!(settled.counts.intents, 1);
+        assert_eq!(settled.runs.len(), 1);
+    }
     reconnect_and_stop(est, &input, &settled).await;
 }
