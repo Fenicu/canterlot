@@ -31,10 +31,9 @@ use canterlot_proto::{
 };
 
 pub(super) fn advertised_capability(release: ReleaseGates) -> Option<&'static str> {
-    (cfg!(feature = "test-seams")
-        && release != ReleaseGates::RELEASE
-        && release.go_native_execution())
-    .then_some(CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+    release
+        .go_native_execution()
+        .then_some(CAPABILITY_GO_NATIVE_INPUT_READY_V1)
 }
 
 #[derive(Default)]

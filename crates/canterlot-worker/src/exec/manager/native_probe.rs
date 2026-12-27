@@ -295,13 +295,12 @@ impl NativeHubLink {
 }
 
 pub(super) fn attached_capable(explicit_capabilities: &[String]) -> bool {
-    cfg!(feature = "test-seams")
-        && [
-            IPC_CAP_GO_NATIVE_EXECUTION_V1,
-            CAPABILITY_GO_NATIVE_INPUT_READY_V1,
-        ]
-        .iter()
-        .all(|required| explicit_capabilities.iter().any(|cap| cap == required))
+    [
+        IPC_CAP_GO_NATIVE_EXECUTION_V1,
+        CAPABILITY_GO_NATIVE_INPUT_READY_V1,
+    ]
+    .iter()
+    .all(|required| explicit_capabilities.iter().any(|cap| cap == required))
 }
 
 impl ProbeAttachment {
