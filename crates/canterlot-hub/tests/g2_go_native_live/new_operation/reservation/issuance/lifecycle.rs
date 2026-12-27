@@ -1,3 +1,4 @@
+#[path = "lifecycle/terminal.rs"]
 mod terminal;
 
 use super::*;

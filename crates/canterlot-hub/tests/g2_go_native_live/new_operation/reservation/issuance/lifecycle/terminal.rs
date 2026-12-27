@@ -166,6 +166,30 @@ async fn grant_only_retires_before_late_cj_storage_and_clean_cancel() {
     let before_replay = n.snapshot().await;
     n.commit_ingest(JournalKind::Sj, sj, 4, sj_tail()).await;
     assert_eq!(n.snapshot().await, before_replay);
+    let retry = canterlot_hub::conversations::submit_message(
+        &n.f.pool,
+        canterlot_hub::conversations::SubmitMessage {
+            owner_id: n.owner(),
+            conversation_id: n.conversation,
+            key: "terminal-retry".into(),
+            content: content("synthetic replay"),
+            attachment_ids: vec![],
+            retry_of: Some(draft.input),
+            received_at: n.f.now().await,
+        },
+        Uuid::now_v7(),
+    )
+    .await;
+    assert!(
+        matches!(
+            retry,
+            Err(canterlot_hub::delivery::SubmitError::InvalidRequest {
+                reason: "invalid_retry"
+            })
+        ),
+        "{retry:?}"
+    );
+    assert_eq!(n.snapshot().await, before_replay);
 
     n.commit_ingest(
         JournalKind::Cj,
@@ -308,4 +332,123 @@ async fn terminal_slot_release_rolls_back_with_the_sj_cursor() {
     n.commit_ingest(JournalKind::Sj, sj, 6, vec![closed(&n, "crashed")])
         .await;
     assert_retired(&n, &draft, 6, "failed").await;
+}
+
+#[tokio::test]
+async fn drained_terminal_sj_can_be_retired_by_cj_after_death_before_close_record() {
+    let n = Native::new(testkit::db().await).await;
+    let sj = n.sj.unwrap();
+    let draft = issue_input(&n).await;
+    n.commit_ingest(
+        JournalKind::Sj,
+        sj,
+        4,
+        vec![
+            state(n.execution, "stopping"),
+            ended(&n, "stopped", "force_stopped"),
+        ],
+    )
+    .await;
+    assert_dispatching(&n, &draft).await;
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        2,
+        vec![ended(&n, "failed", "supervisor_died")],
+    )
+    .await;
+    assert_eq!(
+        slot(&n).await,
+        ("free".into(), None, None),
+        "definitive closure must release the exact native Dispatching slot"
+    );
+    assert_retired(&n, &draft, 5, "stopped").await;
+}
+
+#[tokio::test]
+async fn cj_rejection_before_or_after_closure_keeps_charge_and_only_clears_its_pause() {
+    let pool = testkit::db().await;
+    for late in [false, true] {
+        let n = Native::new(pool.clone()).await;
+        let sj = n.sj.unwrap();
+        let draft = issue_input(&n).await;
+        let id = draft.command.to_string();
+        if !late {
+            n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![rejected(&id, 1)])
+                .await;
+            assert_eq!(slot(&n).await, ("free".into(), None, None));
+        }
+        n.commit_ingest(
+            JournalKind::Sj,
+            sj,
+            4,
+            vec![
+                state(n.execution, "stopping"),
+                ended(&n, "failed", "crashed"),
+                closed(&n, "crashed"),
+            ],
+        )
+        .await;
+        if late {
+            assert_retired(&n, &draft, 6, "failed").await;
+            let other = Uuid::now_v7();
+            let foreign_pause =
+                serde_json::json!({"reason":"unconfirmed_delivery","input_id":other});
+            sqlx::query(
+                "update queue_state set run_slot='dispatching',run_slot_input_id=$2,
+                                        run_slot_attempt=2,pause_reasons=pause_reasons||$3
+                  where conversation_id=$1",
+            )
+            .bind(n.conversation)
+            .bind(other)
+            .bind(serde_json::json!([foreign_pause]))
+            .execute(&n.f.pool)
+            .await
+            .unwrap();
+            n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![rejected(&id, 2)])
+                .await;
+            assert!(stored_pauses(&n).await.contains(&uncertainty(&draft)));
+            n.commit_ingest(JournalKind::Cj, n.cj, 3, vec![rejected(&id, 1)])
+                .await;
+            assert_eq!(slot(&n).await, ("dispatching".into(), Some(other), Some(2)));
+            assert!(stored_pauses(&n).await.contains(&foreign_pause));
+        }
+        assert_eq!(input_state(&n, draft.input).await.0, "rejected");
+        assert!(!stored_pauses(&n).await.contains(&uncertainty(&draft)));
+        assert_eq!(assignment(&n, draft.command).await.0, "uncertain");
+        assert_eq!(assignment(&n, draft.command).await.2, None);
+        assert_eq!(workload(&n.f).await.active_paid, 1);
+    }
+}
+
+#[tokio::test]
+async fn original_sj_close_does_not_clear_a_different_slot_attempt() {
+    let n = Native::new(testkit::db().await).await;
+    let sj = n.sj.unwrap();
+    let draft = issue_input(&n).await;
+    sqlx::query("update queue_state set run_slot_attempt=2 where conversation_id=$1")
+        .bind(n.conversation)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    n.commit_ingest(
+        JournalKind::Sj,
+        sj,
+        4,
+        vec![
+            state(n.execution, "stopping"),
+            ended(&n, "stopped", "normal_exit"),
+            closed(&n, "normal_exit"),
+        ],
+    )
+    .await;
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(2))
+    );
+    assert!(!stored_pauses(&n).await.contains(&uncertainty(&draft)));
+    assert_eq!(
+        assignment(&n, draft.command).await,
+        ("assigned".into(), None, None)
+    );
 }
