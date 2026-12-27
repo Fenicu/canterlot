@@ -67,6 +67,7 @@ async fn seed_native_start(
         control,
         incarnation,
         issuance,
+        receipt_journal,
     ] = ids;
     let binding = GoNativeExecutionBinding {
         profile_name: "seed-native-profile".into(),
@@ -164,6 +165,14 @@ async fn seed_native_start(
             restore,
             source_profile,
         ],
+    )
+    .await;
+
+    exec(
+        &f.pool,
+        "insert into go_native_journal_facts(command_id,fact,journal_id,seq)
+         values($1,'stored',$2,1)",
+        &[command, receipt_journal],
     )
     .await;
 

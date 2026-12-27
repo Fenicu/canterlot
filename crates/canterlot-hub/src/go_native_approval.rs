@@ -24,6 +24,7 @@ mod eligibility;
 pub use eligibility::{
     NewOperationDecision, NewOperationDenial, PaidOperationFacts, check_new_operation_in_tx,
 };
+pub(crate) mod journal;
 mod proof;
 pub(crate) mod reservation;
 pub use proof::{ExecutionControl, ExecutionMeasurement, ExecutionProof, prove_execution_in_tx};

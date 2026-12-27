@@ -2,6 +2,8 @@
 mod completion;
 #[path = "issuance/current_workload.rs"]
 mod current_workload;
+#[path = "issuance/journal.rs"]
+mod journal;
 
 use super::*;
 
@@ -934,6 +936,42 @@ async fn transfer_intent_committed_while_permanent_purge_waits_is_archived() {
             1
         )]
     );
+}
+
+// Наблюдатель получает отдельное соединение до начала гонки. Пул занят
+// также фоновыми задачами хаба. При отказе показываем только этап и замки.
+async fn wait_for_issuance_lock(
+    observer: &mut sqlx::PgConnection,
+    holder: i32,
+    waiter: Option<i32>,
+    prefix: &str,
+) -> i32 {
+    let mut last = Vec::new();
+    observe_backend(async || {
+        let rows: Vec<(i32, Vec<i32>, bool, Option<String>)> = sqlx::query_as(
+            "select pid,pg_blocking_pids(pid),query like $1,wait_event
+               from pg_stat_activity where datname=current_database() and pid<>pg_backend_pid()
+                 and (wait_event_type='Lock' or pid=$2 or pid=$3)",
+        )
+        .bind(prefix)
+        .bind(holder)
+        .bind(waiter)
+        .fetch_all(&mut *observer)
+        .await
+        .unwrap();
+        let matched = rows
+            .iter()
+            .find(|(pid, blockers, expected, _)| {
+                waiter.is_none_or(|id| id == *pid) && *expected && blockers.contains(&holder)
+            })
+            .map(|row| row.0);
+        last = rows;
+        matched
+    })
+    .await
+    .unwrap_or_else(|| {
+        panic!("expected {prefix} behind {holder}, waiter={waiter:?}, observed={last:?}")
+    })
 }
 
 #[tokio::test]
