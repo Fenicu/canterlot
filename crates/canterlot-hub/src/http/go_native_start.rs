@@ -11,7 +11,7 @@ use uuid::Uuid;
 use super::{
     AppState,
     auth::{IdempotencyKey, Owner},
-    error::{ApiError, ErrorCode, invalid_field},
+    error::{ApiError, ErrorCode, current_correlation, invalid_field, with_correlation},
     extract::ApiJson,
 };
 use crate::{
@@ -62,7 +62,23 @@ async fn create_native_go(
     IdempotencyKey(key): IdempotencyKey,
     ApiJson(body): ApiJson<NativeStartBody>,
 ) -> Result<(StatusCode, Json<NativeStartReceipt>), ApiError> {
-    let owner = owner.owner_id;
+    let correlation = current_correlation().unwrap_or_default();
+    // Отмена HTTP не должна отбирать билет, пока PostgreSQL завершает commit.
+    let receipt = tokio::spawn(with_correlation(
+        correlation,
+        commit_and_enqueue(state, owner.owner_id, key, body),
+    ))
+    .await
+    .map_err(|error| sqlx::Error::Protocol(format!("native Go Start task failed: {error}")))??;
+    Ok((StatusCode::CREATED, Json(receipt)))
+}
+
+async fn commit_and_enqueue(
+    state: AppState,
+    owner: Uuid,
+    key: String,
+    body: NativeStartBody,
+) -> Result<NativeStartReceipt, ApiError> {
     let pool = state.pool.clone();
     let request = body.clone();
     let shutdown = state.shutdown.clone();
@@ -111,7 +127,7 @@ async fn create_native_go(
     {
         tracing::debug!(%error, conversation_id = %created.receipt.conversation_id, "native Go Start handoff unavailable");
     }
-    Ok((StatusCode::CREATED, Json(created.receipt)))
+    Ok(created.receipt)
 }
 
 fn check_writable(state: &AppState) -> Result<(), ApiError> {
