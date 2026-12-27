@@ -5,6 +5,14 @@ fn data(hello: &pb::Hello) -> bool {
 }
 
 fn fresh(hello: &mut pb::Hello) {
+    hello.truncated = if data(hello) {
+        Vec::new()
+    } else {
+        vec![pb::JournalTruncation {
+            journal_id: hello.cj_journal_id.clone(),
+            last_intact_seq: 0,
+        }]
+    };
     hello.cursors = vec![pb::JournalCursor {
         journal_id: hello.cj_journal_id.clone(),
         first_stored_seq: 1,
@@ -24,7 +32,7 @@ async fn issue(mut n: GrantNative) -> (GrantNative, GrantDraft, PersistedInputGr
 
 // Обе стороны Hello уже приняты до резервирования Start. Только после этого
 // аутентифицированный Ingest фиксирует Stored(1) и Opened/Starting/Running(1..3).
-async fn observe(n: GrantNative, stored: u64, running: u64) {
+async fn observe(n: GrantNative, stored: u64, running: u64, snapshots: Option<(u64, u64)>) {
     let (mut n, draft, grant) = issue(n).await;
     let pool = n.g.f.pool.clone();
     let command = n.stored_command(draft.command).await;
@@ -69,6 +77,18 @@ async fn observe(n: GrantNative, stored: u64, running: u64) {
         result.reply, good,
         "accepted a cut below the stronger bound"
     );
+    assert_eq!(result.cj_lower_bound.journal_id, n.cj.to_string());
+    assert_eq!(result.cj_lower_bound.last_seq, stored);
+    assert_eq!(result.sj_lower_bound.journal_id, n.sj.to_string());
+    assert_eq!(result.sj_lower_bound.last_seq, running);
+    assert_eq!(result.cj_hello.journal_id, n.cj.to_string());
+    assert_eq!(result.cj_hello.acked_seq_known_to_worker, 0);
+    assert_eq!(result.cj_hello.first_stored_seq, 1);
+    assert_eq!(result.cj_hello.last_seq, snapshots.map_or(0, |pair| pair.0));
+    assert_eq!(
+        result.sj_hello.map(|c| (c.journal_id, c.last_seq)),
+        snapshots.map(|pair| (n.sj.to_string(), pair.1))
+    );
     assert_eq!(result.fence, GrantFence::Ready);
     assert_eq!(result.disposition, Disposition::Prevented);
     assert!(
@@ -103,6 +123,7 @@ async fn empty_cj_before_both_launch_journals_uses_applied_minima() {
         GrantNative::with_hellos(pool, &[V1_PROOF], None, fresh).await,
         1,
         3,
+        None,
     )
     .await;
 }
@@ -116,7 +137,7 @@ async fn pilot_cj_only_in_original_data_supports_new_sj() {
         }
     })
     .await;
-    observe(n, 1, 3).await;
+    observe(n, 1, 3, None).await;
 }
 
 #[tokio::test]
@@ -125,12 +146,13 @@ async fn control_only_cj_supports_new_sj() {
     let n = GrantNative::with_hellos(pool, &[V1_PROOF], None, |hello| {
         if data(hello) {
             hello.cursors.clear();
+            hello.truncated.clear();
         } else {
             fresh(hello);
         }
     })
     .await;
-    observe(n, 1, 3).await;
+    observe(n, 1, 3, None).await;
 }
 
 #[tokio::test]
@@ -143,7 +165,7 @@ async fn stronger_data_bounds_survive_control_backlog() {
         }
     })
     .await;
-    observe(n, 4, 6).await;
+    observe(n, 4, 6, Some((4, 6))).await;
 }
 
 async fn refuse(n: GrantNative, draft: GrantDraft, grant: PersistedInputGrant) {
@@ -238,18 +260,7 @@ async fn new_sj_cannot_borrow_start_from_another_control_incarnation() {
     let pool = testkit::db().await;
     let n = GrantNative::with_hellos(pool, &[V1_PROOF], None, fresh).await;
     let (n, draft, grant) = issue(n).await;
-    let changed = sqlx::query(
-        "with old as (delete from go_native_transfer_intents where command_id=$1 returning *)
-         insert into go_native_transfer_intents
-         select command_id,issuance_id,dispatch_attempt,connection_id,$2,
-                report_generation,restore_generation,source_profile_id,created_at from old",
-    )
-    .bind(n.start.command_id.parse::<Uuid>().unwrap())
-    .bind(Uuid::now_v7())
-    .execute(&n.g.f.pool)
-    .await
-    .unwrap();
-    assert_eq!(changed.rows_affected(), 1);
+    change_start_control(&n).await;
     refuse(n, draft, grant).await;
 }
 
@@ -294,6 +305,78 @@ async fn malformed_control_cj_cannot_be_repaired_by_data() {
     let pool = testkit::db().await;
     refuse_data(pool, |hello| {
         hello.cursors[0].acked_seq_known_to_worker = if data(hello) { 0 } else { 2 };
+    })
+    .await;
+}
+
+async fn change_start_control(n: &GrantNative) {
+    let changed = sqlx::query(
+        "with old as (delete from go_native_transfer_intents where command_id=$1 returning *)
+         insert into go_native_transfer_intents
+         select command_id,issuance_id,dispatch_attempt,connection_id,$2,
+                report_generation,restore_generation,source_profile_id,created_at from old",
+    )
+    .bind(n.start.command_id.parse::<Uuid>().unwrap())
+    .bind(Uuid::now_v7())
+    .execute(&n.g.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+}
+
+#[tokio::test]
+async fn stale_start_before_probe_cannot_establish_new_sj() {
+    let pool = testkit::db().await;
+    let n = GrantNative::with_hellos(pool, &[V1_PROOF], None, fresh).await;
+    change_start_control(&n).await;
+    let (n, draft, grant) = issue(n).await;
+    refuse(n, draft, grant).await;
+}
+
+#[tokio::test]
+async fn pilot_cj_only_in_data_can_cover_historical_start_with_sj() {
+    let pool = testkit::db().await;
+    let n = GrantNative::with_hellos(pool, &[V1_PROOF], Some(Uuid::now_v7()), |hello| {
+        if data(hello) {
+            hello.cursors.push(pb::JournalCursor {
+                journal_id: hello.cj_journal_id.clone(),
+                first_stored_seq: 1,
+                last_seq: 1,
+                acked_seq_known_to_worker: 0,
+            });
+        } else {
+            hello.cursors.remove(0);
+        }
+    })
+    .await;
+    change_start_control(&n).await;
+    observe(n, 1, 3, Some((1, 3))).await;
+}
+
+#[tokio::test]
+async fn data_ack_ahead_of_accepted_commit_cannot_supply_a_bound() {
+    let pool = testkit::db().await;
+    refuse_data(pool, |hello| {
+        if data(hello) {
+            hello.cursors[0].acked_seq_known_to_worker = 1;
+            hello.cursors[0].first_stored_seq = 2;
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn cj_open_checkpoint_cannot_exceed_original_cj() {
+    let pool = testkit::db().await;
+    refuse_data(pool, |hello| {
+        if data(hello) {
+            hello.truncated.clear();
+        } else {
+            hello.truncated.push(pb::JournalTruncation {
+                journal_id: hello.cj_journal_id.clone(),
+                last_intact_seq: 2,
+            });
+        }
     })
     .await;
 }
