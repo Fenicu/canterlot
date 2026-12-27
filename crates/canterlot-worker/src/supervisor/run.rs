@@ -172,8 +172,7 @@ struct ShareQueue {
 #[allow(clippy::large_enum_variant)]
 enum Control {
     // Локальный запрос выполняется в той же очереди, что отмена и замена IPC.
-    #[cfg(feature = "test-seams")]
-    #[cfg_attr(not(test), expect(dead_code, reason = "пока нет транспорта сверки"))]
+    #[cfg(all(test, feature = "test-seams"))]
     ReconcileNativeInput {
         attachment: u64,
         journal: Uuid,
@@ -425,6 +424,8 @@ struct Supervisor {
     named_only: bool,
     native_go: native_go::NativeGo,
     input_readiness: native_input_readiness::InputReadiness,
+    #[cfg(feature = "test-seams")]
+    input_audit: native_input_readiness::InputAudit,
     #[cfg(test)]
     native_test_adapter: Option<(Box<dyn Adapter>, crate::adapter::Support)>,
     /// Единственный принятый запрос каталога исполнения, ждущий адаптера.
@@ -782,6 +783,8 @@ pub(super) async fn run(exec_dir: PathBuf) -> Result<ExitCode, SupervisorError> 
         named_only: false,
         native_go: Default::default(),
         input_readiness: Default::default(),
+        #[cfg(feature = "test-seams")]
+        input_audit: Default::default(),
         #[cfg(test)]
         native_test_adapter: None,
         pending_catalog: None,
@@ -1252,6 +1255,16 @@ impl Supervisor {
                 result = native_input_readiness::native_input_prepared(&mut self.input_readiness) => {
                     self.finish_native_input_preparation(result, &mut control_rx).await
                 }
+                () = async {
+                    #[cfg(feature = "test-seams")]
+                    self.input_audit.wait().await;
+                    #[cfg(not(feature = "test-seams"))]
+                    std::future::pending::<()>().await;
+                } => {
+                    #[cfg(feature = "test-seams")]
+                    self.finish_input_audit();
+                    Ok(())
+                }
                 result = close_result(&mut self.closing) => {
                     self.closing = None;
                     self.adapter = result.ok();
@@ -1531,7 +1544,7 @@ impl Supervisor {
 
     async fn handle_control(&mut self, control: Control) -> Result<(), SupervisorError> {
         let (id, message) = match control {
-            #[cfg(feature = "test-seams")]
+            #[cfg(all(test, feature = "test-seams"))]
             Control::ReconcileNativeInput {
                 attachment,
                 journal,
@@ -1617,6 +1630,13 @@ impl Supervisor {
                 self.sj.flush()?;
             }
             let received = self.received_table();
+            let ipc_capabilities = attached_ipc_capabilities(self.release);
+            #[cfg(feature = "test-seams")]
+            let ipc_capabilities = {
+                let mut caps = ipc_capabilities;
+                self.negotiate_input_audit(attach.go_native_input_reconcile_v1, &mut caps);
+                caps
+            };
             self.send(up::Msg::Attached(Attached {
                 protocol_version: IPC_PROTOCOL_VERSION,
                 pid: self.pid,
@@ -1625,7 +1645,7 @@ impl Supervisor {
                 last_sj_seq: self.sj.last_seq(),
                 acked_sj_seq: self.sj.acked_seq(),
                 received,
-                ipc_capabilities: attached_ipc_capabilities(self.release),
+                ipc_capabilities,
             }));
             // Подтверждение уже состоявшегося запуска не требует повторной команды.
             if self.native_go.effective.is_some()
@@ -1649,7 +1669,11 @@ impl Supervisor {
         }
         // Проверка готовности не проходит через ограничения очереди и не пишет SJ.
         match message {
-            down::Msg::GoNativeInputReconcileRequest(_) => return Ok(()),
+            down::Msg::GoNativeInputReconcileRequest(_request) => {
+                #[cfg(feature = "test-seams")]
+                self.on_input_audit(id, _request);
+                return Ok(());
+            }
             down::Msg::GoNativeInputProbe(probe) => {
                 self.on_native_input_probe(id, probe);
                 return Ok(());
@@ -6864,6 +6888,8 @@ mod tests {
             named_only: false,
             native_go: Default::default(),
             input_readiness: Default::default(),
+            #[cfg(feature = "test-seams")]
+            input_audit: Default::default(),
             #[cfg(test)]
             native_test_adapter: None,
             pending_catalog: None,
