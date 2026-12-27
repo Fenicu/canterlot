@@ -1055,6 +1055,7 @@ pub async fn establish_start(
     config.execution.allowed_workdir_roots = vec![spec.workdir.clone()];
     config.timers.heartbeat = ms(100);
     config.timers.heartbeat_ack = Duration::from_secs(5);
+    config.timers.range_ack = WAIT;
     config.timers.backoff_min = ms(100);
     config.timers.backoff_max = ms(500);
     seed_npm_cache(&config.data_dir, "");
@@ -1352,20 +1353,22 @@ pub async fn establish_start(
         .await
         .expect("CJ commit barrier")
         .unwrap();
+    assert!(
+        !cj_release.is_closed(),
+        "CJ pause receiver was cancelled before release"
+    );
+    assert!(facts(&pool, command_id).await.is_empty());
+    assert_eq!(launches(), 1);
+    assert!(prompts().is_empty());
+    cj_release.send(()).unwrap();
     let sj_release = timeout(WAIT, sj_pause)
         .await
         .expect("SJ commit barrier")
         .unwrap();
-    let paused_facts = facts(&pool, command_id).await;
     assert!(
-        paused_facts.is_empty(),
-        "paused Start facts: {paused_facts:?}; batches: {:?}; grants: {:?}",
-        hub.faults.batches(),
-        hub.faults.grants()
+        !sj_release.is_closed(),
+        "SJ pause receiver was cancelled before release"
     );
-    assert_eq!(launches(), 1);
-    assert!(prompts().is_empty());
-    cj_release.send(()).unwrap();
     let stored_seq = wait_stored_fact(&pool, command_id, machine_id, cj_journal).await;
     assert_eq!(
         facts(&pool, command_id).await,
