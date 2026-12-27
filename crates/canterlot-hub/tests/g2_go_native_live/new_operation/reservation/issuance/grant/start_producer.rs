@@ -432,3 +432,6 @@ async fn start_producer_rolls_back_on_failed_commit() {
     let end = marker(f, Uuid::now_v7());
     assert!(starts(drain_until_marker(&mut f.peer, end).await).is_empty());
 }
+
+#[path = "start_producer/http.rs"]
+mod http;

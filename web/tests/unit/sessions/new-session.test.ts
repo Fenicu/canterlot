@@ -2,6 +2,7 @@ import "fake-indexeddb/auto";
 import { describe, expect, it, vi } from "vitest";
 import { recentWorkdirs } from "#lib/api/client.js";
 import { ApiError, NetworkError } from "#lib/api/http.js";
+import { opRequest } from "#lib/ops/request.js";
 import type { components } from "#lib/api/generated/openapi.js";
 import {
   closeOpenJournals,
@@ -14,6 +15,7 @@ import {
   historySize,
   keptHarness,
   NewSessionModel,
+  pendingCreate,
   soleEffort,
   prefillWorkdir,
   soleMachine,
@@ -441,4 +443,47 @@ describe("sessions/new session efforts", () => {
     expect(soleEffort(["low", "high"], "")).toBe("");
     expect(soleEffort([], "high")).toBe("high");
   });
+});
+
+it("replays a durable native create through its dedicated endpoint after reload", async () => {
+  closeOpenJournals();
+  await purgeAllStores();
+  const db = await openDb("new-session");
+  const env: JournalEnv = {
+    now: () => 0,
+    online: () => true,
+    authExpired: () => false,
+    schedule: () => () => undefined,
+  };
+  const old = new OpJournal(db, vi.fn(), env);
+  const body = {
+    machine_id: "m1", label: "main", revision: "sample", harness: "pi",
+    model: "synthetic", effort: "low", workdir: "/srv/demo", permission_mode: "owner",
+  };
+  const key = "native-pending";
+  await old.begin("create_go_native" as Op["kind"], body, { key, persist: true });
+  old.retire();
+
+  const response = Promise.withResolvers<{ conversation_id: string; started: boolean }>();
+  const send = vi.fn((op: Op) => {
+    sent.resolve(opRequest(op));
+    return response.promise;
+  });
+  const sent = Promise.withResolvers<ReturnType<typeof opRequest>>();
+  const reloaded = new OpJournal(db, send, env);
+  try {
+    const [replay] = await reloaded.recover();
+    expect(replay?.key).toBe(key);
+    const request = await sent.promise;
+    expect(pendingCreate(reloaded.ops.values())?.key).toBe(key);
+    expect(request.url).toBe("/api/v1/conversations/go-native");
+    expect(new Headers(request.init.headers).get("Idempotency-Key")).toBe(key);
+    expect(JSON.parse(String(request.init.body))).toEqual(body);
+    const created = { conversation_id: "native-chat", started: false };
+    response.resolve(created);
+    await vi.waitFor(() => expect(replay?.result).toEqual(created));
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally {
+    reloaded.retire();
+  }
 });
