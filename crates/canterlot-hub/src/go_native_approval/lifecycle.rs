@@ -1335,8 +1335,22 @@ async fn native_launch_journal_in_tx(
     execution_id: Uuid,
     execution_generation: i64,
 ) -> Result<Option<Uuid>, sqlx::Error> {
-    sqlx::query_scalar(
-        "select j.journal_id from journal_cursors j
+    let launch =
+        historical_launch_journal_in_tx(conn, machine_id, execution_id, execution_generation)
+            .await?;
+    Ok(launch.and_then(|(journal, closed)| (!closed).then_some(journal)))
+}
+
+/// Закрытие не меняет принадлежность SJ исходному запуску. Для новых
+/// фактов по-прежнему нужен открытый журнал.
+async fn historical_launch_journal_in_tx(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    execution_id: Uuid,
+    execution_generation: i64,
+) -> Result<Option<(Uuid, bool)>, sqlx::Error> {
+    sqlx::query_as(
+        "select j.journal_id, j.closed from journal_cursors j
             join go_native_reservations sr
               on sr.execution_id=$2 and sr.machine_id=$1
              and sr.execution_generation=$3 and sr.start_anchor
@@ -1356,7 +1370,7 @@ async fn native_launch_journal_in_tx(
                  and e.conversation_id=sr.conversation_id
                  and e.generation=sr.execution_generation
            where j.machine_id=$1 and j.kind='sj'
-             and j.execution_id=$2 and not j.closed and not j.discarded
+             and j.execution_id=$2 and not j.discarded
              and not exists(select 1 from go_native_journal_facts d
                              where d.command_id=sr.command_id
                                and d.fact in ('disputed','rejected','unissued'))
