@@ -771,3 +771,49 @@ async fn dequeue_wait_unrelated_sj_stop() {
     let pool = testkit::db().await;
     race(pool, Stage::Dequeue, Change::OtherSj).await;
 }
+
+// Воспроизводим разрыв между показаниями pg_stat_activity и таблицей замков.
+// Только наблюдатель видит пустую метку, только после UPDATE в транзакции
+// держателя. Запрос выдачи, очередь ожидания и оба PID настоящие.
+#[tokio::test]
+async fn issue_still_blocked_without_wait_event_after_mutation() {
+    let pool = testkit::db().await;
+    sqlx::query("create sequence masked_event")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let observers = PgPoolOptions::new()
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query(
+                    "create temporary view pg_stat_activity as
+                     select datname, datid, pid, application_name, state, query, query_start,
+                            xact_start, backend_xid, backend_start, wait_event,
+                            case when datname=current_database() and application_name='grant_fixture'
+                              and exists (
+                                select 1 from pg_locks
+                                where pid=any(pg_blocking_pids(a.pid)) and granted
+                                  and relation=to_regclass('grant_fixture.sample')
+                                  and mode='RowExclusiveLock'
+                              ) then (select null::text where nextval('masked_event') > 0)
+                              else wait_event_type end as wait_event_type
+                       from pg_catalog.pg_stat_activity a",
+                )
+                .execute(conn)
+                .await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    race(observers, Stage::Issue, Change::Age).await;
+    let masked: bool = sqlx::query_scalar("select is_called from masked_event")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        masked,
+        "second observation did not exercise the missing event"
+    );
+}
