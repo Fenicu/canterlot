@@ -174,6 +174,14 @@ pub(crate) async fn fenced_history_in_tx(
             and approval.state='active' and pair.state='ready'
             and approval.pair_generation=$12 and pair.generation=$12
             and pair.restore_generation=$10
+            and not exists (
+                select 1 from go_native_reservations other
+                join go_native_transfer_intents i on i.command_id=other.command_id
+                left join quota_turn_assignments peer on peer.turn_id=other.command_id
+                where other.execution_id=r.execution_id and not other.start_anchor
+                  and other.command_id<>r.command_id
+                  and (peer.turn_id is null or peer.state not in ('completed','cancelled'))
+            )
           for no key update of a",
     )
     .bind(binding.command_id)

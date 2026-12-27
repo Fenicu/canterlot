@@ -250,7 +250,7 @@ impl Guard {
             return None;
         }
         let slot = entry.readiness.get_mut(&binding.execution)?;
-        if entry.data.as_ref()?.0 != slot.data_key {
+        if slot.data_key != self.plan.data_key || slot.original.is_some() {
             return None;
         }
         let Phase::Observing(waiter) = &mut slot.phase else {

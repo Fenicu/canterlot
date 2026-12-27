@@ -45,15 +45,16 @@ impl AuthenticatedFence {
         disposition: Disposition,
         reply: Reply,
     ) -> Option<Self> {
-        if plan.validator.control_reply(&reply) != Some(disposition) {
+        // Исходный образ у воркера появляется только после попытки выдачи.
+        if sent != GrantFence::Attempted
+            || plan.validator.control_reply(&reply) != Some(disposition)
+        {
             return None;
         }
         let receipt = Receipt::try_from(reply.receipt).ok()?;
         match (disposition, receipt) {
-            (Disposition::PreIpc, Receipt::Absent) => {}
-            (Disposition::PreIpc, Receipt::Pending)
-            | (Disposition::Prevented, Receipt::ExactHandoff)
-                if sent == GrantFence::Attempted => {}
+            (Disposition::PreIpc, Receipt::Absent | Receipt::Pending)
+            | (Disposition::Prevented, Receipt::ExactHandoff) => {}
             _ => return None,
         }
         let id = reply.observation.as_ref()?.observation_id.parse().ok()?;
@@ -207,14 +208,22 @@ impl PendingInputObservation {
             return Ok(None);
         };
 
+        let mut backoff = Duration::from_millis(25);
         while guard.still_waiting() {
             let opened = timeout_at(plan.deadline, begin(&pool)).await;
             let Ok(tx) = opened else { return Ok(None) };
             let mut tx = tx?;
-            let decision = check(&mut tx, plan, &guard.registry, &fence, || {
-                guard.still_waiting()
-            })
+            let decision = timeout_at(
+                plan.deadline,
+                check(&mut tx, plan, &guard.registry, &fence, || {
+                    guard.still_waiting()
+                }),
+            )
             .await;
+            let Ok(decision) = decision else {
+                tx.rollback().await?;
+                return Ok(None);
+            };
             match decision {
                 Ok(HistoryDecision::Covered(applied)) => {
                     if !guard.still_waiting()
@@ -255,7 +264,8 @@ impl PendingInputObservation {
             // Следующая транзакция увидит только действительно применённый
             // префикс. Задержка никогда не считается доказательством.
             let now = Instant::now();
-            tokio::time::sleep_until((now + Duration::from_millis(25)).min(plan.deadline)).await;
+            tokio::time::sleep_until((now + backoff).min(plan.deadline)).await;
+            backoff = (backoff * 2).min(Duration::from_millis(200));
         }
         Ok(None)
     }
@@ -296,7 +306,7 @@ impl RecordedInputObservation {
                     && history.sj_head >= self.applied.sj_head
                     && history.stored_seq == self.applied.stored_seq
                     && self.live();
-                if current && self.exists(&mut *tx).await? && self.live() {
+                if current && self.exists(&mut tx).await? && self.live() {
                     tx.rollback().await?;
                     return Ok(InputObservationCurrency::Current);
                 }

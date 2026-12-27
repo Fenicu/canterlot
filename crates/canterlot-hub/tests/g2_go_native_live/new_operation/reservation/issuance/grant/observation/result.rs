@@ -63,11 +63,14 @@ async fn image(n: &GrantNative, draft: &GrantDraft) -> serde_json::Value {
             (select jsonb_build_array(run_slot, run_slot_input_id, run_slot_attempt)
                 from queue_state where conversation_id=$3),
             (select count(*) from runs where conversation_id=$3),
+            (select count(*) from go_completed_paid_workload where owner_id=$4),
+            (select count(*) from go_purged_paid_workload where owner_id=$4),
             (select count(*) from commands where conversation_id=$3))",
     )
     .bind(draft.command)
     .bind(draft.input)
     .bind(n.conversation)
+    .bind(n.owner())
     .fetch_one(&n.g.f.pool)
     .await
     .unwrap()
@@ -100,8 +103,8 @@ async fn positive(pool: PgPool, receipt: Receipt, frame_observed: bool) {
     let issuance = grant.issuance_id();
     let observer = grant.observer().unwrap();
     let second = grant.observer().unwrap();
+    attempt(&mut n, grant).await;
     if receipt != Receipt::Absent {
-        attempt(&mut n, grant).await;
         apply(
             &n,
             JournalKind::Cj,
@@ -200,7 +203,10 @@ async fn missing_pending_receipt_cannot_record() {
 async fn targeted_record_past_attested_cut_cannot_record() {
     let pool = testkit::db().await;
     let (mut n, draft, grant) = issued(pool.clone()).await;
-    let pending = begin(&n, &grant).await;
+    let issuance = grant.issuance_id();
+    let observer = grant.observer().unwrap();
+    attempt(&mut n, grant).await;
+    let pending = begin_observer(&n, observer).await;
     let req = request(&mut n).await;
     apply(
         &n,
@@ -212,7 +218,7 @@ async fn targeted_record_past_attested_cut_cannot_record() {
     let before = image(&n, &draft).await;
     reply(&n, cut(&n, &req, Receipt::Absent)).await;
     assert!(finish(pending).await.is_none());
-    assert!(recorded(&pool, grant.issuance_id()).await.is_none());
+    assert!(recorded(&pool, issuance).await.is_none());
     assert_eq!(image(&n, &draft).await, before);
     assert_control_alive(&mut n.g.f.peer, 915).await;
     shutdown(n).await;
@@ -222,14 +228,17 @@ async fn targeted_record_past_attested_cut_cannot_record() {
 async fn stop_after_authenticated_reply_cannot_record() {
     let pool = testkit::db().await;
     let (mut n, draft, grant) = issued(pool.clone()).await;
-    let pending = begin(&n, &grant).await;
+    let issuance = grant.issuance_id();
+    let observer = grant.observer().unwrap();
+    attempt(&mut n, grant).await;
+    let pending = begin_observer(&n, observer).await;
     let req = request(&mut n).await;
     reply(&n, cut(&n, &req, Receipt::Absent)).await;
     assert_control_alive(&mut n.g.f.peer, 916).await;
     mutate_after_issue(&n, &draft, GrantMutation::Stop).await;
     let before = image(&n, &draft).await;
     assert!(finish(pending).await.is_none());
-    assert!(recorded(&pool, grant.issuance_id()).await.is_none());
+    assert!(recorded(&pool, issuance).await.is_none());
     assert_eq!(image(&n, &draft).await, before);
     settle_mutation_postcondition(&n, &draft, GrantMutation::Stop).await;
     shutdown(n).await;
@@ -240,7 +249,10 @@ async fn replaced_data_after_authenticated_reply_cannot_record() {
     let pool = testkit::db().await;
     let (mut n, draft, grant) = issued(pool.clone()).await;
     let before = image(&n, &draft).await;
-    let pending = begin(&n, &grant).await;
+    let issuance = grant.issuance_id();
+    let observer = grant.observer().unwrap();
+    attempt(&mut n, grant).await;
+    let pending = begin_observer(&n, observer).await;
     let req = request(&mut n).await;
     reply(&n, cut(&n, &req, Receipt::Absent)).await;
     assert_control_alive(&mut n.g.f.peer, 917).await;
@@ -248,7 +260,7 @@ async fn replaced_data_after_authenticated_reply_cannot_record() {
     wait_data_detached(&n).await;
     n.g.attach_replacement_data().await;
     assert!(finish(pending).await.is_none());
-    assert!(recorded(&pool, grant.issuance_id()).await.is_none());
+    assert!(recorded(&pool, issuance).await.is_none());
     assert_eq!(image(&n, &draft).await, before);
     shutdown(n).await;
 }
@@ -305,7 +317,9 @@ mod concurrent {
     async fn loses_during_backlog(pool: PgPool, replace_data: bool) {
         let (mut n, draft, grant) = issued(pool.clone()).await;
         let issuance = grant.issuance_id();
-        let pending = begin(&n, &grant).await;
+        let observer = grant.observer().unwrap();
+        attempt(&mut n, grant).await;
+        let pending = begin_observer(&n, observer).await;
         let signal = pending.test_backlog_signal();
         let req = request(&mut n).await;
         let mut value = cut(&n, &req, Receipt::Absent);
@@ -353,7 +367,9 @@ async fn late_authenticated_conflict_leaves_history_but_invalidates_current_evid
     let pool = testkit::db().await;
     let (mut n, draft, grant) = issued(pool.clone()).await;
     let issuance = grant.issuance_id();
-    let pending = begin(&n, &grant).await;
+    let observer = grant.observer().unwrap();
+    attempt(&mut n, grant).await;
+    let pending = begin_observer(&n, observer).await;
     let req = request(&mut n).await;
     reply(&n, cut(&n, &req, Receipt::Absent)).await;
     let proof = finish(pending).await.unwrap();
@@ -395,12 +411,15 @@ async fn late_authenticated_conflict_leaves_history_but_invalidates_current_evid
 async fn refused_reply(pool: PgPool, disposition: Disposition) {
     let (mut n, draft, grant) = issued(pool.clone()).await;
     let before = image(&n, &draft).await;
-    let pending = begin(&n, &grant).await;
+    let issuance = grant.issuance_id();
+    let observer = grant.observer().unwrap();
+    attempt(&mut n, grant).await;
+    let pending = begin_observer(&n, observer).await;
     let req = request(&mut n).await;
     let sj = (disposition == Disposition::Intent).then(|| pb::GoNativeInputSjEvidence {
         journal_id: n.sj.to_string(),
         through_seq: None,
-        frame_observed: None,
+        frame_observed: Some(true),
         intent_seq: Some(4),
     });
     reply(
@@ -415,7 +434,7 @@ async fn refused_reply(pool: PgPool, disposition: Disposition) {
     )
     .await;
     assert!(finish(pending).await.is_none());
-    assert!(recorded(&pool, grant.issuance_id()).await.is_none());
+    assert!(recorded(&pool, issuance).await.is_none());
     assert_eq!(image(&n, &draft).await, before);
     assert_control_alive(&mut n.g.f.peer, 921).await;
     shutdown(n).await;
@@ -466,5 +485,95 @@ async fn observation_upgrade_does_not_invent_a_provisional_result(pool: PgPool) 
             .is_none()
     );
     assert_eq!(image(&n, &draft).await, before);
+    shutdown(n).await;
+}
+
+#[tokio::test]
+async fn reply_cannot_attest_an_image_before_the_original_wrapper() {
+    let pool = testkit::db().await;
+    let (mut n, draft, grant) = issued(pool.clone()).await;
+    let before = image(&n, &draft).await;
+    let pending = begin(&n, &grant).await;
+    let req = request(&mut n).await;
+    reply(&n, cut(&n, &req, Receipt::Absent)).await;
+    assert!(finish(pending).await.is_none());
+    assert!(recorded(&pool, grant.issuance_id()).await.is_none());
+    assert_eq!(image(&n, &draft).await, before);
+    assert_control_alive(&mut n.g.f.peer, 922).await;
+    shutdown(n).await;
+}
+
+#[tokio::test]
+async fn historical_recording_does_not_require_a_new_usage_measurement() {
+    let pool = testkit::db().await;
+    let (mut n, draft, grant) = issued(pool.clone()).await;
+    let issuance = grant.issuance_id();
+    let observer = grant.observer().unwrap();
+    attempt(&mut n, grant).await;
+    let pending = begin_observer(&n, observer).await;
+    let req = request(&mut n).await;
+    mutate_after_issue(&n, &draft, GrantMutation::ExpireQuota).await;
+    let before = image(&n, &draft).await;
+    reply(&n, cut(&n, &req, Receipt::Absent)).await;
+    let proof = finish(pending).await.unwrap();
+    assert!(recorded(&pool, issuance).await.is_some());
+    assert_eq!(
+        proof.revalidate().await.unwrap(),
+        testkit::InputObservationCurrency::Current
+    );
+    assert_eq!(image(&n, &draft).await, before);
+    assert_control_alive(&mut n.g.f.peer, 923).await;
+    shutdown(n).await;
+}
+
+#[tokio::test]
+async fn changed_assignment_source_cannot_record() {
+    let pool = testkit::db().await;
+    let (mut n, draft, grant) = issued(pool.clone()).await;
+    let issuance = grant.issuance_id();
+    let observer = grant.observer().unwrap();
+    attempt(&mut n, grant).await;
+    let pending = begin_observer(&n, observer).await;
+    let req = request(&mut n).await;
+    sqlx::query("update quota_turn_assignments set completion_profile_id=$2 where turn_id=$1")
+        .bind(draft.command)
+        .bind(Uuid::now_v7())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let before = image(&n, &draft).await;
+    reply(&n, cut(&n, &req, Receipt::Absent)).await;
+    assert!(finish(pending).await.is_none());
+    assert!(recorded(&pool, issuance).await.is_none());
+    assert_eq!(image(&n, &draft).await, before);
+    assert_control_alive(&mut n.g.f.peer, 924).await;
+    shutdown(n).await;
+}
+
+#[tokio::test]
+async fn dropped_reply_cannot_record_and_does_not_reopen_the_issuance() {
+    let pool = testkit::db().await;
+    let (mut n, draft, grant) = issued(pool.clone()).await;
+    let issuance = grant.issuance_id();
+    let observer = grant.observer().unwrap();
+    let duplicate = grant.observer().unwrap();
+    attempt(&mut n, grant).await;
+    let before = image(&n, &draft).await;
+    let pending = begin_observer(&n, observer).await;
+    let req = request(&mut n).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(5)).await;
+    tokio::time::resume();
+    assert!(finish(pending).await.is_none());
+    reply(&n, cut(&n, &req, Receipt::Absent)).await;
+    assert!(
+        duplicate
+            .start(&pool, &LimitsConfig::default(), WAIT)
+            .await
+            .is_none()
+    );
+    assert!(recorded(&pool, issuance).await.is_none());
+    assert_eq!(image(&n, &draft).await, before);
+    assert_control_alive(&mut n.g.f.peer, 925).await;
     shutdown(n).await;
 }
