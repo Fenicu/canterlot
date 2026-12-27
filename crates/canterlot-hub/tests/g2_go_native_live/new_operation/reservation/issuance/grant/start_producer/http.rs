@@ -20,6 +20,7 @@ async fn selected(f: &Fixture, owner: &TestClient, harness: &str) -> Value {
         .await;
     assert_eq!(view.status.as_u16(), 200);
     let view: Value = view.json();
+    assert_eq!(view["native_start_available"], true);
     let choice = view["native_choices"]
         .as_array()
         .unwrap()
@@ -127,7 +128,8 @@ async fn native_http_refusals_leave_no_work() {
     let body = selected(f, &owner, "opencode").await;
     let disabled = client(f, ReleaseGates::RELEASE).as_owner();
     assert_eq!(post(&disabled, "guard", &body).await.status.as_u16(), 409);
-    assert_eq!(post(&enabled, "guard", &body).await.status.as_u16(), 401);
+    let anonymous = enabled.as_owner().without_header("Cookie");
+    assert_eq!(post(&anonymous, "guard", &body).await.status.as_u16(), 401);
     let mut shutting_down = f.hub.app().clone();
     shutting_down.release = ReleaseGates::tests_with_go_native_execution();
     shutting_down.shutdown = tokio_util::sync::CancellationToken::new();

@@ -679,6 +679,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/conversations/go-native": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_conversations_go_native"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations/{id}": {
         parameters: {
             query?: never;
@@ -4617,6 +4633,8 @@ export interface components {
             accounts: components["schemas"]["GoAccountView"][];
             /** @description Только GET при открытом выпускном рубильнике нативного запуска. */
             native_choices?: components["schemas"]["GoNativeChoice"][] | null;
+            /** @description Хаб принимает явное создание по отдельному маршруту при открытом рубильнике. */
+            native_start_available?: boolean | null;
             notice: string;
             turn_cost: components["schemas"]["GoTurnCostView"];
         };
@@ -6503,6 +6521,24 @@ export interface components {
             images?: boolean | null;
             resolved?: components["schemas"]["ResolutionView"] | null;
             title: string;
+        };
+        /** @description Ручной выбор из обзора владельца. Метка относится к подписке. */
+        NativeStartBody: {
+            effort: string;
+            harness: string;
+            label: string;
+            /** Format: uuid */
+            machine_id: string;
+            model: string;
+            permission_mode: string;
+            revision: string;
+            workdir: string;
+        };
+        NativeStartReceipt: {
+            /** Format: uuid */
+            conversation_id: string;
+            /** @description Запись создания ещё не подтверждает запуск воркером. */
+            started: boolean;
         };
         NewAttachment: {
             /** Format: uuid */
@@ -11185,6 +11221,122 @@ export interface operations {
             };
             /** @description Отказ каталога или no_executor_available маршрута */
             422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_conversations_go_native: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NativeStartBody"];
+            };
+        };
+        responses: {
+            /** @description Новая пустая сессия сохранена; запуск воркером ещё не подтверждён */
+            201: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativeStartReceipt"];
+                };
+            };
+            /** @description Неподдерживаемые поля или неверный выбор */
+            400: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Нет сеанса владельца */
+            401: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Запрос не прошёл проверку CSRF */
+            403: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Машина не найдена */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Запуск закрыт, выбор устарел, машина не готова или ключ занят другим запросом */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Рабочая папка или режим разрешений не разрешены */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Хаб недоступен для записи */
+            503: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */
                     "X-Server-Time-Ms"?: number;

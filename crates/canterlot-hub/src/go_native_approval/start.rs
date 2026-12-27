@@ -237,8 +237,7 @@ async fn reserve_start_in_tx(
     revision: Option<&str>,
     limits: &LimitsConfig,
 ) -> Result<Option<NativeStartTicket>, NativeStartError> {
-    let owner = control.scope().owner;
-    let machine = control.scope().machine;
+    let Scope { owner, machine, .. } = request.scope;
     let Some(data_key) = registry.go_native_start_data(control.command_scope()) else {
         return Ok(None);
     };
