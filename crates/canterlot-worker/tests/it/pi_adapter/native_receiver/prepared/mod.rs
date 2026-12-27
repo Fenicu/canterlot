@@ -626,3 +626,47 @@ async fn authenticated_hub_renews_native_pi_input_and_stops_after_reconnect() {
     assert_receiver(execution[0]);
     local.assert_no_key_opens();
 }
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn authenticated_hub_establishes_reserved_native_pi_start_and_stops() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (bench, local, log) = fixture();
+    let mut config = (*local.config).clone();
+    config.pi = Some(bench.cfg.clone());
+    let _other = canterlot_worker::machine::go_native::acquire_profile_lease(
+        &config.data_dir,
+        &local.pins[1 - TARGET].native_profile_id,
+    )
+    .unwrap();
+    crate::native_input::establish_start(
+        pool,
+        config,
+        local.pins[TARGET].clone(),
+        &bench.spec,
+        || {
+            bench
+                .log_frames()
+                .iter()
+                .filter(|row| row["type"] == "prompt")
+                .map(|row| row["message"].as_str().unwrap().to_owned())
+                .collect()
+        },
+        || {
+            observations(&log)
+                .iter()
+                .filter(|row| row["op"] == "exec" && row["login"] == "ready-pi")
+                .count()
+        },
+    )
+    .await;
+    let rows = observations(&log);
+    let execution: Vec<_> = rows
+        .iter()
+        .filter(|row| row["op"] == "exec" && row["login"] == "ready-pi")
+        .collect();
+    assert_eq!(execution.len(), 1);
+    assert_receiver(execution[0]);
+    assert!(bench.log_frames().iter().all(|row| row["type"] != "prompt"));
+    local.assert_no_key_opens();
+}

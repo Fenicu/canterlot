@@ -475,3 +475,69 @@ async fn authenticated_input(pool: sqlx::PgPool, negotiated: bool) {
     assert!(bench.fake.pids().is_empty());
     local.assert_no_key_opens();
 }
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn authenticated_hub_establishes_reserved_native_opencode_start_and_stops() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (bench, local, log) = fixture_with_version("2.6.7");
+    let mut config = (*local.config).clone();
+    config.opencode = Some(OpenCodeConfig {
+        executable: bench.fake.exe.clone(),
+        owner_config: Some(bench.fake.dir.path().join("owner-config")),
+        ..Default::default()
+    });
+    let _other = canterlot_worker::machine::go_native::acquire_profile_lease(
+        &config.data_dir,
+        &local.pins[1 - TARGET].native_profile_id,
+    )
+    .unwrap();
+    crate::native_input::establish_start(
+        pool,
+        config,
+        local.pins[TARGET].clone(),
+        &bench.spec,
+        || {
+            bench
+                .fake
+                .requests()
+                .iter()
+                .filter(|row| row["method"] == "POST" && path_of(row).ends_with("/prompt"))
+                .map(|row| row["body"]["text"].as_str().unwrap().to_owned())
+                .collect()
+        },
+        || {
+            observations(&log)
+                .iter()
+                .filter(|row| {
+                    row["op"] == "serve"
+                        && row["paths"]["TMPDIR"]
+                            .as_str()
+                            .is_some_and(|path| path.starts_with("data/executions/"))
+                })
+                .count()
+        },
+    )
+    .await;
+    let rows = observations(&log);
+    let execution: Vec<_> = rows
+        .iter()
+        .filter(|row| {
+            row["op"] == "serve"
+                && row["paths"]["TMPDIR"]
+                    .as_str()
+                    .is_some_and(|path| path.starts_with("data/executions/"))
+        })
+        .collect();
+    assert_eq!(execution.len(), 1);
+    assert_receiver(execution[0]);
+    assert!(
+        bench
+            .fake
+            .requests()
+            .iter()
+            .all(|row| row["method"] != "POST" || !path_of(row).ends_with("/prompt"))
+    );
+    assert!(bench.fake.pids().is_empty());
+    local.assert_no_key_opens();
+}
