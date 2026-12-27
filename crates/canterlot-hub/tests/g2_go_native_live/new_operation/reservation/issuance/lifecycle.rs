@@ -301,7 +301,15 @@ impl Native {
             .fetch_one(&self.f.pool)
             .await
             .unwrap(),
-            facts: self.input_facts_count().await,
+            facts: sqlx::query_scalar(
+                "select count(*) from go_native_input_facts f
+                   join go_native_reservations r using(command_id)
+                  where r.conversation_id=$1",
+            )
+            .bind(self.conversation)
+            .fetch_one(&self.f.pool)
+            .await
+            .unwrap(),
             input_events: sqlx::query_scalar(
                 "select count(*) from events where conversation_id=$1 and kind in ('input_queued','input_state_changed')",
             )
@@ -317,26 +325,6 @@ impl Native {
             .await
             .unwrap(),
         }
-    }
-
-    async fn input_facts_count(&self) -> i64 {
-        let exists: bool =
-            sqlx::query_scalar("select to_regclass('go_native_input_facts') is not null")
-                .fetch_one(&self.f.pool)
-                .await
-                .unwrap();
-        if !exists {
-            return 0;
-        }
-        sqlx::query_scalar(
-            "select count(*) from go_native_input_facts f
-               join go_native_reservations r using(command_id)
-              where r.conversation_id=$1",
-        )
-        .bind(self.conversation)
-        .fetch_one(&self.f.pool)
-        .await
-        .unwrap()
     }
 }
 
@@ -530,7 +518,14 @@ async fn established_native_launch_admits_one_direct_paid_text_input() {
     .await
     .unwrap();
     assert_eq!(row, (Some(draft.input), false, None, Some("owner".into())));
-    let input: (String, bool, bool, Option<String>, Option<Uuid>, bool) = sqlx::query_as(
+    let input: (
+        String,
+        bool,
+        bool,
+        Option<serde_json::Value>,
+        Option<Uuid>,
+        bool,
+    ) = sqlx::query_as(
         "select state,owner_authored,direct_owner_input,origin,retry_of,service_note
            from inputs where id=$1 and command_id=$2 and conversation_id=$3 and owner_id=$4",
     )
@@ -673,13 +668,17 @@ async fn unestablished_manual_and_changed_launches_refuse_native_input() {
                     .unwrap();
             }
             "revoked" => {
-                sqlx::query(
-                    "update go_native_owner_approvals set state='revoked' where owner_id=$1",
+                let changed = sqlx::query(
+                    "update go_native_owner_approvals
+                        set state='revoked',revoked_at=clock_timestamp()
+                      where owner_id=$1 and state='active'",
                 )
                 .bind(n.owner())
                 .execute(&mut *tx)
                 .await
-                .unwrap();
+                .unwrap()
+                .rows_affected();
+                assert_eq!(changed, 1);
             }
             "closed" => {
                 sqlx::query("update queue_state set closed=true where conversation_id=$1")
@@ -696,13 +695,15 @@ async fn unestablished_manual_and_changed_launches_refuse_native_input() {
                     .unwrap();
             }
             "invalid_generation" => {
-                sqlx::query(
+                let changed = sqlx::query(
                     "update go_native_pair_generations set state='invalid' where owner_id=$1",
                 )
                 .bind(n.owner())
                 .execute(&mut *tx)
                 .await
-                .unwrap();
+                .unwrap()
+                .rows_affected();
+                assert_eq!(changed, 1);
             }
             _ => unreachable!(),
         }
@@ -2356,18 +2357,19 @@ async fn native_input_facts_migration_upgrade_downgrade_manifest_and_privacy(poo
     n.store_start_cj().await;
     n.launch_start_sj().await;
     let sj = n.sj.unwrap();
-    let start_before = n.snapshot().await;
-    assert_eq!(start_before.start_intents, 1);
-    assert_eq!(start_before.reservations, 1);
-    let before: (i64, i64, i64, i64) = sqlx::query_as(
+    let before: (i64, i64, i64, i64, i64) = sqlx::query_as(
         "select (select count(*) from commands),
                 (select count(*) from inputs),
                 (select count(*) from go_native_reservations),
-                (select count(*) from go_native_transfer_intents)",
+                (select count(*) from go_native_transfer_intents),
+                (select count(*) from go_native_journal_facts)",
     )
     .fetch_one(&n.f.pool)
     .await
     .unwrap();
+    assert_eq!(before.2, 1);
+    assert_eq!(before.3, 1);
+    assert_eq!(before.4, 4);
     let new = through(234);
     new.run(&n.f.pool).await.unwrap();
     assert_eq!(schema_newer_than(&n.f.pool, &new).await.unwrap(), None);
@@ -2379,11 +2381,12 @@ async fn native_input_facts_migration_upgrade_downgrade_manifest_and_privacy(poo
         old.run(&n.f.pool).await,
         Err(MigrateError::VersionMissing(234))
     ));
-    let after: (i64, i64, i64, i64) = sqlx::query_as(
+    let after: (i64, i64, i64, i64, i64) = sqlx::query_as(
         "select (select count(*) from commands),
                 (select count(*) from inputs),
                 (select count(*) from go_native_reservations),
-                (select count(*) from go_native_transfer_intents)",
+                (select count(*) from go_native_transfer_intents),
+                (select count(*) from go_native_journal_facts)",
     )
     .fetch_one(&n.f.pool)
     .await

@@ -247,6 +247,18 @@ async fn cancel_local_input(
     delivery: DeliveryState,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    if crate::go_native_approval::lifecycle::is_native_input_command_in_tx(&mut *conn, command_id)
+        .await?
+    {
+        return crate::go_native_approval::lifecycle::cancel_queued_native_input_in_tx(
+            conn,
+            conversation_id,
+            input_id,
+            command_id,
+            correlation_id,
+        )
+        .await;
+    }
     sqlx::query("update inputs set state = 'cancelled', cancel_requested = false where id = $1")
         .bind(input_id)
         .execute(&mut *conn)
@@ -1287,7 +1299,7 @@ async fn target_command(
                                execution_generation, kind, payload, target_command_id, delivery_state)
          select $1, machine_id, conversation_id, execution_id, execution_generation, $3,
                 jsonb_build_object('target_command_id', id, 'target_dispatch_attempt', dispatch_attempt), id, 'pending'
-         from commands where id = $2 and kind in ('deliver_input','go_input') returning machine_id",
+         from commands where id = $2 and kind in ('deliver_input','go_input','go_native_input') returning machine_id",
     )
     .bind(command_id)
     .bind(target_command_id)
@@ -1700,6 +1712,16 @@ pub async fn request_edit_input(
                 // переданное, принятое и отменённое правится только отзывом.
                 return Err(ControlError::InvalidRequest {
                     reason: "input_not_queued",
+                });
+            }
+            if crate::go_native_approval::lifecycle::is_native_input_command_in_tx(
+                &mut *conn,
+                deliver_command_id,
+            )
+            .await?
+            {
+                return Err(ControlError::InvalidRequest {
+                    reason: "native_input_immutable",
                 });
             }
             if revision != expected_revision {
