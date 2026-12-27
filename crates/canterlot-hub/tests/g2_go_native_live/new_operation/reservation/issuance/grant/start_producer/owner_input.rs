@@ -3,6 +3,8 @@ use axum::http::Method;
 use canterlot_hub::{http::router, testkit::TestClient};
 use serde_json::{Value, json};
 
+use super::cancellation::{Boundary, KEY, cancel_request, receipts};
+
 const TEXT: &str = "Synthetic owner input";
 
 struct OwnerInput {
@@ -427,6 +429,103 @@ async fn owner_input_http_pi_delivers_once() {
 #[tokio::test]
 async fn owner_input_http_opencode_delivers_once() {
     delivered("opencode", testkit::db().await).await;
+}
+
+async fn cancel_input(pool: PgPool, harness: &'static str, boundary: Boundary) {
+    let mut native = OwnerInput::start(pool, harness).await;
+    native.establish().await;
+    let client = native
+        .client(ReleaseGates::tests_with_native_input_and_catalog())
+        .as_owner();
+    let path = native.url("inputs");
+    native.put_draft(&client, TEXT).await;
+    let post = |text| client.send(Method::POST, &path, Some(KEY), Some(body(text)));
+    cancel_request(&native.worker.f, post(TEXT), boundary).await;
+    if boundary == Boundary::BeforeReceiptRollback {
+        assert!(receipts(&native.worker.f).await.is_empty());
+        assert_eq!(native.counts().await, (0, 0, 0, 0, 0));
+        native.assert_no_input_frame().await;
+        // При откате запрос с тем же ключом ещё не принят.
+        assert_eq!(post(TEXT).await.status.as_u16(), 201);
+    }
+
+    let [saved]: [Value; 1] = receipts(&native.worker.f)
+        .await
+        .try_into()
+        .expect("one durable Input receipt");
+    assert_eq!(saved["input_seq"], 1);
+    assert_eq!(saved["state"], "queued");
+    assert_eq!(saved["go_account"], MAIN.1);
+    assert_eq!(saved["go_confirmed"], true);
+    let delivery = native.deliver().await;
+    let probe = delivery.correlation.unwrap();
+    let command = delivery.command.unwrap();
+    assert_eq!(command.command_id, saved["command_id"].as_str().unwrap());
+    assert_eq!(command.execution_id, native.execution.to_string());
+    let Some(pb::command::Kind::GoNativeInput(input)) = command.kind else {
+        panic!("ordinary Input fallback after cancellation");
+    };
+    let Some(pb::command::Kind::GoNativeStart(start)) = &native.start.kind else {
+        unreachable!()
+    };
+    assert_eq!(input.binding, start.binding);
+    let input = input.input.unwrap();
+    assert_eq!(input.input_id, saved["input_id"].as_str().unwrap());
+    assert_eq!(input.conversation_id, native.conversation.to_string());
+    assert_eq!(
+        input.content,
+        vec![ContentBlock::Text { text: TEXT.into() }.to_proto()]
+    );
+    let original: (Value, Uuid, Uuid, String) = sqlx::query_as(
+        "select i.owner_response,t.connection_id,p.request_id,a.billing
+           from inputs i
+           join go_native_transfer_intents t using(command_id)
+           join go_native_input_probes p using(issuance_id)
+           join quota_turn_assignments a on a.turn_id=i.command_id
+           where i.id=$1 and i.command_id=$2",
+    )
+    .bind(input.input_id.parse::<Uuid>().unwrap())
+    .bind(command.command_id.parse::<Uuid>().unwrap())
+    .fetch_one(&native.worker.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        original,
+        (
+            saved.clone(),
+            native.worker.f.scope().control,
+            probe.request_id.parse().unwrap(),
+            "paid".into()
+        )
+    );
+
+    let replay = post(TEXT).await;
+    assert_eq!(replay.status.as_u16(), 201);
+    assert_eq!(replay.json::<Value>(), saved);
+    let conflict = post("Different synthetic text").await;
+    assert_eq!(conflict.status.as_u16(), 409);
+    assert_eq!(
+        conflict.json::<Value>()["error"]["code"],
+        "idempotency_conflict"
+    );
+    assert_eq!(native.counts().await, (1, 1, 1, 1, 1));
+    assert_eq!(receipts(&native.worker.f).await, vec![saved]);
+    native.assert_no_input_frame().await;
+}
+
+#[tokio::test]
+async fn owner_input_http_opencode_commit_survives_cancellation() {
+    cancel_input(testkit::db().await, "opencode", Boundary::Commit).await;
+}
+
+#[tokio::test]
+async fn owner_input_http_pi_commit_survives_cancellation() {
+    cancel_input(testkit::db().await, "pi", Boundary::Commit).await;
+}
+
+#[tokio::test]
+async fn owner_input_http_cancelled_before_receipt_allows_fresh_retry() {
+    cancel_input(testkit::db().await, "pi", Boundary::BeforeReceiptRollback).await;
 }
 
 #[tokio::test]

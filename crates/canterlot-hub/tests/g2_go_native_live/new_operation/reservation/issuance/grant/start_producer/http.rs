@@ -6,6 +6,8 @@ use canterlot_hub::{
 };
 use serde_json::{Value, json};
 
+use super::cancellation::{Boundary, KEY, cancel_request, receipts};
+
 const CREATE: &str = "/api/v1/conversations/go-native";
 
 fn client(f: &Fixture, release: ReleaseGates) -> TestClient {
@@ -125,6 +127,128 @@ async fn native_http_opencode() {
 #[tokio::test]
 async fn native_http_pi() {
     creates_exactly_once(testkit::db().await, "pi").await;
+}
+
+fn start_frame(frame: &pb::ControlDown) -> bool {
+    matches!(
+        frame.msg.as_ref(),
+        Some(pb::control_down::Msg::Command(pb::Command {
+            kind: Some(
+                pb::command::Kind::GoNativeStart(_)
+                    | pb::command::Kind::StartExecution(_)
+                    | pb::command::Kind::GoStart(_)
+            ),
+            ..
+        }))
+    )
+}
+
+async fn cancel_create(pool: PgPool, harness: &str, boundary: Boundary) {
+    let (mut g, approval) = ready(pool, harness).await;
+    let f = &mut g.f;
+    let owner = client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
+    let body = selected(f, &owner, harness).await;
+    cancel_request(f, post(&owner, KEY, &body), boundary).await;
+    if boundary == Boundary::BeforeReceiptRollback {
+        assert!(receipts(f).await.is_empty());
+        assert_eq!(counts(f).await, (0, 0, 0, 0, 0, 0, 0));
+        let end = marker(f, Uuid::now_v7());
+        assert!(
+            !drain_until_marker(&mut f.peer, end)
+                .await
+                .iter()
+                .any(start_frame)
+        );
+        // Только теперь этот ключ может принять исходное создание.
+        assert_eq!(post(&owner, KEY, &body).await.status.as_u16(), 201);
+    }
+
+    let [saved]: [Value; 1] = receipts(f)
+        .await
+        .try_into()
+        .expect("one durable Start receipt");
+    let created = &saved["receipt"];
+    assert_eq!(created["started"], false);
+    let id: Uuid = serde_json::from_value(created["conversation_id"].clone()).unwrap();
+    let (execution, command, connection): (Uuid, Uuid, Uuid) = sqlx::query_as(
+        "select r.execution_id,r.command_id,t.connection_id from go_native_reservations r
+         join go_native_transfer_intents t using(command_id) where r.conversation_id=$1 and r.start_anchor",
+    )
+    .bind(id)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(connection, f.scope().control);
+    let first = timeout(WAIT, async {
+        loop {
+            let frame = f.peer.down.message().await.unwrap().expect("live Control");
+            if start_frame(&frame) {
+                break frame;
+            }
+        }
+    })
+    .await;
+
+    let replay = post(&owner, KEY, &body).await;
+    assert_eq!(replay.status.as_u16(), 201);
+    assert_eq!(&replay.json::<Value>(), created);
+    let mut changed = body;
+    changed["workdir"] = json!("/tmp/other");
+    let conflict = post(&owner, KEY, &changed).await;
+    assert_eq!(conflict.status.as_u16(), 409);
+    assert_eq!(
+        conflict.json::<Value>()["error"]["code"],
+        "idempotency_conflict"
+    );
+    let end = marker(f, execution);
+    assert!(
+        !drain_until_marker(&mut f.peer, end)
+            .await
+            .iter()
+            .any(start_frame)
+    );
+    assert_eq!(counts(f).await, (1, 1, 1, 1, 1, 0, 0));
+    assert_eq!(receipts(f).await, vec![saved]);
+
+    let first = first.expect("committed Start must reach the original Control before replay");
+    let Some(pb::control_down::Msg::Command(frame)) = first.msg else {
+        unreachable!()
+    };
+    assert_eq!(frame.command_id, command.to_string());
+    assert_eq!(frame.execution_id, execution.to_string());
+    let Some(pb::command::Kind::GoNativeStart(start)) = frame.kind else {
+        panic!("ordinary Start fallback after cancellation");
+    };
+    let opts = start.start.unwrap();
+    assert_eq!(opts.conversation_id, id.to_string());
+    assert_eq!(
+        (&*opts.harness, &*opts.permission_mode),
+        (harness, "bypass")
+    );
+    assert_eq!(
+        start.binding.unwrap().approval_request_id,
+        approval.request_id.to_string()
+    );
+}
+
+#[tokio::test]
+async fn native_http_opencode_commit_survives_cancellation() {
+    cancel_create(testkit::db().await, "opencode", Boundary::Commit).await;
+}
+
+#[tokio::test]
+async fn native_http_pi_commit_survives_cancellation() {
+    cancel_create(testkit::db().await, "pi", Boundary::Commit).await;
+}
+
+#[tokio::test]
+async fn native_http_cancelled_before_receipt_allows_fresh_retry() {
+    cancel_create(
+        testkit::db().await,
+        "opencode",
+        Boundary::BeforeReceiptRollback,
+    )
+    .await;
 }
 
 #[tokio::test]

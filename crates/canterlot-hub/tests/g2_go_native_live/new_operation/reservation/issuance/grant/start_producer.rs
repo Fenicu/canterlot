@@ -1,4 +1,6 @@
 use super::*;
+#[path = "start_producer/cancellation.rs"]
+mod cancellation;
 #[path = "start_producer/owner_input.rs"]
 mod owner_input;
 use canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1;
