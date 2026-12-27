@@ -1560,6 +1560,58 @@ async fn exclusion_v1_chat_rollback_allows_native_start_after_lock_wait() {
     check_native_start_waits_for_v1_chat(pool, false).await;
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WaiterLockSample {
+    blockers: Vec<i32>,
+    stage: String,
+    wait_type: Option<String>,
+    wait_event: Option<String>,
+    next: Vec<(i32, String, Vec<i32>)>,
+}
+
+async fn sample_backend_lock(
+    conn: &mut sqlx::PgConnection,
+    pid: i32,
+) -> Option<(Vec<i32>, String, Option<String>, Option<String>)> {
+    sqlx::query_as(
+        "select pg_blocking_pids(pid),
+                case when query like '%from conversations%for no key update'
+                       then 'conversation'
+                     when query like '%from queue_state%for update'
+                       then 'queue'
+                     when query like 'select pg_advisory_xact_lock%'
+                       then 'advisory'
+                     else 'other' end,
+                wait_event_type, wait_event
+           from pg_stat_activity
+          where pid=$1 and datname=current_database()",
+    )
+    .bind(pid)
+    .fetch_optional(&mut *conn)
+    .await
+    .unwrap()
+}
+
+async fn sample_refresh_queue_lock(
+    conn: &mut sqlx::PgConnection,
+    pid: i32,
+) -> Option<(Vec<i32>, String, Option<String>, Option<String>)> {
+    sqlx::query_as(
+        "select pg_blocking_pids(pid),
+                case regexp_replace(query, '\\s+', ' ', 'g')
+                  when 'select conversation_id from queue_state where conversation_id=$1 for update'
+                    then 'queue'
+                  else 'other' end,
+                wait_event_type, wait_event
+           from pg_stat_activity
+          where pid=$1 and datname=current_database()",
+    )
+    .bind(pid)
+    .fetch_optional(&mut *conn)
+    .await
+    .unwrap()
+}
+
 async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: bool) {
     let (f, binding) = named_fixture(pool).await;
     let (conversation, execution) = target(&f, &binding).await;
@@ -1574,9 +1626,70 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
         .fetch_one(&mut *waiter_tx)
         .await
         .unwrap();
+    // Отдельный пул из одного соединения закрепляет точный PID проекции активности.
+    let refresh_pool = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(f.pool.connect_options().as_ref().clone())
+        .await
+        .unwrap();
+    let refresh_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&refresh_pool)
+        .await
+        .unwrap();
+    // Фоновая проекция активности берёт очередь раньше разговора. Заранее держим
+    // очередь в транзакции ожидающего, чтобы третья сторона не встала между
+    // держателем привязки и выдающим, но оба замка остались настоящими.
+    let queue_open: Option<bool> = sqlx::query_scalar(
+        "select not closed from queue_state where conversation_id=$1 for update",
+    )
+    .bind(conversation)
+    .fetch_optional(&mut *waiter_tx)
+    .await
+    .unwrap();
+    assert_eq!(queue_open, Some(true));
     write_v1_chat(&mut holder_tx, conversation, &binding)
         .await
         .unwrap();
+    let thresholds = canterlot_hub::activity::Thresholds::from(
+        &canterlot_hub::config::ActivityConfig::default(),
+    );
+    let stale_after = canterlot_hub::config::MachinesConfig::default().metrics_stale_after;
+    let refresh = tokio::spawn(async move {
+        canterlot_hub::activity::refresh_live(
+            &refresh_pool,
+            conversation,
+            &thresholds,
+            stale_after,
+            true,
+            Uuid::now_v7(),
+        )
+        .await
+    });
+    tokio::pin!(refresh);
+    // Ждём именно закреплённый процесс на запросе очереди прямо за ожидающим:
+    // соседний процесс или другой запрос не могут подтвердить эту гонку.
+    let refresh_wait = tokio::select! {
+        result = &mut refresh => {
+            let outcome = match result {
+                Ok(Ok(_)) => "completed",
+                Ok(Err(_)) => "db_error",
+                Err(_) => "join_error",
+            };
+            panic!("activity projection {outcome} before waiting on queue behind waiter {waiter}");
+        }
+        wait = observe_backend(async || {
+            let (blockers, stage, wait_type, wait_event) =
+                sample_refresh_queue_lock(&mut observer, refresh_pid).await?;
+            (blockers == [waiter]
+                && stage == "queue"
+                && wait_type.as_deref() == Some("Lock")
+                && wait_event.is_some())
+                .then_some(())
+        }) => wait,
+    };
+    refresh_wait.unwrap_or_else(|| {
+        panic!("refresh {refresh_pid} did not wait on queue held by waiter {waiter}")
+    });
     let command = start_command(conversation, execution, &binding, "");
     let command_id: Uuid = command.command_id.parse().unwrap();
     let operation = Uuid::now_v7();
@@ -1585,7 +1698,7 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
         (decision, waiter_tx)
     };
     tokio::pin!(waiting);
-    let mut last_unexpected = None;
+    let mut last_unexpected: Option<WaiterLockSample> = None;
     let lock = tokio::select! {
         (decision, _) = &mut waiting => {
             panic!("native reservation completed before the conversation lock was observed (reserved={})",
@@ -1593,45 +1706,68 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
         }
         lock = observe_backend(async || {
             // Снимок активности читается отдельным запросом вне транзакций участников.
-            // Текст запроса используется только для метки этапа.
-            let observed: (Vec<i32>, String, Option<String>, Option<String>) = sqlx::query_as(
-                "with blockers as materialized (select pg_blocking_pids($1) as pids)
-                 select pids,
-                   case when query like 'select id from conversations%for no key update'
-                          then 'conversation'
-                        when query like 'select not closed from queue_state%for update'
-                          then 'queue'
-                        when query like 'select pg_advisory_xact_lock%' then 'advisory'
-                        else 'other' end,
-                   wait_event_type, wait_event
-                 from blockers cross join pg_stat_activity
-                 where pid=$1 and datname=current_database()",
-            )
-            .bind(waiter)
-            .fetch_one(&mut *observer)
-            .await
-            .unwrap();
+            // Текст запроса используется только для закрытой метки этапа.
+            let (blockers, stage, wait_type, wait_event) =
+                sample_backend_lock(&mut observer, waiter).await?;
             // Состояние запроса и список блокировщиков могут обновиться между чтениями.
-            if observed.0 == [holder]
-                && observed.1 == "conversation"
-                && observed.2.as_deref() == Some("Lock")
+            if blockers == [holder]
+                && stage == "conversation"
+                && wait_type.as_deref() == Some("Lock")
             {
-                return Some(observed);
+                return Some(WaiterLockSample {
+                    blockers,
+                    stage,
+                    wait_type,
+                    wait_event,
+                    next: Vec::new(),
+                });
             }
-            if !observed.0.is_empty() {
-                last_unexpected = Some(observed);
+            if !blockers.is_empty() {
+                let changed = match &last_unexpected {
+                    Some(last) => {
+                        last.blockers != blockers
+                            || last.stage != stage
+                            || last.wait_type != wait_type
+                            || last.wait_event != wait_event
+                    }
+                    None => true,
+                };
+                if changed {
+                    let mut next = Vec::new();
+                    for blocker in &blockers {
+                        if let Some((next_blockers, next_stage, _, _)) =
+                            sample_backend_lock(&mut observer, *blocker).await
+                        {
+                            next.push((*blocker, next_stage, next_blockers));
+                        }
+                    }
+                    last_unexpected = Some(WaiterLockSample {
+                        blockers,
+                        stage,
+                        wait_type,
+                        wait_event,
+                        next,
+                    });
+                }
             }
             None
         }) => lock,
     };
-    let (blockers, stage, event_type, event) = lock.unwrap_or_else(|| {
+    let wait = lock.unwrap_or_else(|| {
         panic!(
             "waiter {waiter} did not reach the conversation lock held by {holder}; last unexpected lock observation: {last_unexpected:?}"
         )
     });
     assert!(
-        blockers == [holder] && stage == "conversation" && event_type.as_deref() == Some("Lock"),
-        "waiter {waiter} reached an unexpected lock: stage={stage}, event={event_type:?}/{event:?}, blockers={blockers:?}, expected holder={holder}"
+        wait.blockers == [holder]
+            && wait.stage == "conversation"
+            && wait.wait_type.as_deref() == Some("Lock"),
+        "waiter {waiter} reached an unexpected lock: stage={}, event={:?}/{:?}, blockers={:?}, next={:?}, expected holder={holder}",
+        wait.stage,
+        wait.wait_type,
+        wait.wait_event,
+        wait.blockers,
+        wait.next
     );
     if commit_v1_binding {
         holder_tx.commit().await.unwrap();
@@ -1647,6 +1783,10 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
     );
     // Фиксируем и отказ, чтобы откат теста не скрыл частичную запись.
     waiter_tx.commit().await.unwrap();
+    refresh
+        .await
+        .expect("activity projection task")
+        .expect("concurrent activity projection");
     let stored: (bool, Option<String>, bool, bool) = sqlx::query_as(
         "select exists(select 1 from go_chat_bindings where conversation_id=$1),
                 (select delivery_state from commands where id=$2),

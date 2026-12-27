@@ -3,6 +3,11 @@ use canterlot_hub::ingest::{Ingest, IngestError, IngestOutcome, JournalKind};
 use pb::record_body::Body;
 use sha2::{Digest, Sha256};
 
+const QUEUE_NOT_CLOSED: &str =
+    "select not closed from queue_state where conversation_id=$1 for update";
+const CJ_INTENT_QUEUE: &str = "select q.conversation_id from queue_state q join go_native_reservations r on r.conversation_id=q.conversation_id where r.command_id=$1 and r.machine_id=$2 for update of q";
+const SJ_INTENT_QUEUE: &str = "select q.conversation_id from queue_state q join executions e on e.conversation_id = q.conversation_id join conversations c on c.id = q.conversation_id where e.id = $1 and c.machine_id = $2 for update of q";
+
 struct History {
     f: Fixture,
     conversation: Uuid,
@@ -70,6 +75,24 @@ impl History {
         cmd
     }
 
+    async fn submit_with(
+        &self,
+        pool: &PgPool,
+        kind: JournalKind,
+        journal: Uuid,
+        seq: u64,
+        bodies: Vec<Body>,
+    ) -> Result<IngestOutcome, IngestError> {
+        Ingest::new(pool.clone())
+            .apply_batch(
+                self.f.scope().machine,
+                &Sha256::digest(self.f.machine.token.as_bytes()),
+                kind,
+                &batch(journal, seq, bodies),
+            )
+            .await
+    }
+
     async fn submit(
         &self,
         kind: JournalKind,
@@ -77,13 +100,7 @@ impl History {
         seq: u64,
         bodies: Vec<Body>,
     ) -> Result<IngestOutcome, IngestError> {
-        Ingest::new(self.f.pool.clone())
-            .apply_batch(
-                self.f.scope().machine,
-                &Sha256::digest(self.f.machine.token.as_bytes()),
-                kind,
-                &batch(journal, seq, bodies),
-            )
+        self.submit_with(&self.f.pool, kind, journal, seq, bodies)
             .await
     }
 
@@ -117,13 +134,27 @@ impl History {
             .bind(cmd.command_id.parse::<Uuid>().unwrap()).fetch_all(&self.f.pool).await.unwrap()
     }
 
-    async fn commit(&self, kind: JournalKind, journal: Uuid, seq: u64, records: Vec<Body>) {
+    async fn commit_with(
+        &self,
+        pool: &PgPool,
+        kind: JournalKind,
+        journal: Uuid,
+        seq: u64,
+        records: Vec<Body>,
+    ) {
         let last = seq + records.len() as u64 - 1;
         assert_eq!(
-            self.submit(kind, journal, seq, records).await.unwrap(),
+            self.submit_with(pool, kind, journal, seq, records)
+                .await
+                .unwrap(),
             IngestOutcome::Committed { up_to_seq: last }
         );
         assert_eq!(self.cursor(journal).await, Some(last as i64));
+    }
+
+    async fn commit(&self, kind: JournalKind, journal: Uuid, seq: u64, records: Vec<Body>) {
+        self.commit_with(&self.f.pool, kind, journal, seq, records)
+            .await;
     }
 
     async fn ordinary(&self) -> Uuid {
@@ -480,14 +511,19 @@ fn launch(execution: Uuid) -> Vec<Body> {
 }
 
 impl History {
-    async fn stored_start(&self) {
-        self.commit(
+    async fn stored_start_with(&self, pool: &PgPool) {
+        self.commit_with(
+            pool,
             JournalKind::Cj,
             self.cj,
             1,
             vec![stored(&self.start.command_id, 1)],
         )
         .await;
+    }
+
+    async fn stored_start(&self) {
+        self.stored_start_with(&self.f.pool).await;
     }
 
     async fn execution_state(&self) -> String {
@@ -867,26 +903,57 @@ async fn admission_rechecks_the_execution_after_waiting_for_the_queue() {
     let pool = testkit::db().await;
     let h = History::new(pool, true).await;
     check_launch(&h, true).await;
+    assert!(
+        h.established().await,
+        "control: unchanged launch must stay eligible"
+    );
+    let conversation = h.conversation;
+    let execution = h.execution;
     let mut writer = h.f.pool.begin().await.unwrap();
-    let pid = sqlx::query_scalar(
-        "select pg_backend_pid() from queue_state where conversation_id=$1 for update",
-    )
-    .bind(h.conversation)
-    .fetch_one(&mut *writer)
-    .await
-    .unwrap();
+    let holder = locks::hold_queue(&mut writer, conversation).await;
     let mut observer = h.f.pool.acquire().await.unwrap();
+
+    // Контролируемый более ранний ожидающий очереди: ожидаемый процесс должен
+    // действительно ждать за ним, а не обгонять его в очереди блокировок.
+    let mut contender = h.f.pool.begin().await.unwrap();
+    let contender_pid = locks::pid(&mut contender).await;
+    let competing = async move {
+        let open = sqlx::query_scalar::<_, bool>(QUEUE_NOT_CLOSED)
+            .bind(conversation)
+            .fetch_one(&mut *contender)
+            .await
+            .unwrap();
+        contender.rollback().await.unwrap();
+        open
+    };
+    tokio::pin!(competing);
+    let contender_observed = {
+        let barrier = wait_for_issuance_lock(
+            &mut observer,
+            contender_pid,
+            holder,
+            conversation,
+            "contender_queue",
+            QUEUE_NOT_CLOSED,
+        );
+        tokio::pin!(barrier);
+        tokio::select! {
+            biased;
+            open = &mut competing => panic!("controlled queue contender completed early (open={open})"),
+            observed = &mut barrier => observed,
+        }
+    };
+    assert!(contender_observed.matched());
+
     let mut tx = h.f.pool.begin().await.unwrap();
-    let waiter = sqlx::query_scalar("select pg_backend_pid()")
-        .fetch_one(&mut *tx)
-        .await
-        .unwrap();
-    let check = async {
+    let waiter = locks::pid(&mut tx).await;
+    let history = &h;
+    let check = async move {
         let result = testkit::native_start_established_in_tx(
             &mut tx,
-            &h.f.hub.registry,
-            h.control(),
-            h.key(),
+            &history.f.hub.registry,
+            history.control(),
+            history.key(),
             &LimitsConfig::default(),
         )
         .await
@@ -894,22 +961,42 @@ async fn admission_rechecks_the_execution_after_waiting_for_the_queue() {
         tx.rollback().await.unwrap();
         result
     };
-    let retire = async {
-        wait_for_issuance_lock(
+    tokio::pin!(check);
+    let observed = {
+        let barrier = wait_for_issuance_lock(
             &mut observer,
-            pid,
-            Some(waiter),
-            "select not closed from queue_state%for update",
-        )
-        .await;
-        sqlx::query("update executions set state='stopping' where id=$1")
-            .bind(h.execution)
-            .execute(&mut *writer)
-            .await
-            .unwrap();
-        writer.commit().await.unwrap();
+            waiter,
+            holder,
+            conversation,
+            "admission_queue",
+            QUEUE_NOT_CLOSED,
+        );
+        tokio::pin!(barrier);
+        tokio::select! {
+            biased;
+            result = &mut check => panic!("admission completed before waiting for queue (eligible={result})"),
+            observed = &mut barrier => observed,
+        }
     };
-    let (eligible, ()) = tokio::join!(check, retire);
+    assert!(observed.matched());
+    assert_ne!(
+        observed.blockers,
+        [holder],
+        "admission waiter was not behind the earlier competing waiter"
+    );
+    sqlx::query("update executions set state='stopping' where id=$1")
+        .bind(execution)
+        .execute(&mut *writer)
+        .await
+        .unwrap();
+    writer.commit().await.unwrap();
+    let open = timeout(WAIT, competing)
+        .await
+        .expect("controlled queue contender after holder release");
+    assert!(open);
+    let eligible = timeout(WAIT, check)
+        .await
+        .expect("admission after retirement queue release");
     assert!(!eligible);
 }
 
@@ -1048,6 +1135,8 @@ async fn sj_changed_replay_disputes_running_without_replacing_it() {
 }
 
 async fn journal_during_intent(h: &History, cj_first: bool) {
+    let conversation = h.conversation;
+    let execution = h.execution;
     let mut observer = h.f.pool.acquire().await.unwrap();
     let mut writer = h.f.pool.begin().await.unwrap();
     let holder = sqlx::query_scalar("select pg_backend_pid()")
@@ -1058,27 +1147,91 @@ async fn journal_during_intent(h: &History, cj_first: bool) {
         record_intent(&h.f, &mut writer, h.control(), h.key(), Uuid::now_v7()).await,
         Some(testkit::TransferIntentResult::Recorded)
     );
-    let sj = Uuid::now_v7();
-    let first = async {
-        if cj_first {
-            h.stored_start().await;
-        } else {
-            h.commit(JournalKind::Sj, sj, 1, launch(h.execution)).await;
+    let ingest_pool = locks::dedicated_pool(&h.f.pool, 1).await;
+    let ingest_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&ingest_pool)
+        .await
+        .unwrap();
+
+    let mut contender = h.f.pool.begin().await.unwrap();
+    let contender_pid = locks::pid(&mut contender).await;
+    let competing = async move {
+        let open = sqlx::query_scalar::<_, bool>(QUEUE_NOT_CLOSED)
+            .bind(conversation)
+            .fetch_one(&mut *contender)
+            .await
+            .unwrap();
+        contender.rollback().await.unwrap();
+        open
+    };
+    tokio::pin!(competing);
+    let contender_observed = {
+        let barrier = wait_for_issuance_lock(
+            &mut observer,
+            contender_pid,
+            holder,
+            conversation,
+            "contender_queue",
+            QUEUE_NOT_CLOSED,
+        );
+        tokio::pin!(barrier);
+        tokio::select! {
+            biased;
+            open = &mut competing => panic!("controlled queue contender completed early (open={open})"),
+            observed = &mut barrier => observed,
         }
     };
-    let publish = async {
-        wait_for_issuance_lock(
-            &mut observer,
-            holder,
-            None,
-            "select %from queue_state q%for update of q",
-        )
-        .await;
-        writer.commit().await.unwrap();
+    assert!(contender_observed.matched());
+
+    let sj = Uuid::now_v7();
+    let (statement, stage) = if cj_first {
+        (CJ_INTENT_QUEUE, "cj_receipt_queue")
+    } else {
+        (SJ_INTENT_QUEUE, "sj_start_queue")
     };
-    tokio::join!(first, publish);
+    let ingest = ingest_pool.clone();
+    let first = async {
+        if cj_first {
+            h.stored_start_with(&ingest).await;
+        } else {
+            h.commit_with(&ingest, JournalKind::Sj, sj, 1, launch(execution))
+                .await;
+        }
+    };
+    tokio::pin!(first);
+    let observed = {
+        let barrier = wait_for_issuance_lock(
+            &mut observer,
+            ingest_pid,
+            holder,
+            conversation,
+            stage,
+            statement,
+        );
+        tokio::pin!(barrier);
+        tokio::select! {
+            biased;
+            () = &mut first => panic!("journal operation completed before waiting for queue behind holder {holder}"),
+            observed = &mut barrier => observed,
+        }
+    };
+    assert!(observed.matched());
+    assert_ne!(
+        observed.blockers,
+        [holder],
+        "real Ingest waiter was not behind the earlier competing queue waiter"
+    );
+    writer.commit().await.unwrap();
+    let open = timeout(WAIT, competing)
+        .await
+        .expect("controlled queue contender after intent commit");
+    assert!(open);
+    timeout(WAIT, first)
+        .await
+        .expect("Ingest after intent commit");
+    ingest_pool.close().await;
     if cj_first {
-        h.commit(JournalKind::Sj, sj, 1, launch(h.execution)).await;
+        h.commit(JournalKind::Sj, sj, 1, launch(execution)).await;
     } else {
         h.stored_start().await;
     }
