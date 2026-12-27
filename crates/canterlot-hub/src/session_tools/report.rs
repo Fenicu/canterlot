@@ -37,12 +37,16 @@ struct Staleness {
     reset_passed: bool,
 }
 
+fn reset_passed(state: &crate::limits::WindowState, now: chrono::DateTime<Utc>) -> bool {
+    state.resets_at.is_some_and(|at| at <= now)
+}
+
 fn staleness(
     state: &crate::limits::WindowState,
     now: chrono::DateTime<Utc>,
     stale_after: std::time::Duration,
 ) -> Staleness {
-    let reset_passed = state.resets_at.is_some_and(|at| at <= now);
+    let reset_passed = reset_passed(state, now);
     // Статус окна есть у именованного Go. Прежний отчёт округляет возраст до секунд.
     let too_old = if state.status.is_some() {
         subscription_readings::reading_is_stale(state.observed_at, now, stale_after)
@@ -182,6 +186,17 @@ fn subscription_line(
     ] {
         parts.push(match window {
             Some(window) => {
+                // После сбоя в карточке показан прошлый замер даже до истечения срока.
+                let past = if window.historical || reading.last_good_retained {
+                    " had"
+                } else {
+                    ""
+                };
+                let reset = if state.as_ref().is_some_and(|s| reset_passed(s, now)) {
+                    "reset already passed at"
+                } else {
+                    "reset at"
+                };
                 let historical = if window.historical {
                     " (historical)"
                 } else {
@@ -199,7 +214,7 @@ fn subscription_line(
                     .map(|forecast| forecast_text(forecast, now))
                     .unwrap_or_default();
                 format!(
-                    "{name} window {}% remaining{historical}, reset at {}{restriction}{forecast}",
+                    "{name} window{past} {}% remaining{historical}, {reset} {}{restriction}{forecast}",
                     window.remaining_percent, window.resets_at
                 )
             }
