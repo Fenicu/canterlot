@@ -532,3 +532,5 @@ pub(super) async fn protect_launch_journals(
         .fetch_one(conn)
         .await
 }
+
+pub(crate) mod applied_history;

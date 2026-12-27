@@ -1479,6 +1479,9 @@ pub use crate::go_native_approval::reservation::issuance::{
     record_transfer_intent_in_tx as record_native_transfer_intent_in_tx,
 };
 
+pub use crate::go_native_approval::journal::applied_history::{
+    AppliedHistory, AppliedHistoryRequest, applied_history_in_tx,
+};
 pub use crate::go_native_approval::journal::established_in_tx as native_start_established_in_tx;
 
 pub use crate::go_native_approval::lifecycle::{

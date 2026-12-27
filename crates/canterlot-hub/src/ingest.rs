@@ -14,8 +14,9 @@ use canterlot_proto::{
     },
     worker::v1::{
         AdapterDiagnostic, DecisionApplied, DecisionNotApplied, DecisionTransmissionStarted,
-        DecisionUnconfirmed, ForkCut, Hello, JournalCommitted, JournalRecords, ReconcileReport,
-        RequestClosed, RequestOpened, RunEnd, RunFinished, WithdrawRefused, record_body::Body,
+        DecisionUnconfirmed, ForkCut, Hello, JournalCommitted, JournalRecord, JournalRecords,
+        ReconcileReport, RequestClosed, RequestOpened, RunEnd, RunFinished, WithdrawRefused,
+        record_body::Body,
     },
 };
 use prost::Message;
@@ -34,7 +35,7 @@ use crate::{
     events::{self, NewEvent, Scope},
     executions::{self, ExecutionError},
     go_native_approval::{
-        journal::{self as native_journal, Receipt as NativeReceipt},
+        journal::{self as native_journal, Receipt as NativeReceipt, applied_history},
         lifecycle::terminal::{self as native_terminal, Retirement},
     },
     model::{ExecutionState, HoldReason, InputState},
@@ -572,6 +573,12 @@ impl Ingest {
         } else {
             None
         };
+        let screened = applied_history::Journal {
+            machine: machine_id,
+            id: journal_id,
+        };
+        self.screen_older_replays(credential, screened, batch, up_to_seq)
+            .await?;
         let mut execution_id = None;
         let mut reused = Vec::new();
         for record in &batch.records {
@@ -666,6 +673,13 @@ impl Ingest {
                         let _ = tx.rollback().await;
                         return Err(error.into());
                     }
+                }
+                let mismatch = record.seq == up_to_seq
+                    && last_digest
+                        .as_ref()
+                        .is_some_and(|expected| Some(expected) != digest.as_ref());
+                if mismatch || record.seq < up_to_seq {
+                    applied_history::screen_replay(&mut tx, screened, record, mismatch).await?;
                 }
                 tx.commit().await?;
                 continue;
@@ -777,12 +791,8 @@ impl Ingest {
                     }
                 }
             };
-            if let Err(error) = sqlx::query("update journal_cursors set committed_seq = $3, last_record_digest = $4, updated_at = clock_timestamp() where machine_id = $1 and journal_id = $2")
-                        .bind(machine_id).bind(journal_id).bind(seq).bind(&digest).execute(&mut *tx).await
-                    {
-                        let _ = tx.rollback().await;
-                        return Err(error.into());
-                    }
+            applied_history::screen(&mut tx, screened, record, Some(ignored), None).await?;
+            applied_history::advance(&mut tx, screened, seq, digest.as_deref()).await?;
             tx.commit().await?;
             progress.refused_seq = None;
             up_to_seq = record.seq;
@@ -799,6 +809,34 @@ impl Ingest {
             self.trigger_dispatcher(machine_id).await?;
         }
         Ok(IngestOutcome::Committed { up_to_seq })
+    }
+
+    async fn screen_older_replays(
+        &self,
+        credential: &[u8],
+        journal: applied_history::Journal,
+        batch: &JournalRecords,
+        head: u64,
+    ) -> Result<(), IngestError> {
+        let older: Vec<_> = batch
+            .records
+            .iter()
+            .filter(|record| record.seq < head)
+            .collect();
+        if older.is_empty() {
+            return Ok(());
+        }
+        let candidates = applied_history::replay_candidates(&self.pool, journal, &older).await?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let mut tx = crate::db::begin(&self.pool).await?;
+        require_active(&mut tx, journal.machine, credential).await?;
+        for record in candidates {
+            applied_history::screen_replay(&mut tx, journal, record, false).await?;
+        }
+        tx.commit().await?;
+        Ok(())
     }
 
     /// Номера выше потерянной точки обрезки, выданные заново: каждому пишется
@@ -855,6 +893,12 @@ impl Ingest {
         if batch.records.is_empty() {
             return Ok(IngestOutcome::Committed { up_to_seq });
         }
+        let screened = applied_history::Journal {
+            machine: machine_id,
+            id: journal_id,
+        };
+        self.screen_older_replays(credential, screened, batch, up_to_seq)
+            .await?;
         let limit_records = batch.records.iter().any(|record| {
             matches!(
                 record.body.as_ref().and_then(|b| b.body.as_ref()),
@@ -881,7 +925,7 @@ impl Ingest {
             None
         };
         let mut reused = Vec::new();
-        let pending: Vec<(canterlot_proto::worker::v1::JournalRecord, Option<Vec<u8>>)> = batch
+        let pending: Vec<(JournalRecord, Option<Vec<u8>>)> = batch
             .records
             .iter()
             .filter_map(|record| {
@@ -915,6 +959,8 @@ impl Ingest {
         let refused_in = refused.clone();
         let outcome = crate::db::in_tx::<SjBatchOutcome, IngestError, _>(&pool, move |conn| {
             Box::pin(async move {
+        let mut recently_screened = Vec::new();
+        let mut replays = Vec::new();
         let mut locked = false;
         let mut initial_seq = up_to_seq;
         let mut ignored_count = 0;
@@ -1455,16 +1501,19 @@ impl Ingest {
             }
             if record.seq <= up_to_seq {
                 // Номер закоммичен, а запись с ним пришла снова с другим digest.
-                if record.seq == up_to_seq
+                let mismatch = record.seq == up_to_seq
                     && last_digest
                         .as_ref()
-                        .is_some_and(|expected| Some(expected) != digest.as_ref())
-                {
+                        .is_some_and(|expected| Some(expected) != digest.as_ref());
+                if mismatch {
                     native_journal::dispute(conn, machine_id, journal_id, record.seq as i64).await?;
                     diagnostics.push((
                         "journal_record_mismatch",
                         json!({"journal_id": journal_id, "seq": record.seq}),
                     ));
+                }
+                if mismatch || record.seq < up_to_seq {
+                    replays.push((record, mismatch));
                 }
                 if savepoints {
                     sqlx::query("release savepoint sj_record")
@@ -1586,6 +1635,7 @@ impl Ingest {
                             .execute(&mut *conn)
                             .await?;
                     }
+                    recently_screened.push((record, ignored, execution_id));
                     up_to_seq = record.seq;
                     last_digest = digest.clone();
                     ignored_count += u64::from(ignored);
@@ -1607,8 +1657,7 @@ impl Ingest {
             }
         }
         if up_to_seq > initial_seq {
-            sqlx::query("update journal_cursors set committed_seq = $2, last_record_digest = $3, updated_at = clock_timestamp() where journal_id = $1")
-                .bind(journal_id).bind(up_to_seq as i64).bind(last_digest).execute(&mut *conn).await?;
+            applied_history::advance(conn, screened, up_to_seq as i64, last_digest.as_deref()).await?;
         }
         for execution in touched {
             sqlx::query("update executions set last_event_at=clock_timestamp() where id=$1")
@@ -1641,6 +1690,12 @@ impl Ingest {
             )
             .await?;
         }
+            for (record, ignored, execution) in recently_screened {
+                applied_history::screen(conn, screened, record, Some(ignored), execution).await?;
+            }
+            for (record, mismatch) in replays {
+                applied_history::screen_replay(conn, screened, record, mismatch).await?;
+            }
             Ok((
                 changed_limits,
                 up_to_seq,
@@ -3802,6 +3857,11 @@ impl Ingest {
             .body
             .as_ref()
             .map(|body| Sha256::digest(body.encode_to_vec()).to_vec());
+        let record = record.clone();
+        let screened = applied_history::Journal {
+            machine: machine_id,
+            id: journal_id,
+        };
         let committed = i64::try_from(seq).map_err(|_| IngestError::InvalidRecord)?;
         let credential = credential.to_owned();
         let event_type = format!("{error} seq={seq}");
@@ -3834,15 +3894,7 @@ impl Ingest {
                     correlation_id,
                 )
                 .await?;
-                sqlx::query(
-                    "update journal_cursors set committed_seq = $2, last_record_digest = $3,
-                         updated_at = clock_timestamp() where journal_id = $1",
-                )
-                .bind(journal_id)
-                .bind(committed)
-                .bind(digest)
-                .execute(&mut *conn)
-                .await?;
+                applied_history::advance(conn, screened, committed, digest.as_deref()).await?;
                 execution_event(
                     &mut *conn,
                     &run,
@@ -3851,6 +3903,7 @@ impl Ingest {
                     correlation_id,
                 )
                 .await?;
+                applied_history::screen(conn, screened, &record, None, Some(execution)).await?;
                 Ok(true)
             })
         })
