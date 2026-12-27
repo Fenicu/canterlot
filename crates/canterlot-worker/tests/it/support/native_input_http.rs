@@ -5,7 +5,7 @@ use serde_json::{Value, json};
 
 pub(super) fn owner_client(hub: &TestHub) -> TestClient {
     let mut app = hub.app().clone();
-    app.release = ReleaseGates::tests_with_go_native_execution();
+    app.release = ReleaseGates::tests_with_native_input_and_catalog();
     TestClient::in_process(canterlot_hub::http::router(app)).as_owner()
 }
 

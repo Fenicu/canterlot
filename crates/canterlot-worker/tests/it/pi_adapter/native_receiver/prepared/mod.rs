@@ -714,6 +714,13 @@ async fn g2_622_pi_http_start_settles_first_paid_input() {
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn g2_622_pi_http_start_and_http_input_settle_once() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::HttpInput).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn g2_622_pi_http_start_records_prevented_handoff() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(pool, crate::native_input::InputPath::HttpPrevent).await;
