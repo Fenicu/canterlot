@@ -1,7 +1,8 @@
 use super::{
     GO_SUBSCRIPTION, Kind, LockedQueue, PauseReason, RunSlot, decode_native_command,
-    journal_lost_in_tx, load_native_input_base_in_tx, native_input_authority_in_tx,
-    native_launch_journal_in_tx, valid_native_cj_journal_in_tx, validate_native_input_command,
+    historical_launch_journal_in_tx, journal_lost_in_tx, load_native_input_base_in_tx,
+    native_input_authority_in_tx, native_launch_journal_in_tx, valid_native_cj_journal_in_tx,
+    validate_native_input_command,
 };
 use crate::blocks::ExecutionRef;
 use sqlx::PgConnection;
@@ -12,13 +13,12 @@ pub(crate) enum Retirement<'a> {
     WorkerDrained { cj: Uuid },
 }
 
-/// Супервизор пишет закрытие после последнего факта поколения. Если он погиб
-/// до закрытия, воркер сообщает подтверждённую гибель или перезагрузку только
-/// после выдачи доступного хвоста SJ. Во втором случае хвост может быть неполон,
-/// но вернуть исполнение уже нельзя. Эти границы освобождают место, не доказывая
-/// ни передачу, ни её отсутствие.
+/// После потери владения обычный исход из SJ может быть отклонён, а сам
+/// журнал уже закрыт к приходу подтверждения гибели или перезагрузки из CJ.
+/// Воркер сообщает исход после выдачи доступного хвоста SJ. Связь с запуском
+/// проверяем по началу SJ. Ни одна из границ не доказывает передачу или её отсутствие.
 ///
-/// Курсор SJ уже взят напрямую либо перед очередью на пути конца из CJ.
+/// Курсор открытого SJ взят напрямую либо перед очередью на пути конца из CJ.
 /// Под очередью читаем назначение без нового замка пары и ничего в нём не меняем.
 pub(crate) async fn release_in_tx(
     conn: &mut PgConnection,
@@ -114,19 +114,24 @@ pub(crate) async fn release_in_tx(
     let Some(outcome) = terminal_outcome else {
         return Ok(false);
     };
-    let Some(sj) =
-        native_launch_journal_in_tx(conn, run.machine_id, run.execution_id, generation).await?
-    else {
-        return Ok(false);
-    };
     let closes_execution = match retirement {
         Retirement::SupervisorClosed { journal, reason } => {
-            sj == journal
-                && (outcome == reason || (outcome == "hibernated" && reason == "user_stop"))
-                && !journal_lost_in_tx(conn, sj).await?
+            (outcome == reason || (outcome == "hibernated" && reason == "user_stop"))
+                && native_launch_journal_in_tx(conn, run.machine_id, run.execution_id, generation)
+                    .await?
+                    == Some(journal)
+                && !journal_lost_in_tx(conn, journal).await?
         }
         Retirement::WorkerDrained { cj } => {
             valid_native_cj_journal_in_tx(conn, run.machine_id, cj).await?
+                && historical_launch_journal_in_tx(
+                    conn,
+                    run.machine_id,
+                    run.execution_id,
+                    generation,
+                )
+                .await?
+                .is_some()
         }
     };
     if !closes_execution {
