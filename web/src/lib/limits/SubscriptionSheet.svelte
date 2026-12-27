@@ -104,7 +104,7 @@
       {/if}
       {#each pair.windows as window (window.id)}
         <div class="block" data-window={window.id} data-state={window.state} data-tone={window.tone}>
-          <div class="row"><span>{window.label}{#if window.meter.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}</span><b>{value(window)}{#if pair.subscription && window.state === 'stale'} · устарело{/if}</b></div>
+          <div class="row"><span>{window.label}{#if window.meter.limited}<span class="limited" data-window-status="rate_limited">&#32;· ограничено</span>{/if}</span><b>{value(window)}{pair.subscription && window.state === 'stale' ? ' · устарело' : ''}</b></div>
           {#if window.state === 'live' || window.state === 'stale'}
             <span class="gauge"><Gauge value={window.meter.fill} tone={window.tone} quiet dim={window.state === 'stale'} label="{pair.name}, {window.label}" /></span>
           {/if}
