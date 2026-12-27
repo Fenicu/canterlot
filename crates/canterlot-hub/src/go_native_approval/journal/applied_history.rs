@@ -13,6 +13,7 @@ pub use proof::{AppliedHistory, AppliedHistoryRequest, applied_history_in_tx};
 pub(crate) struct Journal {
     pub machine: Uuid,
     pub id: Uuid,
+    pub active: bool,
 }
 
 fn body(record: &JournalRecord) -> Option<&Body> {
@@ -179,6 +180,9 @@ pub(crate) async fn screen(
     ignored: Option<bool>,
     execution: Option<Uuid>,
 ) -> Result<(), sqlx::Error> {
+    if !journal.active {
+        return Ok(());
+    }
     let subject = body(record).and_then(subject);
     let fallback = if ignored.is_none() || matches!(&subject, Some((Target::Execution(_), _))) {
         execution
@@ -230,6 +234,9 @@ pub(crate) async fn screen_replay(
     record: &JournalRecord,
     known_mismatch: bool,
 ) -> Result<(), sqlx::Error> {
+    if !journal.active {
+        return Ok(());
+    }
     let seq = record.seq as i64;
     let original: Vec<(Uuid, String, Option<Vec<u8>>)> = sqlx::query_as(
         "select s.command_id,s.class,s.equality_tag
@@ -296,6 +303,20 @@ pub(crate) async fn advance(
     seq: i64,
     digest: Option<&[u8]>,
 ) -> Result<(), sqlx::Error> {
+    #[cfg(any(test, feature = "testkit"))]
+    if !journal.active {
+        sqlx::query(
+            "update journal_cursors set committed_seq=$3, last_record_digest=$4, updated_at=clock_timestamp()
+              where machine_id=$1 and journal_id=$2",
+        )
+        .bind(journal.machine)
+        .bind(journal.id)
+        .bind(seq)
+        .bind(digest)
+        .execute(conn)
+        .await?;
+        return Ok(());
+    }
     sqlx::query(
         "update journal_cursors
             set native_screen_floor=coalesce(native_screen_floor,committed_seq+1),

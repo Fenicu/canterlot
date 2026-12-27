@@ -147,6 +147,8 @@ pub struct Ingest {
     limits: crate::config::LimitsConfig,
     prices: crate::pricing::PriceBook,
     ignored: Arc<AtomicU64>,
+    #[cfg(any(test, feature = "testkit"))]
+    native_screen_available: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "testkit")]
     pub(crate) limits_report_completions: crate::testkit::LimitsReportCompletions,
     #[cfg(feature = "fault-injection")]
@@ -179,6 +181,8 @@ impl Ingest {
             limits: Default::default(),
             prices: Default::default(),
             ignored: Arc::new(AtomicU64::new(0)),
+            #[cfg(any(test, feature = "testkit"))]
+            native_screen_available: Default::default(),
             #[cfg(feature = "testkit")]
             limits_report_completions: Default::default(),
             #[cfg(feature = "fault-injection")]
@@ -573,10 +577,7 @@ impl Ingest {
         } else {
             None
         };
-        let screened = applied_history::Journal {
-            machine: machine_id,
-            id: journal_id,
-        };
+        let screened = self.journal_screen(machine_id, journal_id).await?;
         self.screen_older_replays(credential, screened, batch, up_to_seq)
             .await?;
         let mut execution_id = None;
@@ -632,11 +633,11 @@ impl Ingest {
             }
             if record.seq <= up_to_seq {
                 // Номер уже закоммичен, а запись с ним пришла снова с другим digest.
-                if record.seq == up_to_seq
+                let mismatch = record.seq == up_to_seq
                     && last_digest
                         .as_ref()
-                        .is_some_and(|expected| Some(expected) != digest.as_ref())
-                {
+                        .is_some_and(|expected| Some(expected) != digest.as_ref());
+                if mismatch {
                     if let Err(error) =
                         native_journal::dispute(&mut tx, machine_id, journal_id, record.seq as i64)
                             .await
@@ -674,10 +675,6 @@ impl Ingest {
                         return Err(error.into());
                     }
                 }
-                let mismatch = record.seq == up_to_seq
-                    && last_digest
-                        .as_ref()
-                        .is_some_and(|expected| Some(expected) != digest.as_ref());
                 if mismatch || record.seq < up_to_seq {
                     applied_history::screen_replay(&mut tx, screened, record, mismatch).await?;
                 }
@@ -811,6 +808,35 @@ impl Ingest {
         Ok(IngestOutcome::Committed { up_to_seq })
     }
 
+    async fn journal_screen(
+        &self,
+        machine: Uuid,
+        id: Uuid,
+    ) -> Result<applied_history::Journal, IngestError> {
+        // Проверки прежних миграций намеренно запускают приём на
+        // промежуточной схеме. Пока там нет 0236, свидетельства не создаются.
+        // В рабочем бинаре миграция обязательна до запуска приёма.
+        #[cfg(any(test, feature = "testkit"))]
+        let active = if self.native_screen_available.load(Ordering::Relaxed) {
+            true
+        } else {
+            let present =
+                sqlx::query_scalar("select to_regclass('go_native_screened_records') is not null")
+                    .fetch_one(&self.pool)
+                    .await?;
+            self.native_screen_available
+                .store(present, Ordering::Relaxed);
+            present
+        };
+        #[cfg(not(any(test, feature = "testkit")))]
+        let active = true;
+        Ok(applied_history::Journal {
+            machine,
+            id,
+            active,
+        })
+    }
+
     async fn screen_older_replays(
         &self,
         credential: &[u8],
@@ -818,6 +844,9 @@ impl Ingest {
         batch: &JournalRecords,
         head: u64,
     ) -> Result<(), IngestError> {
+        if !journal.active {
+            return Ok(());
+        }
         let older: Vec<_> = batch
             .records
             .iter()
@@ -893,10 +922,7 @@ impl Ingest {
         if batch.records.is_empty() {
             return Ok(IngestOutcome::Committed { up_to_seq });
         }
-        let screened = applied_history::Journal {
-            machine: machine_id,
-            id: journal_id,
-        };
+        let screened = self.journal_screen(machine_id, journal_id).await?;
         self.screen_older_replays(credential, screened, batch, up_to_seq)
             .await?;
         let limit_records = batch.records.iter().any(|record| {
@@ -3858,10 +3884,7 @@ impl Ingest {
             .as_ref()
             .map(|body| Sha256::digest(body.encode_to_vec()).to_vec());
         let record = record.clone();
-        let screened = applied_history::Journal {
-            machine: machine_id,
-            id: journal_id,
-        };
+        let screened = self.journal_screen(machine_id, journal_id).await?;
         let committed = i64::try_from(seq).map_err(|_| IngestError::InvalidRecord)?;
         let credential = credential.to_owned();
         let event_type = format!("{error} seq={seq}");
