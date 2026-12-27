@@ -1,4 +1,6 @@
 use super::*;
+#[path = "start_producer/owner_input.rs"]
+mod owner_input;
 use canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1;
 use testkit::{NativeStartRequest, NativeStartTicket};
 
