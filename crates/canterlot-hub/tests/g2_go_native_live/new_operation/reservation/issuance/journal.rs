@@ -533,6 +533,72 @@ impl History {
             .await
             .unwrap()
     }
+
+    async fn report(self, truncated: Vec<pb::JournalTruncation>) -> Self {
+        let History {
+            f,
+            conversation,
+            execution,
+            binding,
+            start,
+            operation,
+            cj,
+        } = self;
+        let f = super::lifecycle::rehandshake_with_truncated(f, truncated).await;
+        let h = Self {
+            f,
+            conversation,
+            execution,
+            binding,
+            start,
+            operation,
+            cj,
+        };
+        assert!(
+            super::lifecycle::live_approval_proof(&h.f, &h.binding).await,
+            "replacement Control must keep ordinary live approval eligibility"
+        );
+        h
+    }
+
+    async fn report_cj(self, last_intact_seq: u64) -> Self {
+        let cj = self.cj.to_string();
+        self.report(vec![pb::JournalTruncation {
+            journal_id: cj,
+            last_intact_seq,
+        }])
+        .await
+    }
+
+    async fn report_sj(self, sj: Uuid, last_intact_seq: u64) -> Self {
+        self.report(vec![pb::JournalTruncation {
+            journal_id: sj.to_string(),
+            last_intact_seq,
+        }])
+        .await
+    }
+}
+
+async fn loss_report(h: &History) -> Option<(i64, i64)> {
+    sqlx::query_as("select last_intact_seq,committed_seq from journal_losses where journal_id=$1")
+        .bind(h.cj)
+        .fetch_optional(&h.f.pool)
+        .await
+        .unwrap()
+}
+
+async fn loss_stop(h: &History, journal: Uuid) -> Option<(String, i64, String)> {
+    sqlx::query_as("select kind,seq,reason from journal_stops where journal_id=$1")
+        .bind(journal)
+        .fetch_optional(&h.f.pool)
+        .await
+        .unwrap()
+}
+
+async fn advance_cj_without_effect(h: &History, seq: u64) {
+    let unknown = Uuid::now_v7().to_string();
+    h.commit(JournalKind::Cj, h.cj, seq, vec![stored(&unknown, 1)])
+        .await;
 }
 
 async fn check_launch(h: &History, cj_first: bool) -> Uuid {
@@ -896,6 +962,204 @@ async fn journal_loss_or_an_unresolved_switch_blocks_fixed_binding() {
     input_body(&mut cmd).content = vec![text_block("synthetic switch")];
     h.prepare(&cmd, Uuid::now_v7(), false).await;
     assert!(!h.established().await);
+}
+
+#[tokio::test]
+async fn healthy_cj_checkpoint_equal_or_ahead_stays_established_after_late_advancement() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let _sj = check_launch(&h, true).await;
+    assert!(h.established().await);
+    assert_eq!(h.cursor(h.cj).await, Some(1));
+    let h = h.report_cj(1).await;
+    assert_eq!(loss_report(&h).await, Some((1, 1)));
+    assert_eq!(loss_stop(&h, h.cj).await, None);
+    assert!(
+        h.established().await,
+        "healthy CJ checkpoint equal to the hub cursor is not journal loss"
+    );
+    advance_cj_without_effect(&h, 2).await;
+    assert_eq!(h.cursor(h.cj).await, Some(2));
+    assert_eq!(loss_report(&h).await, Some((1, 1)));
+    assert_eq!(loss_stop(&h, h.cj).await, None);
+    assert!(
+        h.established().await,
+        "the old CJ end must not be compared with today's live cursor"
+    );
+
+    let h = h.report_cj(5).await;
+    assert_eq!(loss_report(&h).await, Some((5, 2)));
+    assert_eq!(loss_stop(&h, h.cj).await, None);
+    assert!(
+        h.established().await,
+        "CJ checkpoint ahead of the hub cursor is not journal loss"
+    );
+    advance_cj_without_effect(&h, 3).await;
+    assert_eq!(h.cursor(h.cj).await, Some(3));
+    assert_eq!(loss_report(&h).await, Some((5, 2)));
+    assert!(
+        h.established().await,
+        "later legitimate advancement keeps the clean CJ checkpoint"
+    );
+}
+
+#[tokio::test]
+async fn healthy_zero_cj_checkpoint_survives_launch_and_advancement() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let h = h.report_cj(0).await;
+    assert_eq!(loss_report(&h).await, Some((0, 0)));
+    assert_eq!(loss_stop(&h, h.cj).await, None);
+    let _sj = check_launch(&h, true).await;
+    assert_eq!(h.cursor(h.cj).await, Some(1));
+    assert_eq!(loss_report(&h).await, Some((0, 0)));
+    assert_eq!(loss_stop(&h, h.cj).await, None);
+    assert!(
+        h.established().await,
+        "zero CJ checkpoint equal to the zero cursor is not journal loss"
+    );
+    advance_cj_without_effect(&h, 2).await;
+    assert_eq!(h.cursor(h.cj).await, Some(2));
+    assert_eq!(loss_report(&h).await, Some((0, 0)));
+    assert!(h.established().await);
+}
+
+#[tokio::test]
+async fn real_cj_loss_and_healthy_report_with_unresolved_stop_stay_blocked() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let _sj = check_launch(&h, true).await;
+    assert!(h.established().await);
+    let h = h.report_cj(0).await;
+    assert_eq!(loss_report(&h).await, Some((0, 1)));
+    assert_eq!(
+        loss_stop(&h, h.cj).await,
+        Some(("cj".into(), 2, "storage_lost_data".into()))
+    );
+    assert!(!h.established().await);
+    let h = h.report_cj(9).await;
+    assert_eq!(loss_report(&h).await, Some((9, 1)));
+    assert_eq!(
+        loss_stop(&h, h.cj).await,
+        Some(("cj".into(), 2, "storage_lost_data".into()))
+    );
+    assert_eq!(h.cursor(h.cj).await, Some(1));
+    assert!(
+        !h.established().await,
+        "a healthy report must not clear an unresolved storage loss stop"
+    );
+}
+
+#[tokio::test]
+async fn real_sj_loss_and_clean_looking_report_stay_blocked() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let sj = check_launch(&h, true).await;
+    assert_eq!(h.cursor(sj).await, Some(4));
+    let h = h.report_sj(sj, 0).await;
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "select last_intact_seq,committed_seq from journal_losses where journal_id=$1"
+        )
+        .bind(sj)
+        .fetch_one(&h.f.pool)
+        .await
+        .unwrap(),
+        (0, 4)
+    );
+    assert_eq!(
+        loss_stop(&h, sj).await,
+        Some(("sj".into(), 5, "storage_lost_data".into()))
+    );
+    assert!(!h.established().await);
+    let h = h.report_sj(sj, 9).await;
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "select last_intact_seq,committed_seq from journal_losses where journal_id=$1"
+        )
+        .bind(sj)
+        .fetch_one(&h.f.pool)
+        .await
+        .unwrap(),
+        (9, 4)
+    );
+    assert_eq!(
+        loss_stop(&h, sj).await,
+        Some(("sj".into(), 5, "storage_lost_data".into()))
+    );
+    assert!(
+        !h.established().await,
+        "a healthy report must not clear an unresolved SJ storage loss stop"
+    );
+}
+
+#[tokio::test]
+async fn sj_report_at_or_above_cursor_remains_conservative_loss() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let sj = check_launch(&h, true).await;
+    let h = h.report_sj(sj, 4).await;
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "select last_intact_seq,committed_seq from journal_losses where journal_id=$1"
+        )
+        .bind(sj)
+        .fetch_one(&h.f.pool)
+        .await
+        .unwrap(),
+        (4, 4)
+    );
+    assert_eq!(loss_stop(&h, sj).await, None);
+    assert!(
+        !h.established().await,
+        "SJ metadata is emitted only for truncation and remains conservative"
+    );
+    let h = h.report_sj(sj, 7).await;
+    assert_eq!(
+        sqlx::query_as::<_, (i64, i64)>(
+            "select last_intact_seq,committed_seq from journal_losses where journal_id=$1"
+        )
+        .bind(sj)
+        .fetch_one(&h.f.pool)
+        .await
+        .unwrap(),
+        (7, 4)
+    );
+    assert_eq!(loss_stop(&h, sj).await, None);
+    assert!(!h.established().await);
+}
+
+#[tokio::test]
+async fn healthy_cj_report_with_mismatched_machine_stays_blocked() {
+    let pool = testkit::db().await;
+    let h = History::new(pool, true).await;
+    let _sj = check_launch(&h, true).await;
+    let mut tx = h.f.pool.begin().await.unwrap();
+    sqlx::query(
+        "insert into journal_losses(journal_id,machine_id,last_intact_seq,committed_seq)
+         values($1,$2,9,1)",
+    )
+    .bind(h.cj)
+    .bind(Uuid::now_v7())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        !testkit::native_start_established_in_tx(
+            &mut tx,
+            &h.f.hub.registry,
+            h.control(),
+            h.key(),
+            &LimitsConfig::default()
+        )
+        .await
+        .unwrap()
+    );
+    tx.rollback().await.unwrap();
+    assert!(
+        h.established().await,
+        "mismatched fixed metadata must roll back to the clean control"
+    );
 }
 
 #[tokio::test]
