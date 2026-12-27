@@ -94,6 +94,19 @@ async fn stored_only_retires_on_original_sj_close_with_stop_and_charge_preserved
     else {
         panic!("Stop must create the exact Withdraw");
     };
+    assert!(matches!(
+        request_stop_execution(
+            &n.f.pool,
+            n.owner(),
+            n.conversation,
+            false,
+            "terminal-stop-execution",
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap(),
+        StopExecutionOutcome::Requested { .. }
+    ));
     n.commit_ingest(
         JournalKind::Sj,
         sj,
@@ -366,59 +379,64 @@ async fn drained_terminal_sj_can_be_retired_by_cj_after_death_before_close_recor
 }
 
 #[tokio::test]
-async fn cj_rejection_before_or_after_closure_keeps_charge_and_only_clears_its_pause() {
-    let pool = testkit::db().await;
-    for late in [false, true] {
-        let n = Native::new(pool.clone()).await;
-        let sj = n.sj.unwrap();
-        let draft = issue_input(&n).await;
-        let id = draft.command.to_string();
-        if !late {
-            n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![rejected(&id, 1)])
-                .await;
-            assert_eq!(slot(&n).await, ("free".into(), None, None));
-        }
-        n.commit_ingest(
-            JournalKind::Sj,
-            sj,
-            4,
-            vec![
-                state(n.execution, "stopping"),
-                ended(&n, "failed", "crashed"),
-                closed(&n, "crashed"),
-            ],
-        )
-        .await;
-        if late {
-            assert_retired(&n, &draft, 6, "failed").await;
-            let other = Uuid::now_v7();
-            let foreign_pause =
-                serde_json::json!({"reason":"unconfirmed_delivery","input_id":other});
-            sqlx::query(
-                "update queue_state set run_slot='dispatching',run_slot_input_id=$2,
+async fn cj_rejection_before_closure_keeps_charge_without_terminal_pause() {
+    cj_rejection_around_closure(false).await;
+}
+
+#[tokio::test]
+async fn late_cj_rejection_keeps_charge_and_only_clears_its_pause() {
+    cj_rejection_around_closure(true).await;
+}
+
+async fn cj_rejection_around_closure(late: bool) {
+    let n = Native::new(testkit::db().await).await;
+    let sj = n.sj.unwrap();
+    let draft = issue_input(&n).await;
+    let id = draft.command.to_string();
+    if !late {
+        n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![rejected(&id, 1)])
+            .await;
+        assert_eq!(slot(&n).await, ("free".into(), None, None));
+    }
+    n.commit_ingest(
+        JournalKind::Sj,
+        sj,
+        4,
+        vec![
+            state(n.execution, "stopping"),
+            ended(&n, "failed", "crashed"),
+            closed(&n, "crashed"),
+        ],
+    )
+    .await;
+    if late {
+        assert_retired(&n, &draft, 6, "failed").await;
+        let other = Uuid::now_v7();
+        let foreign_pause = serde_json::json!({"reason":"unconfirmed_delivery","input_id":other});
+        sqlx::query(
+            "update queue_state set run_slot='dispatching',run_slot_input_id=$2,
                                         run_slot_attempt=2,pause_reasons=pause_reasons||$3
                   where conversation_id=$1",
-            )
-            .bind(n.conversation)
-            .bind(other)
-            .bind(serde_json::json!([foreign_pause]))
-            .execute(&n.f.pool)
-            .await
-            .unwrap();
-            n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![rejected(&id, 2)])
-                .await;
-            assert!(stored_pauses(&n).await.contains(&uncertainty(&draft)));
-            n.commit_ingest(JournalKind::Cj, n.cj, 3, vec![rejected(&id, 1)])
-                .await;
-            assert_eq!(slot(&n).await, ("dispatching".into(), Some(other), Some(2)));
-            assert!(stored_pauses(&n).await.contains(&foreign_pause));
-        }
-        assert_eq!(input_state(&n, draft.input).await.0, "rejected");
-        assert!(!stored_pauses(&n).await.contains(&uncertainty(&draft)));
-        assert_eq!(assignment(&n, draft.command).await.0, "uncertain");
-        assert_eq!(assignment(&n, draft.command).await.2, None);
-        assert_eq!(workload(&n.f).await.active_paid, 1);
+        )
+        .bind(n.conversation)
+        .bind(other)
+        .bind(serde_json::json!([foreign_pause]))
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+        n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![rejected(&id, 2)])
+            .await;
+        assert!(stored_pauses(&n).await.contains(&uncertainty(&draft)));
+        n.commit_ingest(JournalKind::Cj, n.cj, 3, vec![rejected(&id, 1)])
+            .await;
+        assert_eq!(slot(&n).await, ("dispatching".into(), Some(other), Some(2)));
+        assert!(stored_pauses(&n).await.contains(&foreign_pause));
     }
+    assert_eq!(input_state(&n, draft.input).await.0, "rejected");
+    assert!(!stored_pauses(&n).await.contains(&uncertainty(&draft)));
+    assert_eq!(assignment(&n, draft.command).await.0, "uncertain");
+    assert_eq!(assignment(&n, draft.command).await.2, None);
+    assert_eq!(workload(&n.f).await.active_paid, 1);
 }
 
 #[tokio::test]
@@ -451,4 +469,23 @@ async fn original_sj_close_does_not_clear_a_different_slot_attempt() {
         assignment(&n, draft.command).await,
         ("assigned".into(), None, None)
     );
+}
+
+#[tokio::test]
+async fn admin_resolution_without_confirmed_death_does_not_retire_native_input() {
+    let n = Native::new(testkit::db().await).await;
+    let draft = issue_input(&n).await;
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        2,
+        vec![
+            state(n.execution, "owner_lost"),
+            ended(&n, "failed", "admin_resolved"),
+        ],
+    )
+    .await;
+    assert_dispatching(&n, &draft).await;
+    assert!(!stored_pauses(&n).await.contains(&uncertainty(&draft)));
+    assert_eq!(assignment(&n, draft.command).await.0, "assigned");
 }
