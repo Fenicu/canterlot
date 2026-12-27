@@ -4091,8 +4091,17 @@ async fn terminal_execution_without_run_finished_stays_conservative() {
         .await;
     n.commit_ingest(JournalKind::Sj, sj, 5, vec![accepted(&id, 1)])
         .await;
-    n.commit_ingest(JournalKind::Sj, sj, 6, vec![state(n.execution, "stopped")])
-        .await;
+    let mut stopped = state(n.execution, "stopped");
+    if let Body::ExecutionState(fact) = &mut stopped {
+        fact.outcome = "user_stop".into();
+    }
+    n.commit_ingest(
+        JournalKind::Sj,
+        sj,
+        6,
+        vec![state(n.execution, "stopping"), stopped],
+    )
+    .await;
     let exec_state: String = sqlx::query_scalar("select state from executions where id=$1")
         .bind(n.execution)
         .fetch_one(&n.f.pool)
