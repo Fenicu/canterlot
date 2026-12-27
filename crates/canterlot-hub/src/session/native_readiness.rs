@@ -308,8 +308,12 @@ impl PersistedInputReadinessTicket {
         )
         .await;
         match outcome {
-            Ok(Some(crate::go_native_approval::lifecycle::NativeIssueOutcome::Issued)) => {
-                if !ticket.persisted_ready_for_scope(&binding) {
+            Ok(Some((
+                crate::go_native_approval::lifecycle::NativeIssueOutcome::Issued,
+                deadline,
+            ))) => {
+                // Решение A принимаем под замком реестра, до запроса COMMIT.
+                if !ticket.persisted_ready_until(&binding, Some(deadline)) {
                     let _ = tx.rollback().await;
                     return Err(NativeGrantError::StaleScope);
                 }
@@ -332,7 +336,10 @@ impl PersistedInputReadinessTicket {
                     },
                 }
             }
-            Ok(Some(crate::go_native_approval::lifecycle::NativeIssueOutcome::AlreadyIssued)) => {
+            Ok(Some((
+                crate::go_native_approval::lifecycle::NativeIssueOutcome::AlreadyIssued,
+                _,
+            ))) => {
                 let _ = tx.rollback().await;
                 Err(NativeGrantError::AlreadyIssued)
             }
@@ -436,7 +443,7 @@ impl PersistedInputGrant {
             command: &command,
         };
         let mut tx = crate::db::begin(pool).await?;
-        let valid = match validate_native_input_grant_enqueue_in_tx(
+        let deadline = match validate_native_input_grant_enqueue_in_tx(
             &mut tx,
             &registry,
             control,
@@ -447,17 +454,17 @@ impl PersistedInputGrant {
         )
         .await
         {
-            Ok(value) => value,
+            Ok(Some(deadline)) => deadline,
+            Ok(None) => {
+                let _ = tx.rollback().await;
+                return Err(NativeGrantError::Refused);
+            }
             Err(error) => {
                 let _ = tx.rollback().await;
                 return Err(error.into());
             }
         };
-        if !valid {
-            let _ = tx.rollback().await;
-            return Err(NativeGrantError::Refused);
-        }
-        let waiter = match ticket.enqueue_persisted_locked(&binding, issuance_id) {
+        let waiter = match ticket.enqueue_persisted_locked(&binding, issuance_id, deadline) {
             Ok(waiter) => waiter,
             Err(error) => {
                 let _ = tx.rollback().await;
@@ -587,6 +594,14 @@ impl ReadyReadinessTicket {
     }
 
     fn persisted_ready_for_scope(&self, binding: &NativeInputGrantBinding) -> bool {
+        self.persisted_ready_until(binding, None)
+    }
+
+    fn persisted_ready_until(
+        &self,
+        binding: &NativeInputGrantBinding,
+        paid: Option<Instant>,
+    ) -> bool {
         if self.guard.persisted.as_ref() != Some(binding) || self.offer.is_nil() || !binding.valid()
         {
             return false;
@@ -625,12 +640,14 @@ impl ReadyReadinessTicket {
                 .as_ref()
                 .is_some_and(|(key, _)| *key == slot.data_key)
             && matches!(slot.phase, Phase::Ready(offer) if offer == self.offer)
+            && paid.is_none_or(|deadline| deadline > Instant::now())
     }
 
     fn enqueue_persisted_locked(
         &self,
         binding: &NativeInputGrantBinding,
         issuance_id: Uuid,
+        paid_deadline: Instant,
     ) -> Result<Option<std::task::Waker>, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::{Closed, InvalidFrame, StaleScope, Unauthorized};
         let target = self.guard.target;
@@ -704,7 +721,8 @@ impl ReadyReadinessTicket {
         match native_queue::Queue::enqueue(
             entry,
             frame,
-            slot.deadline,
+            // Очередь сравнит срок уже под обоими замками.
+            slot.deadline.min(paid_deadline),
             CommandFrameKind::PersistedGrant,
         ) {
             Ok(waiter) => {
@@ -860,6 +878,7 @@ impl Registry {
         release: ReleaseGates,
         binding: NativeInputGrantBinding,
         credential: &[u8],
+        paid_deadline: Instant,
     ) -> Result<PendingPersistedInputProbe, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::InvalidFrame;
         if !binding.valid() {
@@ -882,7 +901,7 @@ impl Registry {
             target,
             credential,
             Some(&original),
-            Some(binding.clone()),
+            Some((binding.clone(), paid_deadline)),
         )?;
         Ok(PendingPersistedInputProbe { pending, binding })
     }
@@ -893,7 +912,7 @@ impl Registry {
         target: ReadinessTarget,
         credential: &[u8],
         original: Option<&Command>,
-        persisted: Option<NativeInputGrantBinding>,
+        persisted: Option<(NativeInputGrantBinding, Instant)>,
     ) -> Result<PendingReadinessProbe, NativeCommandEnqueueError> {
         use NativeCommandEnqueueError::{Closed, Full, InvalidFrame, ReleaseDisabled, StaleScope};
 
@@ -935,7 +954,7 @@ impl Registry {
                 return Err(InvalidFrame);
             }
         }
-        if let Some(binding) = &persisted
+        if let Some((binding, _)) = &persisted
             && (!binding.valid()
                 || target.scope != binding.scope
                 || target.conversation != binding.conversation
@@ -963,6 +982,11 @@ impl Registry {
             return Err(Full);
         }
         let data_key = entry.data.as_ref().ok_or(StaleScope)?.0;
+        let persisted = match persisted {
+            Some((_, deadline)) if deadline <= now => return Err(StaleScope),
+            Some((binding, _)) => Some(binding),
+            None => None,
+        };
         let deadline = now + PROBE_TIMEOUT;
         let (reply, receiver) = oneshot::channel();
         let previous = entry.readiness.insert(
@@ -1064,6 +1088,16 @@ impl Registry {
         credential: &[u8],
         delivery: &GoNativeInputDelivery,
     ) -> bool {
+        self.attempt_delivery_until(lease, credential, delivery, None)
+    }
+
+    pub(crate) fn attempt_delivery_until(
+        &self,
+        lease: &ControlLease,
+        credential: &[u8],
+        delivery: &GoNativeInputDelivery,
+        paid: Option<Instant>,
+    ) -> bool {
         if !valid_control_delivery(delivery) {
             return false;
         }
@@ -1083,7 +1117,9 @@ impl Registry {
             };
             if offer.to_string() != delivery.offer_id
                 || slot.original.as_ref() != Some(&bytes)
+                || slot.persisted.is_some() != paid.is_some()
                 || slot.deadline <= Instant::now()
+                || paid.is_some_and(|deadline| deadline <= Instant::now())
             {
                 return false;
             }

@@ -14,6 +14,7 @@ use super::*;
 use crate::session::NativeCommandScope;
 use canterlot_proto::go_native_input_readiness::valid_control_delivery;
 use canterlot_proto::worker::v1::GoNativeInputDelivery;
+use tokio::time::Instant;
 
 /// Точная сохранённая личность ввода, с которой связывается билет готовности.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -457,7 +458,7 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
     control: ExecutionControl,
     key: OperationKey<'_>,
     limits: &LimitsConfig,
-) -> Result<Option<NativeInputGrantBinding>, NativeInputError> {
+) -> Result<Option<(NativeInputGrantBinding, Instant)>, NativeInputError> {
     let scope = control_scope(control);
     let command = key.command;
     let Some(Kind::GoNativeInput(body)) = command.kind.as_ref().filter(|_| valid_command(command))
@@ -539,14 +540,17 @@ pub(crate) async fn load_persisted_input_probe_binding_in_tx(
         super::GatePurpose::Preflight,
     )
     .await?;
-    if gate.is_none() {
+    let Some((_, decision)) = gate else {
         return Ok(None);
-    }
+    };
     if !verify_grant_identity_in_tx(tx, control, key, &binding, None, scope, Some("queued")).await?
     {
         return Ok(None);
     }
-    Ok(Some(binding))
+    Ok(decision
+        .confirm(tx)
+        .await?
+        .map(|deadline| (binding, deadline)))
 }
 
 /// Исходная выдача по билету: только новый Issued, без повтора и без
@@ -560,7 +564,7 @@ pub(crate) async fn issue_native_input_grant_in_tx(
     binding: &NativeInputGrantBinding,
     issuance_id: Uuid,
     limits: &LimitsConfig,
-) -> Result<Option<NativeIssueOutcome>, NativeInputError> {
+) -> Result<Option<(NativeIssueOutcome, Instant)>, NativeInputError> {
     if !valid_grant_binding(binding)
         || !key_matches_binding(key, binding)
         || issuance_id.is_nil()
@@ -570,16 +574,15 @@ pub(crate) async fn issue_native_input_grant_in_tx(
         return Ok(None);
     }
     let outcome =
-        materialize_native_input_issue_in_tx(tx, registry, control, key, issuance_id, limits)
-            .await?;
+        materialize_with_deadline(tx, registry, control, key, issuance_id, limits).await?;
     match outcome {
-        Some(NativeIssueOutcome::Issued) => {
+        Some((NativeIssueOutcome::Issued, deadline)) => {
             if !verify_issued_grant_in_tx(tx, control, key, binding, issuance_id).await? {
                 return Ok(None);
             }
-            Ok(Some(NativeIssueOutcome::Issued))
+            Ok(Some((NativeIssueOutcome::Issued, deadline)))
         }
-        Some(NativeIssueOutcome::AlreadyIssued) => {
+        Some((NativeIssueOutcome::AlreadyIssued, deadline)) => {
             if !verify_grant_identity_in_tx(
                 tx,
                 control,
@@ -593,7 +596,7 @@ pub(crate) async fn issue_native_input_grant_in_tx(
             {
                 return Ok(None);
             }
-            Ok(Some(NativeIssueOutcome::AlreadyIssued))
+            Ok(Some((NativeIssueOutcome::AlreadyIssued, deadline)))
         }
         None => Ok(None),
     }
@@ -610,22 +613,25 @@ pub(crate) async fn validate_native_input_grant_enqueue_in_tx(
     binding: &NativeInputGrantBinding,
     issuance_id: Uuid,
     limits: &LimitsConfig,
-) -> Result<bool, NativeInputError> {
+) -> Result<Option<Instant>, NativeInputError> {
     if !valid_grant_binding(binding)
         || !key_matches_binding(key, binding)
         || issuance_id.is_nil()
         || binding.scope != control_scope(control)
         || !issuance_available_in_tx(tx, binding.command_id, issuance_id).await?
     {
-        return Ok(false);
+        return Ok(None);
     }
     let outcome =
-        materialize_native_input_issue_in_tx(tx, registry, control, key, issuance_id, limits)
-            .await?;
-    if outcome != Some(NativeIssueOutcome::AlreadyIssued) {
-        return Ok(false);
-    }
-    verify_issued_grant_in_tx(tx, control, key, binding, issuance_id).await
+        materialize_with_deadline(tx, registry, control, key, issuance_id, limits).await?;
+    let Some((NativeIssueOutcome::AlreadyIssued, deadline)) = outcome else {
+        return Ok(None);
+    };
+    Ok(
+        verify_issued_grant_in_tx(tx, control, key, binding, issuance_id)
+            .await?
+            .then_some(deadline),
+    )
 }
 
 /// Окончательная проверка приватного кадра перед единственным решением о
@@ -636,18 +642,18 @@ pub(crate) async fn validate_native_input_dequeue_in_tx(
     control: ExecutionControl,
     delivery: &GoNativeInputDelivery,
     limits: &LimitsConfig,
-) -> Result<bool, NativeInputError> {
+) -> Result<Option<Instant>, NativeInputError> {
     if !valid_control_delivery(delivery) {
-        return Ok(false);
+        return Ok(None);
     }
     let Some(command) = delivery.command.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(Kind::GoNativeInput(body)) = command.kind.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(input) = body.input.as_ref() else {
-        return Ok(false);
+        return Ok(None);
     };
     let (Ok(command_id), Ok(execution), Ok(conversation), Ok(input_id), Ok(issuance_id)) = (
         command.command_id.parse::<Uuid>(),
@@ -656,7 +662,7 @@ pub(crate) async fn validate_native_input_dequeue_in_tx(
         input.input_id.parse::<Uuid>(),
         delivery_offer_id(delivery),
     ) else {
-        return Ok(false);
+        return Ok(None);
     };
     let operation: Option<Uuid> = sqlx::query_scalar(
         "select r.operation_id from go_native_reservations r
@@ -667,7 +673,7 @@ pub(crate) async fn validate_native_input_dequeue_in_tx(
     .fetch_optional(&mut **tx)
     .await?;
     let Some(operation) = operation else {
-        return Ok(false);
+        return Ok(None);
     };
     let binding = NativeInputGrantBinding {
         scope: control_scope(control),

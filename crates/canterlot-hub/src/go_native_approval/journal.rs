@@ -476,3 +476,59 @@ pub async fn established_in_tx(
             .await?
             .is_some())
 }
+
+#[cfg(any(test, feature = "testkit"))]
+fn publication_key(journal: Uuid) -> String {
+    format!("canterlot:journal-stop:{journal}")
+}
+
+#[cfg(any(test, feature = "testkit"))]
+pub(crate) async fn lock_stop_publication(
+    conn: &mut PgConnection,
+    journal: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(publication_key(journal))
+        .execute(conn)
+        .await?;
+    Ok(())
+}
+
+/// После established_in_tx очередь защищает факты запуска, а замок машины
+/// исключает публикацию потери из Hello. Обычный стоп пишется отдельно.
+/// Его INSERT берёт совместимый KEY SHARE машины, а UPDATE может вообще
+/// не проверять внешний ключ. Вместо усиления замка всей машины защищаем
+/// только исходные журналы. Под очередью и счётчиками никогда не ждём
+/// писателя или курсор. Занятый ключ означает отказ от выдачи.
+#[cfg(any(test, feature = "testkit"))]
+pub(super) async fn protect_launch_journals(
+    conn: &mut PgConnection,
+    start: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let journals: Vec<Uuid> = sqlx::query_scalar(
+        "select journal_id from go_native_journal_facts
+          where command_id=$1 and fact in ('stored','running') order by journal_id",
+    )
+    .bind(start)
+    .fetch_all(&mut *conn)
+    .await?;
+    if journals.len() != 2 || journals[0] == journals[1] {
+        return Ok(false);
+    }
+    for &journal in &journals {
+        let held: bool =
+            sqlx::query_scalar("select pg_try_advisory_xact_lock(hashtextextended($1, 0))")
+                .bind(publication_key(journal))
+                .fetch_one(&mut *conn)
+                .await?;
+        if !held {
+            return Ok(false);
+        }
+    }
+    // Отдельный оператор READ COMMITTED после обоих замков видит и стоп,
+    // успевший зафиксироваться между первоначальным чтением и захватом.
+    sqlx::query_scalar("select not exists(select 1 from journal_stops where journal_id=any($1))")
+        .bind(&journals)
+        .fetch_one(conn)
+        .await
+}

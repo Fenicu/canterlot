@@ -29,7 +29,7 @@ use super::journal::established_in_tx;
 use super::reservation::OperationKey;
 #[cfg(any(test, feature = "testkit"))]
 use super::reservation::issuance::{
-    ReservedEligibility, TransferIntentResult, check_reserved_eligibility_in_tx,
+    PaidValidity, ReservedEligibility, TransferIntentResult, check_reserved_eligibility_in_tx,
     record_transfer_intent_in_tx,
 };
 #[cfg(any(test, feature = "testkit"))]
@@ -577,6 +577,25 @@ enum IssueGate {
     Already,
 }
 
+#[cfg(any(test, feature = "testkit"))]
+struct GrantDecision {
+    start: Uuid,
+    paid: PaidValidity,
+}
+
+#[cfg(any(test, feature = "testkit"))]
+impl GrantDecision {
+    async fn confirm(
+        self,
+        conn: &mut PgConnection,
+    ) -> Result<Option<tokio::time::Instant>, sqlx::Error> {
+        if !super::journal::protect_launch_journals(conn, self.start).await? {
+            return Ok(None);
+        }
+        self.paid.deadline(conn).await
+    }
+}
+
 /// Материализовать точный слот выдачи и единственное исходное намерение
 /// передачи в одной транзакции. Граница тестовая: команда остаётся
 /// `native_reserved` с неизменной попыткой, воркеру ничего не отправляется.
@@ -589,6 +608,22 @@ pub async fn materialize_native_input_issue_in_tx(
     issuance_id: Uuid,
     limits: &LimitsConfig,
 ) -> Result<Option<NativeIssueOutcome>, NativeInputError> {
+    Ok(
+        materialize_with_deadline(tx, registry, control, key, issuance_id, limits)
+            .await?
+            .map(|(outcome, _)| outcome),
+    )
+}
+
+#[cfg(any(test, feature = "testkit"))]
+async fn materialize_with_deadline(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    issuance_id: Uuid,
+    limits: &LimitsConfig,
+) -> Result<Option<(NativeIssueOutcome, tokio::time::Instant)>, NativeInputError> {
     let command = key.command;
     let Some(Kind::GoNativeInput(body)) = command.kind.as_ref() else {
         return Ok(None);
@@ -606,16 +641,28 @@ pub async fn materialize_native_input_issue_in_tx(
         return Ok(None);
     };
     let mut savepoint = tx.begin().await?; // db::begin: savepoint
-    let result = materialize_issue_inner(
-        &mut savepoint,
-        registry,
-        control,
-        key,
-        binding,
-        issuance_id,
-        execution,
-        limits,
-    )
+    let result = async {
+        let Some((outcome, decision)) = materialize_issue_inner(
+            &mut savepoint,
+            registry,
+            control,
+            key,
+            binding,
+            issuance_id,
+            execution,
+            limits,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        // Слот и оба события уже записаны. Отказ после ожидания счётчика
+        // откатывает их вместе с намерением, включая низкоуровневый вызов.
+        Ok(decision
+            .confirm(&mut savepoint)
+            .await?
+            .map(|deadline| (outcome, deadline)))
+    }
     .await;
     match result {
         Ok(Some(outcome)) => {
@@ -644,7 +691,7 @@ async fn materialize_issue_inner(
     issuance_id: Uuid,
     execution: Uuid,
     limits: &LimitsConfig,
-) -> Result<Option<NativeIssueOutcome>, NativeInputError> {
+) -> Result<Option<(NativeIssueOutcome, GrantDecision)>, NativeInputError> {
     let command = key.command;
     let scope = control.scope();
     let Some(proof) = prove_execution_in_tx(&mut *tx, registry, control, binding, limits).await?
@@ -684,11 +731,11 @@ async fn materialize_issue_inner(
         GatePurpose::Issue,
     )
     .await?;
-    let Some(gate) = gate else {
+    let Some((gate, decision)) = gate else {
         return Ok(None);
     };
     let (input_id, attempt) = match gate {
-        IssueGate::Already => return Ok(Some(NativeIssueOutcome::AlreadyIssued)),
+        IssueGate::Already => return Ok(Some((NativeIssueOutcome::AlreadyIssued, decision))),
         IssueGate::New { input_id, attempt } => (input_id, attempt),
     };
     let correlation_id = Uuid::now_v7();
@@ -718,7 +765,7 @@ async fn materialize_issue_inner(
         },
     )
     .await?;
-    Ok(Some(NativeIssueOutcome::Issued))
+    Ok(Some((NativeIssueOutcome::Issued, decision)))
 }
 
 #[cfg(any(test, feature = "testkit"))]
@@ -735,7 +782,7 @@ async fn prepare_gates_in_tx(
     queue: &mut LockedQueue,
     issuance_id: Uuid,
     purpose: GatePurpose,
-) -> Result<Option<IssueGate>, NativeInputError> {
+) -> Result<Option<(IssueGate, GrantDecision)>, NativeInputError> {
     let scope = control.scope();
     let Ok(command_id) = command.command_id.parse::<Uuid>() else {
         return Ok(None);
@@ -883,10 +930,15 @@ async fn prepare_gates_in_tx(
         check_reserved_eligibility_in_tx(&mut *tx, registry, control, key, limits).await?;
     let Some(ReservedEligibility {
         scope: command_scope,
+        paid: Some(paid),
     }) = eligibility
     else {
         return Ok(None);
     };
+    let Ok(start) = start_command.command_id.parse() else {
+        return Ok(None);
+    };
+    let decision = GrantDecision { start, paid };
     let attempt = i32::try_from(command.dispatch_attempt)
         .map_err(|_| NativeInputError::Invalid("attempt"))?;
     let Ok(source_profile) = binding.source_profile_id.parse::<Uuid>() else {
@@ -911,7 +963,7 @@ async fn prepare_gates_in_tx(
                 attempt: slot_attempt,
             } if slot_input == input_id && slot_attempt == attempt
         ) || matches!(slot, RunSlot::Running { input_id: slot_input } if slot_input == input_id);
-        return Ok((matches && slot_matches).then_some(IssueGate::Already));
+        return Ok((matches && slot_matches).then_some((IssueGate::Already, decision)));
     }
     if row.state != "queued" {
         return Ok(None);
@@ -953,14 +1005,14 @@ async fn prepare_gates_in_tx(
         return Ok(None);
     }
     if purpose == GatePurpose::Preflight {
-        return Ok(Some(IssueGate::New { input_id, attempt }));
+        return Ok(Some((IssueGate::New { input_id, attempt }, decision)));
     }
     let recorded =
         record_transfer_intent_in_tx(&mut *tx, registry, control, key, issuance_id, limits).await?;
     if !matches!(recorded, Some(TransferIntentResult::Recorded)) {
         return Ok(None);
     }
-    Ok(Some(IssueGate::New { input_id, attempt }))
+    Ok(Some((IssueGate::New { input_id, attempt }, decision)))
 }
 
 /// Отменить нативный ввод, ещё не получивший исходного намерения передачи.

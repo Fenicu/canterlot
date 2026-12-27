@@ -5,6 +5,51 @@ use crate::session::NativeCommandScope;
 #[cfg_attr(not(any(test, feature = "testkit")), allow(dead_code))]
 pub struct ReservedEligibility {
     pub scope: NativeCommandScope,
+    #[cfg(any(test, feature = "testkit"))]
+    pub(in crate::go_native_approval) paid: Option<PaidValidity>,
+}
+
+// Для уже проверенного замера под замком пары меняется только время.
+// Не добавляем ход к нагрузке и не выбираем другой источник при ожидании.
+#[cfg(any(test, feature = "testkit"))]
+pub(in crate::go_native_approval) struct PaidValidity {
+    checked_at: chrono::DateTime<chrono::Utc>,
+    started_at: chrono::DateTime<chrono::Utc>,
+    max_age: std::time::Duration,
+    reset: chrono::DateTime<chrono::Utc>,
+}
+
+#[cfg(any(test, feature = "testkit"))]
+impl PaidValidity {
+    pub(in crate::go_native_approval) async fn deadline(
+        &self,
+        conn: &mut sqlx::PgConnection,
+    ) -> Result<Option<tokio::time::Instant>, sqlx::Error> {
+        // Отсчёт до запроса консервативно включает и сам запрос. После него
+        // замки реестра и канала не могут продлить разрешение. Назад часы
+        // БД тоже не должны сдвинуть уже проверенную границу.
+        let anchor = tokio::time::Instant::now();
+        let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(conn)
+            .await?;
+        if now < self.checked_at || now >= self.reset {
+            return Ok(None);
+        }
+        let Some(age_left) = (now - self.started_at)
+            .to_std()
+            .ok()
+            .and_then(|age| self.max_age.checked_sub(age))
+        else {
+            return Ok(None);
+        };
+        // Возраст допустим включительно, сброс окна — строго до границы.
+        let remaining = (self.reset - now)
+            .to_std()
+            .unwrap_or_default()
+            .min(age_left + std::time::Duration::from_nanos(1));
+        let deadline = anchor + remaining;
+        Ok((deadline > tokio::time::Instant::now()).then_some(deadline))
+    }
 }
 
 /// Текущие полномочия и расход для точного резерва в транзакции READ COMMITTED.
@@ -154,6 +199,20 @@ pub async fn check_reserved_eligibility_in_tx(
         });
     Ok(still_live.then(|| ReservedEligibility {
         scope: proof.command_scope(),
+        #[cfg(any(test, feature = "testkit"))]
+        paid: match &proof.measurement {
+            ExecutionMeasurement::Free => None,
+            ExecutionMeasurement::Paid(snapshot) => Some(PaidValidity {
+                checked_at: proof.checked_at,
+                started_at: snapshot.hub_started_at,
+                max_age: quota_lifecycle::snapshot_max_age(limits),
+                reset: snapshot
+                    .rolling
+                    .resets_at
+                    .min(snapshot.weekly.resets_at)
+                    .min(snapshot.monthly.resets_at),
+            }),
+        },
     }))
 }
 
@@ -216,7 +275,7 @@ pub async fn record_transfer_intent_in_tx(
     if available.is_none() {
         return Ok(None);
     }
-    let Some(ReservedEligibility { scope }) =
+    let Some(ReservedEligibility { scope, .. }) =
         check_reserved_eligibility_in_tx(tx, registry, control, key, limits).await?
     else {
         return Ok(None);

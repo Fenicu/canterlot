@@ -2378,3 +2378,7 @@ async fn persisted_grant_positive_control_has_exact_accounting() {
     assert_control_alive(&mut n.g.f.peer, 1600).await;
     shutdown(n).await;
 }
+
+#[cfg(feature = "fault-injection")]
+#[path = "grant/decision.rs"]
+mod decision;

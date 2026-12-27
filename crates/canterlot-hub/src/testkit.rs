@@ -1447,11 +1447,11 @@ pub async fn start_persisted_native_input_probe(
         rolled_back?;
         binding
     };
-    let Some(binding) = binding else {
+    let Some((binding, deadline)) = binding else {
         return Ok(None);
     };
     Ok(Some(registry.start_persisted_input_probe(
-        release, binding, credential,
+        release, binding, credential, deadline,
     )?))
 }
 

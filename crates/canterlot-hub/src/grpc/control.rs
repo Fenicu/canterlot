@@ -86,18 +86,16 @@ async fn deliver_persisted_native_input(
             let _ = tx.rollback().await;
             return false;
         }
-        let valid = matches!(
+        let Ok(Some(deadline)) =
             crate::go_native_approval::lifecycle::grant::validate_native_input_dequeue_in_tx(
                 &mut tx, &registry, control, delivery, &limits,
             )
-            .await,
-            Ok(true)
-        );
-        if !valid {
+            .await
+        else {
             let _ = tx.rollback().await;
             return false;
-        }
-        if !registry.attempt_delivery(lease, credential, delivery) {
+        };
+        if !registry.attempt_delivery_until(lease, credential, delivery, Some(deadline)) {
             let _ = tx.rollback().await;
             return false;
         }
