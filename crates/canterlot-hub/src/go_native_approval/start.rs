@@ -445,7 +445,7 @@ async fn lock_start_target(
             join machine_harnesses h on h.machine_id=m.id and h.harness=c.harness
           where c.id=$1 and c.owner_id=$2 and c.machine_id=$3 and c.trashed_at is null
             and c.harness=$4 and c.model=$5 and c.effort=$6 and c.permission_mode=$7
-            and c.workdir=$8 and c.instruction_profile='clean' and c.pending_settings is null
+            and c.workdir=$8 and c.instruction_profile='clean' and c.pending_settings='{}'::jsonb
             and h.permission_modes ? $7
           for no key update of c",
     )
