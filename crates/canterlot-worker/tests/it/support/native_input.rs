@@ -68,6 +68,9 @@ use pilot::{WAIT, ms, until};
 
 pub const NATIVE_INPUT_PROMPT: &str = "synthetic native hub input";
 
+#[path = "native_input_http.rs"]
+mod http;
+
 #[path = "native_input_flow.rs"]
 mod flow;
 pub use flow::{InputPath, exercise_native_input};
@@ -633,6 +636,14 @@ pub enum StartPath {
     Replay,
     Original,
     Reconcile,
+    Http,
+    HttpReconcile,
+}
+
+impl StartPath {
+    fn reconciles(self) -> bool {
+        matches!(self, Self::Reconcile | Self::HttpReconcile)
+    }
 }
 
 fn spawn_registered_worker(
@@ -653,15 +664,11 @@ fn spawn_registered_worker(
     };
     let mut worker = Worker::new(config, store)
         .with_runtime_dir(root.join("rt"))
-        .with_go_catalog_source(Arc::new(UnsupportedCatalogDiscovery));
-    worker = match path {
-        StartPath::Reconcile => worker
-            .with_release_gates(ReleaseGates::tests_with_native_input_and_catalog())
-            .with_input_reconciliation_for_tests(),
-        StartPath::Original | StartPath::Replay => {
-            worker.with_release_gates(ReleaseGates::tests_with_native_input_and_catalog())
-        }
-    };
+        .with_go_catalog_source(Arc::new(UnsupportedCatalogDiscovery))
+        .with_release_gates(ReleaseGates::tests_with_native_input_and_catalog());
+    if path.reconciles() {
+        worker = worker.with_input_reconciliation_for_tests();
+    }
     if let Some(session) = session {
         worker = worker.with_session_probe(session);
     }
@@ -1115,6 +1122,7 @@ enum StartDelivery {
         issuance: Uuid,
     },
     Owner(Box<testkit::NativeStartTicket>),
+    Http,
 }
 
 // Только повтор воспроизводит заранее записанный запуск с известным
@@ -1132,14 +1140,26 @@ async fn reserve_replay(
     let machine_id = scope.machine;
     let control = approval::ExecutionControl::capture(&hub.registry, scope).unwrap();
     let conversation = testkit::seed_conversation(pool, owner, machine_id).await;
-    sqlx::query("update conversations set harness=$2, model=$3, workdir=$4 where id=$1")
-        .bind(conversation)
-        .bind(&binding.harness)
-        .bind(&binding.model)
-        .bind(spec.workdir.to_str().unwrap())
-        .execute(pool)
-        .await
-        .unwrap();
+    // Предварительная проверка ввода сверяет настройки чата с исходным
+    // запуском даже после переподключения. В старом журнале OpenCode усилие пустое.
+    let effort = if binding.harness == "pi" {
+        spec.effort.as_str()
+    } else {
+        ""
+    };
+    sqlx::query(
+        "update conversations set harness=$2, model=$3, workdir=$4,
+                effort=$5, permission_mode=$6, instruction_profile='clean' where id=$1",
+    )
+    .bind(conversation)
+    .bind(&binding.harness)
+    .bind(&binding.model)
+    .bind(spec.workdir.to_str().unwrap())
+    .bind(effort)
+    .bind(&spec.permission_mode)
+    .execute(pool)
+    .await
+    .unwrap();
     let execution = spec.execution_id;
     sqlx::query(
         "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'created')",
@@ -1161,11 +1181,7 @@ async fn reserve_replay(
                 harness: binding.harness.clone(),
                 model: binding.model.clone(),
                 permission_mode: spec.permission_mode.clone(),
-                effort: if binding.harness == "pi" {
-                    spec.effort.clone()
-                } else {
-                    String::new()
-                },
+                effort: effort.to_owned(),
                 workdir: spec.workdir.to_str().unwrap().into(),
                 instructions: Some(Instructions {
                     mode: "clean".into(),
@@ -1311,10 +1327,12 @@ async fn establish_start_fixture<'a>(
     prompts: &'a (dyn Fn() -> Vec<String> + 'a),
     launches: &'a (dyn Fn() -> usize + 'a),
 ) -> Established<'a> {
+    let via_http = matches!(path, StartPath::Http | StartPath::HttpReconcile);
     let hub = testkit::spawn_test_hub_with(
         pool.clone(),
         TestHubOptions {
             test_go_native_execution: true,
+            http: via_http.then(testkit::test_http_config),
             ..Default::default()
         },
     )
@@ -1387,7 +1405,7 @@ async fn establish_start_fixture<'a>(
         assert_eq!(
             hub.registry
                 .has_capability(machine_id, CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1),
-            path == StartPath::Reconcile,
+            path.reconciles(),
             "unexpected reconciliation negotiation"
         );
         let catalog = [
@@ -1491,13 +1509,18 @@ async fn establish_start_fixture<'a>(
         permission_mode: &spec.permission_mode,
         workdir: workdir.to_str().unwrap(),
     };
-    let (conversation, execution, command_id, delivery) = if path == StartPath::Replay {
+    // HTTP ставит билет в очередь до возврата ответа. Перехватываем
+    // выдачу заранее, чтобы проверить резерв до приёма воркером.
+    let dequeue =
+        (path != StartPath::Replay).then(|| hub.faults.pause_next(Point::BeforeCommandSend));
+    let (conversation, execution, command_id, operation, delivery) = if path == StartPath::Replay {
         let (conversation, start, issuance) =
             reserve_replay(&pool, &hub, scope, operation, &binding, spec, prompts).await;
         (
             conversation,
             spec.execution_id,
             start.command_id.parse::<Uuid>().unwrap(),
+            operation,
             StartDelivery::Replay {
                 original: Box::new(start),
                 issuance,
@@ -1511,13 +1534,23 @@ async fn establish_start_fixture<'a>(
                 .iter()
                 .any(|m| m.model == request.model && m.efforts.iter().any(|e| e == effort))
         );
-        let ticket = reserve_owner_start(&pool, &hub, &request).await;
-        (
-            ticket.conversation(),
-            ticket.execution().execution_id,
-            ticket.execution().command_id,
-            StartDelivery::Owner(Box::new(ticket)),
-        )
+        if via_http {
+            timeout(
+                WAIT,
+                Box::pin(http::create(&hub, &pool, &request, &binding.usage_source)),
+            )
+            .await
+            .expect("owner HTTP Start and replay")
+        } else {
+            let ticket = reserve_owner_start(&pool, &hub, &request).await;
+            (
+                ticket.conversation(),
+                ticket.execution().execution_id,
+                ticket.execution().command_id,
+                operation,
+                StartDelivery::Owner(Box::new(ticket)),
+            )
+        }
     };
     let command_row: (String, Option<String>, i32, String, Option<Uuid>, i64) = sqlx::query_as(
         "select kind, payload->>'native_command', dispatch_attempt, delivery_state,
@@ -1614,7 +1647,7 @@ async fn establish_start_fixture<'a>(
     assert_eq!((launches)(), 0);
     assert!((prompts)().is_empty());
 
-    let connected = if let StartDelivery::Owner(ticket) = delivery {
+    let connected = if let Some(dequeue) = dequeue {
         let mut tx = pool.begin().await.unwrap();
         let eligible = testkit::check_native_reserved_eligibility_in_tx(
             &mut tx,
@@ -1634,10 +1667,11 @@ async fn establish_start_fixture<'a>(
         assert_eq!(live.incarnation, control.incarnation());
         tx.rollback().await.unwrap();
         assert_eq!(hub.registry.connection_id(machine_id), Some(connection_id));
-        let dequeue = hub.faults.pause_next(Point::BeforeCommandSend);
         let mut stored =
             inbox.hold_after(canterlot_worker::fault_injection::StoreAppendPoint::Inbox);
-        ticket.enqueue().unwrap();
+        if let StartDelivery::Owner(ticket) = delivery {
+            ticket.enqueue().unwrap();
+        }
 
         // Следующий heartbeat обрабатывает тот же читатель Control уже после
         // решения о выдаче. Так отличаем отброшенный запуск от задержки журналов.

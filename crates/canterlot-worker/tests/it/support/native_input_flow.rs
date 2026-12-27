@@ -447,7 +447,13 @@ struct SettledSnapshot {
     supervisors: Vec<(u32, u64)>,
 }
 
-async fn submit_direct_input(est: &Established<'_>) -> SubmittedInput {
+async fn before_submission(
+    est: &Established<'_>,
+) -> (
+    ConversationCounts,
+    NativeCommandScope,
+    approval::ExecutionControl,
+) {
     assert!(
         est.established_now,
         "actual authenticated Start must hold before persisted native input; facts={:?}",
@@ -483,8 +489,12 @@ async fn submit_direct_input(est: &Established<'_>) -> SubmittedInput {
     let control = control_for(est, est.connection);
     heartbeat(est, est.connection).await;
 
+    (before, scope, control)
+}
+
+async fn submit_direct_input(est: &Established<'_>) -> SubmittedInput {
+    let (before, scope, control) = before_submission(est).await;
     let draft = InputDraft::new(NATIVE_INPUT_PROMPT);
-    let input_command_id = draft.command.to_string();
     let request = draft.request(est.owner, est.conversation, est.execution, &est.binding);
     let mut tx = est.pool.begin().await.unwrap();
     let outcome = testkit::submit_native_input_in_tx(
@@ -498,15 +508,92 @@ async fn submit_direct_input(est: &Established<'_>) -> SubmittedInput {
     .unwrap();
     tx.commit().await.unwrap();
     assert!(!outcome.replayed);
-    assert_eq!(outcome.submitted.input_id, draft.input);
-    assert_eq!(outcome.submitted.command_id, draft.command);
-    assert_eq!(outcome.submitted.input_seq, 1);
-    assert_eq!(outcome.submitted.state, InputState::Queued);
+    let input = check_queued(est, before, scope, control, draft, &outcome.submitted).await;
+    let draft = &input.draft;
+    let request = draft.request(est.owner, est.conversation, est.execution, &est.binding);
+    let mut tx = est.pool.begin().await.unwrap();
+    let replayed = testkit::submit_native_input_in_tx(
+        &mut tx,
+        &est.hub.registry,
+        control_for(est, est.connection),
+        &request,
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert!(replayed.replayed);
+    assert_eq!(replayed.submitted, outcome.submitted);
     assert_eq!(
-        outcome.submitted.go_account.as_deref(),
+        conversation_counts(&est.pool, est.conversation).await,
+        input.submitted
+    );
+    assert_eq!(
+        operation_image(&est.pool, draft.command).await,
+        input.input_image
+    );
+    assert_eq!(
+        assignment_row(&est.pool, draft.command).await,
+        input.assigned
+    );
+    assert_eq!(input_row(&est.pool, draft.input).await, input.input);
+    assert!((est.prompts)().is_empty());
+
+    let conflict = InputDraft {
+        operation: Uuid::now_v7(),
+        command: Uuid::now_v7(),
+        input: Uuid::now_v7(),
+        key: draft.key.clone(),
+        content: vec![InputContentBlock::Text {
+            text: "changed native hub input".into(),
+        }],
+        received: draft.received,
+        correlation: Uuid::now_v7(),
+    };
+    let conflict_request =
+        conflict.request(est.owner, est.conversation, est.execution, &est.binding);
+    let mut tx = est.pool.begin().await.unwrap();
+    let error = testkit::submit_native_input_in_tx(
+        &mut tx,
+        &est.hub.registry,
+        control_for(est, est.connection),
+        &conflict_request,
+        &LimitsConfig::default(),
+    )
+    .await;
+    assert!(matches!(error, Err(testkit::NativeInputError::Conflict)));
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        conversation_counts(&est.pool, est.conversation).await,
+        input.submitted
+    );
+    assert_eq!(
+        operation_image(&est.pool, draft.command).await,
+        input.input_image
+    );
+    assert!((est.prompts)().is_empty());
+
+    input
+}
+
+async fn check_queued(
+    est: &Established<'_>,
+    before: ConversationCounts,
+    scope: NativeCommandScope,
+    control: approval::ExecutionControl,
+    draft: InputDraft,
+    receipt: &canterlot_hub::delivery::SubmittedInput,
+) -> SubmittedInput {
+    let input_command_id = draft.command.to_string();
+    assert_eq!(receipt.input_id, draft.input);
+    assert_eq!(receipt.command_id, draft.command);
+    assert_eq!(receipt.input_seq, 1);
+    assert_eq!(receipt.state, InputState::Queued);
+    assert_eq!(
+        receipt.go_account.as_deref(),
         Some(est.binding.usage_source.as_str())
     );
-    assert!(outcome.submitted.go_confirmed);
+    assert!(receipt.go_confirmed);
     let submitted = conversation_counts(&est.pool, est.conversation).await;
     assert_eq!(submitted.commands, before.commands + 1);
     assert_eq!(submitted.reservations, before.reservations + 1);
@@ -643,59 +730,6 @@ async fn submit_direct_input(est: &Established<'_>) -> SubmittedInput {
         }
     );
     let input_image = operation_image(&est.pool, draft.command).await;
-
-    let mut tx = est.pool.begin().await.unwrap();
-    let replayed = testkit::submit_native_input_in_tx(
-        &mut tx,
-        &est.hub.registry,
-        control_for(est, est.connection),
-        &request,
-        &LimitsConfig::default(),
-    )
-    .await
-    .unwrap();
-    tx.commit().await.unwrap();
-    assert!(replayed.replayed);
-    assert_eq!(replayed.submitted, outcome.submitted);
-    assert_eq!(
-        conversation_counts(&est.pool, est.conversation).await,
-        submitted
-    );
-    assert_eq!(operation_image(&est.pool, draft.command).await, input_image);
-    assert_eq!(assignment_row(&est.pool, draft.command).await, assigned);
-    assert_eq!(input_row(&est.pool, draft.input).await, queued_input);
-    assert!((est.prompts)().is_empty());
-
-    let conflict = InputDraft {
-        operation: Uuid::now_v7(),
-        command: Uuid::now_v7(),
-        input: Uuid::now_v7(),
-        key: draft.key.clone(),
-        content: vec![InputContentBlock::Text {
-            text: "changed native hub input".into(),
-        }],
-        received: draft.received,
-        correlation: Uuid::now_v7(),
-    };
-    let conflict_request =
-        conflict.request(est.owner, est.conversation, est.execution, &est.binding);
-    let mut tx = est.pool.begin().await.unwrap();
-    let error = testkit::submit_native_input_in_tx(
-        &mut tx,
-        &est.hub.registry,
-        control_for(est, est.connection),
-        &conflict_request,
-        &LimitsConfig::default(),
-    )
-    .await;
-    assert!(matches!(error, Err(testkit::NativeInputError::Conflict)));
-    tx.rollback().await.unwrap();
-    assert_eq!(
-        conversation_counts(&est.pool, est.conversation).await,
-        submitted
-    );
-    assert_eq!(operation_image(&est.pool, draft.command).await, input_image);
-    assert!((est.prompts)().is_empty());
 
     SubmittedInput {
         draft,
@@ -872,6 +906,74 @@ async fn commit_original_issue(
         grant.is_current(),
         "winning Ready identity must survive original Issued commit"
     );
+    let (issued_counts, image_after_issue) =
+        check_issued(est, input, issuance_id, issue_control).await;
+
+    let mut tx = est.pool.begin().await.unwrap();
+    let replay_issue = testkit::materialize_native_input_issue_in_tx(
+        &mut tx,
+        &est.hub.registry,
+        issue_control,
+        key,
+        issuance_id,
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        replay_issue,
+        Some(testkit::NativeIssueOutcome::AlreadyIssued)
+    );
+    assert!(
+        grant.is_current(),
+        "AlreadyIssued replay must not create fresh Ready authority"
+    );
+    assert_eq!(
+        conversation_counts(&est.pool, est.conversation).await,
+        issued_counts
+    );
+    assert_eq!(
+        operation_image(&est.pool, draft.command).await,
+        image_after_issue
+    );
+    let mut tx = est.pool.begin().await.unwrap();
+    let second_issue = testkit::materialize_native_input_issue_in_tx(
+        &mut tx,
+        &est.hub.registry,
+        issue_control,
+        key,
+        Uuid::now_v7(),
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap();
+    tx.rollback().await.unwrap();
+    assert_eq!(second_issue, None);
+    assert_eq!(
+        conversation_counts(&est.pool, est.conversation).await,
+        issued_counts
+    );
+    assert_eq!(
+        operation_image(&est.pool, draft.command).await,
+        image_after_issue
+    );
+    assert!(grant.is_current());
+    (
+        CommittedIssue {
+            image: image_after_issue,
+        },
+        grant,
+    )
+}
+
+async fn check_issued(
+    est: &Established<'_>,
+    input: &SubmittedInput,
+    issuance_id: Uuid,
+    issue_control: approval::ExecutionControl,
+) -> (ConversationCounts, serde_json::Value) {
+    let draft = &input.draft;
     let intent: (Uuid, i32, Uuid, Uuid, String, Uuid, Uuid) = sqlx::query_as(
         "select issuance_id,dispatch_attempt,connection_id,control_incarnation,
                 report_generation::text,restore_generation,source_profile_id
@@ -939,62 +1041,86 @@ async fn commit_original_issue(
     let image_after_issue = operation_image(&est.pool, draft.command).await;
     assert_ne!(image_after_issue, input.input_image);
 
-    let mut tx = est.pool.begin().await.unwrap();
-    let replay_issue = testkit::materialize_native_input_issue_in_tx(
-        &mut tx,
-        &est.hub.registry,
-        issue_control,
-        key,
-        issuance_id,
-        &LimitsConfig::default(),
+    (issued_counts, image_after_issue)
+}
+
+// Для HTTP всю выдачу после commit ведёт сам хаб. Удерживаем первую
+// пробу и затем уже проверенную доставку, чтобы прочитать обе фазы.
+async fn deliver_http_input(est: &Established<'_>) -> (SubmittedInput, CommittedIssue) {
+    let (before, scope, control) = before_submission(est).await;
+    let client = http::owner_client(&est.hub);
+    let path = format!("/api/v1/conversations/{}/inputs", est.conversation);
+    let key = Uuid::now_v7().to_string();
+    let body = serde_json::json!({
+        "content": [{"type":"text", "text":NATIVE_INPUT_PROMPT}], "device_id":"phone"
+    });
+    let post = || client.send(testkit::Method::POST, &path, Some(&key), Some(body.clone()));
+    let probe = est.hub.faults.pause_next(Point::BeforeCommandSend);
+    let delivery = est.hub.faults.pause_next(Point::BeforePrivateDeliveryYield);
+    let response = post().await;
+    assert_eq!(
+        response.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let receipt: canterlot_hub::delivery::SubmittedInput = response.json();
+    let resume_probe = timeout(WAIT, probe)
+        .await
+        .expect("original HTTP Input probe")
+        .unwrap();
+    let (operation, received, correlation, saved): (Uuid, DateTime<Utc>, Uuid, serde_json::Value) =
+        sqlx::query_as(
+            "select r.operation_id, i.received_at, ev.correlation_id, i.owner_response
+           from inputs i join go_native_reservations r on r.command_id=i.command_id
+           join events ev on ev.conversation_id=i.conversation_id and ev.kind='input_queued'
+              and ev.payload->>'input_id'=i.id::text
+          where i.id=$1 and i.command_id=$2 and i.conversation_id=$3",
+        )
+        .bind(receipt.input_id)
+        .bind(receipt.command_id)
+        .bind(est.conversation)
+        .fetch_one(&est.pool)
+        .await
+        .unwrap();
+    assert_eq!(saved, response.json::<serde_json::Value>());
+    let draft = InputDraft {
+        operation,
+        command: receipt.command_id,
+        input: receipt.input_id,
+        key: key.clone(),
+        content: vec![InputContentBlock::Text {
+            text: NATIVE_INPUT_PROMPT.into(),
+        }],
+        received,
+        correlation,
+    };
+    let input = check_queued(est, before, scope, control, draft, &receipt).await;
+    resume_probe.send(()).unwrap();
+    let resume_delivery = timeout(WAIT, delivery)
+        .await
+        .expect("original HTTP Input delivery")
+        .unwrap();
+    // Повтор уже после выдачи должен вернуть исходную квитанцию очереди.
+    let replay = post().await;
+    assert_eq!(replay.status.as_u16(), 201);
+    assert_eq!(replay.body, response.body);
+    let (issuance, request): (Uuid, Uuid) = sqlx::query_as(
+        "select p.issuance_id, p.request_id from go_native_input_probes p
+           join go_native_transfer_intents i using(issuance_id)
+          where i.command_id=$1 and p.format_version=1 and p.proof_version is null",
     )
+    .bind(receipt.command_id)
+    .fetch_one(&est.pool)
     .await
     .unwrap();
-    tx.commit().await.unwrap();
-    assert_eq!(
-        replay_issue,
-        Some(testkit::NativeIssueOutcome::AlreadyIssued)
-    );
-    assert!(
-        grant.is_current(),
-        "AlreadyIssued replay must not create fresh Ready authority"
-    );
-    assert_eq!(
-        conversation_counts(&est.pool, est.conversation).await,
-        issued_counts
-    );
-    assert_eq!(
-        operation_image(&est.pool, draft.command).await,
-        image_after_issue
-    );
-    let mut tx = est.pool.begin().await.unwrap();
-    let second_issue = testkit::materialize_native_input_issue_in_tx(
-        &mut tx,
-        &est.hub.registry,
-        issue_control,
-        key,
-        Uuid::now_v7(),
-        &LimitsConfig::default(),
-    )
-    .await
-    .unwrap();
-    tx.rollback().await.unwrap();
-    assert_eq!(second_issue, None);
-    assert_eq!(
-        conversation_counts(&est.pool, est.conversation).await,
-        issued_counts
-    );
-    assert_eq!(
-        operation_image(&est.pool, draft.command).await,
-        image_after_issue
-    );
-    assert!(grant.is_current());
-    (
-        CommittedIssue {
-            image: image_after_issue,
-        },
-        grant,
-    )
+    assert!(!issuance.is_nil() && !request.is_nil() && issuance != request);
+    let (_, image) = check_issued(est, &input, issuance, control).await;
+    assert!(facts(&est.pool, receipt.command_id).await.is_empty());
+    assert!(input_facts(&est.pool, receipt.command_id).await.is_empty());
+    assert!((est.prompts)().is_empty());
+    resume_delivery.send(()).unwrap();
+    (input, CommittedIssue { image })
 }
 
 async fn deliver_committed_issue(
@@ -1839,11 +1965,18 @@ pub enum InputPath {
     OriginalSettle,
     Prevent,
     Lose,
+    HttpSettle,
+    HttpInput,
+    HttpPrevent,
+    HttpLose,
 }
 
 impl InputPath {
     pub fn observes(self) -> bool {
-        matches!(self, Self::Prevent | Self::Lose)
+        matches!(
+            self,
+            Self::Prevent | Self::Lose | Self::HttpPrevent | Self::HttpLose
+        )
     }
 }
 
@@ -1860,6 +1993,8 @@ pub async fn exercise_native_input(
         match path {
             InputPath::Settle => StartPath::Replay,
             InputPath::OriginalSettle => StartPath::Original,
+            InputPath::HttpSettle | InputPath::HttpInput => StartPath::Http,
+            InputPath::HttpPrevent | InputPath::HttpLose => StartPath::HttpReconcile,
             InputPath::Prevent | InputPath::Lose => StartPath::Reconcile,
         },
         pool,
@@ -1878,17 +2013,26 @@ pub async fn exercise_native_input(
         assert_single_start(&faults, &start, connection);
         return;
     }
-    let input = submit_direct_input(&est).await;
-    probe_negative_ready_tickets(&est, &input).await;
-    // Билет победы нужен до материализации выдачи, вне SQL-блокировок;
-    // один и тот же билет проходит выдачу и расходуется на отправку один раз.
-    let winning = probe_persisted(&est, &input).await;
-    assert!(winning.is_current());
-    let (issue, grant) = commit_original_issue(&est, &input, winning).await;
-    let storage = est.hub.faults.pause_next(Point::BeforeCjCommit);
-    deliver_committed_issue(&est, &input, &issue, grant).await;
+    let (input, issue, storage) = if path == InputPath::HttpInput {
+        let storage = est.hub.faults.pause_next(Point::BeforeCjCommit);
+        let (input, issue) = timeout(WAIT, Box::pin(deliver_http_input(&est)))
+            .await
+            .expect("owner HTTP Input and replay");
+        (input, issue, storage)
+    } else {
+        let input = submit_direct_input(&est).await;
+        probe_negative_ready_tickets(&est, &input).await;
+        // Билет победы нужен до материализации выдачи, вне SQL-блокировок;
+        // один и тот же билет проходит выдачу и расходуется на отправку один раз.
+        let winning = probe_persisted(&est, &input).await;
+        assert!(winning.is_current());
+        let (issue, grant) = commit_original_issue(&est, &input, winning).await;
+        let storage = est.hub.faults.pause_next(Point::BeforeCjCommit);
+        deliver_committed_issue(&est, &input, &issue, grant).await;
+        (input, issue, storage)
+    };
     let settled = settle_and_reflect(&est, &input, &issue, storage).await;
-    if path == InputPath::OriginalSettle {
+    if path != InputPath::Settle {
         heartbeat(&est, est.connection).await;
         assert_eq!(est.session.data_attaches(), 1);
         assert_eq!(est.hub.faults.hellos().len(), 1);
@@ -1898,7 +2042,7 @@ pub async fn exercise_native_input(
         assert_eq!(settled.runs.len(), 1);
     }
     reconnect_and_stop(est, &input, &settled).await;
-    if path == InputPath::OriginalSettle {
+    if path != InputPath::Settle {
         assert_single_start(&faults, &start, connection);
     }
 }
