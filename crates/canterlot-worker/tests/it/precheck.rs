@@ -406,6 +406,43 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+fn helper_ready(pid: u32) -> bool {
+    alive(pid)
+}
+
+#[test]
+fn setsid_helper_is_not_ready_during_startup() {
+    use rustix::process::{Pid, getsid};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    // Удерживаем один и тот же pid сначала до setsid, потом до запуска sleep.
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new("bash")
+        .current_dir(dir.path())
+        .args([
+            "-c",
+            "echo before; read -r _ && exec setsid bash -c 'echo after; read -r _'",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = Pid::from_raw(child.id() as i32).unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "before");
+    assert_ne!(getsid(Some(pid)).unwrap(), pid);
+    let before_setsid = helper_ready(child.id());
+    writeln!(input, "continue").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "after");
+    assert_eq!(getsid(Some(pid)).unwrap(), pid);
+    let before_exec = helper_ready(child.id());
+    writeln!(input, "finish").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!((before_setsid, before_exec), (false, false));
+}
+
 /// Помощник в своей сессии (`setsid`) не переживает проверку. Тест ничего
 /// не убивает сам: уборка идёт только из боевой точки входа `run_with`.
 /// `sleep 40` истекает сам, если уборка сломана, и не засоряет машину.
@@ -431,7 +468,7 @@ async fn setsid_helper_is_contained(how: &'static str) {
         .await
     });
     let helper = read_pid(&pid_file).await;
-    assert!(alive(helper), "the helper runs before the check ends");
+    assert!(helper_ready(helper), "the helper runs before the check ends");
     match how {
         "timeout" => {
             let _ = tx.send(());
