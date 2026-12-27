@@ -490,17 +490,17 @@ async fn one_shot_cancel_waits_for_the_claimed_wake_without_owner_lock() -> Test
             }
         }
     })
-    .await??;
+    .await?;
 
-    // Cancellation runs on its own pinned connection; observation uses a separate
-    // autocommit connection so every sample reads a fresh backend activity snapshot.
+    // Отмена идёт по своему закреплённому соединению, а наблюдение — по отдельному
+    // соединению в autocommit: каждый замер читает свежий снимок активности.
     let cancel_pool = one_connection_pool(&f).await?;
     let cancel_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&cancel_pool)
         .await?;
     let observer = one_connection_pool(&f).await?;
-    // Pin the holder transaction's cached pg_stat_activity snapshot before the
-    // cancellation SQL starts: reading activity through holder would stay stale.
+    // Заранее закрепляем снимок активности в транзакции держателя до SQL отмены:
+    // чтение активности через неё осталось бы устаревшим.
     let pre_cancel: bool = sqlx::query_scalar(
         "select exists(select 1 from pg_stat_activity
           where datname=current_database() and pid=$1
@@ -533,7 +533,7 @@ async fn one_shot_cancel_waits_for_the_claimed_wake_without_owner_lock() -> Test
             }
         },
     )
-    .await??;
+    .await?;
 
     holder.commit().await?;
     let (wake_result, cancel_result) =
@@ -578,7 +578,7 @@ async fn one_shot_cancel_observer_ignores_unrelated_waiter_on_claimed_wake() -> 
             }
         }
     })
-    .await??;
+    .await?;
 
     let observer = one_connection_pool(&f).await?;
     let cancel_pool = one_connection_pool(&f).await?;
@@ -591,33 +591,40 @@ async fn one_shot_cancel_observer_ignores_unrelated_waiter_on_claimed_wake() -> 
         .fetch_one(&mut *unrelated)
         .await?;
     {
-        let wait = sqlx::query("select id from scheduled_jobs where id=$1 for update")
+        let wait = sqlx::query("select id,payload from scheduled_jobs where id=$1 for update")
             .bind(job.id)
             .execute(&mut *unrelated);
         tokio::pin!(wait);
         bounded("unrelated backend waits on the claimed job", async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "select exists(select 1 from pg_stat_activity
-                      where datname=current_database() and pid=$2
-                        and wait_event_type='Lock'
-                        and query like 'select id from scheduled_jobs%'
-                        and $1=any(pg_blocking_pids(pid)))",
-                )
-                .bind(scheduler_pid)
-                .bind(unrelated_pid)
-                .fetch_one(&observer)
-                .await?;
-                if waiting {
-                    return Ok::<(), sqlx::Error>(());
-                }
-                tokio::task::yield_now().await;
+            tokio::select! {
+                waiting = async {
+                    loop {
+                        let waiting: bool = sqlx::query_scalar(
+                            "select exists(select 1 from pg_stat_activity
+                              where datname=current_database() and pid=$2
+                                and wait_event_type='Lock'
+                                and query like 'select id,payload from scheduled_jobs%'
+                                and $1=any(pg_blocking_pids(pid)))",
+                        )
+                        .bind(scheduler_pid)
+                        .bind(unrelated_pid)
+                        .fetch_one(&observer)
+                        .await?;
+                        if waiting {
+                            return Ok::<(), sqlx::Error>(());
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                } => waiting,
+                result = &mut wait => panic!(
+                    "unrelated waiter finished before blocking on the claimed job: {result:?}"
+                ),
             }
         })
-        .await??;
+        .await?;
         assert!(
             !cancellation_waiter(&observer, scheduler_pid, cancel_pid).await?,
-            "an unrelated waiter on the same row and scheduler must not match cancellation"
+            "an unrelated waiter on the same row with the same SQL prefix must not match cancellation"
         );
         holder.commit().await?;
         let (wake_result, unrelated_result) = bounded(
