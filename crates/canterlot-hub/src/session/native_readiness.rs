@@ -194,6 +194,30 @@ impl PendingPersistedInputProbe {
     }
 }
 
+impl std::fmt::Debug for PendingPersistedInputProbe {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingPersistedInputProbe")
+            .field("request_id", &self.request_id())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PersistedInputReadinessTicket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedInputReadinessTicket")
+            .field("current", &self.ticket.is_current())
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PersistedInputGrant {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PersistedInputGrant")
+            .field("issuance_id", &self.issuance_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Готовый билет сохранённого ввода. У него нет низкоуровневого enqueue:
 /// единственный путь — исходная выдача, затем постановка в приватную очередь.
 #[doc(hidden)]
@@ -359,52 +383,7 @@ impl PersistedInputGrant {
         control: ExecutionControl,
         limits: &LimitsConfig,
     ) -> Result<(), NativeGrantError> {
-        let Self {
-            ticket,
-            binding,
-            issuance_id,
-        } = self;
-        if !ticket.persisted_ready_for_scope(&binding) {
-            return Err(NativeGrantError::StaleScope);
-        }
-        let Some(command) = binding.decode_command() else {
-            return Err(NativeGrantError::InvalidTarget);
-        };
-        let registry = ticket.guard.registry.clone();
-        let key = OperationKey {
-            conversation: binding.conversation,
-            operation_id: binding.operation,
-            command: &command,
-        };
-        let mut tx = crate::db::begin(pool).await?;
-        let valid = validate_native_input_grant_enqueue_in_tx(
-            &mut tx,
-            &registry,
-            control,
-            key,
-            &binding,
-            issuance_id,
-            limits,
-        )
-        .await;
-        let waiter = match valid {
-            Ok(true) => match ticket.enqueue_persisted_locked(&binding, issuance_id) {
-                Ok(waiter) => waiter,
-                Err(error) => {
-                    let _ = tx.rollback().await;
-                    return Err(error.into());
-                }
-            },
-            Ok(false) => {
-                let _ = tx.rollback().await;
-                return Err(NativeGrantError::Refused);
-            }
-            Err(error) => {
-                let _ = tx.rollback().await;
-                return Err(error.into());
-            }
-        };
-        let wake = QueueWake(waiter);
+        let (_ticket, wake, tx) = self.prepare_private_frame(pool, control, limits).await?;
         let result = match tx.commit().await {
             Ok(()) => Ok(()),
             Err(_) => Err(NativeGrantError::Ambiguous),
@@ -413,13 +392,40 @@ impl PersistedInputGrant {
         result
     }
 
+    /// Реальный путь B с точкой отката после постановки приватного кадра, но
+    /// до пробуждения Control. Замки уже сняты откатом; тест может зафиксировать
+    /// отмену или инвалидацию до пробуждения.
     #[doc(hidden)]
-    pub async fn test_rollback_enqueue(
+    pub async fn test_rollback_enqueue_after_private<F>(
         self,
         pool: &PgPool,
         control: ExecutionControl,
         limits: &LimitsConfig,
-    ) -> Result<(), NativeGrantError> {
+        after_rollback: F,
+    ) -> Result<(), NativeGrantError>
+    where
+        F: std::future::Future<Output = ()>,
+    {
+        let (_ticket, wake, tx) = self.prepare_private_frame(pool, control, limits).await?;
+        tx.rollback().await?;
+        after_rollback.await;
+        drop(wake);
+        Err(NativeGrantError::Refused)
+    }
+
+    async fn prepare_private_frame(
+        self,
+        pool: &PgPool,
+        control: ExecutionControl,
+        limits: &LimitsConfig,
+    ) -> Result<
+        (
+            ReadyReadinessTicket,
+            QueueWake,
+            sqlx::Transaction<'static, sqlx::Postgres>,
+        ),
+        NativeGrantError,
+    > {
         let Self {
             ticket,
             binding,
@@ -438,7 +444,7 @@ impl PersistedInputGrant {
             command: &command,
         };
         let mut tx = crate::db::begin(pool).await?;
-        let valid = validate_native_input_grant_enqueue_in_tx(
+        let valid = match validate_native_input_grant_enqueue_in_tx(
             &mut tx,
             &registry,
             control,
@@ -447,8 +453,8 @@ impl PersistedInputGrant {
             issuance_id,
             limits,
         )
-        .await;
-        let valid = match valid {
+        .await
+        {
             Ok(value) => value,
             Err(error) => {
                 let _ = tx.rollback().await;
@@ -459,8 +465,14 @@ impl PersistedInputGrant {
             let _ = tx.rollback().await;
             return Err(NativeGrantError::Refused);
         }
-        let _ = tx.rollback().await;
-        Err(NativeGrantError::Refused)
+        let waiter = match ticket.enqueue_persisted_locked(&binding, issuance_id) {
+            Ok(waiter) => waiter,
+            Err(error) => {
+                let _ = tx.rollback().await;
+                return Err(error.into());
+            }
+        };
+        Ok((ticket, QueueWake(waiter), tx))
     }
 }
 

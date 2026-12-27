@@ -36,12 +36,18 @@ struct GrantFixture {
     f: Fixture,
     data_tx: Option<mpsc::Sender<pb::DataUp>>,
     _data_down: Streaming<pb::DataDown>,
+    data_hello: pb::Hello,
 }
 
 async fn open_grant_peer(
     hub: &TestHub,
     machine: &NewMachine,
-) -> (Peer, mpsc::Sender<pb::DataUp>, Streaming<pb::DataDown>) {
+) -> (
+    Peer,
+    mpsc::Sender<pb::DataUp>,
+    Streaming<pb::DataDown>,
+    pb::Hello,
+) {
     let channel = Endpoint::from_shared(format!("https://{}", hub.addr))
         .unwrap()
         .tls_config(
@@ -125,7 +131,7 @@ async fn open_grant_peer(
     let (data_tx, data_rx) = mpsc::channel(16);
     data_tx
         .send(pb::DataUp {
-            msg: Some(pb::data_up::Msg::Hello(data_hello)),
+            msg: Some(pb::data_up::Msg::Hello(data_hello.clone())),
         })
         .await
         .unwrap();
@@ -166,6 +172,7 @@ async fn open_grant_peer(
         },
         data_tx,
         data_down,
+        data_hello,
     )
 }
 
@@ -182,7 +189,7 @@ impl GrantFixture {
         let machine = machines::add(&pool, hub.installation.owner_id, "synthetic")
             .await
             .unwrap();
-        let (peer, data_tx, data_down) = open_grant_peer(&hub, &machine).await;
+        let (peer, data_tx, data_down, data_hello) = open_grant_peer(&hub, &machine).await;
         let mut fixture = Self {
             f: Fixture {
                 pool,
@@ -192,12 +199,74 @@ impl GrantFixture {
             },
             data_tx: Some(data_tx),
             _data_down: data_down,
+            data_hello,
         };
         fixture
             .f
             .report("grant-ready", declarations(), catalog())
             .await;
         fixture
+    }
+
+    async fn attach_replacement_data(&mut self) {
+        let channel = Endpoint::from_shared(format!("https://{}", self.f.hub.addr))
+            .unwrap()
+            .tls_config(
+                ClientTlsConfig::new()
+                    .ca_certificate(Certificate::from_pem(&self.f.hub.pki.ca_pem))
+                    .domain_name("localhost"),
+            )
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let (data_tx, data_rx) = mpsc::channel(16);
+        data_tx
+            .send(pb::DataUp {
+                msg: Some(pb::data_up::Msg::Hello(self.data_hello.clone())),
+            })
+            .await
+            .unwrap();
+        let mut request = Request::new(ReceiverStream::new(data_rx));
+        let mut token: tonic::metadata::MetadataValue<_> =
+            format!("Bearer {}", self.f.machine.token).parse().unwrap();
+        token.set_sensitive(true);
+        request.metadata_mut().insert("authorization", token);
+        let mut down = pb::worker_data_client::WorkerDataClient::new(channel)
+            .data(request)
+            .await
+            .unwrap()
+            .into_inner();
+        let Some(pb::data_down::Msg::HelloReply(reply)) =
+            down.message().await.unwrap().unwrap().msg
+        else {
+            panic!("replacement Data hello reply missing");
+        };
+        match reply.result {
+            Some(pb::hello_reply::Result::Accepted(_)) => {}
+            Some(pb::hello_reply::Result::Rejected(rejection)) => {
+                panic!("replacement Data hello rejected: {:?}", rejection.reason())
+            }
+            None => panic!("replacement Data hello reply empty"),
+        }
+        self.data_tx = Some(data_tx);
+        self._data_down = down;
+        timeout(WAIT, async {
+            loop {
+                if self
+                    .f
+                    .hub
+                    .registry
+                    .session_info(self.f.machine.machine_id)
+                    .is_some_and(|info| info.data_attached)
+                {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("replacement Data attached");
     }
 }
 
@@ -1865,7 +1934,7 @@ async fn persisted_grant_a_lost_ack_keeps_charge_and_cannot_enqueue() {
 }
 
 #[tokio::test]
-async fn persisted_grant_b_rollback_preserves_possible_transfer_without_wrapper() {
+async fn persisted_grant_b_rollback_after_private_enqueue_attempts_once() {
     let pool = testkit::db().await;
     let mut n = GrantNative::new(pool).await;
     let draft = n.draft("synthetic grant rollback enqueue");
@@ -1873,10 +1942,23 @@ async fn persisted_grant_b_rollback_preserves_possible_transfer_without_wrapper(
     let ticket = n.ready_ticket(&draft).await;
     let grant = n.issue(ticket).await.unwrap();
     let error = grant
-        .test_rollback_enqueue(&n.g.f.pool, n.control(), &LimitsConfig::default())
+        .test_rollback_enqueue_after_private(
+            &n.g.f.pool,
+            n.control(),
+            &LimitsConfig::default(),
+            async {},
+        )
         .await
         .unwrap_err();
     assert!(matches!(error, testkit::NativeGrantError::Refused));
+    let delivered = timeout(WAIT, next_down(&mut n.g.f.peer))
+        .await
+        .expect("wake of private wrapper after rollback")
+        .msg;
+    assert!(matches!(
+        delivered,
+        Some(pb::control_down::Msg::GoNativeInputDelivery(_))
+    ));
     assert_after_issue_charge(&n, &draft).await;
     let marker = send_marker(&n).await;
     let frames = drain_until_marker(&mut n.g.f.peer, marker).await;
@@ -1898,11 +1980,75 @@ async fn persisted_grant_b_rollback_preserves_possible_transfer_without_wrapper(
     )
     .await
     .unwrap();
-    assert!(pending.is_none());
-    assert_control_alive(&mut n.g.f.peer, 1000).await;
+    assert!(
+        pending.is_none(),
+        "no automatic regrant after private yield"
+    );
+    assert_control_alive(&mut n.g.f.peer, 1010).await;
     shutdown(n).await;
 }
 
+#[tokio::test]
+async fn persisted_grant_b_rollback_private_cancel_before_wake_prevents_wrapper() {
+    let pool = testkit::db().await;
+    let mut n = GrantNative::new(pool).await;
+    let draft = n.draft("synthetic grant post-enqueue cancel");
+    n.submit(&draft).await;
+    let ticket = n.ready_ticket(&draft).await;
+    let grant = n.issue(ticket).await.unwrap();
+    let owner = n.owner();
+    let input = draft.input;
+    let cancel_pool = n.g.f.pool.clone();
+    let error = grant
+        .test_rollback_enqueue_after_private(
+            &n.g.f.pool,
+            n.control(),
+            &LimitsConfig::default(),
+            async {
+                let outcome = cancel_input(
+                    &cancel_pool,
+                    owner,
+                    input,
+                    "grant-post-enqueue-cancel",
+                    Uuid::now_v7(),
+                )
+                .await
+                .unwrap();
+                assert!(matches!(
+                    outcome,
+                    canterlot_hub::delivery::control::CancelOutcome::CancelRequested { .. }
+                ));
+            },
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(error, testkit::NativeGrantError::Refused));
+    assert_after_issue_charge(&n, &draft).await;
+    assert!(input_row(&n, draft.input).await.1);
+    let marker = send_marker(&n).await;
+    let frames = drain_until_marker(&mut n.g.f.peer, marker).await;
+    assert_eq!(delivered_wrappers(&frames), 0);
+    let command = n.key_command(draft.command).await;
+    let key = testkit::NativeOperationKey {
+        conversation: n.conversation,
+        operation_id: draft.operation,
+        command: &command,
+    };
+    let pending = testkit::start_persisted_native_input_probe(
+        &n.g.f.pool,
+        &n.g.f.hub.registry,
+        n.control(),
+        key,
+        &n.credential(),
+        ReleaseGates::tests_with_native_input_and_catalog(),
+        &LimitsConfig::default(),
+    )
+    .await
+    .unwrap();
+    assert!(pending.is_none());
+    assert_control_alive(&mut n.g.f.peer, 1020).await;
+    shutdown(n).await;
+}
 #[tokio::test]
 async fn persisted_grant_after_issue_replaced_scope_refuses() {
     let pool = testkit::db().await;
@@ -2124,6 +2270,7 @@ async fn persisted_grant_replaced_data_between_commit_and_yield_prevents_wrapper
     let resume = timeout(WAIT, pause).await.unwrap().unwrap();
     drop(n.g.data_tx.take());
     wait_data_detached(&n).await;
+    n.g.attach_replacement_data().await;
     let marker = send_marker(&n).await;
     resume.send(()).unwrap();
     let frames = drain_until_marker(&mut n.g.f.peer, marker).await;

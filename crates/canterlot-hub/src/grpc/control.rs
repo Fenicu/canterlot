@@ -1492,18 +1492,17 @@ impl WorkerControl for HubGrpc {
                                         )
                                         .await;
                                         if delivered && !state.shutdown.is_cancelled() {
-                                            let mut allowed = true;
                                             #[cfg(feature = "fault-injection")]
-                                            {
-                                                allowed = tokio::select! {
-                                                    biased;
-                                                    _ = state.shutdown.cancelled() => false,
-                                                    _ = lease.cancel.cancelled() => false,
-                                                    _ = state.faults.pause(
-                                                        crate::fault_injection::Point::BeforePrivateDeliveryYield
-                                                    ) => true,
-                                                };
-                                            }
+                                            let allowed = tokio::select! {
+                                                biased;
+                                                _ = state.shutdown.cancelled() => false,
+                                                _ = lease.cancel.cancelled() => false,
+                                                _ = state.faults.pause(
+                                                    crate::fault_injection::Point::BeforePrivateDeliveryYield
+                                                ) => true,
+                                            };
+                                            #[cfg(not(feature = "fault-injection"))]
+                                            let allowed = true;
                                             allowed
                                                 && !state.shutdown.is_cancelled()
                                                 && state.registry.verify_attempted_delivery(
