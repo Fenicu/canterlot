@@ -33,7 +33,7 @@ async fn wait_for_gone(pid: u32, what: &str) {
         }
     })
     .await
-    .expect(what);
+    .unwrap_or_else(|_| panic!("{what}: {}", process_details(pid)));
 }
 
 #[tokio::test]
@@ -367,10 +367,15 @@ async fn cancel_during_the_final_drain_join_aborts_the_drains() {
 }
 
 async fn read_pid(path: &std::path::Path) -> u32 {
+    read_pid_when(path, |_| true).await
+}
+
+async fn read_pid_when(path: &std::path::Path, ready: impl Fn(u32) -> bool) -> u32 {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(text) = std::fs::read_to_string(path)
                 && let Ok(pid) = text.trim().parse::<u32>()
+                && ready(pid)
             {
                 return pid;
             }
@@ -378,7 +383,7 @@ async fn read_pid(path: &std::path::Path) -> u32 {
         }
     })
     .await
-    .expect("pid file appears")
+    .expect("pid file appears and process is ready")
 }
 
 fn pipe_fds() -> usize {
@@ -406,44 +411,124 @@ fn alive(pid: u32) -> bool {
     }
 }
 
+fn helper_ready(pid: u32) -> bool {
+    use rustix::process::{Pid, getsid};
+
+    let Some(raw) = Pid::from_raw(pid as i32) else {
+        return false;
+    };
+    getsid(Some(raw)) == Ok(raw)
+        && std::fs::read_link(format!("/proc/{pid}/exe")).is_ok_and(|exe| exe.ends_with("sleep"))
+        && alive(pid)
+}
+
+// При сбое отличаем повторное использование pid от усыновлённого зомби.
+fn process_details(pid: u32) -> String {
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return format!("pid={pid} stat unavailable");
+    };
+    let (_, tail) = stat.rsplit_once(')').unwrap_or_default();
+    let fields: Vec<_> = tail.split_whitespace().collect();
+    let field = |index: usize| fields.get(index).copied().unwrap_or("?");
+    format!(
+        "pid={pid} state={} parent={} subreaper={} group={} session={} start_ticks={} exit_code={}",
+        field(0),
+        field(1),
+        std::process::id(),
+        field(2),
+        field(3),
+        field(19),
+        field(49)
+    )
+}
+
+#[test]
+fn setsid_helper_is_not_ready_during_startup() {
+    use rustix::process::{Pid, getsid};
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::{Command, Stdio};
+
+    // Удерживаем один и тот же pid сначала до setsid, потом до запуска sleep.
+    let dir = tempfile::tempdir().unwrap();
+    let mut child = Command::new("bash")
+        .current_dir(dir.path())
+        .args([
+            "-c",
+            "echo before; read -r _ && exec setsid bash -c 'echo after; read -r _'",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let pid = Pid::from_raw(child.id() as i32).unwrap();
+    let mut input = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    assert_eq!(lines.next().unwrap().unwrap(), "before");
+    assert_ne!(getsid(Some(pid)).unwrap(), pid);
+    let before_setsid = helper_ready(child.id());
+    writeln!(input, "continue").unwrap();
+    assert_eq!(lines.next().unwrap().unwrap(), "after");
+    assert_eq!(getsid(Some(pid)).unwrap(), pid);
+    let before_exec = helper_ready(child.id());
+    writeln!(input, "finish").unwrap();
+    assert!(child.wait().unwrap().success());
+    assert_eq!((before_setsid, before_exec), (false, false));
+}
+
 /// Помощник в своей сессии (`setsid`) не переживает проверку. Тест ничего
 /// не убивает сам: уборка идёт только из боевой точки входа `run_with`.
 /// `sleep 40` истекает сам, если уборка сломана, и не засоряет машину.
 async fn setsid_helper_is_contained(how: &'static str) {
+    use std::io::Write;
+
     adopt_orphans();
     let dir = tempfile::tempdir().unwrap();
     let pid_file = dir.path().join("helper.pid");
-    // Лидер выходит сразу или висит: помощник живёт отдельно от группы лидера.
-    let tail = if how == "exit" { "exit 0" } else { "sleep 300" };
-    let command = format!(
-        "setsid sleep 40 >/dev/null 2>&1 & echo $! > {}; {tail}",
-        pid_file.display()
+    // $! известен ещё до setsid и exec. До подтверждения обоих переходов
+    // держим лидера на чтении, иначе уборка может застать запуск помощника.
+    let fifo = dir.path().join("finish");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
     );
+    let mut finish = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(fifo)
+        .unwrap();
+    let command = "setsid sleep 40 >/dev/null 2>&1 & echo $! > helper.pid; read -r _ <finish";
     let (tx, rx) = oneshot::channel::<()>();
     let root = dir.path().to_path_buf();
     let task = tokio::spawn(async move {
         run_with(
-            request(&root, &command),
+            request(&root, command),
             vec![root.clone()],
             Duration::from_secs(30),
             if how == "timeout" { Some(rx) } else { None },
         )
         .await
     });
-    let helper = read_pid(&pid_file).await;
+    let helper = read_pid_when(&pid_file, helper_ready).await;
+    let initial = process_details(helper);
     assert!(alive(helper), "the helper runs before the check ends");
     match how {
-        "timeout" => {
-            let _ = tx.send(());
-            let _ = task.await;
-        }
-        "cancel" => {
-            task.abort();
-            let _ = task.await;
-        }
-        _ => {
-            let _ = task.await;
-        }
+        "timeout" => tx.send(()).unwrap(),
+        "cancel" => task.abort(),
+        "exit" => writeln!(finish, "finish").unwrap(),
+        _ => unreachable!(),
+    }
+    let result = task.await;
+    if how == "cancel" {
+        assert!(result.unwrap_err().is_cancelled());
+    } else {
+        let Some(precheck_result::Outcome::Finished(outcome)) = result.unwrap().outcome else {
+            panic!("expected a finished precheck");
+        };
+        assert_eq!(outcome.timed_out, how == "timeout");
+        assert_eq!(outcome.exit_code, if how == "timeout" { -1 } else { 0 });
     }
     let gone = tokio::time::timeout(Duration::from_secs(5), async {
         while alive(helper) {
@@ -452,11 +537,15 @@ async fn setsid_helper_is_contained(how: &'static str) {
     })
     .await
     .is_ok();
-    assert!(gone, "a setsid helper does not survive the check ({how})");
+    assert!(
+        gone,
+        "a setsid helper does not survive the check ({how}): {initial} -> {}",
+        process_details(helper)
+    );
     // Помощник убит и не остаётся зомби под subreaper (уборка снимает статус).
     wait_for_gone(
         helper,
-        "a killed setsid helper is reaped, not left a zombie",
+        &format!("a killed setsid helper is reaped, not left a zombie: {initial}"),
     )
     .await;
 }
