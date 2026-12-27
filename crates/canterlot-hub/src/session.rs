@@ -36,6 +36,8 @@ use crate::config::HubTimers;
 mod native_queue;
 #[cfg(any(test, feature = "testkit"))]
 mod native_readiness;
+#[cfg(feature = "testkit")]
+mod native_start;
 #[cfg(any(test, feature = "testkit"))]
 #[doc(hidden)]
 pub use native_readiness::{
@@ -356,7 +358,7 @@ pub enum NativeCommandEnqueueError {
 
 /// Происхождение кадра очереди Control: обычная команда, низкоуровневый
 /// транспортный тест или приватный кадр интегрированного потребителя.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq, Eq)]
 pub(crate) enum CommandFrameKind {
     Ordinary,
     #[cfg(any(test, feature = "testkit"))]
@@ -365,6 +367,8 @@ pub(crate) enum CommandFrameKind {
     PersistedGrant,
     #[cfg(feature = "testkit")]
     GrantObservation,
+    #[cfg(feature = "testkit")]
+    NativeStart(crate::go_native_approval::start::Handoff),
 }
 
 /// Данные публикации области отчёта: владелец, поколение восстановления,

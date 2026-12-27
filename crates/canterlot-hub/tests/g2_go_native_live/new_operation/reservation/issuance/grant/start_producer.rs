@@ -118,8 +118,11 @@ async fn observes_one_start(pool: PgPool, harness: &'static str) {
         (Some(ticket), None) | (None, Some(ticket)) => ticket,
         _ => panic!("exactly one invocation must reserve a native Start"),
     };
-    let (conversation, execution, command_id) =
-        (ticket.conversation, ticket.execution, ticket.command);
+    let (conversation, execution, command_id) = (
+        ticket.conversation(),
+        ticket.execution().execution_id,
+        ticket.execution().command_id,
+    );
     assert!(reserve(f, &req).await.is_none());
     assert_eq!(counts(f).await, (1, 1, 1, 1, 1, 0, 0));
     ticket.enqueue().unwrap();
@@ -197,6 +200,20 @@ async fn observes_one_start(pool: PgPool, harness: &'static str) {
         "sending Start alone must leave Input ineligible"
     );
     tx.rollback().await.unwrap();
+
+    f.hub
+        .registry
+        .command_sender(f.machine.machine_id)
+        .unwrap()
+        .try_send(pb::ControlDown {
+            msg: Some(pb::control_down::Msg::Command(command.clone())),
+        })
+        .unwrap();
+    let end = marker(f, execution);
+    assert!(
+        starts(drain_until_marker(&mut f.peer, end).await).is_empty(),
+        "an exact persisted Start cannot be sent through the ordinary queue"
+    );
 }
 
 #[tokio::test]
@@ -247,7 +264,7 @@ async fn start_producer_discards_ticket_for_replaced_binding() {
     let f = &mut g.f;
     let req = request(f, receipt.request_id, "pi");
     let ticket = reserve(f, &req).await.expect("original Start ticket");
-    let execution = ticket.execution;
+    let execution = ticket.execution().execution_id;
     let mut replacement = start_report("pi");
     replacement.go_native_catalog.as_mut().unwrap().entries[0].native_revision =
         Uuid::now_v7().to_string();
@@ -265,42 +282,47 @@ async fn start_producer_discards_ticket_for_replaced_binding() {
 #[tokio::test]
 async fn start_producer_discards_ticket_for_superseded_control() {
     let pool = testkit::db().await;
-    let (mut g, receipt) = ready(pool, "opencode").await;
-    let f = &mut g.f;
-    let req = request(f, receipt.request_id, "opencode");
-    let ticket = reserve(f, &req).await.expect("original Start ticket");
-    let execution = ticket.execution;
-    let mut replacement = Peer::connect(
-        &f.hub,
-        &f.machine,
-        &[PILOT, V1, NATIVE, CAPABILITY_INSTRUCTIONS_V1],
-    )
-    .await;
+    let (g, receipt) = ready(pool, "opencode").await;
+    let req = request(&g.f, receipt.request_id, "opencode");
+    let ticket = reserve(&g.f, &req).await.expect("original Start ticket");
+    let execution = ticket.execution().execution_id;
+    let Fixture {
+        pool,
+        hub,
+        machine,
+        peer,
+    } = g.f;
+    let mut peer = peer
+        .reconnect(
+            &hub,
+            &machine,
+            &[PILOT, V1, NATIVE, CAPABILITY_INSTRUCTIONS_V1],
+        )
+        .await;
     assert!(
-        !replacement
+        !peer
             .accepted
             .iter()
             .any(|cap| cap == CAPABILITY_GO_NATIVE_EXECUTION_V1)
     );
-    publish(
-        &f.hub,
-        &f.machine,
-        &mut replacement,
-        start_report("opencode"),
-    )
-    .await;
-    f.peer = replacement;
+    publish(&hub, &machine, &mut peer, start_report("opencode")).await;
+    let mut f = Fixture {
+        pool,
+        hub,
+        machine,
+        peer,
+    };
     assert!(matches!(
         ticket.enqueue(),
         Err(canterlot_hub::session::NativeCommandEnqueueError::StaleScope)
     ));
-    let mut new_request = request(f, receipt.request_id, "opencode");
-    assert!(reserve(f, &new_request).await.is_none());
+    let mut new_request = request(&f, receipt.request_id, "opencode");
+    assert!(reserve(&f, &new_request).await.is_none());
     new_request.scope = req.scope;
-    assert!(reserve(f, &new_request).await.is_none());
-    let end = marker(f, execution);
+    assert!(reserve(&f, &new_request).await.is_none());
+    let end = marker(&f, execution);
     assert!(starts(drain_until_marker(&mut f.peer, end).await).is_empty());
-    assert_eq!(counts(f).await, (1, 1, 1, 1, 1, 0, 0));
+    assert_eq!(counts(&f).await, (1, 1, 1, 1, 1, 0, 0));
 }
 
 #[cfg(feature = "fault-injection")]
@@ -311,7 +333,7 @@ async fn stop_or_close_at_dequeue(pool: PgPool, close: bool) {
     let f = &mut g.f;
     let req = request(f, receipt.request_id, "pi");
     let ticket = reserve(f, &req).await.expect("original Start ticket");
-    let (conversation, execution) = (ticket.conversation, ticket.execution);
+    let (conversation, execution) = (ticket.conversation(), ticket.execution().execution_id);
     let paused = f.hub.faults.pause_next(Point::BeforeCommandSend);
     ticket.enqueue().unwrap();
     let release = timeout(WAIT, paused).await.unwrap().unwrap();
@@ -342,6 +364,26 @@ async fn stop_or_close_at_dequeue(pool: PgPool, close: bool) {
     release.send(()).unwrap();
     assert!(starts(drain_until_marker(&mut f.peer, end).await).is_empty());
     assert!(reserve(f, &req).await.is_none());
+    if !close {
+        sqlx::query("update executions set state='stopped' where id=$1")
+            .bind(execution)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let mut tx = f.pool.begin().await.unwrap();
+        let ordinary = canterlot_hub::executions::start_in_tx(
+            &mut tx,
+            f.scope().owner,
+            conversation,
+            Uuid::now_v7(),
+        )
+        .await;
+        assert!(matches!(
+            ordinary,
+            Err(canterlot_hub::executions::ExecutionError::NamedBindingRequired)
+        ));
+        tx.rollback().await.unwrap();
+    }
     assert_eq!(counts(f).await, (1, 1, 1, 1, 1, 0, 0));
 }
 

@@ -1481,7 +1481,7 @@ pub use crate::go_native_approval::reservation::issuance::{
 
 pub use crate::go_native_approval::journal::established_in_tx as native_start_established_in_tx;
 pub use crate::go_native_approval::start::{
-    NativeStartRequest, NativeStartTicket, reserve as reserve_native_start,
+    NativeStartError, NativeStartRequest, NativeStartTicket, reserve as reserve_native_start,
 };
 
 pub use crate::go_native_approval::lifecycle::{
