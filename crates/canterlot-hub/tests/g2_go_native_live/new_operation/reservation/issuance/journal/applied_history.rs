@@ -1,4 +1,5 @@
 use super::*;
+use prost::Message;
 
 struct Case {
     h: History,
@@ -115,7 +116,7 @@ async fn cj_tail_preserves_ignored_native_target() {
 async fn cj_tail_preserves_native_defer_noop() {
     let c = Case::new(testkit::db().await).await;
     c.cj_prefix(
-        Body::DispatchDeferred(pb::DispatchDeferred {
+        Body::DispatchDeferred(pb::InputDispatchDeferred {
             command_id: c.input.command_id.clone(),
             dispatch_attempt: 1,
             reason: "synthetic detail".into(),
