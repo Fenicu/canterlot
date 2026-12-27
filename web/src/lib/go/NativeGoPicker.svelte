@@ -4,12 +4,13 @@
   import { nativeReason, selectable, type NativeSelection } from './native.js';
   import type { GoNativeChoice } from './types.js';
 
-  let { rows, selected, disabled, loading, unavailable, refresh, choose }: {
+  let { rows, selected, disabled, loading, unavailable, startAvailable, refresh, choose }: {
     rows: GoNativeChoice[];
     selected: NativeSelection | null;
     disabled: boolean;
     loading: boolean;
     unavailable: boolean;
+    startAvailable: boolean;
     refresh: () => void;
     choose: (value: NativeSelection | null) => void;
   } = $props();
@@ -38,7 +39,9 @@
     value={selected?.revision ?? ''}
     disabled={disabled || loading || unavailable || !rows.some(selectable)}
     onchange={(event) => change(event.currentTarget.value)}
-    hint="Только просмотр. Замер не гарантирует запуск. Хаб ещё должен проверить права, цену и запас лимитов."
+    hint={startAvailable
+      ? 'Хаб проверит готовность профиля и запас лимитов при создании пустой сессии.'
+      : 'Только просмотр. Запуск с профилем пока недоступен.'}
   />
   {#if unavailable}
     <p role="status">Не удалось обновить профили. Повторите запрос.</p>

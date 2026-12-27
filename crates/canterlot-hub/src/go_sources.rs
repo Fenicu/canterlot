@@ -291,6 +291,9 @@ pub struct GoAccountsView {
     /// Только GET при открытом выпускном рубильнике нативного запуска.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub native_choices: Option<Vec<GoNativeChoice>>,
+    /// Хаб принимает явное создание по отдельному маршруту при открытом рубильнике.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_start_available: Option<bool>,
     pub notice: String,
 }
 
@@ -619,6 +622,7 @@ async fn inventory_in_tx(
     };
     Ok(GoAccountsView {
         native_choices,
+        native_start_available: native.map(|_| true),
         turn_cost: GoTurnCostView {
             turn_cost: turn_cost.turn_cost,
             revision: turn_cost.revision,

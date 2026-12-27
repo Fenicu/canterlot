@@ -1,23 +1,27 @@
 use std::time::Duration;
 
+#[cfg(feature = "testkit")]
+use canterlot_proto::release::ReleaseGates;
 use canterlot_proto::{
     go_native_execution::valid_command,
-    release::ReleaseGates,
     worker::v1::{Command, GoNativeExecutionBinding, GoNativeStart, StartExecution, command::Kind},
 };
+use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use tokio::time::Instant;
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{
-    ApprovalError, ExecutionControl, Scope,
+    ApprovalError, ApprovalReceipt, ExecutionControl, PairBinding, Scope,
     authority::OperationAuthority,
-    binding_from_candidate, load_active_approval, load_generation, lock_machine_in_tx,
+    binding_from_candidate, choices, load_active_approval, load_generation, lock_machine_in_tx,
     prove_execution_in_tx,
     reservation::{
         OperationKey, ReservationError,
         issuance::{
-            TransferIntentResult, check_reserved_eligibility_in_tx, record_transfer_intent_in_tx,
+            PaidValidity, TransferIntentResult, check_reserved_eligibility_in_tx,
+            record_transfer_intent_in_tx,
         },
         reserve_in_tx,
     },
@@ -28,8 +32,25 @@ use crate::{
     conversations::{self, NewConversation},
     executions,
     go_named::NamedError,
+    quota_lifecycle,
     session::{NativeCommandEnqueueError, NativeCommandScope, Registry},
 };
+
+pub(crate) const CREATE_OPERATION: &str = "create_go_native";
+
+/// Ручной выбор из обзора владельца. Метка относится к подписке.
+#[derive(Clone, Debug, Deserialize, Serialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NativeStartBody {
+    pub machine_id: Uuid,
+    pub label: String,
+    pub revision: String,
+    pub harness: String,
+    pub model: String,
+    pub effort: String,
+    pub permission_mode: String,
+    pub workdir: String,
+}
 
 /// Область передаёт доверенный вызывающий после проверки владельца.
 /// Выбор содержит только публичные имена и явное решение об одобрении.
@@ -66,6 +87,7 @@ pub(crate) struct Handoff {
     conversation: Uuid,
     operation: Uuid,
     issuance: Uuid,
+    manual_reading: Option<Box<ManualReading>>,
 }
 
 impl Handoff {
@@ -84,6 +106,7 @@ pub struct NativeStartTicket {
     registry: Registry,
     handoff: Handoff,
     frame: Command,
+    #[cfg(feature = "testkit")]
     started: executions::StartedExecution,
 }
 
@@ -92,6 +115,7 @@ impl NativeStartTicket {
         self.handoff.conversation
     }
 
+    #[cfg(feature = "testkit")]
     pub fn execution(&self) -> &executions::StartedExecution {
         &self.started
     }
@@ -102,6 +126,7 @@ impl NativeStartTicket {
     }
 }
 
+#[cfg(feature = "testkit")]
 pub async fn reserve(
     pool: &PgPool,
     registry: &Registry,
@@ -109,8 +134,6 @@ pub async fn reserve(
     request: &NativeStartRequest<'_>,
     limits: &LimitsConfig,
 ) -> Result<Option<NativeStartTicket>, NativeStartError> {
-    let owner = request.scope.owner;
-    let machine = request.scope.machine;
     if !release.go_native_execution()
         || request.operation_id.is_nil()
         || request.approval_request_id.is_nil()
@@ -122,34 +145,139 @@ pub async fn reserve(
     let Some(control) = ExecutionControl::capture(registry, request.scope) else {
         return Ok(None);
     };
+    let mut tx = crate::db::begin(pool).await?;
+    conversations::lock_owner(&mut tx, request.scope.owner).await?;
+    if !lock_machine_in_tx(&mut tx, request.scope.owner, request.scope.machine).await? {
+        return Ok(None);
+    }
+    let result = reserve_start_in_tx(&mut tx, registry, control, request, None, limits).await?;
+    if result.is_some() {
+        tx.commit().await?;
+    }
+    Ok(result)
+}
+
+pub(crate) async fn reserve_owner_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    owner: Uuid,
+    restore: Uuid,
+    choice: &NativeStartBody,
+    limits: &LimitsConfig,
+) -> Result<Option<NativeStartTicket>, NativeStartError> {
+    let machine = choice.machine_id;
+    conversations::lock_owner(tx, owner).await?;
+    conversations::session_machine(tx, owner, machine).await?;
+    if !lock_machine_in_tx(tx, owner, machine).await? {
+        return Ok(None);
+    }
+    let Some(connection) = registry.connection_id(machine) else {
+        return Ok(None);
+    };
+    let scope = Scope {
+        owner,
+        machine,
+        control: connection,
+        restore,
+    };
+    let Some(control) = ExecutionControl::capture(registry, scope) else {
+        return Ok(None);
+    };
+    let Some(live) = registry
+        .native_catalog_snapshot(owner, machine, connection, restore)
+        .filter(|live| {
+            live.incarnation == control.incarnation()
+                && live.report_generation == control.report_generation
+        })
+    else {
+        return Ok(None);
+    };
+    // Снимок каталога гарантирует единственность usage_source. Имя локального
+    // профиля и решение владельца берём только из текущего состояния хаба.
+    let Some(entry) = live
+        .catalog
+        .entries
+        .iter()
+        .find(|entry| entry.harness == choice.harness && entry.usage_source == choice.label)
+    else {
+        return Ok(None);
+    };
+    let Some(approval) =
+        load_active_approval(tx, owner, machine, &entry.harness, &entry.profile_name).await?
+    else {
+        return Ok(None);
+    };
+    let request = NativeStartRequest {
+        scope,
+        operation_id: Uuid::now_v7(),
+        approval_request_id: approval.request_id,
+        profile: &entry.profile_name,
+        harness: &choice.harness,
+        model: &choice.model,
+        effort: &choice.effort,
+        permission_mode: &choice.permission_mode,
+        workdir: &choice.workdir,
+    };
+    reserve_start_in_tx(
+        tx,
+        registry,
+        control,
+        &request,
+        Some(&choice.revision),
+        limits,
+    )
+    .await
+}
+
+async fn reserve_start_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    request: &NativeStartRequest<'_>,
+    revision: Option<&str>,
+    limits: &LimitsConfig,
+) -> Result<Option<NativeStartTicket>, NativeStartError> {
+    let Scope { owner, machine, .. } = request.scope;
     let Some(data_key) = registry.go_native_start_data(control.command_scope()) else {
         return Ok(None);
     };
-
-    let mut tx = crate::db::begin(pool).await?;
-    conversations::lock_owner(&mut tx, owner).await?;
     let used: bool = sqlx::query_scalar(
         "select exists(select 1 from go_native_reservations where owner_id=$1 and operation_id=$2)",
     )
     .bind(owner)
     .bind(request.operation_id)
-    .fetch_one(&mut *tx)
+    .fetch_one(&mut **tx)
     .await?;
-    if used || !lock_machine_in_tx(&mut tx, owner, machine).await? {
+    if used {
         return Ok(None);
     }
-    let Some(binding) = derive_binding(&mut tx, registry, control, request).await? else {
+    let Some((pair, binding)) = derive_binding(tx, registry, control, request).await? else {
         return Ok(None);
     };
-    if !prove_execution_in_tx(&mut tx, registry, control, &binding, limits)
+    let Some(proof) = prove_execution_in_tx(tx, registry, control, &binding, limits)
         .await?
-        .is_some_and(|proof| proof.control == control)
-    {
+        .filter(|proof| proof.control == control)
+    else {
         return Ok(None);
-    }
+    };
+    let manual_reading = if let Some(revision) = revision {
+        if revision != choices::revision(proof.approval.request_id, proof.activation_epoch) {
+            return Ok(None);
+        }
+        let reading = ManualReading {
+            pair,
+            approval: proof.approval,
+        };
+        if reading.deadline(tx, limits).await?.is_none() {
+            return Ok(None);
+        }
+        Some(Box::new(reading))
+    } else {
+        None
+    };
     let actor = OperationAuthority::DirectOwner { owner };
     let conversation = conversations::create_named_in_tx(
-        &mut tx,
+        tx,
         NewConversation {
             owner_id: owner,
             machine_id: machine,
@@ -178,13 +306,9 @@ pub async fn reserve(
     )
     .await?
     .conversation_id;
-    let (started, start) = executions::prepare_go_native_start_in_tx(
-        &mut tx,
-        owner,
-        conversation,
-        request.operation_id,
-    )
-    .await?;
+    let (started, start) =
+        executions::prepare_go_native_start_in_tx(tx, owner, conversation, request.operation_id)
+            .await?;
     let frame = Command {
         command_id: started.command_id.to_string(),
         execution_id: started.execution_id.to_string(),
@@ -202,16 +326,16 @@ pub async fn reserve(
     };
     let issuance = Uuid::now_v7();
     if started.generation != 1
-        || !reserve_in_tx(&mut tx, registry, control, key, actor, limits)
+        || !reserve_in_tx(tx, registry, control, key, actor, limits)
             .await?
             .is_some_and(|reserved| reserved.assignment.is_none())
-        || record_transfer_intent_in_tx(&mut tx, registry, control, key, issuance, limits).await?
+        || record_transfer_intent_in_tx(tx, registry, control, key, issuance, limits).await?
             != Some(TransferIntentResult::Recorded)
+        || registry.go_native_start_data(control.command_scope()) != Some(data_key)
     {
         return Ok(None);
     }
-    conversations::emit_created_in_tx(&mut tx, owner, conversation, request.operation_id).await?;
-    tx.commit().await?;
+    conversations::emit_created_in_tx(tx, owner, conversation, request.operation_id).await?;
     Ok(Some(NativeStartTicket {
         registry: registry.clone(),
         handoff: Handoff {
@@ -220,8 +344,10 @@ pub async fn reserve(
             conversation,
             operation: request.operation_id,
             issuance,
+            manual_reading,
         },
         frame,
+        #[cfg(feature = "testkit")]
         started,
     }))
 }
@@ -231,7 +357,7 @@ async fn derive_binding(
     registry: &Registry,
     control: ExecutionControl,
     request: &NativeStartRequest<'_>,
-) -> Result<Option<GoNativeExecutionBinding>, ApprovalError> {
+) -> Result<Option<(PairBinding, GoNativeExecutionBinding)>, ApprovalError> {
     let scope = control.scope();
     let Some((candidate, incarnation)) =
         resolve_live_candidate_with_incarnation(conn, registry, scope, request.profile).await?
@@ -288,12 +414,12 @@ async fn derive_binding(
         Err(NamedError::Db(error)) => return Err(error.into()),
         _ => return Ok(None),
     };
-    Ok(Some(GoNativeExecutionBinding {
-        profile_name: pair.profile_name,
-        harness: pair.harness,
+    let wire = GoNativeExecutionBinding {
+        profile_name: pair.profile_name.clone(),
+        harness: pair.harness.clone(),
         native_profile_id: pair.pins.native_profile_id.to_string(),
         native_revision: pair.pins.native_revision.to_string(),
-        usage_source: pair.pins.usage_source,
+        usage_source: pair.pins.usage_source.clone(),
         source_profile_id: pair.pins.source_profile_id.to_string(),
         source_binding_revision: pair.pins.source_binding_revision.to_string(),
         account_revision: pair.pins.account_revision,
@@ -303,7 +429,43 @@ async fn derive_binding(
         target_machine_id: scope.machine.to_string(),
         model: request.model.to_owned(),
         pricing: price.to_wire(),
-    }))
+    };
+    Ok(Some((pair, wire)))
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ManualReading {
+    pair: PairBinding,
+    approval: ApprovalReceipt,
+}
+
+impl ManualReading {
+    async fn deadline(
+        &self,
+        conn: &mut PgConnection,
+        limits: &LimitsConfig,
+    ) -> Result<Option<Instant>, sqlx::Error> {
+        let now = sqlx::query_scalar("select clock_timestamp()")
+            .fetch_one(&mut *conn)
+            .await?;
+        let Ok(current) = quota_lifecycle::current_go_snapshot_in_tx(
+            conn,
+            self.pair.owner,
+            &self.pair.pins.usage_source,
+            now,
+            quota_lifecycle::snapshot_max_age(limits),
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        if !choices::named_reading(conn, &self.pair, &self.approval, Some(&current)).await? {
+            return Ok(None);
+        }
+        PaidValidity::new(now, &current.snapshot, limits)
+            .deadline(conn)
+            .await
+    }
 }
 
 /// Единственный читатель приватной очереди принимает решение под замками БД.
@@ -408,6 +570,14 @@ async fn authorize_in_transaction(
             return Ok(None);
         };
         deadline.min(paid_deadline)
+    } else {
+        deadline
+    };
+    let deadline = if let Some(reading) = &handoff.manual_reading {
+        let Some(measured_deadline) = reading.deadline(&mut tx, limits).await? else {
+            return Ok(None);
+        };
+        deadline.min(measured_deadline)
     } else {
         deadline
     };

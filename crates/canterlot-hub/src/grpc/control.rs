@@ -742,10 +742,7 @@ impl WorkerControl for HubGrpc {
                     return;
                 }
             };
-            #[cfg(any(test, feature = "testkit"))]
             let mut commands = state.registry.control_queue(&lease, commands);
-            #[cfg(not(any(test, feature = "testkit")))]
-            let mut commands = commands;
             let reply = state.accepted(machine_id, &hello, caps).await;
             #[cfg(feature = "fault-injection")]
             state.faults.pause(crate::fault_injection::Point::BeforeControlAcceptedPublication).await;
@@ -926,13 +923,7 @@ impl WorkerControl for HubGrpc {
                     ack = lane.next_ack(), if served_fast & FAST_ACK == 0 => Next::Ack(ack),
                     next = inbound.message(), if served_fast & FAST_INBOUND == 0 => Next::Inbound(next),
                     notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope), if served_fast & FAST_NOTICE == 0 => notice,
-                    command = commands.recv(), if served_fast & FAST_COMMAND == 0 => {
-                        #[cfg(not(any(test, feature = "testkit")))]
-                        let command = command.map(|frame| {
-                            (frame, crate::session::CommandFrameKind::Ordinary)
-                        });
-                        Next::Command(command)
-                    },
+                    command = commands.recv(), if served_fast & FAST_COMMAND == 0 => Next::Command(command),
                     _ = tokio::time::sleep_until(next_deferred), if !force_service && !deferred_legacy.is_empty() => Next::DrainDeferred,
                     _ = tokio::time::sleep_until(next_periodic), if !force_service && periodic_enabled => Next::Periodic,
                     _ = tokio::time::sleep_until(next_go_retry), if !force_service && go_retry_cond => Next::GoRetry,
@@ -1494,7 +1485,6 @@ impl WorkerControl for HubGrpc {
                         if let Some(control_down::Msg::Command(_start)) = &command.msg
                             && matches!(&_start.kind, Some(command::Kind::GoNativeStart(_)))
                         {
-                            #[cfg(feature = "testkit")]
                             if let crate::session::CommandFrameKind::NativeStart(handoff) = _kind {
                                 let scope = handoff.scope();
                                 if state.go_native_execution
@@ -1583,9 +1573,9 @@ impl WorkerControl for HubGrpc {
                                         }
                                     }
                                     #[cfg(feature = "testkit")]
-                                    crate::session::CommandFrameKind::GrantObservation
-                                    | crate::session::CommandFrameKind::NativeStart(_) => false,
-                                    crate::session::CommandFrameKind::Ordinary => false,
+                                    crate::session::CommandFrameKind::GrantObservation => false,
+                                    crate::session::CommandFrameKind::NativeStart(_)
+                                    | crate::session::CommandFrameKind::Ordinary => false,
                                 };
                                 if delivered {
                                     yield checked(command)?;

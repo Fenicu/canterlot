@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   previewRouting: vi.fn(),
   getGoAccounts: vi.fn(),
   bodies: [] as Record<string, unknown>[],
+  kinds: [] as string[],
   run: vi.fn(),
   goto: vi.fn(async () => undefined),
   state: {
@@ -95,6 +96,7 @@ vi.mock('#lib/app/browser.js', () => ({
     journal: {
       ops: new Map(),
       begin: async (kind: string, body: Record<string, unknown>, opts: { key: string }) => {
+        mocks.kinds.push(kind);
         mocks.bodies.push(body);
         return { key: opts.key, kind, body, state: 'saving' };
       },
@@ -215,6 +217,7 @@ const button = (target: HTMLElement, text: string) =>
 beforeEach(() => {
   vi.useFakeTimers();
   mocks.bodies.length = 0;
+  mocks.kinds.length = 0;
   mocks.state.ambientModels = [];
   mocks.state.secondMachine = false;
   mocks.state.previous = null;
@@ -796,10 +799,13 @@ describe('manual native Go profile preview', () => {
       }
     };
   }
-  async function ready(second = false) {
+  async function ready(second = false, startAvailable = false) {
     mocks.state.secondMachine = second;
     mocks.state.ambientModels = [{ id: MODEL, title: DEEPSEEK_TITLE, efforts: ['medium', 'high'] }];
-    mocks.getGoAccounts.mockResolvedValue(inventory());
+    const view = inventory();
+    mocks.getGoAccounts.mockResolvedValue({
+      data: { ...view.data, ...(startAvailable ? { native_start_available: true } : {}) }
+    });
     const target = await open();
     if (second) await choose(selectOf(target, 'Машина'), M1);
     await pick(target, 'opencode');
@@ -807,6 +813,51 @@ describe('manual native Go profile preview', () => {
     await choose(selectOf(target, 'Усилие'), 'high');
     return target;
   }
+
+  it('pins the exact native choice through a double tap and a late replacement', async () => {
+    const target = await ready(false, true);
+    await choose(native(target), row.revision);
+    const response = Promise.withResolvers<void>();
+    mocks.run.mockImplementationOnce(async (op: { state: string; result?: unknown }) => {
+      await response.promise;
+      op.state = 'committed';
+      op.result = { conversation_id: 'native-chat' };
+    });
+    const createButton = create(target);
+    expect(createButton.disabled).toBe(false);
+    createButton.click();
+    createButton.click();
+    await settle();
+    expect(mocks.kinds).toEqual(['create_go_native']);
+    const request = {
+      machine_id: M1, harness: 'opencode', model: MODEL, effort: 'high',
+      label: row.label, revision: row.revision, workdir: '/srv/demo', permission_mode: 'bypass'
+    };
+    expect(mocks.bodies).toEqual([request]);
+    const replacement = inventory('binding-b');
+    mocks.getGoAccounts.mockResolvedValueOnce({ data: { ...replacement.data, native_start_available: true } });
+    button(target, 'Обновить профили').click();
+    await settle();
+    expect(mocks.bodies).toEqual([request]);
+    response.resolve();
+    await settle();
+    expect(mocks.goto).toHaveBeenLastCalledWith('/c/native-chat');
+  });
+
+  it('requires clean instructions and no automatic continuation for native Start', async () => {
+    const target = await ready(false, true);
+    await choose(native(target), row.revision);
+    await choose(selectOf(target, 'Инструкции'), 'owner');
+    expect(create(target).disabled).toBe(true);
+    expect(target.textContent).toContain('Выберите чистые инструкции');
+    await choose(selectOf(target, 'Инструкции'), 'clean');
+    expect(create(target).disabled).toBe(false);
+    target.querySelector<HTMLButtonElement>('[role="switch"]')!.click();
+    await settle();
+    expect(create(target).disabled).toBe(true);
+    expect(target.textContent).toContain('Отключите кранч');
+    expect(mocks.bodies).toEqual([]);
+  });
 
   it('only previews exact measured pairs, keeps reasons visible and never creates managed intent from the same label', async () => {
     const target = await ready();

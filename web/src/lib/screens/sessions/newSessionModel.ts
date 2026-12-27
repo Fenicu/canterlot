@@ -4,6 +4,7 @@ import { ApiError } from "#lib/api/http.js";
 import type { components } from "#lib/api/generated/openapi.js";
 import type { Op, OpJournal } from "#lib/ops/journal.js";
 import { withGoIntent } from "#lib/go/intent.js";
+import type { NativeSelection } from "#lib/go/native.js";
 import type { GoChoice } from "#lib/go/types.js";
 import type {
   MachineRecord,
@@ -162,7 +163,7 @@ export class CreateCancelled extends Error {
 export function pendingCreate(ops: Iterable<Op>): Op | null {
   for (const op of ops) {
     if (
-      op.kind === "create_conversation" &&
+      (op.kind === "create_conversation" || op.kind === "create_go_native") &&
       (op.state === "saving" || op.state === "unknown")
     )
       return op;
@@ -188,6 +189,7 @@ export class NewSessionModel {
   resumeText: string;
   /** Намерение OpenCode Go: пустое поле — прежний путь, не Авто. */
   goChoice: GoChoice = { kind: "absent" };
+  nativeSelection: NativeSelection | "stale" | null = null;
   /** Объединённые усилия выбранной модели (каталог машины и объявления Go). */
   effortsOverride: string[] | null = null;
   recent: string[] = [];
@@ -222,6 +224,7 @@ export class NewSessionModel {
       this.goChoice.kind === "explicit"
         ? `explicit:${this.goChoice.account}`
         : this.goChoice.kind,
+      this.nativeSelection && [this.nativeSelection, this.crunch],
     ]);
   }
 
@@ -282,6 +285,7 @@ export class NewSessionModel {
     if (!this.workdir) return { ok: false, reason: "Укажите рабочую папку" };
     if (errors.workdir) return { ok: false, reason: errors.workdir };
     if (!this.harness) return { ok: false, reason: "Выберите агента" };
+    if (this.nativeSelection) return this.#nativeGate(this.nativeSelection);
     if (this.harness === AUTO_HARNESS) {
       if (!this.taskType) return { ok: false, reason: "Выберите тип задачи" };
     } else {
@@ -292,6 +296,27 @@ export class NewSessionModel {
     // Хаб отклоняет пустую ветку: история сама по себе сообщением не считается.
     if (this.branch && !this.branch.text.trim() && !this.branch.attachment_ids?.length)
       return { ok: false, reason: "Напишите сообщение или оставьте вложение" };
+    return { ok: true };
+  }
+
+  #nativeGate(selection: NativeSelection | "stale"): SendGate {
+    if (selection === "stale" || selection.machine_id !== this.machineId ||
+        selection.harness !== this.harness || selection.model !== this.model ||
+        selection.effort !== this.effort) {
+      return { ok: false, reason: "Выбор профиля устарел. Сбросьте его или выберите профиль заново." };
+    }
+    if (this.profile !== "clean") {
+      return { ok: false, reason: "Выберите чистые инструкции «Без инструкций» для запуска с профилем Go." };
+    }
+    if (this.crunch) {
+      return { ok: false, reason: "Отключите кранч для запуска с профилем Go." };
+    }
+    if (this.resumeNativeId || this.branch || this.goChoice.kind !== "absent") {
+      return { ok: false, reason: "Профиль Go доступен для новой пустой сессии с ручным выбором." };
+    }
+    if (!this.permissionMode || (this.permission && !this.permissions.includes(this.permission))) {
+      return { ok: false, reason: "Выберите доступный режим разрешений для профиля Go." };
+    }
     return { ok: true };
   }
 
@@ -330,7 +355,18 @@ export class NewSessionModel {
       this.#key = crypto.randomUUID();
       this.#keyForm = formKey;
     }
-    const request = withGoIntent(
+    const selection = this.nativeSelection;
+    const native = selection !== null && selection !== "stale";
+    const request = native ? {
+      machine_id: selection.machine_id,
+      label: selection.label,
+      revision: selection.revision,
+      harness: selection.harness,
+      model: selection.model,
+      effort: selection.effort,
+      permission_mode: this.permissionMode,
+      workdir: submittedWorkdir(this.workdir),
+    } satisfies components["schemas"]["NativeStartBody"] : withGoIntent(
       {
         machine_id: this.machineId,
         // Пробел с клавиатуры телефона дал бы сессию с несуществующей папкой, а косая
@@ -353,7 +389,7 @@ export class NewSessionModel {
       },
       this.goChoice,
     );
-    const op = await this.ops.begin("create_conversation", request, {
+    const op = await this.ops.begin(native ? "create_go_native" : "create_conversation", request, {
       persist: true,
       key: this.#key,
     });

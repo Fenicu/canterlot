@@ -2,16 +2,13 @@ use super::*;
 use crate::quota_lifecycle;
 use crate::session::NativeCommandScope;
 
-#[cfg_attr(not(any(test, feature = "testkit")), allow(dead_code))]
 pub struct ReservedEligibility {
     pub scope: NativeCommandScope,
-    #[cfg(any(test, feature = "testkit"))]
     pub(in crate::go_native_approval) paid: Option<PaidValidity>,
 }
 
 // Для уже проверенного замера под замком пары меняется только время.
 // Не добавляем ход к нагрузке и не выбираем другой источник при ожидании.
-#[cfg(any(test, feature = "testkit"))]
 pub(in crate::go_native_approval) struct PaidValidity {
     checked_at: chrono::DateTime<chrono::Utc>,
     started_at: chrono::DateTime<chrono::Utc>,
@@ -19,8 +16,24 @@ pub(in crate::go_native_approval) struct PaidValidity {
     reset: chrono::DateTime<chrono::Utc>,
 }
 
-#[cfg(any(test, feature = "testkit"))]
 impl PaidValidity {
+    pub(in crate::go_native_approval) fn new(
+        checked_at: chrono::DateTime<chrono::Utc>,
+        snapshot: &crate::go_usage::PublishedSnapshot,
+        limits: &LimitsConfig,
+    ) -> Self {
+        Self {
+            checked_at,
+            started_at: snapshot.hub_started_at,
+            max_age: quota_lifecycle::snapshot_max_age(limits),
+            reset: snapshot
+                .rolling
+                .resets_at
+                .min(snapshot.weekly.resets_at)
+                .min(snapshot.monthly.resets_at),
+        }
+    }
+
     pub(in crate::go_native_approval) async fn deadline(
         &self,
         conn: &mut sqlx::PgConnection,
@@ -62,7 +75,6 @@ impl PaidValidity {
 /// удерживает замки до решения и повторяет проверку после нового ожидания.
 /// Эффективная привязка, очередь, доступ к цели, жизненный цикл, история
 /// выдачи и сама отправка проверяются отдельно.
-#[cfg_attr(not(any(test, feature = "testkit")), allow(dead_code))]
 pub async fn check_reserved_eligibility_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,
@@ -199,19 +211,11 @@ pub async fn check_reserved_eligibility_in_tx(
         });
     Ok(still_live.then(|| ReservedEligibility {
         scope: proof.command_scope(),
-        #[cfg(any(test, feature = "testkit"))]
         paid: match &proof.measurement {
             ExecutionMeasurement::Free => None,
-            ExecutionMeasurement::Paid(snapshot) => Some(PaidValidity {
-                checked_at: proof.checked_at,
-                started_at: snapshot.hub_started_at,
-                max_age: quota_lifecycle::snapshot_max_age(limits),
-                reset: snapshot
-                    .rolling
-                    .resets_at
-                    .min(snapshot.weekly.resets_at)
-                    .min(snapshot.monthly.resets_at),
-            }),
+            ExecutionMeasurement::Paid(snapshot) => {
+                Some(PaidValidity::new(proof.checked_at, snapshot, limits))
+            }
         },
     }))
 }
@@ -225,7 +229,6 @@ pub enum TransferIntentResult {
 /// Сохранить исходное свидетельство возможной передачи. Результат служит
 /// только учёту. Вызывающий отвечает за допуск по жизненному циклу операции.
 /// Вызывать до замков очереди и исполнения в транзакции READ COMMITTED.
-#[cfg_attr(not(feature = "testkit"), allow(dead_code))]
 pub async fn record_transfer_intent_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,

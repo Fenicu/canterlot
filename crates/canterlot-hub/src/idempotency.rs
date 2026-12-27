@@ -2,7 +2,7 @@ use futures_util::future::BoxFuture;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool, Postgres, Transaction};
 use uuid::Uuid;
 
 #[derive(PartialEq)]
@@ -147,6 +147,34 @@ where
     E: From<sqlx::Error> + From<IdempotencyConflict> + crate::db::TransientError,
     F: for<'c> FnOnce(&'c mut PgConnection) -> BoxFuture<'c, Result<T, E>> + Clone,
 {
+    run_with_transaction(
+        pool,
+        owner_id,
+        key,
+        operation,
+        request,
+        conversation_id,
+        move |tx| op(tx),
+    )
+    .await
+}
+
+/// Та же обработка ключа для операций, которым нужны замки внутри Transaction.
+pub(crate) async fn run_with_transaction<T, E, F>(
+    pool: &PgPool,
+    owner_id: Uuid,
+    key: &str,
+    operation: &str,
+    request: &impl Serialize,
+    conversation_id: Option<Uuid>,
+    op: F,
+) -> Result<Outcome<T>, E>
+where
+    T: Serialize + DeserializeOwned,
+    E: From<sqlx::Error> + From<IdempotencyConflict> + crate::db::TransientError,
+    F: for<'c> FnOnce(&'c mut Transaction<'static, Postgres>) -> BoxFuture<'c, Result<T, E>>
+        + Clone,
+{
     const ATTEMPTS: u32 = 3;
     let hash = request_hash(operation, request);
     let mut attempt = 0;
@@ -186,7 +214,7 @@ async fn run_once<T, E, F>(
 where
     T: Serialize + DeserializeOwned,
     E: From<sqlx::Error> + From<IdempotencyConflict>,
-    F: for<'c> FnOnce(&'c mut PgConnection) -> BoxFuture<'c, Result<T, E>>,
+    F: for<'c> FnOnce(&'c mut Transaction<'static, Postgres>) -> BoxFuture<'c, Result<T, E>>,
 {
     let replay = |stored: Value| -> Result<Outcome<T>, E> {
         serde_json::from_value(stored)

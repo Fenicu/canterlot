@@ -499,7 +499,6 @@ pub(crate) async fn start_named_in_tx(
     .map(|(started, _)| started)
 }
 
-#[cfg(feature = "testkit")]
 pub(crate) async fn prepare_go_native_start_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,

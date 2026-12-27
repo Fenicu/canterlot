@@ -213,6 +213,7 @@ impl GrantFixture {
             pool.clone(),
             TestHubOptions {
                 test_go_native_execution: true,
+                http: Some(testkit::test_http_config()),
                 ..Default::default()
             },
         )
