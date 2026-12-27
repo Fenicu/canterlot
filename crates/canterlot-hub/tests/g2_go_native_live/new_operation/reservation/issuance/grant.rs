@@ -42,6 +42,7 @@ struct GrantFixture {
 async fn open_grant_peer(
     hub: &TestHub,
     machine: &NewMachine,
+    extra: &[&str],
 ) -> (
     Peer,
     mpsc::Sender<pb::DataUp>,
@@ -70,7 +71,11 @@ async fn open_grant_peer(
         boot_id: Uuid::now_v7().to_string(),
         protocol_version: canterlot_hub::grpc::PROTOCOL_VERSION,
         stream_kind: pb::StreamKind::Control as i32,
-        optional_capabilities: GRANT_OFFERS.iter().map(|cap| (*cap).to_owned()).collect(),
+        optional_capabilities: GRANT_OFFERS
+            .iter()
+            .chain(extra)
+            .map(|cap| (*cap).to_owned())
+            .collect(),
         ..Default::default()
     };
     let (tx, rx) = mpsc::channel(16);
@@ -177,7 +182,7 @@ async fn open_grant_peer(
 }
 
 impl GrantFixture {
-    async fn new(pool: PgPool) -> Self {
+    async fn new(pool: PgPool, extra: &[&str]) -> Self {
         let hub = testkit::spawn_test_hub_with(
             pool.clone(),
             TestHubOptions {
@@ -189,7 +194,7 @@ impl GrantFixture {
         let machine = machines::add(&pool, hub.installation.owner_id, "synthetic")
             .await
             .unwrap();
-        let (peer, data_tx, data_down, data_hello) = open_grant_peer(&hub, &machine).await;
+        let (peer, data_tx, data_down, data_hello) = open_grant_peer(&hub, &machine, extra).await;
         let mut fixture = Self {
             f: Fixture {
                 pool,
@@ -406,7 +411,11 @@ fn launch_body(execution: Uuid) -> Vec<Body> {
 
 impl GrantNative {
     async fn new(pool: PgPool) -> Self {
-        let mut g = GrantFixture::new(pool).await;
+        Self::with_offers(pool, &[]).await
+    }
+
+    async fn with_offers(pool: PgPool, extra: &[&str]) -> Self {
+        let mut g = GrantFixture::new(pool, extra).await;
         activate(&g.f).await;
         policy(&g.f, 100.0, 100.0, 5).await;
         let binding = bind_shared_source(&mut g.f, 0).await;
@@ -541,6 +550,15 @@ impl GrantNative {
         draft: &GrantDraft,
         offer: Option<Uuid>,
     ) -> (PersistedInputReadinessTicket, Uuid, Uuid) {
+        self.indicated_ticket(draft, offer, None).await
+    }
+
+    async fn indicated_ticket(
+        &mut self,
+        draft: &GrantDraft,
+        offer: Option<Uuid>,
+        indication: Option<bool>,
+    ) -> (PersistedInputReadinessTicket, Uuid, Uuid) {
         let command = self.key_command(draft.command).await;
         let registry = self.g.f.hub.registry.clone();
         let control = self.control();
@@ -579,7 +597,7 @@ impl GrantNative {
             .send(pb::ControlUp {
                 msg: Some(Up::GoNativeInputReadinessReply(
                     pb::GoNativeInputReadinessReply {
-                        go_native_input_reconcile_v1: None,
+                        go_native_input_reconcile_v1: indication,
                         correlation: Some(probe),
                         status: pb::GoNativeInputReadinessStatus::ProbeReady as i32,
                         offer_id: offer.to_string(),
@@ -2404,3 +2422,6 @@ mod association;
 #[cfg(feature = "fault-injection")]
 #[path = "grant/decision.rs"]
 mod decision;
+
+#[path = "grant/observation.rs"]
+mod observation;
