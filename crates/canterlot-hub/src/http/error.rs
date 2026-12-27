@@ -259,6 +259,7 @@ error_reasons! {
     GenerationAdvanced => "generation_advanced", RequestNotOpen;
     InvalidIdempotencyKey => "invalid_idempotency_key", InvalidRequest;
     InputNotQueued => "input_not_queued", InvalidState;
+    NativeInputImmutable => "native_input_immutable", InvalidState;
     NoRunningTurn => "no_running_turn", InvalidState;
     HungEpisodeResolved => "hung_episode_resolved", InvalidState;
     RequestOpen => "request_open", InvalidState;
@@ -1218,6 +1219,42 @@ mod tests {
     }
 
     #[test]
+    fn native_input_immutable_refusal_is_published_409_invalid_state() {
+        let reason = ErrorReason::parse("native_input_immutable").expect("published reason");
+        assert_eq!(reason.as_str(), "native_input_immutable");
+        assert_eq!(
+            serde_json::to_value(reason).unwrap(),
+            serde_json::json!("native_input_immutable")
+        );
+        assert_eq!(reason.code(), ErrorCode::InvalidState);
+        let error = refusal(reason.as_str());
+        assert_eq!(error.code, ErrorCode::InvalidState);
+        assert_eq!(error.status, StatusCode::CONFLICT);
+        assert_eq!(error.scope, ErrorScope::Delivery);
+        assert_eq!(error.retry, Retry::Never);
+        assert_eq!(error.message, "Действие недопустимо в текущем состоянии");
+        assert_eq!(
+            error
+                .details
+                .as_ref()
+                .and_then(|details| details.reason.as_deref()),
+            Some("native_input_immutable")
+        );
+        let wire = serde_json::to_value(ErrorBody {
+            code: error.code,
+            message: error.message,
+            scope: error.scope,
+            retry: error.retry,
+            correlation_id: Uuid::nil(),
+            details: error.details,
+        })
+        .unwrap();
+        assert_eq!(wire["code"], "invalid_state");
+        assert_eq!(wire["details"]["reason"], "native_input_immutable");
+        assert_eq!(wire["details"].as_object().unwrap().len(), 1);
+    }
+
+    #[test]
     fn state_conflicts_answer_409_and_request_errors_400() {
         for reason in ErrorReason::ALL {
             let error = refusal(reason.as_str());
@@ -1229,6 +1266,7 @@ mod tests {
         }
         for reason in [
             "input_not_queued",
+            "native_input_immutable",
             "revision_conflict",
             "steer_in_flight",
             "no_running_turn",

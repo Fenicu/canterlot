@@ -291,6 +291,57 @@ describe("timeline/QueueActions editInput", () => {
     expect(await editInput(idless, "conv-1", "x", [], 1)).toBe("noop");
   });
 
+  it("native_input_immutable_409_passes_through_with_a_safe_caption_and_no_retry", async () => {
+    const { editInput, editInputCaption } = await import("#lib/timeline/QueueActions.js");
+    const { ApiError } = await import("#lib/api/http.js");
+    const input: InputView = freshInput("k-native", "Новый текст", Date.now());
+    input.id = "inp-native";
+    input.state = "queued";
+    // Ревизия и текст совпали бы с уже сохранённой правкой, но причина другая:
+    // неизменяемый ввод нельзя выдавать за сохранённый или повторять самовольно.
+    input.revision = 2;
+    let calls = 0;
+    const outcome = await editInput(input, "conv-1", "Новый текст", [], 1, {
+      clientEditInput: async () => {
+        calls += 1;
+        throw new ApiError(
+          409,
+          "invalid_state",
+          "Действие недопустимо в текущем состоянии",
+          "delivery",
+          "never",
+          "c-native",
+          { reason: "native_input_immutable" },
+        );
+      },
+    });
+    expect(calls).toBe(1);
+    expect(outcome).toEqual({ reason: "native_input_immutable" });
+    expect(editInputCaption("native_input_immutable")).toBe(
+      "Это сообщение Go уже нельзя изменить",
+    );
+    expect(editInputCaption("native_input_immutable")).not.toContain("native_input_immutable");
+
+    let unknownCalls = 0;
+    const unknown = await editInput(input, "conv-1", "Новый текст", [], 1, {
+      clientEditInput: async () => {
+        unknownCalls += 1;
+        throw new ApiError(
+          409,
+          "invalid_state",
+          "Действие недопустимо в текущем состоянии",
+          "delivery",
+          "never",
+          "c-unknown",
+          { reason: "future_edit_refusal" as never },
+        );
+      },
+    });
+    expect(unknownCalls).toBe(1);
+    expect(unknown).toEqual({ reason: "unknown" });
+    expect(editInputCaption("future_edit_refusal")).toBe("Не получилось сохранить");
+  });
+
   it("revision_conflict_is_saved_only_when_text_and_ordered_attachments_match", async () => {
     const { editInput } = await import("#lib/timeline/QueueActions.js");
     const { ApiError } = await import("#lib/api/http.js");

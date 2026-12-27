@@ -152,6 +152,114 @@ async fn queue_refusals_answer_409_with_a_published_reason(pool: PgPool) {
     refused(409, "invalid_state", "input_not_queued", late);
 }
 
+/// Нативный ввод Go неизменяем: обычная правка отвечает опубликованной причиной,
+/// а сам ввод может остаться в очереди без нового содержимого и ревизии.
+async fn native_input_edit_refusal_answers_409_with_published_reason(pool: PgPool) {
+    let (deps, _dir) =
+        testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
+    let owner = deps.installation.owner_id;
+    let machine = Uuid::now_v7();
+    sqlx::query("insert into machines(id,owner_id,name) values($1,$2,'test')")
+        .bind(machine)
+        .bind(owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let conversation = testkit::seed_conversation(&pool, owner, machine).await;
+    let client = TestClient::in_process(http::router(AppState::new(deps))).as_owner();
+    let submitted = client
+        .send(
+            Method::POST,
+            &format!("/api/v1/conversations/{conversation}/inputs"),
+            Some("submit-native"),
+            Some(json!({"content":[{"type":"text","text":"нативный"}]})),
+        )
+        .await;
+    assert_eq!(submitted.status, 201);
+    let input_id: Uuid = submitted.json::<Value>()["input_id"]
+        .as_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    let command_id: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
+        .bind(input_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    let execution_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'running')",
+    )
+    .bind(execution_id)
+    .bind(conversation)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update commands set kind='go_native_input', delivery_state='native_reserved',
+                execution_id=$2, execution_generation=1 where id=$1",
+    )
+    .bind(command_id)
+    .bind(execution_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_native_reservations
+           (command_id,owner_id,operation_id,conversation_id,execution_id,execution_generation,
+            machine_id,harness,binding,activation_epoch,confirmation_id,provenance,
+            start_anchor,input_id)
+         select $1,$2,$3,$4,$5,1,$6,harness,'\\x'::bytea,$7,$8,'{}'::jsonb,false,$9
+           from conversations where id=$4",
+    )
+    .bind(command_id)
+    .bind(owner)
+    .bind(Uuid::now_v7())
+    .bind(conversation)
+    .bind(execution_id)
+    .bind(machine)
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(input_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let edit_path = format!("/api/v1/conversations/{conversation}/inputs/{input_id}");
+    let refused = client
+        .send(
+            Method::PATCH,
+            &edit_path,
+            Some("edit-native"),
+            Some(json!({"text":"нельзя","expected_revision":1})),
+        )
+        .await;
+    assert_eq!(refused.status, 409, "{:?}", refused.body);
+    let body = refused.json::<Value>();
+    assert_eq!(body["error"]["code"], "invalid_state", "{body}");
+    assert_eq!(body["error"]["scope"], "delivery", "{body}");
+    assert_eq!(body["error"]["retry"], "never", "{body}");
+    assert_eq!(
+        body["error"]["details"]["reason"], "native_input_immutable",
+        "{body}"
+    );
+    let details = body["error"]["details"].as_object().unwrap();
+    assert_eq!(
+        details.len(),
+        1,
+        "only the safe reason is published: {body}"
+    );
+    let (state, revision, content): (String, i64, Value) =
+        sqlx::query_as("select state, revision, content from inputs where id=$1")
+            .bind(input_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(state, "queued");
+    assert_eq!(revision, 1);
+    assert_eq!(content[0]["text"], "нативный");
+}
+
 /// Закрытый разговор отвечает на правку и «Отправить сейчас» кодом
 /// `conversation_closed`, а NUL в тексте — `nul_character` с кодом 400.
 async fn closed_conversation_and_nul_content_answer_with_published_reasons(pool: PgPool) {
@@ -1421,6 +1529,7 @@ async fn control_endpoint_cases() {
     run_cases!(pool.clone(), before = restore;
         decision_endpoint_unknown_request_answers_404,
         queue_refusals_answer_409_with_a_published_reason,
+        native_input_edit_refusal_answers_409_with_published_reason,
         closed_conversation_and_nul_content_answer_with_published_reasons,
         legacy_named_chat_requests_answer_named_conversation_409,
         submit_cancel_interrupt_stop_continue_map_to_domain_outcomes,

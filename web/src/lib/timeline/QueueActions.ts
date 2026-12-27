@@ -295,6 +295,7 @@ export type EditInputResult = "saved" | "noop" | { reason: string };
 
 const EDIT_INPUT_REASONS = new Set([
   "input_not_queued",
+  "native_input_immutable",
   "revision_conflict",
   "steer_in_flight",
   "empty_content",

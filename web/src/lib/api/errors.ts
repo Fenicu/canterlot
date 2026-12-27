@@ -575,6 +575,7 @@ export const REASON_TEXT: Record<ErrorReason, string> = {
   generation_advanced: "Исполнение перезапущено, запрос устарел",
   invalid_idempotency_key: "Повтор не совпал с исходной отправкой, отправьте заново",
   input_not_queued: "Сообщение уже ушло из очереди",
+  native_input_immutable: "Это сообщение Go уже нельзя изменить",
   no_running_turn: "Ход уже кончился: сообщение уйдёт следующим",
   hung_episode_resolved: "Карточка устарела: ход уже продолжился или закончился",
   request_open: "Дождитесь ответа на запрос",
