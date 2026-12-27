@@ -695,6 +695,25 @@ async fn reserved_start(pool: sqlx::PgPool, path: crate::native_input::StartPath
 #[tokio::test]
 async fn authenticated_hub_persisted_native_pi_input_runs_and_settles() {
     let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::Settle).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_609_pi_prevents_exact_handoff_before_intent() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::Prevent).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_609_pi_lost_observation_cannot_renew_on_replacement() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(pool, crate::native_input::InputPath::Lose).await;
+}
+
+#[cfg(feature = "fault-injection")]
+async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPath) {
     let (bench, local, log) = fixture();
     let mut config = (*local.config).clone();
     config.pi = Some(bench.cfg.clone());
@@ -704,6 +723,7 @@ async fn authenticated_hub_persisted_native_pi_input_runs_and_settles() {
     )
     .unwrap();
     crate::native_input::exercise_native_input(
+        path,
         pool,
         config,
         local.pins[TARGET].clone(),
@@ -736,6 +756,11 @@ async fn authenticated_hub_persisted_native_pi_input_runs_and_settles() {
         .iter()
         .filter(|row| row["type"] == "prompt")
         .collect();
+    if path != crate::native_input::InputPath::Settle {
+        assert!(prompts.is_empty());
+        local.assert_no_key_opens();
+        return;
+    }
     assert_eq!(prompts.len(), 1);
     assert_eq!(
         prompts[0]["message"],

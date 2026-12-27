@@ -52,10 +52,19 @@ async fn g2_600_release_catalog_and_default_stay_closed() {
         (NATIVE, Some(ReleaseGates::RELEASE)),
         (NATIVE, Some(catalog)),
         (catalog, Some(NATIVE)),
+        (catalog, None),
+        (catalog, Some(ReleaseGates::RELEASE)),
     ] {
         let caps = offered(gates, opt_in).await;
         assert!(!caps.iter().any(|c| c == AUDIT));
     }
+}
+
+#[tokio::test]
+async fn g2_609_opted_in_catalog_offers_reconciliation() {
+    let catalog = ReleaseGates::tests_with_native_input_and_catalog();
+    let caps = offered(catalog, Some(catalog)).await;
+    assert!(caps.iter().any(|c| c == AUDIT));
 }
 
 use crate::session::input_audit::Event;

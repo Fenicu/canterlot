@@ -70,7 +70,7 @@ pub const NATIVE_INPUT_PROMPT: &str = "synthetic native hub input";
 
 #[path = "native_input_flow.rs"]
 mod flow;
-pub use flow::exercise_native_input;
+pub use flow::{InputPath, exercise_native_input};
 
 fn frame(command: Command) -> ControlDown {
     ControlDown {
@@ -651,7 +651,7 @@ fn spawn_registered_worker(
         .with_go_catalog_source(Arc::new(UnsupportedCatalogDiscovery));
     worker = match path {
         StartPath::Reconcile => worker
-            .with_release_gates(ReleaseGates::tests_with_go_native_execution())
+            .with_release_gates(ReleaseGates::tests_with_native_input_and_catalog())
             .with_input_reconciliation_for_tests(),
         StartPath::Original | StartPath::Replay => {
             worker.with_release_gates(ReleaseGates::tests_with_native_input_and_catalog())
