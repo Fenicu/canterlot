@@ -1,4 +1,5 @@
 mod continuity;
+mod transport;
 
 use super::*;
 use crate::store::{NativeInputIssuance, NativeInputObservation};
