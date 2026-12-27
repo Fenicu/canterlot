@@ -407,10 +407,18 @@ impl Ingest {
         batch: &JournalRecords,
     ) -> (Result<IngestOutcome, IngestError>, BatchProgress) {
         let mut attempt = 1;
+        let mut intents = None;
         let (result, progress) = loop {
             let mut progress = BatchProgress::default();
             let result = self
-                .apply_batch_inner(machine_id, credential, kind, batch, &mut progress)
+                .apply_batch_inner(
+                    machine_id,
+                    credential,
+                    kind,
+                    batch,
+                    &mut progress,
+                    &mut intents,
+                )
                 .await;
             // Повтор перечитывает курсор и пропускает уже зафиксированные записи.
             if matches!(result, Err(IngestError::Busy)) && attempt < BUSY_ATTEMPTS {
@@ -495,6 +503,7 @@ impl Ingest {
         kind: JournalKind,
         batch: &JournalRecords,
         progress: &mut BatchProgress,
+        visible: &mut Option<Vec<Uuid>>,
     ) -> Result<IngestOutcome, IngestError> {
         check_record_batch(batch).map_err(|_| IngestError::BatchLimit)?;
         if (kind == JournalKind::Sj && batch.records.len() > MAX_SJ_BATCH_RECORDS)
@@ -512,6 +521,11 @@ impl Ingest {
         if batch.records.iter().any(|record| record.seq == 0) {
             return Err(IngestError::InvalidRecord);
         }
+        let intents = match visible {
+            Some(ids) => ids,
+            None => visible
+                .insert(native_journal::visible_intents(&self.pool, machine_id, batch).await?),
+        };
         let rows: Vec<CursorRow> = sqlx::query_as(
             "select machine_id, kind, committed_seq, last_record_digest from journal_cursors where journal_id = $1",
         )
@@ -540,6 +554,7 @@ impl Ingest {
                     batch,
                     (up_to_seq, last_digest),
                     progress,
+                    intents.clone(),
                 )
                 .await?;
             if frees_queue {
@@ -612,6 +627,13 @@ impl Ingest {
                         .as_ref()
                         .is_some_and(|expected| Some(expected) != digest.as_ref())
                 {
+                    if let Err(error) =
+                        native_journal::dispute(&mut tx, machine_id, journal_id, record.seq as i64)
+                            .await
+                    {
+                        let _ = tx.rollback().await;
+                        return Err(error.into());
+                    }
                     let owner_id =
                         match sqlx::query_scalar("select owner_id from machines where id = $1")
                             .bind(machine_id)
@@ -683,12 +705,16 @@ impl Ingest {
                 let _ = tx.rollback().await;
                 return Err(error);
             }
+            let position = native_journal::Position {
+                journal: journal_id,
+                seq,
+                intents,
+            };
             let ignored = match apply_journal_body(
                 &mut tx,
                 machine_id,
                 kind,
-                journal_id,
-                record.seq,
+                position,
                 body,
                 correlation_id,
                 &mut execution_id,
@@ -702,7 +728,7 @@ impl Ingest {
                     body,
                     correlation_id,
                     current_epoch.as_deref(),
-                    Some((journal_id, seq)),
+                    Some(position),
                 )
                 .await
                 {
@@ -788,6 +814,7 @@ impl Ingest {
         batch: &JournalRecords,
         snapshot: (u64, Option<Vec<u8>>),
         progress: &mut BatchProgress,
+        intents: Vec<Uuid>,
     ) -> Result<IngestOutcome, IngestError> {
         let journal_id = parse_id(&batch.journal_id)?;
         let (mut up_to_seq, mut last_digest) = snapshot;
@@ -1342,6 +1369,7 @@ impl Ingest {
                         .as_ref()
                         .is_some_and(|expected| Some(expected) != digest.as_ref())
                 {
+                    native_journal::dispute(conn, machine_id, journal_id, record.seq as i64).await?;
                     diagnostics.push((
                         "journal_record_mismatch",
                         json!({"journal_id": journal_id, "seq": record.seq}),
@@ -1365,7 +1393,7 @@ impl Ingest {
             }
             let mut record_poll_demand = false;
             let result = async {
-                i64::try_from(record.seq).map_err(|_| IngestError::InvalidRecord)?;
+                let seq = i64::try_from(record.seq).map_err(|_| IngestError::InvalidRecord)?;
                 let body = record
                     .body
                     .as_ref()
@@ -1378,8 +1406,7 @@ impl Ingest {
                     &mut *conn,
                     machine_id,
                     JournalKind::Sj,
-                    journal_id,
-                    record.seq,
+                    native_journal::Position { journal: journal_id, seq, intents: &intents },
                     body,
                     correlation_id,
                     &mut execution_id,
@@ -2353,7 +2380,7 @@ async fn apply_body(
     body: &Body,
     correlation_id: Uuid,
     current_epoch: Option<&str>,
-    cj: Option<(Uuid, i64)>,
+    cj: Option<native_journal::Position<'_>>,
 ) -> Result<bool, IngestError> {
     match body {
         Body::CommandStored(fact) => {
@@ -3198,7 +3225,7 @@ async fn reject_command(
     dispatch_attempt: i32,
     reason: &str,
     correlation_id: Uuid,
-    cj: Option<(Uuid, i64)>,
+    cj: Option<native_journal::Position<'_>>,
 ) -> Result<(), IngestError> {
     let Some(target) = command(conn, machine_id, command_id).await? else {
         return Ok(());
@@ -5603,17 +5630,16 @@ async fn apply_withdraw_refused(
     Ok(changed == 0)
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn apply_journal_body(
     conn: &mut PgConnection,
     machine_id: Uuid,
     kind: JournalKind,
-    journal_id: Uuid,
-    seq: u64,
+    position: native_journal::Position<'_>,
     body: &Body,
     correlation_id: Uuid,
     execution_id: &mut Option<Uuid>,
 ) -> Result<Option<bool>, IngestError> {
+    let journal_id = position.journal;
     if let Body::WithdrawRefused(fact) = body {
         return apply_withdraw_refused(conn, machine_id, kind, *execution_id, fact)
             .await
@@ -5719,7 +5745,7 @@ async fn apply_journal_body(
             .map(Some);
     }
     if let Body::JournalOpened(fact) = body {
-        if kind != JournalKind::Sj || seq != 1 {
+        if kind != JournalKind::Sj || position.seq != 1 {
             return Err(IngestError::InvalidRecord);
         }
         let opened = parse_id(&fact.execution_id)?;
@@ -5732,7 +5758,7 @@ async fn apply_journal_body(
             .execute(&mut *conn)
             .await?;
         if execution_id.is_none() {
-            native_journal::observe_start(conn, machine_id, opened, journal_id, 1, body).await?;
+            native_journal::observe_start(conn, machine_id, opened, position, body).await?;
         }
         *execution_id = Some(opened);
         return Ok(Some(false));
@@ -5742,8 +5768,7 @@ async fn apply_journal_body(
     {
         let target = parse_id(&fact.execution_id)?;
         if *execution_id == Some(target) {
-            let seq = i64::try_from(seq).map_err(|_| IngestError::InvalidRecord)?;
-            native_journal::observe_start(conn, machine_id, target, journal_id, seq, body).await?;
+            native_journal::observe_start(conn, machine_id, target, position, body).await?;
         } else if crate::go_native_approval::execution_pinned(conn, target).await? {
             // Чужой SJ не вправе менять и общее состояние закреплённого исполнения.
             return Ok(Some(true));

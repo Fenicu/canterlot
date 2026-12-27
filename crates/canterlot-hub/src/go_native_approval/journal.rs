@@ -4,11 +4,91 @@
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use canterlot_proto::{
     go_native_execution::valid_command,
-    worker::v1::{Command, command::Kind},
+    worker::v1::{Command, JournalRecords, command::Kind, record_body::Body},
 };
 use prost::Message;
-use sqlx::PgConnection;
+use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
+
+/// Запоминаем только уже зафиксированные выдачи до первого ожидания
+/// курсора и очереди. Повтор транзакции не должен узаконить ранний факт.
+/// Само свидетельство перепроверяется под замком очереди.
+pub(crate) async fn visible_intents(
+    pool: &PgPool,
+    machine: Uuid,
+    batch: &JournalRecords,
+) -> Result<Vec<Uuid>, sqlx::Error> {
+    let mut commands = Vec::new();
+    let mut opened = None;
+    for record in &batch.records {
+        let id = match record.body.as_ref().and_then(|b| b.body.as_ref()) {
+            Some(Body::CommandStored(f)) => &f.command_id,
+            Some(Body::CommandRejected(f)) => &f.command_id,
+            Some(Body::JournalOpened(f)) if record.seq == 1 => {
+                opened = f.execution_id.parse::<Uuid>().ok();
+                continue;
+            }
+            _ => continue,
+        };
+        if let Ok(id) = id.parse::<Uuid>() {
+            commands.push(id);
+        }
+    }
+    if commands.is_empty() && opened.is_none() {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar(
+        "select i.issuance_id from go_native_reservations r
+           join go_native_transfer_intents i using(command_id)
+          where r.machine_id=$1 and (r.command_id=any($2) or (r.start_anchor and r.execution_id=$3))",
+    )
+    .bind(machine)
+    .bind(&commands)
+    .bind(opened)
+    .fetch_all(pool)
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Position<'a> {
+    pub journal: Uuid,
+    pub seq: i64,
+    pub intents: &'a [Uuid],
+}
+
+/// При несовпадении последней записи доверяем только позиции в курсоре.
+/// Не применяем новое тело и не используем из него даже адрес команды.
+pub(crate) async fn dispute(
+    conn: &mut PgConnection,
+    machine: Uuid,
+    journal: Uuid,
+    seq: i64,
+) -> Result<(), sqlx::Error> {
+    let command: Option<Uuid> = sqlx::query_scalar(
+        "select f.command_id from go_native_journal_facts f
+           join go_native_reservations r using(command_id)
+           join queue_state q on q.conversation_id=r.conversation_id
+          where f.journal_id=$1 and f.seq=$2 and f.fact<>'disputed' and r.machine_id=$3
+          for update of q",
+    )
+    .bind(journal)
+    .bind(seq)
+    .bind(machine)
+    .fetch_optional(&mut *conn)
+    .await?;
+    if let Some(command) = command {
+        sqlx::query(
+            "insert into go_native_journal_facts(command_id,fact,journal_id,seq)
+             values($1,'disputed',$2,$3) on conflict (command_id,fact) do nothing",
+        )
+        .bind(command)
+        .bind(journal)
+        .bind(seq)
+        .execute(conn)
+        .await?;
+    }
+    Ok(())
+}
 
 pub(crate) enum Receipt {
     Stored,
@@ -24,6 +104,7 @@ struct Reserved {
     envelope: String,
     binding: Vec<u8>,
     input_id: Option<Uuid>,
+    issuance_id: Option<Uuid>,
     source_profile_id: Option<Uuid>,
     restore_generation: Option<Uuid>,
 }
@@ -90,10 +171,15 @@ pub(crate) async fn receive(
     machine: Uuid,
     command: Uuid,
     attempt: i32,
-    position: Option<(Uuid, i64)>,
+    position: Option<Position<'_>>,
     receipt: Receipt,
 ) -> Result<bool, sqlx::Error> {
-    let Some((journal, seq)) = position else {
+    let Some(Position {
+        journal,
+        seq,
+        intents,
+    }) = position
+    else {
         return Ok(false);
     };
     let locked: Option<Uuid> = sqlx::query_scalar(
@@ -111,7 +197,7 @@ pub(crate) async fn receive(
     let row: Option<Reserved> = sqlx::query_as(
         "select r.conversation_id,r.execution_id,r.execution_generation,c.kind,
                 c.payload->>'native_command' as envelope,r.binding,r.input_id,
-                i.source_profile_id,i.restore_generation
+                i.issuance_id,i.source_profile_id,i.restore_generation
            from go_native_reservations r join commands c on c.id=r.command_id
            join machines m on m.id=r.machine_id and m.owner_id=r.owner_id
            left join go_native_transfer_intents i on i.command_id=r.command_id
@@ -133,7 +219,7 @@ pub(crate) async fn receive(
     // После Stored возможен отказ до передачи. Ни одно из наблюдений
     // не удостоверяет отсутствие исполнения и не снимает расход.
     let fact = match receipt {
-        _ if row.source_profile_id.is_none() => "unissued",
+        _ if !row.issuance_id.is_some_and(|id| intents.contains(&id)) => "unissued",
         Receipt::Stored => "stored",
         Receipt::Rejected => "rejected",
     };
@@ -157,11 +243,14 @@ pub(crate) async fn observe_start(
     conn: &mut PgConnection,
     machine: Uuid,
     execution: Uuid,
-    journal: Uuid,
-    seq: i64,
-    body: &canterlot_proto::worker::v1::record_body::Body,
+    position: Position<'_>,
+    body: &Body,
 ) -> Result<(), sqlx::Error> {
-    use canterlot_proto::worker::v1::record_body::Body;
+    let Position {
+        journal,
+        seq,
+        intents,
+    } = position;
     let (generation, fact, previous, state) = match body {
         Body::JournalOpened(f)
             if seq == 1
@@ -200,7 +289,7 @@ pub(crate) async fn observe_start(
             and j.journal_id=$7 and j.kind='sj' and not j.closed and not j.discarded
             and not exists(select 1 from journal_cursors other
                             where other.execution_id=e.id and other.journal_id<>j.journal_id)
-            and ($8::text is null or exists(select 1 from go_native_journal_facts f
+            and (($8::text is null and i.issuance_id=any($9)) or exists(select 1 from go_native_journal_facts f
                 where f.command_id=r.command_id and f.journal_id=j.journal_id and f.fact=$8))
          on conflict (command_id,fact) do nothing",
     )
@@ -212,6 +301,7 @@ pub(crate) async fn observe_start(
     .bind(state)
     .bind(journal)
     .bind(previous)
+    .bind(intents)
     .execute(conn)
     .await?;
     Ok(())
@@ -318,7 +408,7 @@ pub async fn established_in_tx(
              and i.source_profile_id::text=$3 and i.restore_generation=$4
              and not cj.closed and not cj.discarded and not sj.closed and not sj.discarded
              and not exists(select 1 from go_native_journal_facts f
-                 where f.command_id=r.command_id and f.fact in ('rejected','unissued'))
+                 where f.command_id=r.command_id and f.fact in ('rejected','unissued','disputed'))
              and not exists(select 1 from journal_cursors other
                  where other.execution_id=r.execution_id and other.journal_id<>sj.journal_id)
              and not exists(select 1 from journal_losses where journal_id in (cj.journal_id,sj.journal_id))
