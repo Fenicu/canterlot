@@ -78,10 +78,12 @@ export interface RetryDeps {
   confirm?: (message: string) => boolean | Promise<boolean>;
 }
 
-function currentRetryInput(chat: ChatStore, source: InputView): InputView | null {
-  if (!source.id) return null;
-  const latest = findInputById(chat.inputs.values(), source.id);
-  return isRetryableInput(latest) && latest.id === source.id ? latest : null;
+function currentRetryInput(
+  chat: ChatStore,
+  id: string,
+): (InputView & { id: string }) | null {
+  const latest = findInputById(chat.inputs.values(), id);
+  return isRetryableInput(latest) ? latest : null;
 }
 
 /**
@@ -92,8 +94,12 @@ export async function retryAsNew(
   input: InputView,
   deps?: RetryDeps,
 ): Promise<void> {
+  // Идентификатор фиксируем до ожидания подтверждения: объект ввода в карте
+  // чата может быть заменён или перенацелен по месту, пока окно открыто.
+  const retryTarget = input.id;
+  if (!retryTarget) return;
   if (deps) {
-    if (!currentRetryInput(deps.chat, input)) return;
+    if (!currentRetryInput(deps.chat, retryTarget)) return;
   } else if (!isRetryableInput(input)) {
     return;
   }
@@ -109,12 +115,11 @@ export async function retryAsNew(
   if (!deps) return;
 
   // Пока открыто подтверждение, состояние доставки могло измениться: начинаем
-  // операцию и локальный пузырь только по актуальному вводу из карты чата.
-  const latest = currentRetryInput(deps.chat, input);
+  // операцию и локальный пузырь только по актуальному вводу с исходным id.
+  const latest = currentRetryInput(deps.chat, retryTarget);
   if (!latest) return;
 
   const newKey = crypto.randomUUID();
-  const retryTarget = latest.id;
 
   const body = {
     // У первого ввода ветки перед сообщением идёт история: без неё агент не узнал бы разговор.
