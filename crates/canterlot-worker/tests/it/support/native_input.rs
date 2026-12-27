@@ -1543,7 +1543,7 @@ pub async fn establish_start(
     assert_eq!(guard.members().len(), 1);
     assert_eq!(launches(), 1);
     assert!(prompts().is_empty());
-    assert!(established(&pool, &hub, replayed_control, key).await);
+    let established_replayed = established(&pool, &hub, replayed_control, key).await;
     assert!(!established(&pool, &hub, control_now, key).await);
 
     let stop = Command {
@@ -1615,8 +1615,9 @@ pub async fn establish_start(
     let final_cj_cursor = cursor_row(&pool, machine_id, cj_journal).await;
     let final_sj_cursor = cursor_row(&pool, machine_id, sj_journal).await;
     assert!(
-        established_now,
+        established_now && established_replayed,
         "actual authenticated worker and supervisor history must establish Start; \
+         before_restart={established_now}; after_restart={established_replayed}; \
          journal_loss_checkpoints={loss_checkpoints:?}; facts={established_facts:?}; \
          cj_cursor={final_cj_cursor:?}; sj_cursor={final_sj_cursor:?}"
     );
