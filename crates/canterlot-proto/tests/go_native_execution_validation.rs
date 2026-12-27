@@ -2,15 +2,15 @@ use prost::Message;
 
 use canterlot_proto::{
     go_native_execution::{
-        CAPABILITY_GO_NATIVE_EXECUTION_V1, PRIOR_GO_CAPABILITIES, execution_capability,
-        hub_accepts_offer, hub_worker_capability, is_native_command, valid_binding, valid_command,
-        valid_compact, valid_input, valid_ipc_compact, valid_ipc_deliver, valid_ipc_start,
-        valid_start, valid_steer, worker_supervisor_capability,
+        CAPABILITY_GO_NATIVE_EXECUTION_V1, execution_capability, hub_accepts_offer,
+        hub_worker_capability, is_native_command, valid_binding, valid_command, valid_compact,
+        valid_input, valid_ipc_compact, valid_ipc_deliver, valid_ipc_start, valid_start,
+        valid_steer, worker_supervisor_capability,
     },
     limits::{
-        IPC_CAP_COMPACT, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_GO_NATIVE_EXECUTION_V1, IPC_CAP_STEER,
-        IPC_CAPABILITIES, LimitError, MAX_ATTACHMENT_BYTES, MAX_INPUT_META_BYTES,
-        MAX_INPUT_TEXT_BYTES, MAX_MESSAGE_BYTES, MAX_PRESET_TEXT_BYTES, check_deliver_input,
+        IPC_CAP_GO_NATIVE_EXECUTION_V1, IPC_CAPABILITIES, LimitError, MAX_ATTACHMENT_BYTES,
+        MAX_INPUT_META_BYTES, MAX_INPUT_TEXT_BYTES, MAX_MESSAGE_BYTES, MAX_PRESET_TEXT_BYTES,
+        check_deliver_input,
     },
     release::ReleaseGates,
     worker::{
@@ -812,6 +812,28 @@ fn native_capability_requires_both_current_links_and_is_default_off() {
     assert!(!hub_accepts_offer(true, false));
     assert!(hub_accepts_offer(true, true));
 
+    let native = vec![CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned()];
+    assert!(!hub_worker_capability(ReleaseGates::RELEASE, true, &native));
+    assert!(!worker_supervisor_capability(
+        ReleaseGates::RELEASE,
+        &native
+    ));
+    assert!(!execution_capability(
+        ReleaseGates::RELEASE,
+        true,
+        &native,
+        &native
+    ));
+}
+
+#[cfg(feature = "test-seams")]
+#[test]
+fn enabled_native_capability_requires_both_current_links() {
+    use canterlot_proto::{
+        go_native_execution::PRIOR_GO_CAPABILITIES,
+        limits::{IPC_CAP_COMPACT, IPC_CAP_GO_EXECUTION_V1, IPC_CAP_STEER},
+    };
+
     let old: Vec<String> = PRIOR_GO_CAPABILITIES
         .iter()
         .map(|value| (*value).to_owned())
@@ -832,26 +854,15 @@ fn native_capability_requires_both_current_links_and_is_default_off() {
     let native_only = ReleaseGates::tests_with_go_native_execution();
 
     assert!(!hub_worker_capability(native_only, true, &old));
-    assert!(!hub_worker_capability(ReleaseGates::RELEASE, true, &native));
     assert!(!hub_worker_capability(native_only, false, &native));
     assert!(hub_worker_capability(native_only, true, &native));
     assert!(hub_worker_capability(native_only, true, &both));
     assert!(!worker_supervisor_capability(native_only, &old_ipc));
-    assert!(!worker_supervisor_capability(
-        ReleaseGates::RELEASE,
-        &native
-    ));
     assert!(worker_supervisor_capability(native_only, &native));
     assert!(!worker_supervisor_capability(native_only, &both[..4]));
 
     assert!(!execution_capability(native_only, true, &native, &old_ipc));
     assert!(!execution_capability(native_only, true, &old, &native));
-    assert!(!execution_capability(
-        ReleaseGates::RELEASE,
-        true,
-        &native,
-        &native
-    ));
     assert!(execution_capability(native_only, true, &native, &native));
 }
 
