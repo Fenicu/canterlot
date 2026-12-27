@@ -8,6 +8,7 @@ use canterlot_hub::{
     quota_identity::QuotaPair,
     quota_turns::{self, TurnWorkload},
 };
+use tokio::sync::oneshot;
 
 use super::*;
 
@@ -1054,8 +1055,8 @@ async fn deliver_committed_issue(
 async fn hold_storage_ack(
     est: &Established<'_>,
     draft: &InputDraft,
-    resume_cj: tokio::sync::oneshot::Sender<()>,
-) -> tokio::sync::oneshot::Sender<()> {
+    resume_cj: oneshot::Sender<()>,
+) -> oneshot::Sender<()> {
     let cj = est.cj_journal.to_string();
     let command = draft.command.to_string();
     let seq = est
@@ -1097,17 +1098,39 @@ async fn hold_storage_ack(
     resume_ack
 }
 
+async fn journals_acknowledged(
+    est: &Established<'_>,
+    draft: &InputDraft,
+    sj_facts: &[(String, Uuid, i64)],
+) -> bool {
+    let cj_facts = facts(&est.pool, draft.command).await;
+    let [(fact, journal, seq)] = cj_facts.as_slice() else {
+        return false;
+    };
+    if fact != "stored" || *journal != est.cj_journal {
+        return false;
+    }
+    let cj = journal.to_string();
+    let sj = est.sj_journal.to_string();
+    acknowledged(&est.hub, &cj, *seq)
+        && record_at(&est.hub, &cj, u64::try_from(*seq).unwrap())
+            .is_some_and(|r| r.stored_command == Some((draft.command.to_string(), 1)))
+        && sj_facts.iter().all(|(_, journal, seq)| {
+            *journal == est.sj_journal && acknowledged(&est.hub, &sj, *seq)
+        })
+}
+
 async fn wait_input_completed(
     est: &Established<'_>,
     draft: &InputDraft,
-    resume_cj: tokio::sync::oneshot::Sender<()>,
+    storage: oneshot::Receiver<oneshot::Sender<()>>,
 ) -> Vec<(String, Uuid, i64)> {
-    let mut storage = Some(resume_cj);
+    let mut storage = Some(storage);
     let mut ack = None;
     let mut polls = 0u32;
     let mut observed = None;
     until(
-        "native input accepted, completed, idle and slot released",
+        "native input accepted, completed, idle, slot released and both journals acknowledged",
         async || {
             polls += 1;
             let input_state: Option<String> =
@@ -1133,7 +1156,7 @@ async fn wait_input_completed(
                     .await
                     .unwrap();
             let cursor = cursor_row(&est.pool, est.machine_id, est.sj_journal).await;
-            let done = input_state.as_deref() == Some("accepted")
+            let settled = input_state.as_deref() == Some("accepted")
                 && assignment
                     .as_ref()
                     .is_some_and(|(state, seq)| state == "completed" && *seq == Some(1))
@@ -1157,25 +1180,27 @@ async fn wait_input_completed(
                             && !*closed
                             && !*discarded
                     });
-            if done && storage.is_some() {
-                // Точка задержки ACK общая. Сначала пропускаем все ответы
-                // вплоть до простоя SJ, чтобы остановить именно ответ CJ.
-                let committed = cursor.as_ref().unwrap().1;
-                if acknowledged(&est.hub, &est.sj_journal.to_string(), committed) {
-                    let resume = hold_storage_ack(est, draft, storage.take().unwrap()).await;
-                    ack = Some((resume, done));
-                }
-                return false;
-            }
-            if let Some((resume, before_storage)) = ack.take() {
+            let done = settled && journals_acknowledged(est, draft, &facts_now).await;
+            // Точка задержки ACK общая. Сначала пропускаем все ответы
+            // вплоть до простоя SJ, чтобы остановить именно ответ CJ.
+            if settled
+                && let Some((_, committed, ..)) = cursor
+                && acknowledged(&est.hub, &est.sj_journal.to_string(), committed)
+                && let Some(blocked) = storage.take()
+            {
+                let resume_cj = blocked.await.expect("CJ storage barrier");
+                let resume = hold_storage_ack(est, draft, resume_cj).await;
+                ack = Some((resume, done));
+            } else if let Some((resume, before_storage)) = ack.take() {
+                assert!(settled, "CJ storage changed settled input");
                 resume.send(()).unwrap();
                 assert_eq!(
                     (before_storage, done),
                     (false, false),
                     "settlement returned early (before CJ storage, before covering CJ ACK)"
                 );
-            }
-            if done {
+            } else if done {
+                assert!(storage.is_none(), "completion bypassed CJ storage barrier");
                 observed = Some(facts_now);
                 return true;
             }
@@ -1213,11 +1238,11 @@ async fn settle_and_reflect(
     est: &Established<'_>,
     input: &SubmittedInput,
     issue: &CommittedIssue,
-    resume_cj: tokio::sync::oneshot::Sender<()>,
+    storage: oneshot::Receiver<oneshot::Sender<()>>,
 ) -> SettledSnapshot {
     let draft = &input.draft;
     let input_command_id = &input.input_command_id;
-    let completed_facts = wait_input_completed(est, draft, resume_cj).await;
+    let completed_facts = wait_input_completed(est, draft, storage).await;
     assert_eq!((est.prompts)(), vec![NATIVE_INPUT_PROMPT.to_owned()]);
     assert_eq!((est.launches)(), 1);
     assert_eq!(est.guard.members().len(), 1);
@@ -1823,10 +1848,6 @@ pub async fn exercise_native_input(
     let (issue, grant) = commit_original_issue(&est, &input, winning).await;
     let storage = est.hub.faults.pause_next(Point::BeforeCjCommit);
     deliver_committed_issue(&est, &input, &issue, grant).await;
-    let resume_cj = timeout(WAIT, storage)
-        .await
-        .expect("CJ storage barrier")
-        .unwrap();
-    let settled = settle_and_reflect(&est, &input, &issue, resume_cj).await;
+    let settled = settle_and_reflect(&est, &input, &issue, storage).await;
     reconnect_and_stop(est, &input, &settled).await;
 }
