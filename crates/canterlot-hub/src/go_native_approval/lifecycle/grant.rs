@@ -162,6 +162,19 @@ struct StoredGrantRow {
     authority_grant_id: Option<Uuid>,
 }
 
+type StoredInputRow = (
+    String,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    bool,
+    Json<serde_json::Value>,
+    bool,
+    bool,
+);
+
 async fn verify_grant_identity_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     control: ExecutionControl,
@@ -272,18 +285,7 @@ async fn verify_grant_identity_in_tx(
     if !intent_matches {
         return Ok(false);
     }
-    let input: Option<(
-        String,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        bool,
-        Json<serde_json::Value>,
-        bool,
-        bool,
-    )> = sqlx::query_as(
+    let input: Option<StoredInputRow> = sqlx::query_as(
         "select state,cancel_requested,service_note,owner_authored,direct_owner_input,
                     origin is null,retry_of is null,content,
                     transmitted_machine_ms is null,agent_confirmed_at is null

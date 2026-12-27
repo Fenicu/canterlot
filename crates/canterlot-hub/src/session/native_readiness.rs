@@ -252,13 +252,9 @@ impl PersistedInputReadinessTicket {
         control: ExecutionControl,
         limits: &LimitsConfig,
     ) -> Result<(), NativeGrantError> {
-        match self
-            .issue_with_mode(pool, control, limits, IssueCommitMode::RollbackForTest)
+        self.issue_with_mode(pool, control, limits, IssueCommitMode::RollbackForTest)
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(error) => Err(error),
-        }
+            .map(|_| ())
     }
 
     #[doc(hidden)]
@@ -268,13 +264,9 @@ impl PersistedInputReadinessTicket {
         control: ExecutionControl,
         limits: &LimitsConfig,
     ) -> Result<(), NativeGrantError> {
-        match self
-            .issue_with_mode(pool, control, limits, IssueCommitMode::LostAckForTest)
+        self.issue_with_mode(pool, control, limits, IssueCommitMode::LostAckForTest)
             .await
-        {
-            Ok(_) => Ok(()),
-            Err(error) => Err(error),
-        }
+            .map(|_| ())
     }
 
     async fn issue_with_mode(
@@ -943,8 +935,8 @@ impl Registry {
                 return Err(InvalidFrame);
             }
         }
-        if let Some(binding) = &persisted {
-            if !binding.valid()
+        if let Some(binding) = &persisted
+            && (!binding.valid()
                 || target.scope != binding.scope
                 || target.conversation != binding.conversation
                 || target.operation != binding.operation
@@ -952,10 +944,9 @@ impl Registry {
                 || target.generation != binding.execution_generation
                 || target.command != binding.command_id
                 || target.attempt != binding.attempt
-                || original.is_none_or(|command| command.encode_to_vec() != binding.command_bytes)
-            {
-                return Err(InvalidFrame);
-            }
+                || original.is_none_or(|command| command.encode_to_vec() != binding.command_bytes))
+        {
+            return Err(InvalidFrame);
         }
         let original = original.map(Message::encode_to_vec);
         let mut entries = self.entries.lock().expect("session registry lock");
