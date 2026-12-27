@@ -1284,3 +1284,6 @@ async fn reservation_schema_isolates_native_command_from_ordinary_pending() {
     assert_eq!(pending, 1);
     tx.rollback().await.unwrap();
 }
+
+#[path = "manual_choices.rs"]
+mod manual_choices;
