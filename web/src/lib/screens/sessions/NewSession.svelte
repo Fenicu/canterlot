@@ -680,8 +680,8 @@
         {/if}
       {/if}
     {/if}
-    {#if nativeSelection}
-      <Button variant="text" disabled={creating || Boolean(pending)} onclick={() => { nativeSelection = null; }}>Сбросить выбор профиля</Button>
+    {#if nativeSelection && !creating && !pending}
+      <Button variant="text" onclick={() => { nativeSelection = null; }}>Сбросить выбор профиля</Button>
     {/if}
     {#if permissionOptions.length > 0}
       <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={auto ? undefined : permissionPickerHint(permission, provider, selectedHarness?.sandbox_unavailable)} />

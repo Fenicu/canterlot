@@ -332,6 +332,7 @@ export class OpJournal {
         state: op.state,
         attempts: op.attempts,
         createdAt: op.createdAt,
+        result: op.kind === "create_go_native" && op.state === "committed" ? op.result : undefined,
         refusal: refusal
           ? { code: refusal.code, message: refusal.message }
           : undefined,
