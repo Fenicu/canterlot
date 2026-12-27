@@ -46,7 +46,8 @@ pub use native_readiness::{
 #[cfg(feature = "testkit")]
 #[doc(hidden)]
 pub use native_readiness::observation::{
-    GrantFence, NativeInputObserver, PendingInputObservation, ProvisionalInputObservation,
+    GrantFence, InputObservationCurrency, NativeInputObserver, PendingInputObservation,
+    ProvisionalInputObservation, RecordedInputObservation,
 };
 
 pub const CAPABILITY_PILOT_V1: &str = "pilot_v1";

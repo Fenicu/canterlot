@@ -19,6 +19,9 @@ use canterlot_proto::{
 use sha2::{Digest, Sha256};
 use std::time::Duration;
 
+mod result;
+pub use result::{InputObservationCurrency, RecordedInputObservation};
+
 /// Состояние отправки в момент ограждения. Attempted допускает уже
 /// переданный кадр, в том числе при потере подтверждения транзакции.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -65,6 +68,7 @@ impl PersistedInputGrant {
 
 struct Plan {
     binding: NativeInputGrantBinding,
+    data_key: Uuid,
     probe: GrantProbe,
     request: Request,
     validator: HubObservation,
@@ -166,6 +170,7 @@ impl Plan {
         };
         validator.matches_control_request(&request).then(|| Self {
             binding: binding.clone(),
+            data_key: slot.data_key,
             probe,
             request,
             validator,
@@ -175,6 +180,20 @@ impl Plan {
             sj,
             deadline: deadline.min(slot.deadline),
         })
+    }
+
+    fn current_scope(&self, registry: &Registry, entry: &mut SessionEntry) -> bool {
+        registry.readiness_current(entry, self.binding.scope)
+            && proof_supported(entry)
+            && entry
+                .proof_control
+                .as_ref()
+                .and_then(|control| control.data_key)
+                == Some(self.data_key)
+            && entry
+                .data
+                .as_ref()
+                .is_some_and(|(key, cancel)| *key == self.data_key && !cancel.is_cancelled())
     }
 
     async fn check(
@@ -227,10 +246,7 @@ struct Guard {
 impl Guard {
     fn current<'a>(&self, entry: &'a mut SessionEntry) -> Option<&'a mut Waiter> {
         let binding = &self.plan.binding;
-        if !self.registry.readiness_current(entry, binding.scope)
-            || !proof_supported(entry)
-            || self.plan.deadline <= Instant::now()
-        {
+        if !self.plan.current_scope(&self.registry, entry) || self.plan.deadline <= Instant::now() {
             return None;
         }
         let slot = entry.readiness.get_mut(&binding.execution)?;
@@ -264,6 +280,8 @@ pub struct PendingInputObservation {
     reply: oneshot::Receiver<(Disposition, Reply)>,
     pool: PgPool,
     limits: LimitsConfig,
+    #[cfg(feature = "fault-injection")]
+    backlog: Arc<Notify>,
 }
 
 impl NativeInputObserver {
@@ -348,6 +366,8 @@ impl NativeInputObserver {
             reply,
             pool: pool.clone(),
             limits: limits.clone(),
+            #[cfg(feature = "fault-injection")]
+            backlog: Arc::new(Notify::new()),
         })
     }
 }

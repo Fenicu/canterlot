@@ -1,14 +1,6 @@
 use super::*;
 
 async fn recorded(pool: &PgPool, issuance: Uuid) -> Option<serde_json::Value> {
-    let table: bool =
-        sqlx::query_scalar("select to_regclass('go_native_input_observations') is not null")
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    if !table {
-        return None;
-    }
     sqlx::query_scalar(
         "select to_jsonb(o) from go_native_input_observations o where issuance_id=$1",
     )
@@ -18,9 +10,8 @@ async fn recorded(pool: &PgPool, issuance: Uuid) -> Option<serde_json::Value> {
     .unwrap()
 }
 
-async fn finish(pending: PendingInputObservation) {
-    // До появления регистратора здесь завершается существующий путь сверки.
-    let _ = pending.wait().await;
+async fn finish(pending: PendingInputObservation) -> Option<testkit::RecordedInputObservation> {
+    pending.wait_and_record().await.unwrap()
 }
 
 async fn apply(n: &GrantNative, kind: JournalKind, first: u64, bodies: Vec<Body>) {
@@ -132,7 +123,7 @@ async fn positive(pool: PgPool, receipt: Receipt, frame_observed: bool) {
     let nonce = req.observation.as_ref().unwrap().observation_id.clone();
     reply(&n, value.clone()).await;
     reply(&n, value).await;
-    finish(pending).await;
+    let proof = finish(pending).await;
     assert_eq!(image(&n, &draft).await, before);
     assert!(
         second
@@ -142,8 +133,17 @@ async fn positive(pool: PgPool, receipt: Receipt, frame_observed: bool) {
     );
     assert_control_alive(&mut n.g.f.peer, 913).await;
     let row = recorded(&pool, issuance).await;
+    if let Some(proof) = &proof {
+        assert_eq!(proof.issuance_id(), issuance);
+        assert_eq!(proof.observation_id().to_string(), nonce);
+        assert_eq!(
+            proof.revalidate().await.unwrap(),
+            testkit::InputObservationCurrency::Current
+        );
+    }
     shutdown(n).await;
     let row = row.expect("authenticated covered fence must record a durable observation");
+    assert!(proof.is_some(), "caller receives the committed result");
     assert_eq!(row["observation_id"], nonce);
     assert_eq!(
         row["sj_through"].as_u64(),
@@ -189,7 +189,7 @@ async fn missing_pending_receipt_cannot_record() {
     let pending = begin_observer(&n, observer).await;
     let req = request(&mut n).await;
     reply(&n, cut(&n, &req, Receipt::Pending)).await;
-    finish(pending).await;
+    assert!(finish(pending).await.is_none());
     assert!(recorded(&pool, issuance).await.is_none());
     assert_eq!(image(&n, &draft).await, before);
     assert_control_alive(&mut n.g.f.peer, 914).await;
@@ -211,7 +211,7 @@ async fn targeted_record_past_attested_cut_cannot_record() {
     .await;
     let before = image(&n, &draft).await;
     reply(&n, cut(&n, &req, Receipt::Absent)).await;
-    finish(pending).await;
+    assert!(finish(pending).await.is_none());
     assert!(recorded(&pool, grant.issuance_id()).await.is_none());
     assert_eq!(image(&n, &draft).await, before);
     assert_control_alive(&mut n.g.f.peer, 915).await;
@@ -228,7 +228,7 @@ async fn stop_after_authenticated_reply_cannot_record() {
     assert_control_alive(&mut n.g.f.peer, 916).await;
     mutate_after_issue(&n, &draft, GrantMutation::Stop).await;
     let before = image(&n, &draft).await;
-    finish(pending).await;
+    assert!(finish(pending).await.is_none());
     assert!(recorded(&pool, grant.issuance_id()).await.is_none());
     assert_eq!(image(&n, &draft).await, before);
     settle_mutation_postcondition(&n, &draft, GrantMutation::Stop).await;
@@ -247,8 +247,224 @@ async fn replaced_data_after_authenticated_reply_cannot_record() {
     drop(n.g.data_tx.take());
     wait_data_detached(&n).await;
     n.g.attach_replacement_data().await;
-    finish(pending).await;
+    assert!(finish(pending).await.is_none());
     assert!(recorded(&pool, grant.issuance_id()).await.is_none());
+    assert_eq!(image(&n, &draft).await, before);
+    shutdown(n).await;
+}
+
+#[cfg(feature = "fault-injection")]
+mod concurrent {
+    use super::*;
+    use testkit::InputObservationCurrency;
+
+    async fn saw_backlog(signal: &tokio::sync::Notify) {
+        timeout(WAIT, signal.notified())
+            .await
+            .expect("recorder must see the actual durable backlog");
+    }
+
+    #[tokio::test]
+    async fn observed_prevention_waits_for_both_real_ingest_cuts() {
+        let pool = testkit::db().await;
+        let (mut n, draft, grant) = issued(pool.clone()).await;
+        let issuance = grant.issuance_id();
+        let observer = grant.observer().unwrap();
+        attempt(&mut n, grant).await;
+        let pending = begin_observer(&n, observer).await;
+        let signal = pending.test_backlog_signal();
+        let req = request(&mut n).await;
+        let decision = tokio::spawn(finish(pending));
+        reply(&n, prevented(&n, &req)).await;
+        saw_backlog(&signal).await;
+        assert!(recorded(&pool, issuance).await.is_none());
+
+        // Первый настоящий ingest меняет состояние квитанции, оставляя
+        // SJ за разрезом. Следующая проверка всё ещё не может записать ответ.
+        apply(
+            &n,
+            JournalKind::Cj,
+            2,
+            vec![stored_body(&draft.command.to_string(), 1)],
+        )
+        .await;
+        saw_backlog(&signal).await;
+        assert!(recorded(&pool, issuance).await.is_none());
+        let before = image(&n, &draft).await;
+        apply(&n, JournalKind::Sj, 4, vec![diagnostic(&n)]).await;
+        let proof = timeout(WAIT, decision).await.unwrap().unwrap().unwrap();
+        assert_eq!(
+            proof.revalidate().await.unwrap(),
+            InputObservationCurrency::Current
+        );
+        assert_eq!(image(&n, &draft).await, before);
+        assert_control_alive(&mut n.g.f.peer, 918).await;
+        shutdown(n).await;
+    }
+
+    async fn loses_during_backlog(pool: PgPool, replace_data: bool) {
+        let (mut n, draft, grant) = issued(pool.clone()).await;
+        let issuance = grant.issuance_id();
+        let pending = begin(&n, &grant).await;
+        let signal = pending.test_backlog_signal();
+        let req = request(&mut n).await;
+        let mut value = cut(&n, &req, Receipt::Absent);
+        value.cj.as_mut().unwrap().last_seq = 2;
+        let decision = tokio::spawn(finish(pending));
+        reply(&n, value).await;
+        saw_backlog(&signal).await;
+        if replace_data {
+            drop(n.g.data_tx.take());
+            wait_data_detached(&n).await;
+            n.g.attach_replacement_data().await;
+        } else {
+            mutate_after_issue(&n, &draft, GrantMutation::Stop).await;
+            settle_mutation_postcondition(&n, &draft, GrantMutation::Stop).await;
+        }
+        let before = image(&n, &draft).await;
+        apply(
+            &n,
+            JournalKind::Cj,
+            2,
+            vec![stored_body(&Uuid::now_v7().to_string(), 1)],
+        )
+        .await;
+        assert!(timeout(WAIT, decision).await.unwrap().unwrap().is_none());
+        assert!(recorded(&pool, issuance).await.is_none());
+        assert_eq!(image(&n, &draft).await, before);
+        assert_control_alive(&mut n.g.f.peer, 919).await;
+        shutdown(n).await;
+    }
+
+    #[tokio::test]
+    async fn real_stop_wins_against_waiting_recorder() {
+        loses_during_backlog(testkit::db().await, false).await;
+    }
+
+    #[tokio::test]
+    async fn original_data_replacement_wins_against_waiting_recorder() {
+        loses_during_backlog(testkit::db().await, true).await;
+    }
+}
+
+#[tokio::test]
+async fn late_authenticated_conflict_leaves_history_but_invalidates_current_evidence() {
+    use testkit::InputObservationCurrency;
+    let pool = testkit::db().await;
+    let (mut n, draft, grant) = issued(pool.clone()).await;
+    let issuance = grant.issuance_id();
+    let pending = begin(&n, &grant).await;
+    let req = request(&mut n).await;
+    reply(&n, cut(&n, &req, Receipt::Absent)).await;
+    let proof = finish(pending).await.unwrap();
+    let historical = recorded(&pool, issuance).await.unwrap();
+    let before = image(&n, &draft).await;
+    let unrelated = stored_body(&Uuid::now_v7().to_string(), 1);
+    apply(&n, JournalKind::Cj, 2, vec![unrelated.clone()]).await;
+    apply(&n, JournalKind::Cj, 2, vec![unrelated]).await;
+    assert_eq!(
+        proof.revalidate().await.unwrap(),
+        InputObservationCurrency::Current
+    );
+
+    apply(
+        &n,
+        JournalKind::Cj,
+        3,
+        vec![stored_body(&draft.command.to_string(), 2)],
+    )
+    .await;
+    assert_eq!(
+        proof.revalidate().await.unwrap(),
+        InputObservationCurrency::Historical
+    );
+    assert_eq!(recorded(&pool, issuance).await.unwrap(), historical);
+    assert_eq!(image(&n, &draft).await, before);
+    assert_control_alive(&mut n.g.f.peer, 920).await;
+    assert!(
+        sqlx::query("update go_native_input_observations set cj_head=cj_head where issuance_id=$1")
+            .bind(issuance)
+            .execute(&pool)
+            .await
+            .is_err(),
+        "result is immutable"
+    );
+    shutdown(n).await;
+}
+
+async fn refused_reply(pool: PgPool, disposition: Disposition) {
+    let (mut n, draft, grant) = issued(pool.clone()).await;
+    let before = image(&n, &draft).await;
+    let pending = begin(&n, &grant).await;
+    let req = request(&mut n).await;
+    let sj = (disposition == Disposition::Intent).then(|| pb::GoNativeInputSjEvidence {
+        journal_id: n.sj.to_string(),
+        through_seq: None,
+        frame_observed: None,
+        intent_seq: Some(4),
+    });
+    reply(
+        &n,
+        Reply {
+            observation: req.observation,
+            disposition: disposition as i32,
+            receipt: Receipt::Unspecified as i32,
+            cj: None,
+            sj,
+        },
+    )
+    .await;
+    assert!(finish(pending).await.is_none());
+    assert!(recorded(&pool, grant.issuance_id()).await.is_none());
+    assert_eq!(image(&n, &draft).await, before);
+    assert_control_alive(&mut n.g.f.peer, 921).await;
+    shutdown(n).await;
+}
+
+#[tokio::test]
+async fn correlated_intent_cannot_record() {
+    refused_reply(testkit::db().await, Disposition::Intent).await;
+}
+
+#[tokio::test]
+async fn correlated_unknown_cannot_record() {
+    refused_reply(testkit::db().await, Disposition::Unknown).await;
+}
+
+#[sqlx::test(migrations = false)]
+async fn observation_upgrade_does_not_invent_a_provisional_result(pool: PgPool) {
+    use canterlot_hub::db::{MIGRATOR, SchemaNewer, schema_newer_than};
+    use sqlx::migrate::Migrator;
+    let old = Migrator {
+        migrations: MIGRATOR
+            .iter()
+            .filter(|m| m.version <= 236)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..Migrator::DEFAULT
+    };
+    old.run(&pool).await.unwrap();
+    let (mut n, draft, grant) = issued(pool.clone()).await;
+    let observer = grant.observer().unwrap();
+    let pending = begin(&n, &grant).await;
+    let req = request(&mut n).await;
+    reply(&n, cut(&n, &req, Receipt::Absent)).await;
+    assert!(pending.wait().await.is_some());
+    let before = image(&n, &draft).await;
+
+    MIGRATOR.run(&pool).await.unwrap();
+    assert_eq!(
+        schema_newer_than(&pool, &old).await.unwrap(),
+        Some(SchemaNewer { from: 237, to: 236 })
+    );
+    assert!(recorded(&pool, grant.issuance_id()).await.is_none());
+    assert!(
+        observer
+            .start(&pool, &LimitsConfig::default(), WAIT)
+            .await
+            .is_none()
+    );
     assert_eq!(image(&n, &draft).await, before);
     shutdown(n).await;
 }

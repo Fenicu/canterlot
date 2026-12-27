@@ -934,3 +934,6 @@ pub(crate) async fn delivery_command_is_persisted(
     .fetch_one(pool)
     .await
 }
+
+#[cfg(feature = "testkit")]
+pub(crate) mod observation_history;
