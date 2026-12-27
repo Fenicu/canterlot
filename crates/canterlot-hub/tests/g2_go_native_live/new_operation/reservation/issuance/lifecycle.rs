@@ -1,3 +1,6 @@
+#[path = "lifecycle/terminal.rs"]
+mod terminal;
+
 use super::*;
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use canterlot_hub::delivery::control::{
