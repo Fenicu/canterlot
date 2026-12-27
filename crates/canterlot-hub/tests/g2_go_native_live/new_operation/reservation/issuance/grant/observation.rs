@@ -739,3 +739,6 @@ async fn lost_version_after_send_refuses_a_buffered_reply() {
 
 #[path = "observation/first_turn.rs"]
 mod first_turn;
+
+#[path = "observation/result.rs"]
+mod result;

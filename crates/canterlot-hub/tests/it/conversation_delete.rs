@@ -203,7 +203,20 @@ async fn seed_native_start(
     )
     .await;
 
-    ids.into_iter().map(|id| id.to_string()).chain([payload])
+    let observation = Uuid::now_v7();
+    exec(
+        &f.pool,
+        "insert into go_native_input_observations
+           (issuance_id,observation_id,receipt,cj_through,cj_head,sj_head)
+         values($1,$2,'absent',1,1,3)",
+        &[issuance, observation],
+    )
+    .await;
+
+    ids.into_iter()
+        .chain([observation])
+        .map(|id| id.to_string())
+        .chain([payload])
 }
 
 async fn seed_everything(
@@ -1050,6 +1063,7 @@ async fn delete_leaves_no_row_in_any_table_that_references_the_conversation(pool
     let untouched = mentions(&f.pool, &bystander.needles).await;
     for rows in [&seeded, &untouched] {
         assert_eq!(rows["go_native_input_probes"].len(), 1);
+        assert_eq!(rows["go_native_input_observations"].len(), 1);
         assert_eq!(rows["go_native_screened_records"].len(), 2);
     }
 
