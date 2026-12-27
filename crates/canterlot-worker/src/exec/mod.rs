@@ -588,6 +588,8 @@ pub(crate) struct Shared {
     pub go_native_execution: AtomicBool,
     /// Нативная возможность согласована текущим соединением с хабом отдельно.
     pub hub_go_native_execution: AtomicBool,
+    #[cfg(feature = "test-seams")]
+    input_reconciliation: Mutex<Option<canterlot_proto::release::ReleaseGates>>,
     native_dispatch: Mutex<Option<NativeDispatch>>,
     native_probe_routes: Mutex<HashMap<Uuid, manager::native_probe::ProbeRoute>>,
     #[cfg(test)]
@@ -1856,6 +1858,8 @@ impl ExecutionManager {
                 go_native_execution: AtomicBool::new(false),
                 hub_go_native_execution: AtomicBool::new(false),
                 native_config: OnceCell::new(),
+                #[cfg(feature = "test-seams")]
+                input_reconciliation: Mutex::default(),
                 native_dispatch: Mutex::default(),
                 native_probe_routes: Mutex::default(),
                 #[cfg(test)]
@@ -1882,6 +1886,20 @@ impl ExecutionManager {
         self.shared
             .go_native_execution
             .store(gates.go_native_execution(), Ordering::SeqCst);
+    }
+
+    /// Отдельный выбор для синтетического запуска до первого Attach.
+    #[cfg(feature = "test-seams")]
+    #[doc(hidden)]
+    pub fn set_input_reconciliation_for_tests(
+        &self,
+        gates: canterlot_proto::release::ReleaseGates,
+    ) {
+        *self
+            .shared
+            .input_reconciliation
+            .lock()
+            .expect("reconciliation gate") = gates.go_native_execution().then_some(gates);
     }
 
     /// Согласование именованного Go текущим соединением с хабом: без него ни
