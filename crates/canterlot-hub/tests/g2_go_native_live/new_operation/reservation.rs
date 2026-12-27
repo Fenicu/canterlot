@@ -1606,6 +1606,17 @@ async fn check_native_start_waits_for_v1_chat(pool: PgPool, commit_v1_binding: b
         .fetch_one(&mut *waiter_tx)
         .await
         .unwrap();
+    // Фоновая проекция активности берёт очередь раньше разговора. Заранее держим
+    // очередь в транзакции ожидающего, чтобы третья сторона не встала между
+    // держателем привязки и выдающим, но оба замка остались настоящими.
+    let queue_open: Option<bool> = sqlx::query_scalar(
+        "select not closed from queue_state where conversation_id=$1 for update",
+    )
+    .bind(conversation)
+    .fetch_optional(&mut *waiter_tx)
+    .await
+    .unwrap();
+    assert_eq!(queue_open, Some(true));
     write_v1_chat(&mut holder_tx, conversation, &binding)
         .await
         .unwrap();
