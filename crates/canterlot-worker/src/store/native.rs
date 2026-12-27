@@ -160,3 +160,102 @@ pub(super) fn parse_identity(
     }
     .map_err(|error| error.to_string())
 }
+
+/// Локальный срез только для проверенного предложения. Не даёт права на повтор.
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+#[derive(Debug, PartialEq)]
+pub enum NativeInputObservation {
+    Unknown,
+    PendingControl,
+    RequiresSupervisor,
+    PreIpc {
+        cj: JournalCursor,
+        sj: Uuid,
+        inbox_seq: Option<u64>,
+    },
+}
+
+#[cfg(feature = "test-seams")]
+impl WorkerStore {
+    pub(crate) fn observe_retired_input(
+        &self,
+        command: &Command,
+        journal: Uuid,
+        authorization: NativeGoAdmissionAuthorized,
+    ) -> Result<NativeInputObservation, StoreError> {
+        use NativeInputObservation::*;
+        self.ensure_open()?;
+        let _lock = self.lock_data_dir()?;
+        self.check_native_admission(authorization)?;
+        self.check_native_cj_writable()?;
+        if self.opening != authorization.opening
+            || !self.deferred_native.is_empty()
+            || !self.native_input_owner_current(command, journal)
+        {
+            return Ok(Unknown);
+        }
+        for (dir, log) in [
+            ("cj", &self.cj),
+            ("inbox", &self.inbox),
+            ("receipts", &self.receipts),
+        ] {
+            if log.is_sealed().is_some()
+                || log.truncated_from().is_some()
+                || canterlot_journal::journal_id(&self.data_dir.join(dir))? != log.id()
+            {
+                return Ok(Unknown);
+            }
+        }
+        let Some(identity) = NativeAssignment::from_command(command, NativeCommandKind::Input)
+        else {
+            return Ok(Unknown);
+        };
+        let execution = Uuid::parse_str(&command.execution_id)?;
+        if !self
+            .ownership
+            .get(execution)
+            .is_some_and(|owner| identity.matches_ownership(owner))
+            || self.native_start_cancelled(execution, command.execution_generation)
+        {
+            return Ok(Unknown);
+        }
+        let id = &command.command_id;
+        let attempt = command.dispatch_attempt;
+        if self.forgotten.contains_key(id) || self.index.iter().any(|(other, receipt)| {
+            other != id && matches!(&receipt.identity, Some(ReceiptIdentity::Native(existing))
+                if existing.kind == NativeCommandKind::Input && existing.input_id == identity.input_id)
+        }) {
+            return Ok(Unknown);
+        }
+        let inbox_seq = if let Some(entry) = self.index.get(id) {
+            if entry.attempt != attempt
+                || !matches!(&entry.identity, Some(ReceiptIdentity::Native(existing)) if **existing == identity)
+            {
+                return Ok(Unknown);
+            }
+            if entry.native_handoff || entry.transmitted {
+                return Ok(RequiresSupervisor);
+            }
+            if !entry.native_input_control.is_empty()
+                || !self.native_dispatch_allowed_locked(command, authorization)?
+            {
+                return Ok(Unknown);
+            }
+            entry.inbox_seq
+        } else {
+            None
+        };
+        if self.delivery_is_closed(id, attempt)? {
+            return Ok(Unknown);
+        }
+        if !self.pending_native_input_controls(command)?.is_empty() {
+            return Ok(PendingControl);
+        }
+        Ok(PreIpc {
+            cj: self.cj_cursor()?,
+            sj: journal,
+            inbox_seq,
+        })
+    }
+}

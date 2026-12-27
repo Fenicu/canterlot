@@ -1,3 +1,8 @@
+#[cfg(feature = "test-seams")]
+mod reconciliation;
+#[cfg(feature = "test-seams")]
+pub use reconciliation::NativeInputWitness;
+
 use super::{Actor, Deliver, ExecError, LocalFile, Msg, down, native_key, open, try_send_frame};
 use crate::exec::{NativeDispatch, NativeHubLink, Shared};
 use canterlot_proto::{
@@ -15,6 +20,7 @@ use canterlot_proto::{
         },
     },
 };
+use prost::Message;
 use std::sync::{Arc, Mutex, Weak, atomic::Ordering};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -40,7 +46,33 @@ pub(super) struct ProbeAttachment {
     offer: Option<Offer>,
 }
 
-type SharedOffer = Arc<Mutex<Option<(Arc<Probe>, String)>>>;
+type SharedOffer = Arc<Mutex<Option<Ready>>>;
+
+// Одно предложение на привязку. Все копии в очереди и продолжения
+// после ожиданий разделяют один отзывный допуск, включая время до inbox.
+struct Ready {
+    original: Arc<Probe>,
+    id: String,
+    dispatch: NativeDispatch,
+    fingerprint: Option<Vec<u8>>,
+    claimed: bool,
+    #[cfg(feature = "test-seams")]
+    journal: Option<Uuid>,
+    #[cfg(feature = "test-seams")]
+    observed_handoff: bool,
+}
+
+impl Drop for Ready {
+    fn drop(&mut self) {
+        self.dispatch.revoke();
+    }
+}
+
+impl Drop for ProbeRoute {
+    fn drop(&mut self) {
+        self.ready.lock().expect("offer lock").take();
+    }
+}
 
 pub(super) struct OfferedInput {
     original: Arc<Probe>,
@@ -150,7 +182,7 @@ impl NativeHubLink {
         {
             return;
         }
-        let correlation = wrapper.correlation.expect("validated correlation");
+        let correlation = wrapper.correlation.as_ref().expect("validated correlation");
         let id = Uuid::parse_str(&correlation.execution_id).expect("validated execution");
         let routes = self
             .shared
@@ -163,20 +195,38 @@ impl NativeHubLink {
         else {
             return;
         };
-        let ready = route.ready.lock().expect("offer lock");
-        if let Some((original, offer_id)) = ready.as_ref()
-            && original.dispatch.same_link(dispatch)
-            && original.request == correlation
-            && offer_id == &wrapper.offer_id
+        let mut slot = route.ready.lock().expect("offer lock");
+        let Some(ready) = slot.as_mut() else { return };
+        if !ready.original.dispatch.same_link(dispatch)
+            || ready.original.request != *correlation
+            || ready.id != wrapper.offer_id
         {
-            let _ = route
+            return;
+        }
+        let command = wrapper.command.expect("validated command");
+        let fingerprint = super::sha256(&command.encode_to_vec());
+        if ready
+            .fingerprint
+            .as_ref()
+            .is_some_and(|first| first != &fingerprint)
+        {
+            // Два тела на одно предложение исключают однозначную сверку.
+            slot.take();
+            return;
+        }
+        if !ready.claimed
+            && ready.dispatch.is_live()
+            && route
                 .send
                 .try_send(Ingress::Delivery(Box::new(OfferedInput {
-                    original: original.clone(),
-                    command: wrapper.command.expect("validated command"),
+                    original: ready.original.clone(),
+                    command,
                     offer_id: wrapper.offer_id,
                     pilot,
-                })));
+                })))
+                .is_ok()
+        {
+            ready.fingerprint = Some(fingerprint);
         }
     }
 }
@@ -241,7 +291,7 @@ impl ProbeAttachment {
                     .lock()
                     .expect("offer lock")
                     .as_ref()
-                    .map(|(probe, _)| probe.dispatch.clone())
+                    .map(|ready| ready.original.dispatch.clone())
             })
     }
 
@@ -258,10 +308,9 @@ impl Drop for ProbeAttachment {
             .native_probe_routes
             .lock()
             .expect("probe routes lock");
-        if routes
-            .get(&self.id)
-            .is_some_and(|route| route.epoch == self.epoch)
-        {
+        if routes.get(&self.id).is_some_and(|route| {
+            route.epoch == self.epoch && Arc::ptr_eq(&route.ready, &self.ready)
+        }) {
             routes.remove(&self.id);
         }
     }
@@ -324,7 +373,8 @@ impl Actor {
         if let Some(attachment) = &mut self.native_probe {
             let matches_target = target.is_none_or(|(id, attempt)| {
                 let ready = attachment.ready.lock().expect("offer lock");
-                ready.as_ref().is_some_and(|(probe, _)| {
+                ready.as_ref().is_some_and(|ready| {
+                    let probe = &ready.original;
                     Uuid::parse_str(&probe.request.command_id) == Ok(id)
                         && probe.request.dispatch_attempt == attempt
                 }) || attachment
@@ -425,6 +475,7 @@ impl Actor {
         if delivery_reply(&reply) {
             if !attachment.offer.as_ref().is_some_and(|offer| {
                 offer.attempted
+                    && offer.dispatch.is_live()
                     && Arc::ptr_eq(&offer.original, &original)
                     && offer.id == reply.offer_id
             }) {
@@ -453,7 +504,22 @@ impl Actor {
             .is_ok()
             && let Some(id) = ready
         {
-            *available = Some((original.clone(), id));
+            #[cfg(feature = "test-seams")]
+            let key = (
+                Uuid::parse_str(&original.request.command_id).expect("validated command"),
+                original.request.dispatch_attempt,
+            );
+            *available = Some(Ready {
+                dispatch: original.dispatch.for_input_offer(),
+                original,
+                id,
+                fingerprint: None,
+                claimed: false,
+                #[cfg(feature = "test-seams")]
+                journal: self.journal_id,
+                #[cfg(feature = "test-seams")]
+                observed_handoff: self.native_received.contains(&key) || self.handed.contains(&key),
+            });
         }
     }
 
@@ -498,15 +564,21 @@ impl Actor {
         if !self.input_link_current(attachment, &original)
             || self.cancelled_local.contains(&key)
             || self.native_received.contains(&key)
-            || !attachment
-                .ready
-                .lock()
-                .expect("offer lock")
-                .as_ref()
-                .is_some_and(|(probe, id)| Arc::ptr_eq(probe, &original) && *id == offer_id)
         {
             return Ok(());
         }
+        let dispatch = {
+            let slot = attachment.ready.lock().expect("offer lock");
+            let Some(ready) = slot.as_ref().filter(|ready| {
+                Arc::ptr_eq(&ready.original, &original)
+                    && ready.id == offer_id
+                    && !ready.claimed
+                    && ready.dispatch.is_live()
+            }) else {
+                return Ok(());
+            };
+            ready.dispatch.clone()
+        };
         let Some(Kind::GoNativeInput(operation)) = command.kind.as_ref() else {
             return Ok(());
         };
@@ -529,7 +601,8 @@ impl Actor {
             .expect("validated input")
             .content
             .clone();
-        let dispatch = original.dispatch.for_input_offer();
+        #[cfg(test)]
+        pause_input(&self.shared.native_receipt_barrier).await;
         let issued = command.clone();
         let authority = dispatch.clone();
         let shared = self.shared.clone();
@@ -554,7 +627,16 @@ impl Actor {
         }
         self.cancel_fetch(key).await;
         let attachment = self.native_probe.as_mut().expect("current attachment");
-        attachment.ready.lock().expect("offer lock").take();
+        {
+            let mut slot = attachment.ready.lock().expect("offer lock");
+            let Some(ready) = slot
+                .as_mut()
+                .filter(|ready| ready.dispatch.same_link(&dispatch) && dispatch.is_live())
+            else {
+                return Ok(());
+            };
+            ready.claimed = true;
+        }
         attachment.offer = Some(Offer {
             original,
             id: offer_id,
@@ -607,12 +689,16 @@ impl Actor {
         {
             return Ok(());
         }
+        #[cfg(test)]
+        pause_input(&self.shared.native_preparation_barrier).await;
         if !self
             .reserve_offered_input(command, journal, &dispatch, key)
             .await?
         {
             return Ok(());
         }
+        #[cfg(test)]
+        pause_input(&self.shared.native_handoff_barrier).await;
         if self.current_input_offer(&dispatch).is_none() {
             return Ok(());
         }
@@ -671,6 +757,15 @@ impl Actor {
             _ => return Ok(false),
         }
         Ok(true)
+    }
+}
+
+#[cfg(test)]
+async fn pause_input(barrier: &Mutex<Option<crate::exec::NativePreparationBarrier>>) {
+    let gate = barrier.lock().unwrap().take();
+    if let Some((reached, resume)) = gate {
+        let _ = reached.send(());
+        let _ = resume.await;
     }
 }
 
