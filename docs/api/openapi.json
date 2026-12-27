@@ -25160,6 +25160,16 @@
               "$ref": "#/components/schemas/GoAccountView"
             }
           },
+          "native_choices": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "items": {
+              "$ref": "#/components/schemas/GoNativeChoice"
+            },
+            "description": "Только GET при открытом выпускном рубильнике нативного запуска."
+          },
           "notice": {
             "type": "string"
           },
@@ -25681,6 +25691,56 @@
             "type": "string"
           }
         }
+      },
+      "GoNativeChoice": {
+        "type": "object",
+        "required": [
+          "label",
+          "machine_id",
+          "harness",
+          "model",
+          "effort",
+          "status"
+        ],
+        "properties": {
+          "effort": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string",
+            "description": "Публичная метка подписки из обзора лимитов."
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "model": {
+            "type": "string"
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ссылка для сверки выбора. Не даёт права запустить профиль."
+          },
+          "status": {
+            "$ref": "#/components/schemas/GoNativeChoiceStatus"
+          }
+        }
+      },
+      "GoNativeChoiceStatus": {
+        "type": "string",
+        "enum": [
+          "unsupported",
+          "source_unavailable",
+          "unapproved",
+          "awaiting_measurement",
+          "measured"
+        ]
       },
       "GoPairLifecycleMode": {
         "type": "string",

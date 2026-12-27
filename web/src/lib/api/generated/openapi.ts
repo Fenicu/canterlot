@@ -4615,6 +4615,8 @@ export interface components {
         };
         GoAccountsView: {
             accounts: components["schemas"]["GoAccountView"][];
+            /** @description Только GET при открытом выпускном рубильнике нативного запуска. */
+            native_choices?: components["schemas"]["GoNativeChoice"][] | null;
             notice: string;
             turn_cost: components["schemas"]["GoTurnCostView"];
         };
@@ -4757,6 +4759,20 @@ export interface components {
             efforts: string[];
             model: string;
         };
+        GoNativeChoice: {
+            effort: string;
+            harness: string;
+            /** @description Публичная метка подписки из обзора лимитов. */
+            label: string;
+            /** Format: uuid */
+            machine_id: string;
+            model: string;
+            /** @description Ссылка для сверки выбора. Не даёт права запустить профиль. */
+            revision?: string | null;
+            status: components["schemas"]["GoNativeChoiceStatus"];
+        };
+        /** @enum {string} */
+        GoNativeChoiceStatus: "unsupported" | "source_unavailable" | "unapproved" | "awaiting_measurement" | "measured";
         /** @enum {string} */
         GoPairLifecycleMode: "legacy" | "named";
         GoPairLifecycleView: {

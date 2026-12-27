@@ -20,6 +20,7 @@ use crate::go_declarations::{self, NativeCatalogCandidate, SourceState};
 use crate::session::{EffectiveNativeSource, Registry};
 
 pub(crate) mod authority;
+pub mod choices;
 mod eligibility;
 pub use eligibility::{
     NewOperationDecision, NewOperationDenial, PaidOperationFacts, check_new_operation_in_tx,
@@ -1017,20 +1018,19 @@ fn snapshot_matches_binding(
         && source.binding_revision == binding.pins.source_binding_revision
 }
 
-async fn eligibility_in_tx(
+async fn approved_pair_in_tx(
     conn: &mut PgConnection,
     registry: &Registry,
     scope: Scope,
     profile: &str,
-    limits: &crate::config::LimitsConfig,
-) -> Result<Eligibility, ApprovalError> {
+) -> Result<Option<(PairBinding, ApprovalReceipt)>, ApprovalError> {
     let Some((candidate, incarnation)) =
         resolve_live_candidate_with_incarnation(&mut *conn, registry, scope, profile).await?
     else {
-        return Ok(Eligibility::Unapproved);
+        return Ok(None);
     };
     if candidate.profile_name != profile {
-        return Ok(Eligibility::Unapproved);
+        return Ok(None);
     }
     let Some(row) = load_generation(
         &mut *conn,
@@ -1042,14 +1042,14 @@ async fn eligibility_in_tx(
     )
     .await?
     else {
-        return Ok(Eligibility::Unapproved);
+        return Ok(None);
     };
     if !row.matches_candidate(&candidate) || row.restore_generation != scope.restore {
-        return Ok(Eligibility::Unapproved);
+        return Ok(None);
     }
     let Some(binding) = binding_from_candidate(scope, incarnation, &candidate, row.generation)
     else {
-        return Ok(Eligibility::Unapproved);
+        return Ok(None);
     };
     let Some(approval) = load_active_approval(
         &mut *conn,
@@ -1060,12 +1060,26 @@ async fn eligibility_in_tx(
     )
     .await?
     else {
-        return Ok(Eligibility::Unapproved);
+        return Ok(None);
     };
     if !approval.matches_live_binding(&binding) {
-        return Ok(Eligibility::Unapproved);
+        return Ok(None);
     }
     let receipt = approval.receipt()?;
+    Ok(Some((binding, receipt)))
+}
+
+async fn eligibility_in_tx(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    scope: Scope,
+    profile: &str,
+    limits: &crate::config::LimitsConfig,
+) -> Result<Eligibility, ApprovalError> {
+    let Some((binding, receipt)) = approved_pair_in_tx(conn, registry, scope, profile).await?
+    else {
+        return Ok(Eligibility::Unapproved);
+    };
     let now = transaction_now_in_tx(&mut *conn).await?;
     let snapshot = crate::quota_lifecycle::current_go_snapshot_in_tx(
         &mut *conn,
