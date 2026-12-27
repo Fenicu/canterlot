@@ -82,7 +82,7 @@ async fn image(n: &GrantNative, draft: &GrantDraft) -> serde_json::Value {
     .unwrap()
 }
 
-async fn attempt(n: &mut GrantNative, grant: &PersistedInputGrant) {
+async fn attempt(n: &mut GrantNative, grant: PersistedInputGrant) {
     grant
         .enqueue(&n.g.f.pool, n.control(), &LimitsConfig::default())
         .await
@@ -94,10 +94,23 @@ async fn attempt(n: &mut GrantNative, grant: &PersistedInputGrant) {
     );
 }
 
+async fn begin_observer(
+    n: &GrantNative,
+    observer: testkit::NativeInputObserver,
+) -> PendingInputObservation {
+    observer
+        .start(&n.g.f.pool, &LimitsConfig::default(), WAIT)
+        .await
+        .unwrap()
+}
+
 async fn positive(pool: PgPool, receipt: Receipt, frame_observed: bool) {
     let (mut n, draft, grant) = issued(pool.clone()).await;
+    let issuance = grant.issuance_id();
+    let observer = grant.observer().unwrap();
+    let second = grant.observer().unwrap();
     if receipt != Receipt::Absent {
-        attempt(&mut n, &grant).await;
+        attempt(&mut n, grant).await;
         apply(
             &n,
             JournalKind::Cj,
@@ -110,8 +123,7 @@ async fn positive(pool: PgPool, receipt: Receipt, frame_observed: bool) {
         apply(&n, JournalKind::Sj, 4, vec![diagnostic(&n)]).await;
     }
     let before = image(&n, &draft).await;
-    let second = grant.observer().unwrap();
-    let pending = begin(&n, &grant).await;
+    let pending = begin_observer(&n, observer).await;
     let req = request(&mut n).await;
     let mut value = cut(&n, &req, receipt);
     if let Some(sj) = value.sj.as_mut() {
@@ -129,7 +141,7 @@ async fn positive(pool: PgPool, receipt: Receipt, frame_observed: bool) {
             .is_none()
     );
     assert_control_alive(&mut n.g.f.peer, 913).await;
-    let row = recorded(&pool, grant.issuance_id()).await;
+    let row = recorded(&pool, issuance).await;
     shutdown(n).await;
     let row = row.expect("authenticated covered fence must record a durable observation");
     assert_eq!(row["observation_id"], nonce);
@@ -163,7 +175,9 @@ async fn records_prevented_after_frame() {
 async fn missing_pending_receipt_cannot_record() {
     let pool = testkit::db().await;
     let (mut n, draft, grant) = issued(pool.clone()).await;
-    attempt(&mut n, &grant).await;
+    let issuance = grant.issuance_id();
+    let observer = grant.observer().unwrap();
+    attempt(&mut n, grant).await;
     apply(
         &n,
         JournalKind::Cj,
@@ -172,11 +186,11 @@ async fn missing_pending_receipt_cannot_record() {
     )
     .await;
     let before = image(&n, &draft).await;
-    let pending = begin(&n, &grant).await;
+    let pending = begin_observer(&n, observer).await;
     let req = request(&mut n).await;
     reply(&n, cut(&n, &req, Receipt::Pending)).await;
     finish(pending).await;
-    assert!(recorded(&pool, grant.issuance_id()).await.is_none());
+    assert!(recorded(&pool, issuance).await.is_none());
     assert_eq!(image(&n, &draft).await, before);
     assert_control_alive(&mut n.g.f.peer, 914).await;
     shutdown(n).await;
