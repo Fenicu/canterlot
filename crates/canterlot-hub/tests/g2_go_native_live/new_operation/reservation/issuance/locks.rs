@@ -200,22 +200,8 @@ async fn issuance_queue_barrier_requires_exact_waiter_and_same_row_chain() {
     let pool = testkit::db().await;
     let seed = testkit::seed(&pool).await;
     let conversation = seed.conversation_id;
-    let other_conversation = Uuid::now_v7();
-    sqlx::query(
-        "insert into conversations(id,owner_id,machine_id,harness,workdir)
-         values($1,$2,$3,'synthetic','/tmp/w')",
-    )
-    .bind(other_conversation)
-    .bind(seed.owner_id)
-    .bind(seed.machine_id)
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query("insert into queue_state(conversation_id) values($1)")
-        .bind(other_conversation)
-        .execute(&pool)
-        .await
-        .unwrap();
+    let other_conversation =
+        testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
     let mut observer = pool.acquire().await.unwrap();
     let mut holder = pool.begin().await.unwrap();
     let holder_pid = pid(&mut holder).await;
@@ -361,19 +347,12 @@ async fn issuance_queue_barrier_requires_exact_waiter_and_same_row_chain() {
         timeout(WAIT, unrelated_wait)
             .await
             .expect("unrelated queue release")
-            .unwrap()
     );
-    assert!(
-        timeout(WAIT, head_wait)
-            .await
-            .expect("head queue release")
-            .unwrap()
-    );
+    assert!(timeout(WAIT, head_wait).await.expect("head queue release"));
     assert!(
         timeout(WAIT, expected_wait)
             .await
             .expect("expected queue release")
-            .unwrap()
     );
 }
 
