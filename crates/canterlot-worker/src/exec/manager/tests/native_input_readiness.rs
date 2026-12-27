@@ -46,6 +46,7 @@ struct Fixture {
     _root: tempfile::TempDir,
     store: StoreThread,
     manager: ExecutionManager,
+    relay: mpsc::Receiver<SjRelay>,
     actor: Actor,
     peer: UnixStream,
     control: NativeHubLink,
@@ -56,7 +57,7 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
-        let (root, store, manager, _relay) = catalog_environment().await;
+        let (root, store, manager, relay) = catalog_environment().await;
         let execution = Uuid::now_v7();
         let mut start = native_route_command(&Uuid::now_v7().to_string(), execution, 1);
         configure_watch_native_start(root.path(), &manager, &mut start);
@@ -99,6 +100,7 @@ impl Fixture {
             _root: root,
             store,
             manager,
+            relay,
             actor,
             peer,
             control,
@@ -391,6 +393,7 @@ async fn g2_519_machine_shutdown_fences_ready_and_new_probes() {
     let mut queued_delivery = false;
     loop {
         match fixture.ingress().await {
+            native_probe::Ingress::Observe(_) => panic!("unexpected observation"),
             native_probe::Ingress::Delivery(delivery) => {
                 queued_delivery = true;
                 fixture.actor.on_offered_input(*delivery).await.unwrap();

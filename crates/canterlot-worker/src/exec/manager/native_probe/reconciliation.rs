@@ -10,16 +10,19 @@ use canterlot_proto::worker::v1::{GoPricing, content_block};
 /// Слабая ссылка на одну выдачу, без текста, канала или допуска к исполнению.
 #[doc(hidden)]
 #[derive(Clone)]
-pub struct NativeInputWitness(Weak<()>);
+pub struct NativeInputWitness(pub(super) Weak<()>);
 
 pub(super) struct Trace {
-    identity: Arc<()>,
+    pub(super) ready_sj: Option<canterlot_proto::worker::v1::JournalCursor>,
+    pub(super) pinned: Option<Arc<GoNativeInputDelivery>>,
+    pub(super) identity: Arc<()>,
     journal: Option<Uuid>,
     binding_digest: Option<Vec<u8>>,
     issuance: Option<Box<NativeInputIssuance>>,
     frame_checked: bool,
     reservation: InputReservation,
     writing: bool,
+    complete: bool,
 }
 
 fn digest(message: &impl Message) -> Vec<u8> {
@@ -34,6 +37,8 @@ impl Trace {
             && !actor.native_received.contains(&key)
             && !actor.handed.contains(&key);
         Self {
+            ready_sj: None,
+            pinned: None,
             identity: Arc::new(()),
             journal: actor.journal_id,
             binding_digest: actor.native_binding.as_ref().map(digest),
@@ -45,6 +50,7 @@ impl Trace {
                 InputReservation::Uncertain
             },
             writing: false,
+            complete: false,
         }
     }
 
@@ -121,6 +127,8 @@ impl Trace {
 
     pub(super) fn writing(&mut self, writing: bool) {
         self.writing = writing;
+        // Неудачная отправка всегда снимает привязку вместе со следом.
+        self.complete = !writing;
     }
 }
 
@@ -148,52 +156,174 @@ impl ExecutionManager {
         witness: NativeInputWitness,
         wrapper: GoNativeInputDelivery,
     ) -> NativeInputObservation {
-        use NativeInputObservation::Unknown;
-        if !valid_control_delivery(&wrapper) {
-            return Unknown;
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            retire(self.shared.clone(), witness, Arc::new(wrapper)),
+        )
+        .await
+        .ok()
+        .flatten()
+        .map(|(_, observation)| observation)
+        .unwrap_or(NativeInputObservation::Unknown)
+    }
+}
+
+pub(super) struct Retired {
+    wrapper: Arc<GoNativeInputDelivery>,
+    conversation: String,
+    execution: Uuid,
+    journal: Uuid,
+    epoch: u64,
+    parent: NativeDispatch,
+    reservation: InputReservation,
+    pub(super) complete: bool,
+}
+
+impl Retired {
+    fn command(&self) -> &Command {
+        self.wrapper.command.as_ref().expect("validated command")
+    }
+
+    pub(super) fn current(&self, shared: &Shared) -> bool {
+        let (execution, epoch, journal) = (self.execution, self.epoch, self.journal);
+
+        if shared.machine_shutdown.load(Ordering::SeqCst)
+            || *shared.shutdown.borrow()
+            || shared
+                .sealed_journals
+                .lock()
+                .expect("sealed journals lock")
+                .contains(&journal)
+        {
+            return false;
         }
-        let command = wrapper.command.expect("validated command");
-        let execution = Uuid::parse_str(&command.execution_id).expect("validated execution");
-        let Some(Kind::GoNativeInput(operation)) = &command.kind else {
-            return Unknown;
-        };
-        let conversation = operation
-            .input
-            .as_ref()
-            .expect("validated input")
-            .conversation_id
-            .clone();
-        let fingerprint = digest(&command);
-        let shared = self.shared.clone();
-        let job = self.shared.store.call(move |slot| {
+        let actors = shared.actors.lock().expect("actors lock");
+        let current = shared.native_dispatch.lock().expect("native dispatch lock");
+        let routes = shared
+            .native_probe_routes
+            .lock()
+            .expect("probe routes lock");
+        current_dispatch(current.as_ref(), &self.parent)
+            && routes.get(&execution).is_some_and(|route| {
+                route.epoch == epoch
+                    && !route.send.is_closed()
+                    && route
+                        .registration
+                        .upgrade()
+                        .zip(actors.get(&execution))
+                        .is_some_and(|(own, actor)| own.same_channel(actor) && !actor.is_closed())
+            })
+            && shared
+                .infos
+                .lock()
+                .expect("infos lock")
+                .get(&execution)
+                .is_some_and(|info| {
+                    info.attached
+                        && !info.retired
+                        && !info.lost_journal
+                        && info.cj_terminal_seq.is_none()
+                        && info.conversation_id.to_string() == self.conversation
+                        && info.generation == self.command().execution_generation
+                        && info.attachment_epoch == epoch
+                        && info.sj_journal_id == Some(journal)
+                        && !matches!(info.state.as_str(), "stopped" | "failed" | "owner_lost")
+                })
+    }
+
+    fn observe(
+        &self,
+        shared: &Shared,
+        slot: &mut Option<crate::store::WorkerStore>,
+        issuance: Box<NativeInputIssuance>,
+    ) -> Result<NativeInputObservation, crate::session::WorkerError> {
+        use NativeInputObservation::Unknown;
+        if !self.current(shared) {
+            return Ok(Unknown);
+        }
+        let result = open(slot)?.observe_retired_input(
+            self.command(),
+            self.journal,
+            self.parent.admission,
+            issuance,
+            self.reservation,
+        )?;
+        Ok(if self.current(shared) {
+            result
+        } else {
+            Unknown
+        })
+    }
+
+    // За время IPC могли появиться ручная команда, передача или потеря журнала.
+    pub(super) async fn recheck(
+        self,
+        shared: Arc<Shared>,
+        issuance: Box<NativeInputIssuance>,
+    ) -> Option<(Self, NativeInputObservation)> {
+        shared
+            .store
+            .clone()
+            .call(move |slot| {
+                let result = self.observe(&shared, slot, issuance)?;
+                Ok((self, result))
+            })
+            .await
+            .ok()
+    }
+}
+
+pub(super) async fn retire(
+    shared: Arc<Shared>,
+    witness: NativeInputWitness,
+    wrapper: Arc<GoNativeInputDelivery>,
+) -> Option<(Retired, NativeInputObservation)> {
+    if !valid_control_delivery(&wrapper) {
+        return None;
+    }
+    let command = wrapper.command.as_ref().expect("validated command");
+    let execution = Uuid::parse_str(&command.execution_id).expect("validated execution");
+    let Some(Kind::GoNativeInput(operation)) = &command.kind else {
+        return None;
+    };
+    let conversation = operation
+        .input
+        .as_ref()
+        .expect("validated input")
+        .conversation_id
+        .clone();
+    let fingerprint = digest(command);
+    let store = shared.store.clone();
+    store
+        .call(move |slot| {
             // Отзыв выполняется и для уже закрытого хранилища. На чтение
             // диска не переносим ни блокировку маршрута, ни дочерний допуск.
-            let (journal, issuance, reservation, parent, epoch) = {
+            let (journal, issuance, reservation, parent, epoch, complete) = {
                 let routes = shared
                     .native_probe_routes
                     .lock()
                     .expect("probe routes lock");
                 let Some(route) = routes.get(&execution) else {
-                    return Ok(Unknown);
+                    return Ok(None);
                 };
                 let mut available = route.ready.lock().expect("offer lock");
                 let Some(ready) = available.as_ref() else {
-                    return Ok(Unknown);
+                    return Ok(None);
                 };
                 if !witness.0.ptr_eq(&Arc::downgrade(&ready.trace.identity))
                     || wrapper.correlation.as_ref() != Some(&ready.original.request)
                     || wrapper.offer_id != ready.id
                     || ready.fingerprint.as_ref() != Some(&fingerprint)
                 {
-                    return Ok(Unknown);
+                    return Ok(None);
                 }
                 let mut ready = available.take().expect("matched offer");
                 let trace = &mut ready.trace;
                 let Some(journal) = trace.journal.filter(|id| !id.is_nil()) else {
-                    return Ok(Unknown);
+                    return Ok(None);
                 };
                 let Some(issuance) = trace.issuance.take() else {
-                    return Ok(Unknown);
+                    return Ok(None);
                 };
                 let reservation = if trace.writing || !ready.dispatch.is_live() {
                     InputReservation::Uncertain
@@ -206,73 +336,24 @@ impl ExecutionManager {
                     reservation,
                     ready.original.dispatch.clone(),
                     route.epoch,
+                    trace.complete,
                 )
             };
-            let current = || {
-                if shared.machine_shutdown.load(Ordering::SeqCst)
-                    || *shared.shutdown.borrow()
-                    || shared
-                        .sealed_journals
-                        .lock()
-                        .expect("sealed journals lock")
-                        .contains(&journal)
-                {
-                    return false;
-                }
-                let actors = shared.actors.lock().expect("actors lock");
-                let current = shared.native_dispatch.lock().expect("native dispatch lock");
-                let routes = shared
-                    .native_probe_routes
-                    .lock()
-                    .expect("probe routes lock");
-                current_dispatch(current.as_ref(), &parent)
-                    && routes.get(&execution).is_some_and(|route| {
-                        route.epoch == epoch
-                            && !route.send.is_closed()
-                            && route
-                                .registration
-                                .upgrade()
-                                .zip(actors.get(&execution))
-                                .is_some_and(|(own, actor)| {
-                                    own.same_channel(actor) && !actor.is_closed()
-                                })
-                    })
-                    && shared
-                        .infos
-                        .lock()
-                        .expect("infos lock")
-                        .get(&execution)
-                        .is_some_and(|info| {
-                            info.attached
-                                && !info.retired
-                                && !info.lost_journal
-                                && info.cj_terminal_seq.is_none()
-                                && info.conversation_id.to_string() == conversation
-                                && info.generation == command.execution_generation
-                                && info.attachment_epoch == epoch
-                                && info.sj_journal_id == Some(journal)
-                                && !matches!(
-                                    info.state.as_str(),
-                                    "stopped" | "failed" | "owner_lost"
-                                )
-                        })
-            };
-            if !current() {
-                return Ok(Unknown);
-            }
-            let observation = open(slot)?.observe_retired_input(
-                &command,
+
+            let retired = Retired {
+                wrapper,
+                execution,
+                conversation,
                 journal,
-                parent.admission,
-                issuance,
+                epoch,
+                parent,
                 reservation,
-            )?;
-            Ok(if current() { observation } else { Unknown })
-        });
-        tokio::time::timeout(std::time::Duration::from_secs(2), job)
-            .await
-            .ok()
-            .and_then(Result::ok)
-            .unwrap_or(Unknown)
-    }
+                complete,
+            };
+            let result = retired.observe(&shared, slot, issuance)?;
+            Ok(Some((retired, result)))
+        })
+        .await
+        .ok()
+        .flatten()
 }

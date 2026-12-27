@@ -285,6 +285,31 @@ pub(super) async fn connect_attach(
     expected_pid: Option<u32>,
     wait: Option<Duration>,
 ) -> Result<Linked, ExecError> {
+    connect_attach_negotiated(
+        socket,
+        secret,
+        execution_id,
+        generation,
+        expected_pid,
+        wait,
+        canterlot_proto::release::ReleaseGates::RELEASE,
+    )
+    .await
+    .map(|(linked, _)| linked)
+}
+
+// Результат согласования передаётся вместе с тем же сокетом. Старые
+// подключения и повторное прикрепление сверку не предлагают.
+pub(super) async fn connect_attach_negotiated(
+    socket: &Path,
+    secret: &[u8],
+    execution_id: Uuid,
+    generation: u64,
+    expected_pid: Option<u32>,
+    wait: Option<Duration>,
+    gates: canterlot_proto::release::ReleaseGates,
+) -> Result<(Linked, Option<bool>), ExecError> {
+    let reconcile = (cfg!(feature = "test-seams") && gates.go_native_execution()).then_some(true);
     let started = tokio::time::Instant::now();
     let connect = async {
         loop {
@@ -323,7 +348,7 @@ pub(super) async fn connect_attach(
     let (mut read, mut write) = stream.into_split();
     let attach = ControlToSupervisor {
         msg: Some(down::Msg::Attach(Attach {
-            go_native_input_reconcile_v1: None,
+            go_native_input_reconcile_v1: reconcile,
             protocol_version: IPC_PROTOCOL_VERSION,
             secret: secret.to_vec(),
             execution_id: execution_id.to_string(),
@@ -344,11 +369,14 @@ pub(super) async fn connect_attach(
     let Some(up::Msg::Attached(attached)) = reply.msg else {
         return Err(ExecError::Verify("attach_reply"));
     };
-    Ok(Linked {
-        read,
-        write,
-        attached,
-    })
+    Ok((
+        Linked {
+            read,
+            write,
+            attached,
+        },
+        reconcile,
+    ))
 }
 
 #[cfg(test)]

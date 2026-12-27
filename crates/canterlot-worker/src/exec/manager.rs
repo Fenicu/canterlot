@@ -175,6 +175,8 @@ enum Up {
         canterlot_proto::worker::v1::GoNativeInputReadinessReply,
         tokio::sync::OwnedSemaphorePermit,
     ),
+    #[cfg(feature = "test-seams")]
+    Observation(Box<native_probe::transport::Response>),
     Eof,
 }
 struct Link {
@@ -237,10 +239,16 @@ fn start_reader(
                 message = read_message::<SupervisorToControl, _>(&mut read) => match message {
                     Ok(message) => {
                         let event = match message.msg {
+                            #[cfg(not(feature = "test-seams"))]
                             Some(up::Msg::GoNativeInputReconcileReply(_)) => continue,
+                            #[cfg(feature = "test-seams")]
+                            Some(up::Msg::GoNativeInputReconcileReply(reply)) => {
+                                let Some(response) = probes.as_ref()
+                                    .and_then(|(gate, _)| gate.socket.as_ref())
+                                    .and_then(|socket| socket.take(reply)) else { continue };
+                                Up::Observation(response)
+                            }
                             Some(up::Msg::GoNativeInputReadinessReply(reply)) => {
-                                // Пока Attach не предлагает сверку, не ретранслируем чужое согласие.
-                                if reply.go_native_input_reconcile_v1.is_some() { continue; }
                                 let Some((gate, budget)) = &probes else { continue };
                                 let Some(original) = native_probe::take_for_reply(gate, &reply) else {
                                     continue;
@@ -258,6 +266,10 @@ fn start_reader(
                         }
                     }
                     Err(_) => {
+                        #[cfg(feature = "test-seams")]
+                        if let Some(socket) = probes.as_ref().and_then(|(gate, _)| gate.socket.as_ref()) {
+                            socket.close();
+                        }
                         let _ = sender.send(Up::Eof);
                         break;
                     }
@@ -2549,6 +2561,10 @@ impl Actor {
     }
 
     fn relink(&mut self, linked: spawn::Linked) {
+        self.relink_negotiated(linked, None);
+    }
+
+    fn relink_negotiated(&mut self, linked: spawn::Linked, attach: Option<bool>) {
         // Ответы прежнего соединения этому не принадлежат: ожидания снимаются
         // до замены набора возможностей, а не наследуют его.
         self.fail_pending_catalogs();
@@ -2605,7 +2621,7 @@ impl Actor {
         }
         let probes = (self.native_binding.is_some()
             && native_probe::attached_capable(&attached.ipc_capabilities))
-        .then(native_probe::ReplyGate::default);
+        .then(|| native_probe::reply_gate(attach, &attached.ipc_capabilities));
         self.link = Some(Link {
             write: linked.write,
             up_rx: start_reader(linked.read, probes.clone()),
@@ -2905,13 +2921,14 @@ impl Actor {
             record.supervisor_start_ticks = ticks;
         })
         .await?;
-        let linked = match spawn::connect_attach(
+        let (linked, attach) = match spawn::connect_attach_negotiated(
             &prepared.socket,
             &prepared.secret,
             id,
             generation,
             Some(pid),
             Some(self.shared.config.spawn_timeout),
+            self.shared.input_reconciliation_gates(native.is_some()),
         )
         .await
         {
@@ -2954,7 +2971,7 @@ impl Actor {
         .await?;
         self.supervisor = Some((supervisor_pid, ticks));
         child.detach();
-        self.relink(linked);
+        self.relink_negotiated(linked, attach);
         self.drain_mailbox();
         if self.stop_pending() {
             if native.is_none() {
@@ -3204,10 +3221,14 @@ impl Actor {
                 },
                 () = native_probe::control_closed(probe_dispatch) => self.clear_revoked_probe(),
                 ingress = native_probe::next_ingress(&mut self.native_probe) => match ingress {
+                    #[cfg(feature = "test-seams")]
+                    native_probe::Ingress::Observe(fence) => self.observe_input(*fence),
                     native_probe::Ingress::Probe(probe) => self.on_native_probe(probe),
                     native_probe::Ingress::Delivery(delivery) => self.on_offered_input(*delivery).await?,
                 },
                 up = recv_up(&mut self.link) => match up {
+                    #[cfg(feature = "test-seams")]
+                    Some(Up::Observation(response)) => self.finish_observation(*response),
                     Some(Up::Msg(message)) => self.on_up(message).await?,
                     Some(Up::ProbeReply(original, reply, _permit)) => self.on_native_probe_reply(original, reply),
                     Some(Up::Eof) | None => self.link_lost(),
@@ -7979,6 +8000,8 @@ mod tests {
                         None => break,
                     },
                     up = recv_up(&mut actor.link) => match up {
+                        #[cfg(feature = "test-seams")]
+                        Some(Up::Observation(response)) => actor.finish_observation(*response),
                         Some(Up::Msg(message)) => {
                             if actor.on_up(message).await.is_err() {
                                 break;

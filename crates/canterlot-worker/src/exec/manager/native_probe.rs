@@ -1,6 +1,28 @@
 #[cfg(feature = "test-seams")]
 mod reconciliation;
 #[cfg(feature = "test-seams")]
+pub(super) mod transport;
+
+impl Shared {
+    pub(in crate::exec) fn input_reconciliation_gates(
+        &self,
+        native: bool,
+    ) -> canterlot_proto::release::ReleaseGates {
+        #[cfg(feature = "test-seams")]
+        if native
+            && self.go_native_execution.load(Ordering::SeqCst)
+            && let Some(gates) = *self
+                .input_reconciliation
+                .lock()
+                .expect("reconciliation gate")
+        {
+            return gates;
+        }
+        let _ = native;
+        canterlot_proto::release::ReleaseGates::RELEASE
+    }
+}
+#[cfg(feature = "test-seams")]
 pub use reconciliation::NativeInputWitness;
 
 use super::{Actor, Deliver, ExecError, LocalFile, Msg, down, native_key, open, try_send_frame};
@@ -28,6 +50,8 @@ use uuid::Uuid;
 pub(in crate::exec) struct ProbeRoute {
     #[cfg(feature = "test-seams")]
     registration: mpsc::WeakUnboundedSender<Msg>,
+    #[cfg(feature = "test-seams")]
+    socket: Option<Arc<transport::Socket>>,
     epoch: u64,
     generation: u64,
     send: mpsc::Sender<Ingress>,
@@ -44,6 +68,8 @@ pub(super) struct ProbeAttachment {
     last_request: Option<String>,
     pending: Option<Arc<Probe>>,
     replies: ReplyGate,
+    #[cfg(feature = "test-seams")]
+    observing: Weak<Probe>,
     ready: SharedOffer,
     offer: Option<Offer>,
 }
@@ -100,9 +126,26 @@ pub(super) struct Probe {
     dispatch: NativeDispatch,
     reply_to: mpsc::Sender<ControlUp>,
     ingress: Option<tokio::sync::OwnedSemaphorePermit>,
+    #[cfg(feature = "test-seams")]
+    baseline: Option<Box<transport::Baseline>>,
 }
 
-pub(super) type ReplyGate = Arc<Mutex<Option<ReplyExpectation>>>;
+pub(super) type ReplyGate = Arc<Replies>;
+
+pub(super) struct Replies {
+    probe: Mutex<Option<ReplyExpectation>>,
+    #[cfg(feature = "test-seams")]
+    pub(super) socket: Option<Arc<transport::Socket>>,
+}
+
+pub(super) fn reply_gate(attach: Option<bool>, caps: &[String]) -> ReplyGate {
+    let _ = (attach, caps);
+    Arc::new(Replies {
+        probe: Mutex::default(),
+        #[cfg(feature = "test-seams")]
+        socket: transport::Socket::negotiated(attach, caps),
+    })
+}
 
 pub(super) struct ReplyExpectation {
     probe: Weak<Probe>,
@@ -117,7 +160,13 @@ pub(super) fn take_for_reply(
     if !valid_reply(reply) {
         return None;
     }
-    let mut slot = gate.lock().expect("probe reply lock");
+    if reply.go_native_input_reconcile_v1.is_some() {
+        #[cfg(not(feature = "test-seams"))]
+        return None;
+        #[cfg(feature = "test-seams")]
+        gate.socket.as_ref()?;
+    }
+    let mut slot = gate.probe.lock().expect("probe reply lock");
     let expected = slot.as_ref()?;
     let probe = expected.probe.upgrade()?;
     let matching_phase = match &expected.offer_id {
@@ -170,6 +219,8 @@ impl NativeHubLink {
                 dispatch: dispatch.clone(),
                 reply_to: reply_to.clone(),
                 ingress: Some(permit),
+                #[cfg(feature = "test-seams")]
+                baseline: None,
             }));
         }
     }
@@ -205,6 +256,10 @@ impl NativeHubLink {
         {
             return;
         }
+        #[cfg(feature = "test-seams")]
+        let pinned =
+            (ready.trace.ready_sj.is_some() && ready.fingerprint.is_none() && projection.is_some())
+                .then(|| Arc::new(wrapper.clone()));
         let command = wrapper.command.expect("validated command");
         let fingerprint = super::sha256(&command.encode_to_vec());
         if ready
@@ -230,7 +285,12 @@ impl NativeHubLink {
         {
             ready.fingerprint = Some(fingerprint);
             #[cfg(feature = "test-seams")]
-            ready.trace.queued(projection, route.epoch);
+            {
+                if let Some(pinned) = pinned {
+                    ready.trace.pinned = Some(pinned);
+                }
+                ready.trace.queued(projection, route.epoch);
+            }
         }
     }
 }
@@ -262,6 +322,8 @@ impl ProbeAttachment {
                 actor.id,
                 ProbeRoute {
                     #[cfg(feature = "test-seams")]
+                    socket: replies.socket.clone(),
+                    #[cfg(feature = "test-seams")]
                     registration: actor.registration.clone().expect("registered actor"),
                     epoch: actor.attachment_epoch,
                     generation: actor.generation,
@@ -278,6 +340,8 @@ impl ProbeAttachment {
             last_request: None,
             pending: None,
             replies,
+            #[cfg(feature = "test-seams")]
+            observing: Weak::new(),
             ready,
             offer: None,
         })
@@ -301,7 +365,23 @@ impl ProbeAttachment {
             })
     }
 
+    fn observes(&self, id: Uuid, attempt: u32) -> bool {
+        #[cfg(feature = "test-seams")]
+        if let Some(probe) = self.observing.upgrade() {
+            return Uuid::parse_str(&probe.request.command_id) == Ok(id)
+                && probe.request.dispatch_attempt == attempt;
+        }
+        let _ = (id, attempt);
+        false
+    }
+
     fn retire_offer(&mut self) {
+        #[cfg(feature = "test-seams")]
+        if let Some(probe) = std::mem::take(&mut self.observing).upgrade()
+            && let Some(baseline) = &probe.baseline
+        {
+            baseline.retired.cancel();
+        }
         self.ready.lock().expect("offer lock").take();
         self.offer = None;
     }
@@ -309,6 +389,10 @@ impl ProbeAttachment {
 
 impl Drop for ProbeAttachment {
     fn drop(&mut self) {
+        #[cfg(feature = "test-seams")]
+        if let Some(socket) = &self.replies.socket {
+            socket.close();
+        }
         let mut routes = self
             .shared
             .native_probe_routes
@@ -325,6 +409,8 @@ impl Drop for ProbeAttachment {
 pub(super) enum Ingress {
     Probe(Probe),
     Delivery(Box<OfferedInput>),
+    #[cfg(feature = "test-seams")]
+    Observe(Box<transport::Fence>),
 }
 
 pub(super) async fn next_ingress(attachment: &mut Option<ProbeAttachment>) -> Ingress {
@@ -371,7 +457,7 @@ impl Actor {
         {
             attachment.pending = None;
             attachment.retire_offer();
-            *attachment.replies.lock().expect("probe reply lock") = None;
+            *attachment.replies.probe.lock().expect("probe reply lock") = None;
         }
     }
 
@@ -383,10 +469,11 @@ impl Actor {
                     let probe = &ready.original;
                     Uuid::parse_str(&probe.request.command_id) == Ok(id)
                         && probe.request.dispatch_attempt == attempt
-                }) || attachment
-                    .offer
-                    .as_ref()
-                    .is_some_and(|offer| offer.key == (id, attempt))
+                }) || attachment.observes(id, attempt)
+                    || attachment
+                        .offer
+                        .as_ref()
+                        .is_some_and(|offer| offer.key == (id, attempt))
                     || attachment.pending.as_ref().is_some_and(|probe| {
                         Uuid::parse_str(&probe.request.command_id) == Ok(id)
                             && probe.request.dispatch_attempt == attempt
@@ -395,7 +482,7 @@ impl Actor {
             if matches_target {
                 attachment.pending = None;
                 attachment.retire_offer();
-                *attachment.replies.lock().expect("probe reply lock") = None;
+                *attachment.replies.probe.lock().expect("probe reply lock") = None;
             }
         }
     }
@@ -429,7 +516,7 @@ impl Actor {
             return;
         };
         attachment.retire_offer();
-        let mut gate = attachment.replies.lock().expect("probe reply lock");
+        let mut gate = attachment.replies.probe.lock().expect("probe reply lock");
         *gate = None;
         attachment.pending = None;
         attachment.last_request = Some(probe.request.request_id.clone());
@@ -507,6 +594,34 @@ impl Actor {
             attachment.pending = None;
         }
 
+        #[cfg(feature = "test-seams")]
+        let (reply, trace) = {
+            let mut reply = reply;
+            let mut trace = trace;
+            if reply.go_native_input_reconcile_v1 == Some(true)
+                && original.baseline.is_some()
+                && attachment.replies.socket.is_some()
+                && self
+                    .shared
+                    .input_reconciliation_gates(true)
+                    .go_native_execution()
+                && self.shared.hub_go_native_execution.load(Ordering::SeqCst)
+                && self.last_seq > 0
+                && self.acked_seq <= self.last_seq
+                && let Some(journal) = self.journal_id
+            {
+                trace.ready_sj = Some(canterlot_proto::worker::v1::JournalCursor {
+                    journal_id: journal.to_string(),
+                    first_stored_seq: self.acked_seq.saturating_add(1),
+                    last_seq: self.last_seq,
+                    acked_seq_known_to_worker: self.acked_seq,
+                });
+                attachment.observing = Arc::downgrade(&original);
+            } else {
+                reply.go_native_input_reconcile_v1 = None;
+            }
+            (reply, trace)
+        };
         let ready = (reply.status == Status::ProbeReady as i32).then(|| reply.offer_id.clone());
         // При ответе Ready публикация и проверка предложения синхронизированы.
         let mut available = attachment.ready.lock().expect("offer lock");
@@ -713,7 +828,7 @@ impl Actor {
         }
         let attachment = self.native_probe.as_mut().expect("current attachment");
         attachment.offer.as_mut().expect("current offer").attempted = true;
-        *attachment.replies.lock().expect("probe reply lock") = Some(ReplyExpectation {
+        *attachment.replies.probe.lock().expect("probe reply lock") = Some(ReplyExpectation {
             probe: Arc::downgrade(&original),
             offer_id: Some(frame.offer_id.clone()),
         });
