@@ -179,29 +179,7 @@ async fn grant_only_retires_before_late_cj_storage_and_clean_cancel() {
     let before_replay = n.snapshot().await;
     n.commit_ingest(JournalKind::Sj, sj, 4, sj_tail()).await;
     assert_eq!(n.snapshot().await, before_replay);
-    let retry = canterlot_hub::conversations::submit_message(
-        &n.f.pool,
-        canterlot_hub::conversations::SubmitMessage {
-            owner_id: n.owner(),
-            conversation_id: n.conversation,
-            key: "terminal-retry".into(),
-            content: content("synthetic replay"),
-            attachment_ids: vec![],
-            retry_of: Some(draft.input),
-            received_at: n.f.now().await,
-        },
-        Uuid::now_v7(),
-    )
-    .await;
-    assert!(
-        matches!(
-            retry,
-            Err(canterlot_hub::delivery::SubmitError::InvalidRequest {
-                reason: "invalid_retry"
-            })
-        ),
-        "{retry:?}"
-    );
+    assert_no_generic_retry(&n, &draft).await;
     assert_eq!(n.snapshot().await, before_replay);
 
     n.commit_ingest(
@@ -587,4 +565,273 @@ async fn cj_cancel_and_sj_closure_serialize_on_the_same_queue() {
     );
     assert_eq!(assignment(&n, draft.command).await.0, "cancelled");
     assert_eq!(workload(&n.f).await.active_paid, 0);
+}
+
+async fn assert_no_generic_retry(n: &Native, draft: &Draft) {
+    let retry = canterlot_hub::conversations::submit_message(
+        &n.f.pool,
+        canterlot_hub::conversations::SubmitMessage {
+            owner_id: n.owner(),
+            conversation_id: n.conversation,
+            key: "terminal-retry".into(),
+            content: content("synthetic replay"),
+            attachment_ids: vec![],
+            retry_of: Some(draft.input),
+            received_at: n.f.now().await,
+        },
+        Uuid::now_v7(),
+    )
+    .await;
+    assert!(
+        matches!(
+            retry,
+            Err(canterlot_hub::delivery::SubmitError::InvalidRequest {
+                reason: "invalid_retry"
+            })
+        ),
+        "{retry:?}"
+    );
+}
+
+fn ordinary_tail(n: &Native, crashed: bool) -> Vec<Body> {
+    let (terminal, reason) = if crashed {
+        ("failed", "crashed")
+    } else {
+        ("stopped", "user_stop")
+    };
+    vec![
+        state(n.execution, "stopping"),
+        ended(n, terminal, reason),
+        closed(n, reason),
+    ]
+}
+
+async fn assert_closed_while_lost(n: &Native, draft: &Draft) {
+    let proof: (String, Option<String>, bool, i64, i64) = sqlx::query_as(
+        "select e.state,e.outcome,j.closed,j.committed_seq,
+                (select count(*) from events where execution_id=e.id
+                    and kind='execution_fact_rejected' and payload->>'from'='owner_lost')
+           from executions e join journal_cursors j on j.execution_id=e.id
+          where e.id=$1 and j.journal_id=$2",
+    )
+    .bind(n.execution)
+    .bind(n.sj.unwrap())
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(proof, ("owner_lost".into(), None, true, 6, 2));
+    assert_dispatching(n, draft).await;
+    assert!(!stored_pauses(n).await.contains(&uncertainty(draft)));
+    assert_eq!(
+        assignment(n, draft.command).await,
+        ("assigned".into(), None, None)
+    );
+}
+
+async fn lost_then_drained(n: Native, death_first: bool, crashed: bool) {
+    let sj = n.sj.unwrap();
+    let draft = issue_input(&n).await;
+    let original = assignment(&n, draft.command).await;
+    let command = draft.command.to_string();
+    let tail = || ordinary_tail(&n, crashed);
+    let death = || vec![ended(&n, "failed", "supervisor_died")];
+    let send_tail = async || {
+        assert_eq!(n.ship(JournalKind::Sj, sj, 4, tail()).await.unwrap(), 6);
+    };
+    let send_death = async || {
+        assert_eq!(n.ship(JournalKind::Cj, n.cj, 5, death()).await.unwrap(), 5);
+    };
+    assert_eq!(
+        n.ship(
+            JournalKind::Cj,
+            n.cj,
+            2,
+            vec![stored(&command, 1), state(n.execution, "owner_lost"),]
+        )
+        .await
+        .unwrap(),
+        3
+    );
+    assert_dispatching(&n, &draft).await;
+    let pauses = stored_pauses(&n).await;
+    assert!(pauses.contains(&serde_json::json!({"reason":"owner_lost"})));
+    assert!(!pauses.contains(&uncertainty(&draft)));
+
+    if !death_first {
+        send_tail().await;
+        assert_closed_while_lost(&n, &draft).await;
+        send_tail().await;
+        assert_closed_while_lost(&n, &draft).await;
+    }
+    // Перед исходом наблюдатель возвращает непереданный ввод. Обычная
+    // квитанция не доказывает, что платный ввод можно повторить.
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        4,
+        vec![Body::DispatchDeferred(pb::InputDispatchDeferred {
+            command_id: command.clone(),
+            dispatch_attempt: 1,
+            reason: "execution_stopped".into(),
+        })],
+    )
+    .await;
+    assert_dispatching(&n, &draft).await;
+    send_death().await;
+    if death_first {
+        assert_retired(&n, &draft, 3, "failed").await;
+        send_tail().await;
+    }
+    assert_retired(&n, &draft, 6, "failed").await;
+    let after = n.snapshot().await;
+    send_death().await;
+    send_tail().await;
+    assert_no_generic_retry(&n, &draft).await;
+    assert_eq!(n.snapshot().await, after);
+    assert_eq!(after.facts, 0);
+    assert_eq!(after.intents, 1);
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    assert_eq!(assignment(&n, draft.command).await, original);
+    let warning = uncertainty(&draft);
+    let reasons = stored_pauses(&n).await;
+    assert!(pauses.iter().all(|pause| reasons.contains(pause)));
+    assert!(reasons.contains(&serde_json::json!({"reason":"fatal_error"})));
+    assert_eq!(reasons.iter().filter(|p| **p == warning).count(), 1);
+    let releases: i64 = sqlx::query_scalar(
+        "select count(*) from events where conversation_id=$1 and execution_id=$2
+           and kind='queue_state_changed' and payload->>'run_slot'='free'
+           and payload->'pause_reasons' @> $3",
+    )
+    .bind(n.conversation)
+    .bind(n.execution)
+    .bind(serde_json::json!([warning]))
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(releases, 1);
+    assert_retired(&n, &draft, 6, "failed").await;
+}
+
+#[tokio::test]
+async fn owner_lost_then_closed_stop_waits_for_confirmed_cj_death() {
+    let n = Native::new(testkit::db().await).await;
+    lost_then_drained(n, false, false).await;
+}
+
+#[tokio::test]
+async fn owner_lost_then_closed_crash_waits_for_confirmed_cj_death() {
+    let n = Native::new(testkit::db().await).await;
+    lost_then_drained(n, false, true).await;
+}
+
+#[tokio::test]
+async fn owner_lost_then_cj_death_retires_once_before_late_sj_close() {
+    let n = Native::new(testkit::db().await).await;
+    lost_then_drained(n, true, false).await;
+}
+
+async fn lost_with_closed_sj(n: &Native) -> Draft {
+    let draft = issue_input(n).await;
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        2,
+        vec![state(n.execution, "owner_lost")],
+    )
+    .await;
+    n.commit_ingest(JournalKind::Sj, n.sj.unwrap(), 4, ordinary_tail(n, false))
+        .await;
+    assert_closed_while_lost(n, &draft).await;
+    draft
+}
+
+#[tokio::test]
+async fn closed_launch_rejects_new_sj_facts_wrong_generation_and_admin_resolution() {
+    let n = Native::new(testkit::db().await).await;
+    let draft = lost_with_closed_sj(&n).await;
+    let mut stale = ended(&n, "failed", "supervisor_died");
+    let Body::ExecutionState(fact) = &mut stale else {
+        unreachable!()
+    };
+    fact.generation = 2;
+    n.commit_ingest(JournalKind::Cj, n.cj, 3, vec![stale]).await;
+    assert_closed_while_lost(&n, &draft).await;
+    let id = draft.command.to_string();
+    n.commit_ingest(
+        JournalKind::Sj,
+        n.sj.unwrap(),
+        7,
+        vec![
+            transmission(&id, 1),
+            accepted(&id, 1),
+            run_finished(n.execution, draft.command, false),
+        ],
+    )
+    .await;
+    assert_eq!(n.snapshot().await.facts, 0);
+    assert_dispatching(&n, &draft).await;
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        4,
+        vec![ended(&n, "failed", "admin_resolved")],
+    )
+    .await;
+    assert_dispatching(&n, &draft).await;
+    assert!(!stored_pauses(&n).await.contains(&uncertainty(&draft)));
+    assert_eq!(
+        assignment(&n, draft.command).await,
+        ("assigned".into(), None, None)
+    );
+}
+
+#[tokio::test]
+async fn closed_launch_with_cj_death_cannot_release_another_attempt() {
+    let n = Native::new(testkit::db().await).await;
+    let draft = lost_with_closed_sj(&n).await;
+    sqlx::query("update queue_state set run_slot_attempt=2 where conversation_id=$1")
+        .bind(n.conversation)
+        .execute(&n.f.pool)
+        .await
+        .unwrap();
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        3,
+        vec![ended(&n, "failed", "supervisor_died")],
+    )
+    .await;
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(2))
+    );
+    assert!(!stored_pauses(&n).await.contains(&uncertainty(&draft)));
+    assert_eq!(
+        assignment(&n, draft.command).await,
+        ("assigned".into(), None, None)
+    );
+}
+
+#[tokio::test]
+async fn closed_launch_then_reboot_retires_before_delayed_storage() {
+    let n = Native::new(testkit::db().await).await;
+    let draft = lost_with_closed_sj(&n).await;
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        3,
+        vec![ended(&n, "stopped", "machine_rebooted")],
+    )
+    .await;
+    assert_retired(&n, &draft, 6, "stopped").await;
+    assert_eq!(input_state(&n, draft.input).await.0, "dispatched");
+    let storage = || vec![stored(&draft.command.to_string(), 1)];
+    n.commit_ingest(JournalKind::Cj, n.cj, 4, storage()).await;
+    n.commit_ingest(JournalKind::Cj, n.cj, 4, storage()).await;
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    assert_eq!(
+        assignment(&n, draft.command).await,
+        ("assigned".into(), None, None)
+    );
+    assert_retired(&n, &draft, 6, "stopped").await;
 }
