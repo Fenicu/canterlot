@@ -286,24 +286,14 @@ async fn submit_native_input_inner(
     if !valid_native_fixed_operation(&anchor, req.binding) {
         return Err(NativeInputError::Refused);
     }
-    if !matches_start_authority(tx, req.owner, &start_command, req.authority).await?
-        || !delegate_input::current_sender_in_tx(
-            tx,
-            registry,
-            req.authority,
-            start_operation,
-            req.conversation,
-        )
-        .await?
-    {
-        return Err(NativeInputError::Refused);
-    }
     let start_key = OperationKey {
         conversation: req.conversation,
         operation_id: start_operation,
         command: &start_command,
     };
-    if !established_in_tx(&mut *tx, registry, control, start_key, limits).await? {
+    if !established_in_tx(&mut *tx, registry, control, start_key, limits).await?
+        || !input_authority_allowed_in_tx(tx, registry, req.owner, start_key, req.authority).await?
+    {
         return Err(NativeInputError::Refused);
     }
     let conversation: Option<(Uuid, Uuid, String, String, bool, serde_json::Value)> =
@@ -562,13 +552,41 @@ async fn reserved_authority(
         .and_then(|row| row.for_owner(owner)))
 }
 
-async fn matches_start_authority(
+async fn input_authority_allowed_in_tx(
     tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
     owner: Uuid,
-    start: &Command,
+    start: OperationKey<'_>,
     authority: OperationAuthority,
 ) -> Result<bool, sqlx::Error> {
-    Ok(reserved_authority(tx, owner, start).await? == Some(authority))
+    let Some(launch_authority) = reserved_authority(tx, owner, start.command).await? else {
+        return Ok(false);
+    };
+    if launch_authority != authority {
+        if !matches!(launch_authority, OperationAuthority::DirectDelegate { .. })
+            || authority != (OperationAuthority::DirectOwner { owner })
+        {
+            return Ok(false);
+        }
+        // Прямой ввод владельца появляется только после окончания исходного
+        // брифа. Одобрение запуска и разрешение делегата уже проверены под замками.
+        let Ok(start_command) = start.command.command_id.parse::<Uuid>() else {
+            return Ok(false);
+        };
+        if !delegate_input::task::brief_completed_in_tx(tx, start.conversation, start_command)
+            .await?
+        {
+            return Ok(false);
+        }
+    }
+    delegate_input::current_sender_in_tx(
+        tx,
+        registry,
+        launch_authority,
+        start.operation_id,
+        start.conversation,
+    )
+    .await
 }
 
 fn validate_request(
@@ -886,24 +904,14 @@ async fn prepare_gates_in_tx(
     let Some(authority) = reserved_authority(tx, scope.owner, command).await? else {
         return Ok(None);
     };
-    if !matches_start_authority(tx, scope.owner, &start_command, authority).await?
-        || !delegate_input::current_sender_in_tx(
-            tx,
-            registry,
-            authority,
-            start_operation,
-            key.conversation,
-        )
-        .await?
-    {
-        return Ok(None);
-    }
     let start_key = OperationKey {
         conversation: key.conversation,
         operation_id: start_operation,
         command: &start_command,
     };
-    if !established_in_tx(&mut *tx, registry, control, start_key, limits).await? {
+    if !established_in_tx(&mut *tx, registry, control, start_key, limits).await?
+        || !input_authority_allowed_in_tx(tx, registry, scope.owner, start_key, authority).await?
+    {
         return Ok(None);
     }
     let conversation: Option<(Uuid, Uuid, String, String, bool, serde_json::Value)> =
@@ -1431,9 +1439,14 @@ async fn load_native_input_base_in_tx(
             and exists(select 1 from go_native_reservations sr
                 join commands sc on sc.id=sr.command_id and sc.kind='go_native_start'
                     and sc.delivery_state='native_reserved'
-               where sr.start_anchor and sr.authority_actor=r.authority_actor
-                 and sr.authority_initiator=r.authority_initiator
-                 and sr.authority_grant_id is not distinct from r.authority_grant_id
+               where sr.start_anchor
+                 and ((sr.authority_actor=r.authority_actor
+                       and sr.authority_initiator=r.authority_initiator
+                       and sr.authority_grant_id is not distinct from r.authority_grant_id)
+                      or (sr.authority_actor='delegate' and r.authority_actor='owner'
+                          and r.authority_initiator=r.owner_id and r.authority_grant_id is null
+                          and i.input_seq>1 and i.owner_authored and i.direct_owner_input
+                          and i.origin is null and not i.service_note))
                  and sr.execution_id=r.execution_id and sr.execution_generation=r.execution_generation
                  and sr.conversation_id=r.conversation_id and sr.owner_id=r.owner_id
                  and sr.machine_id=r.machine_id and sr.binding=r.binding)",

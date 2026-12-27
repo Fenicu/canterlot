@@ -14,7 +14,7 @@ use crate::{
     go_intent::{GoIntentInput, GoIntentKind},
     go_native_approval::{Scope, reservation::ReservationError},
     go_owner::OwnerChatError,
-    session::native_readiness::NativeGrantError,
+    session::native_readiness::{NativeGrantError, ProbeEnded},
 };
 
 pub(crate) struct Context {
@@ -33,24 +33,37 @@ pub(super) struct Handoff {
     pub(super) deadline: Instant,
 }
 
+pub(super) enum HandoffError {
+    RefusedBeforeIssue,
+    Unconfirmed,
+}
+
 impl Handoff {
-    pub(super) async fn deliver(self, context: &Context) -> Result<(), NativeGrantError> {
-        let pending = context.registry.start_fixed_input_probe(
-            context.release,
-            self.binding,
-            self.data_key,
-            self.deadline,
-        )?;
-        let ready = pending
-            .wait()
-            .await
-            .map_err(|_| NativeGrantError::Refused)?;
+    pub(super) async fn deliver(&self, context: &Context) -> Result<(), HandoffError> {
+        let pending = context
+            .registry
+            .start_fixed_input_probe(
+                context.release,
+                self.binding.clone(),
+                self.data_key,
+                self.deadline,
+            )
+            .map_err(|_| HandoffError::Unconfirmed)?;
+        let ready = pending.wait().await.map_err(|end| match end {
+            ProbeEnded::Busy | ProbeEnded::Stale => HandoffError::RefusedBeforeIssue,
+            ProbeEnded::Deadline | ProbeEnded::Invalidated => HandoffError::Unconfirmed,
+        })?;
         let grant = ready
             .issue(&context.pool, self.control, &context.limits)
-            .await?;
+            .await
+            .map_err(|error| match error {
+                NativeGrantError::Refused => HandoffError::RefusedBeforeIssue,
+                _ => HandoffError::Unconfirmed,
+            })?;
         grant
             .enqueue(&context.pool, self.control, &context.limits)
             .await
+            .map_err(|_| HandoffError::Unconfirmed)
     }
 }
 

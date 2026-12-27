@@ -139,13 +139,99 @@ pub(crate) async fn replay_status(
     };
     let status = stored.status(registry);
     if status == Status::Held {
-        hold_in_tx(conn, child).await?;
+        hold_in_tx(conn, child, None).await?;
         return self::status(conn, registry, child).await;
     }
     Ok(status)
 }
 
-pub(crate) async fn hold_in_tx(conn: &mut PgConnection, child: Uuid) -> Result<(), sqlx::Error> {
+pub(in crate::go_native_approval::lifecycle) async fn brief_completed_in_tx(
+    conn: &mut PgConnection,
+    child: Uuid,
+    start: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(select 1 from go_native_delegate_tasks t
+           join go_native_reservations sr on sr.command_id=t.start_command_id and sr.start_anchor
+                and sr.conversation_id=t.conversation_id
+           join inputs i on i.id=t.input_id and i.conversation_id=t.conversation_id
+                and i.owner_id=sr.owner_id
+           join go_native_reservations r on r.command_id=i.command_id and r.input_id=i.id
+                and r.conversation_id=i.conversation_id and r.owner_id=i.owner_id
+                and r.execution_id=sr.execution_id and r.execution_generation=sr.execution_generation
+                and r.authority_actor='delegate' and r.authority_actor=sr.authority_actor
+                and r.authority_initiator=sr.authority_initiator and r.authority_grant_id=sr.authority_grant_id
+           join runs n on n.input_command_id=i.command_id and n.execution_id=r.execution_id
+                and n.conversation_id=i.conversation_id
+          where t.conversation_id=$1 and t.start_command_id=$2 and t.state='input'
+            and i.input_seq=1 and i.state='accepted' and n.finished_at is not null)",
+    )
+    .bind(child)
+    .bind(start)
+    .fetch_one(conn)
+    .await
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct RefusedBrief {
+    pub(super) start: Uuid,
+    pub(super) input: Uuid,
+    pub(super) command: Uuid,
+}
+
+impl RefusedBrief {
+    async fn cancel_in_tx(
+        self,
+        conn: &mut PgConnection,
+        owner: Uuid,
+        child: Uuid,
+    ) -> Result<(), sqlx::Error> {
+        // Очередь ребёнка уже занята. Если выдача или другой исход успели
+        // зафиксироваться, квитанцию и назначение оставляем журналу.
+        let operation: Option<Uuid> = sqlx::query_scalar(
+            "select sr.operation_id
+               from go_native_delegate_tasks t
+               join go_native_reservations sr on sr.command_id=t.start_command_id
+                    and sr.conversation_id=t.conversation_id and sr.start_anchor
+               join inputs i on i.id=t.input_id and i.conversation_id=t.conversation_id
+                    and i.owner_id=sr.owner_id and i.input_seq=1
+               join go_native_reservations r on r.command_id=i.command_id and r.input_id=i.id
+                    and r.owner_id=i.owner_id and r.conversation_id=i.conversation_id
+                    and r.execution_id=sr.execution_id and r.execution_generation=sr.execution_generation
+                    and r.authority_actor='delegate' and sr.authority_actor=r.authority_actor
+                    and r.authority_initiator=sr.authority_initiator and r.authority_grant_id=sr.authority_grant_id
+               join commands c on c.id=r.command_id and c.kind='go_native_input'
+                    and c.delivery_state='native_reserved' and c.dispatch_attempt=1
+               join quota_turn_assignments a on a.turn_id=r.command_id and a.owner_id=r.owner_id
+                    and a.conversation_id=r.conversation_id
+              where t.conversation_id=$1 and sr.owner_id=$2 and t.start_command_id=$3
+                and t.state in ('input','held') and i.id=$4 and i.command_id=$5
+                and i.state='queued' and not i.cancel_requested
+                and i.origin is not null and not i.owner_authored and not i.service_note
+                and a.state='assigned' and a.transmission_started_at is null
+                and not exists(select 1 from go_native_transfer_intents x where x.command_id=r.command_id)
+                and not exists(select 1 from go_native_journal_facts f where f.command_id=r.command_id)",
+        )
+        .bind(child)
+        .bind(owner)
+        .bind(self.start)
+        .bind(self.input)
+        .bind(self.command)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if let Some(operation) = operation {
+            cancel_queued_native_input_in_tx(conn, child, self.input, self.command, operation)
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+pub(super) async fn hold_in_tx(
+    conn: &mut PgConnection,
+    child: Uuid,
+    refusal: Option<RefusedBrief>,
+) -> Result<(), sqlx::Error> {
     // Порядок совпадает с фиксацией нативного ввода, которая меняет ту же строку.
     let open: Option<Uuid> = sqlx::query_scalar(
         "select c.owner_id from conversations c join queue_state q on q.conversation_id=c.id
@@ -157,6 +243,9 @@ pub(crate) async fn hold_in_tx(conn: &mut PgConnection, child: Uuid) -> Result<(
     let Some(owner) = open else {
         return Ok(());
     };
+    if let Some(refusal) = refusal {
+        refusal.cancel_in_tx(conn, owner, child).await?;
+    }
     let held: Option<(Option<String>, Uuid)> = sqlx::query_as(
         "update go_native_delegate_tasks t set state='held'
           from go_native_reservations r

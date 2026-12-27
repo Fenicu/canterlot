@@ -4,7 +4,7 @@ use tokio::sync::broadcast;
 
 use super::{
     grant::load_persisted_input_probe_binding_in_tx,
-    owner_input::{Context, Handoff},
+    owner_input::{Context, Handoff, HandoffError},
     *,
 };
 use crate::{
@@ -50,6 +50,11 @@ pub(crate) struct Launch {
     pub(crate) frame: Command,
 }
 
+enum Outcome {
+    Accepted,
+    Refused(task::RefusedBrief),
+}
+
 impl Launch {
     pub(crate) async fn stage(
         &self,
@@ -90,24 +95,30 @@ impl Launch {
         mut notices: broadcast::Receiver<Arc<Notice>>,
         enqueued: bool,
     ) {
-        let confirmed = enqueued
-            && tokio::select! {
-                _ = context.shutdown.cancelled() => false,
+        let outcome = if enqueued {
+            tokio::select! {
+                _ = context.shutdown.cancelled() => None,
                 result = tokio::time::timeout(WINDOW, self.run(context, &mut notices)) =>
-                    matches!(result, Ok(Ok(()))),
-            };
-        if !confirmed {
-            let held = async {
-                let mut tx = crate::db::begin(&context.pool).await?;
-                task::hold_in_tx(&mut tx, self.conversation).await?;
-                tx.commit().await
-            };
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(5), held).await,
-                Ok(Ok(()))
-            ) {
-                tracing::warn!(correlation_id = %self.operation, "native delegate held state will be reconciled");
+                    result.ok().and_then(Result::ok),
             }
+        } else {
+            None
+        };
+        let refusal = match outcome {
+            Some(Outcome::Accepted) => return,
+            Some(Outcome::Refused(brief)) => Some(brief),
+            None => None,
+        };
+        let held = async {
+            let mut tx = crate::db::begin(&context.pool).await?;
+            task::hold_in_tx(&mut tx, self.conversation, refusal).await?;
+            tx.commit().await
+        };
+        if !matches!(
+            tokio::time::timeout(Duration::from_secs(5), held).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(correlation_id = %self.operation, "native delegate held state will be reconciled");
         }
     }
 
@@ -115,15 +126,22 @@ impl Launch {
         &self,
         context: &Context,
         notices: &mut broadcast::Receiver<Arc<Notice>>,
-    ) -> Result<(), NativeInputError> {
+    ) -> Result<Outcome, NativeInputError> {
         if !self.establishment_observed(context, notices).await? {
             return Err(NativeInputError::Refused);
         }
         let handoff = self.accept(context).await?;
-        handoff
-            .deliver(context)
-            .await
-            .map_err(|_| NativeInputError::Refused)?;
+        match handoff.deliver(context).await {
+            Ok(()) => {}
+            Err(HandoffError::RefusedBeforeIssue) => {
+                return Ok(Outcome::Refused(task::RefusedBrief {
+                    start: self.start_id(),
+                    input: handoff.binding.input_id,
+                    command: handoff.binding.command_id,
+                }));
+            }
+            Err(HandoffError::Unconfirmed) => return Err(NativeInputError::Refused),
+        }
         let scope = Scope::Conversation {
             id: self.conversation,
         }
@@ -131,7 +149,7 @@ impl Launch {
         loop {
             let mut conn = context.pool.acquire().await?;
             match task::status(&mut conn, &context.registry, self.conversation).await? {
-                task::Status::Accepted => return Ok(()),
+                task::Status::Accepted => return Ok(Outcome::Accepted),
                 task::Status::Held => return Err(NativeInputError::Refused),
                 _ => {}
             }

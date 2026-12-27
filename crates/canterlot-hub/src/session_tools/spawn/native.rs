@@ -479,6 +479,35 @@ pub(crate) async fn sender_allowed(
     {
         return Ok(false);
     }
+    // Stop обязан отметить именно это исполнение. Замок строки удерживает
+    // флаг до решения, а проекция активности может занять очередь родителя.
+    // Под замками ребёнка встречного ожидания быть не должно.
+    let mut guard = sqlx::Connection::begin(conn).await?;
+    let parent_execution = sqlx::query_scalar::<_, Uuid>(
+        "select e.id from executions e
+          join conversations p on p.id=e.conversation_id
+          join conversations c on c.parent_conversation_id=p.id
+          where c.id=$1 and p.id=$2 and c.owner_id=$3 and p.owner_id=$3
+            and p.machine_id=$4 and e.id=$5
+          for share of e nowait",
+    )
+    .bind(child)
+    .bind(sender)
+    .bind(owner)
+    .bind(receipt.sender_machine)
+    .bind(receipt.sender_execution)
+    .fetch_optional(&mut *guard)
+    .await;
+    match parent_execution {
+        Ok(Some(_)) => guard.commit().await?,
+        Ok(None) => return Ok(false),
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("55P03") => {
+            guard.rollback().await?;
+            return Ok(false);
+        }
+        Err(error) => return Err(error),
+    }
+
     let target: Option<SenderTarget> = sqlx::query_as(
         "select p.harness as parent_harness,p.permission_mode as parent_mode,
                 p.pending_settings->>'permission_mode' as next_parent_mode,

@@ -1,5 +1,5 @@
 use super::*;
-use canterlot_hub::session::CAPABILITY_SESSION_TOOLS_V1;
+use canterlot_hub::session::{CAPABILITY_COMPACT_V1, CAPABILITY_SESSION_TOOLS_V1};
 
 const BRIEF: &str = "Synthetic delegate task";
 
@@ -9,7 +9,11 @@ async fn setup(
     model_id: &str,
     enable_grant: bool,
 ) -> (GrantFixture, Uuid, Uuid, ApprovalReceipt, Option<Uuid>) {
-    let extra = [CAPABILITY_INSTRUCTIONS_V1, CAPABILITY_SESSION_TOOLS_V1];
+    let extra = [
+        CAPABILITY_INSTRUCTIONS_V1,
+        CAPABILITY_SESSION_TOOLS_V1,
+        CAPABILITY_COMPACT_V1,
+    ];
     let mut worker = GrantFixture::new(pool, &extra, None, |_| {}).await;
     let f = &mut worker.f;
     let mut report = start_report(harness);
@@ -184,18 +188,26 @@ async fn publish_parent_activity(
     activity.commit().await
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Plain,
+    ActivityContends,
+    OwnerFollowup,
+    StopAfterBriefDelivery,
+}
+
 async fn native_delegate_starts(
     pool: PgPool,
     harness: &str,
     model: &str,
     pricing: pb::GoPricing,
-    activity_contends: bool,
+    scenario: Scenario,
 ) {
     let (mut worker, parent, execution, receipt, grant) = setup(pool, harness, model, true).await;
     let f = &mut worker.f;
     let call = Uuid::now_v7();
     let args = args(harness, model);
-    let queued_activity = if activity_contends {
+    let queued_activity = if scenario == Scenario::ActivityContends {
         Some(hold_parent_activity_queue(f, parent).await)
     } else {
         None
@@ -210,7 +222,7 @@ async fn native_delegate_starts(
             }
         },
     );
-    if activity_contends {
+    if scenario == Scenario::ActivityContends {
         let outcome = |response: &pb::AgentCallResponse| {
             if response.error_code.is_empty() {
                 "ok".to_owned()
@@ -320,6 +332,17 @@ async fn native_delegate_starts(
         }
     }
     native.establish().await;
+    if scenario == Scenario::OwnerFollowup {
+        let response = submit_followup(&native, "before-brief").await;
+        assert_eq!(response.status.as_u16(), 409);
+        let replay = agent(&native.worker.f, execution, call, &args).await;
+        assert!(replay.error_code.is_empty(), "{}", replay.error_message);
+        let pending: Value = serde_json::from_str(&replay.result_json).unwrap();
+        assert!(matches!(
+            pending["status"].as_str(),
+            Some("pending_start" | "pending_input")
+        ));
+    }
     let delivery = native.deliver().await;
     let probe = delivery.correlation.unwrap();
     let input_command = delivery.command.unwrap();
@@ -371,75 +394,22 @@ async fn native_delegate_starts(
         ])
     );
 
-    let mut stored = batch(
-        f.peer.journal.parse().unwrap(),
-        vec![stored_body(&input_command.command_id, 1)],
-    );
-    stored.records[0].seq = 2;
-    f.peer
-        .tx
-        .send(pb::ControlUp {
-            msg: Some(Up::CjRecords(stored)),
-        })
-        .await
-        .unwrap();
-    loop {
-        let frame = next_down(&mut f.peer).await;
-        assert!(!is_input_frame(frame.msg.as_ref()));
-        if matches!(frame.msg, Some(pb::control_down::Msg::CjAck(ack)) if ack.up_to_seq == 2) {
-            break;
-        }
+    if scenario == Scenario::StopAfterBriefDelivery {
+        assert!(matches!(
+            request_stop_execution(
+                &f.pool,
+                f.scope().owner,
+                parent,
+                false,
+                "stop-after-brief",
+                Uuid::now_v7(),
+            )
+            .await
+            .unwrap(),
+            canterlot_hub::delivery::control::StopExecutionOutcome::Requested { .. }
+        ));
     }
-    let sj = sqlx::query_scalar(
-        "select journal_id from go_native_journal_facts where seq=3 and fact='running'
-         and command_id=(select command_id from go_native_reservations where conversation_id=$1 and start_anchor)",
-    )
-    .bind(child)
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    let mut records = batch(
-        sj,
-        vec![
-            Body::TransmissionStarted(pb::InputTransmissionStarted {
-                command_id: input_command.command_id.clone(),
-                dispatch_attempt: 1,
-                ..Default::default()
-            }),
-            Body::InputAccepted(pb::InputAccepted {
-                command_id: input_command.command_id.clone(),
-                dispatch_attempt: 1,
-                ..Default::default()
-            }),
-            Body::RunFinished(pb::RunFinished {
-                execution_id: execution_id.to_string(),
-                input_command_id: input_command.command_id,
-                end: pb::RunEnd::Completed as i32,
-                duration_ms: 1000,
-                ..Default::default()
-            }),
-        ],
-    );
-    for record in &mut records.records {
-        record.seq += 3;
-    }
-    native
-        .worker
-        .data_tx
-        .as_ref()
-        .unwrap()
-        .send(pb::DataUp {
-            msg: Some(pb::data_up::Msg::SjRecords(records)),
-        })
-        .await
-        .unwrap();
-    let ack = timeout(WAIT, native.worker._data_down.message())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(matches!(ack.msg, Some(pb::data_down::Msg::SjAck(ack))
-        if ack.journal_id == sj.to_string() && ack.up_to_seq == 6));
+    finish_input(&mut native, &input_command.command_id, 2, 3).await;
     let f = &native.worker.f;
     let settled: (String, String, Option<i64>, String) = sqlx::query_as(
         "select i.state,a.state,a.completion_seq,q.run_slot from inputs i
@@ -470,6 +440,177 @@ async fn native_delegate_starts(
     assert_eq!(counts(f).await, (2, 2, 1, 2, 2, 1, 0));
     assert_eq!(native.counts().await, (1, 1, 1, 1, 1));
     native.assert_no_input_frame().await;
+    if scenario == Scenario::OwnerFollowup {
+        let response = submit_followup(&native, "after-brief").await;
+        assert_eq!(
+            response.status.as_u16(),
+            201,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let submitted: Value = response.json();
+        assert_eq!(submitted["input_seq"], 2);
+        let delivered = native.deliver().await.command.unwrap();
+        assert_eq!(delivered.execution_id, execution_id.to_string());
+        assert_eq!(
+            delivered.command_id,
+            submitted["command_id"].as_str().unwrap()
+        );
+        let Some(pb::command::Kind::GoNativeInput(body)) = delivered.kind else {
+            panic!("native owner Input required");
+        };
+        let Some(pb::command::Kind::GoNativeStart(start)) = &native.start.kind else {
+            unreachable!()
+        };
+        assert_eq!(body.binding, start.binding);
+        assert!(!body.input.unwrap().direct_owner_input);
+        let f = &native.worker.f;
+        let saved: Value = sqlx::query_scalar(
+            "select jsonb_build_array(i.owner_authored,i.direct_owner_input,i.origin is null,
+                         r.authority_actor,r.authority_initiator,r.authority_grant_id)
+             from inputs i join go_native_reservations r using(command_id)
+             where i.conversation_id=$1 and i.input_seq=2",
+        )
+        .bind(child)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            saved,
+            json!([true, true, true, "owner", f.scope().owner, null])
+        );
+        // Уже выданный ввод закрывается по журналу после отзыва исходного разрешения.
+        let mut tx = f.pool.begin().await.unwrap();
+        testkit::revoke_native_delegation_in_tx(
+            &mut tx,
+            testkit::DelegationChange {
+                owner: f.scope().owner,
+                approval_id: receipt.request_id,
+                expected_revision: 1,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.commit().await.unwrap();
+        finish_input(&mut native, &delivered.command_id, 3, 6).await;
+        let f = &native.worker.f;
+        let settled: (String, String, i64) = sqlx::query_as(
+            "select i.state,a.state,a.completion_seq from inputs i
+               join quota_turn_assignments a on a.turn_id=i.command_id
+              where i.conversation_id=$1 and i.input_seq=2",
+        )
+        .bind(child)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(settled, ("accepted".into(), "completed".into(), 2));
+        let response = submit_followup(&native, "after-revocation").await;
+        assert_eq!(response.status.as_u16(), 409);
+        assert_eq!(
+            response.json::<Value>()["error"]["details"]["reason"],
+            "go_policy_refused"
+        );
+        native.assert_no_input_frame().await;
+    }
+}
+
+async fn finish_input(native: &mut OwnerInput, command: &str, cj_seq: u64, after_sj: u64) {
+    let f = &mut native.worker.f;
+    let mut stored = batch(
+        f.peer.journal.parse().unwrap(),
+        vec![stored_body(command, 1)],
+    );
+    stored.records[0].seq = cj_seq;
+    f.peer
+        .tx
+        .send(pb::ControlUp {
+            msg: Some(Up::CjRecords(stored)),
+        })
+        .await
+        .unwrap();
+    loop {
+        let frame = next_down(&mut f.peer).await;
+        assert!(!is_input_frame(frame.msg.as_ref()));
+        if matches!(frame.msg, Some(pb::control_down::Msg::CjAck(ack)) if ack.up_to_seq == cj_seq) {
+            break;
+        }
+    }
+    let sj = sqlx::query_scalar(
+        "select journal_id from go_native_journal_facts where seq=3 and fact='running'
+         and command_id=(select command_id from go_native_reservations where conversation_id=$1 and start_anchor)",
+    )
+    .bind(native.conversation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let mut records = batch(
+        sj,
+        vec![
+            Body::TransmissionStarted(pb::InputTransmissionStarted {
+                command_id: command.to_owned(),
+                dispatch_attempt: 1,
+                ..Default::default()
+            }),
+            Body::InputAccepted(pb::InputAccepted {
+                command_id: command.to_owned(),
+                dispatch_attempt: 1,
+                ..Default::default()
+            }),
+            Body::RunFinished(pb::RunFinished {
+                execution_id: native.execution.to_string(),
+                input_command_id: command.to_owned(),
+                end: pb::RunEnd::Completed as i32,
+                duration_ms: 1000,
+                ..Default::default()
+            }),
+        ],
+    );
+    for record in &mut records.records {
+        record.seq += after_sj;
+    }
+    native
+        .worker
+        .data_tx
+        .as_ref()
+        .unwrap()
+        .send(pb::DataUp {
+            msg: Some(pb::data_up::Msg::SjRecords(records)),
+        })
+        .await
+        .unwrap();
+    let ack = timeout(WAIT, native.worker._data_down.message())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ack.msg, Some(pb::data_down::Msg::SjAck(ack))
+        if ack.journal_id == sj.to_string() && ack.up_to_seq == after_sj + 3));
+}
+
+async fn submit_followup(native: &OwnerInput, key: &str) -> testkit::TestResponse {
+    native
+        .client(ReleaseGates::tests_with_native_input_and_catalog())
+        .as_owner()
+        .send(
+            Method::POST,
+            &native.url("inputs"),
+            Some(key),
+            Some(body("Synthetic owner follow-up")),
+        )
+        .await
+}
+
+#[tokio::test]
+async fn explicit_native_delegate_accepts_owner_followup_after_brief() {
+    native_delegate_starts(
+        testkit::db().await,
+        "opencode",
+        MODEL,
+        pb::GoPricing::Paid,
+        Scenario::OwnerFollowup,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -479,7 +620,19 @@ async fn explicit_native_delegate_starts_paid_opencode_once() {
         "opencode",
         MODEL,
         pb::GoPricing::Paid,
-        false,
+        Scenario::Plain,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn explicit_native_delegate_delivered_brief_settles_after_exact_parent_stop() {
+    native_delegate_starts(
+        testkit::db().await,
+        "opencode",
+        MODEL,
+        pb::GoPricing::Paid,
+        Scenario::StopAfterBriefDelivery,
     )
     .await;
 }
@@ -491,7 +644,7 @@ async fn explicit_native_delegate_starts_free_pi_once() {
         "pi",
         http::FREE_MODEL,
         pb::GoPricing::Free,
-        false,
+        Scenario::Plain,
     )
     .await;
 }
@@ -513,7 +666,7 @@ async fn explicit_native_delegate_concurrent_replay_respects_activity_lock_order
         "opencode",
         MODEL,
         pb::GoPricing::Paid,
-        true,
+        Scenario::ActivityContends,
     )
     .await;
 }
@@ -791,4 +944,303 @@ async fn explicit_native_delegate_restart_holds_and_purge_removes_brief() {
     let replay = agent(f, execution, call, &args).await;
     assert_eq!(replay.error_code, "session_not_found");
     assert_eq!(counts(f).await, (1, 1, 0, 0, 0, 0, 0));
+}
+
+async fn start_child(mut worker: GrantFixture, parent_execution: Uuid, call: Uuid) -> OwnerInput {
+    let f = &mut worker.f;
+    let answer = agent(f, parent_execution, call, &args("opencode", MODEL)).await;
+    assert!(answer.error_code.is_empty(), "{}", answer.error_message);
+    let response: Value = serde_json::from_str(&answer.result_json).unwrap();
+    assert_eq!(response["status"], "pending_start");
+    let child: Uuid = serde_json::from_value(response["session_id"].clone()).unwrap();
+    let end = marker(f, child);
+    let [start]: [pb::Command; 1] = starts(drain_until_marker(&mut f.peer, end).await)
+        .try_into()
+        .expect("one Start");
+    OwnerInput {
+        worker,
+        conversation: child,
+        execution: start.execution_id.parse().unwrap(),
+        start_operation: call,
+        start,
+    }
+}
+
+async fn wait_for_input_or_held(pool: &PgPool, child: Uuid) -> (String, String, String, bool) {
+    observe_backend(async || {
+        sqlx::query_as(
+            "select t.state,i.state,a.state,exists(
+                 select 1 from go_native_transfer_intents where command_id=i.command_id)
+               from go_native_delegate_tasks t join inputs i on i.id=t.input_id
+               join quota_turn_assignments a on a.turn_id=i.command_id
+              where t.conversation_id=$1 and (t.state='held' or i.state='dispatched')",
+        )
+        .bind(child)
+        .fetch_optional(pool)
+        .await
+        .unwrap()
+    })
+    .await
+    .expect("the exact delegate Input was held or issued")
+}
+
+#[tokio::test]
+async fn explicit_native_delegate_cancels_exact_unissued_brief_after_readiness_refusal() {
+    let (worker, _, parent_execution, _, _) =
+        setup(testkit::db().await, "opencode", MODEL, true).await;
+    let call = Uuid::now_v7();
+    let mut native = start_child(worker, parent_execution, call).await;
+    native.establish().await;
+    let probe = native.probe().await;
+    let f = &native.worker.f;
+    let call_args = args("opencode", MODEL);
+    let replay = agent(f, parent_execution, call, &call_args).await;
+    let pending: Value = serde_json::from_str(&replay.result_json).unwrap();
+    assert_eq!(pending["status"], "pending_input");
+    f.peer
+        .tx
+        .send(pb::ControlUp {
+            msg: Some(Up::GoNativeInputReadinessReply(
+                pb::GoNativeInputReadinessReply {
+                    go_native_input_reconcile_v1: None,
+                    correlation: Some(probe.clone()),
+                    status: pb::GoNativeInputReadinessStatus::ProbeBusy as i32,
+                    offer_id: String::new(),
+                },
+            )),
+        })
+        .await
+        .unwrap();
+    let state = wait_for_input_or_held(&f.pool, native.conversation).await;
+    assert_eq!(
+        state,
+        ("held".into(), "cancelled".into(), "cancelled".into(), false)
+    );
+
+    // Запоздалый положительный ответ сохраняет отмену и не выдаёт кадр.
+    native.ready(&probe).await;
+    native.assert_no_input_frame().await;
+    let f = &native.worker.f;
+    let replay = agent(f, parent_execution, call, &call_args).await;
+    let again = agent(f, parent_execution, call, &call_args).await;
+    assert_eq!(replay, again);
+    let held: Value = serde_json::from_str(&replay.result_json).unwrap();
+    assert_eq!(held["status"], "held");
+    assert_eq!(held["session_id"], json!(native.conversation));
+    assert!(!replay.result_json.contains(BRIEF));
+    let history: (Value, bool, i64, String) = sqlx::query_as(
+        "select i.content,i.origin is not null,
+                (select count(*) from inputs h where h.conversation_id=i.conversation_id
+                    and h.service_note),
+                q.run_slot
+           from inputs i join go_native_delegate_tasks t on t.input_id=i.id
+           join queue_state q on q.conversation_id=i.conversation_id
+          where i.command_id=$1 and i.conversation_id=$2",
+    )
+    .bind(probe.command_id.parse::<Uuid>().unwrap())
+    .bind(native.conversation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(history.0.to_string().contains(BRIEF));
+    assert_eq!((history.1, history.2, history.3), (true, 1, "free".into()));
+    let compact = native
+        .client(ReleaseGates::tests_with_go_native_execution())
+        .as_owner()
+        .send(
+            Method::POST,
+            &native.url("compact"),
+            Some("compact-held-brief"),
+            None,
+        )
+        .await;
+    assert!(
+        (200..300).contains(&compact.status.as_u16()),
+        "{}",
+        String::from_utf8_lossy(&compact.body)
+    );
+    assert!(matches!(
+        request_stop_execution(
+            &f.pool,
+            f.scope().owner,
+            native.conversation,
+            false,
+            "stop-held-brief",
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap(),
+        canterlot_hub::delivery::control::StopExecutionOutcome::Requested { .. }
+    ));
+}
+
+#[cfg(feature = "fault-injection")]
+async fn stop_during<T>(
+    pool: &PgPool,
+    owner: Uuid,
+    parent: Uuid,
+    boundary: impl AsyncFnOnce() -> T,
+) -> T {
+    // Stop занял строку исполнения, но ещё не записал флаг. Чтение
+    // без замка увидит прежнее работающее исполнение.
+    sqlx::raw_sql(
+        "create function test_stop_parent() returns trigger language plpgsql as $$
+           begin perform pg_advisory_xact_lock(741656); return new; end $$;
+         create trigger test_stop_parent before update of owner_stop_requested on executions
+           for each row when (new.owner_stop_requested and not old.owner_stop_requested)
+           execute function test_stop_parent();",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut blocker = pool.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("select pg_advisory_xact_lock(741656)")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let stop = request_stop_execution(
+        pool,
+        owner,
+        parent,
+        false,
+        "stop-delegate-parent",
+        Uuid::now_v7(),
+    );
+    let mut stop = Box::pin(stop);
+    tokio::select! {
+        _ = wait_blocking_query(pool, holder, "update executions e set owner_stop_requested%") => {}
+        outcome = &mut stop => panic!("Stop completed before the parent boundary: {outcome:?}"),
+    }
+    let observation = boundary().await;
+    blocker.commit().await.unwrap();
+    assert!(matches!(
+        timeout(WAIT, stop).await.unwrap().unwrap(),
+        canterlot_hub::delivery::control::StopExecutionOutcome::Requested { .. }
+    ));
+    observation
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn explicit_native_delegate_dequeues_start_during_parent_activity_projection() {
+    use canterlot_hub::fault_injection::Point;
+
+    let (mut worker, parent, execution, _, _) =
+        setup(testkit::db().await, "opencode", MODEL, true).await;
+    let f = &mut worker.f;
+    let paused = f.hub.faults.pause_next(Point::BeforeCommandSend);
+    let response = agent(f, execution, Uuid::now_v7(), &args("opencode", MODEL)).await;
+    assert!(response.error_code.is_empty(), "{}", response.error_message);
+    let answer: Value = serde_json::from_str(&response.result_json).unwrap();
+    let child: Uuid = serde_json::from_value(answer["session_id"].clone()).unwrap();
+    let resume = timeout(WAIT, paused).await.unwrap().unwrap();
+    let activity = hold_parent_activity_queue(f, parent).await;
+    let end = marker(f, child);
+    resume.send(()).unwrap();
+    let frames = drain_until_marker(&mut f.peer, end).await;
+    activity.commit().await.unwrap();
+    assert_eq!(starts(frames).len(), 1);
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn explicit_native_delegate_serializes_start_with_exact_parent_stop() {
+    use canterlot_hub::fault_injection::Point;
+
+    let (mut worker, parent, execution, _, _) =
+        setup(testkit::db().await, "opencode", MODEL, true).await;
+    let f = &mut worker.f;
+    let call = Uuid::now_v7();
+    let paused = f.hub.faults.pause_next(Point::BeforeCommandSend);
+    let response = agent(f, execution, call, &args("opencode", MODEL)).await;
+    assert!(response.error_code.is_empty(), "{}", response.error_message);
+    let answer: Value = serde_json::from_str(&response.result_json).unwrap();
+    let child: Uuid = serde_json::from_value(answer["session_id"].clone()).unwrap();
+    let resume = timeout(WAIT, paused).await.unwrap().unwrap();
+    let end = marker(f, child);
+    let pool = f.pool.clone();
+    let owner = f.scope().owner;
+    let frames = stop_during(&pool, owner, parent, async || {
+        resume.send(()).unwrap();
+        drain_until_marker(&mut f.peer, end).await
+    })
+    .await;
+    assert!(
+        starts(frames).is_empty(),
+        "Start passed the exact caller's in-flight Stop"
+    );
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn explicit_native_delegate_serializes_brief_issue_with_exact_parent_stop() {
+    let (worker, parent, parent_execution, _, _) =
+        setup(testkit::db().await, "opencode", MODEL, true).await;
+    let mut native = start_child(worker, parent_execution, Uuid::now_v7()).await;
+    native.establish().await;
+    let probe = native.probe().await;
+    let pool = native.worker.f.pool.clone();
+    let owner = native.worker.f.scope().owner;
+    let state = stop_during(&pool, owner, parent, async || {
+        native.ready(&probe).await;
+        wait_for_input_or_held(&pool, native.conversation).await
+    })
+    .await;
+    assert_eq!(state.0, "held");
+    assert!(
+        !state.3,
+        "the brief acquired a transfer intent while the exact caller was stopping"
+    );
+    native.assert_no_input_frame().await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn explicit_native_delegate_serializes_brief_dequeue_with_exact_parent_stop() {
+    use canterlot_hub::fault_injection::Point;
+
+    let (worker, parent, parent_execution, _, _) =
+        setup(testkit::db().await, "opencode", MODEL, true).await;
+    let mut native = start_child(worker, parent_execution, Uuid::now_v7()).await;
+    native.establish().await;
+    let probe = native.probe().await;
+    let paused = native
+        .worker
+        .f
+        .hub
+        .faults
+        .pause_next(Point::BeforeCommandSend);
+    native.ready(&probe).await;
+    let resume = timeout(WAIT, paused).await.unwrap().unwrap();
+    let f = &mut native.worker.f;
+    let end = marker(f, native.execution);
+    let pool = f.pool.clone();
+    let owner = f.scope().owner;
+    let frames = stop_during(&pool, owner, parent, async || {
+        resume.send(()).unwrap();
+        drain_until_marker(&mut f.peer, end).await
+    })
+    .await;
+    assert!(
+        frames
+            .iter()
+            .all(|frame| !is_input_frame(frame.msg.as_ref())),
+        "the brief passed dequeue during the exact caller's Stop"
+    );
+    let issued: (String, String, bool) = sqlx::query_as(
+        "select i.state,a.state,exists(
+             select 1 from go_native_transfer_intents where command_id=i.command_id)
+           from inputs i join quota_turn_assignments a on a.turn_id=i.command_id
+          where i.conversation_id=$1 and i.command_id=$2",
+    )
+    .bind(native.conversation)
+    .bind(probe.command_id.parse::<Uuid>().unwrap())
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(issued, ("dispatched".into(), "assigned".into(), true));
 }
