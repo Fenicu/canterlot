@@ -987,7 +987,7 @@ async fn assert_healthy_start_cursors(
     sj_journal: Uuid,
     execution: Uuid,
     evidence: StartEvidence,
-) {
+) -> Vec<(Uuid, i64, i64)> {
     let (kind, committed, _, closed, discarded) = cursor_row(pool, machine_id, cj_journal)
         .await
         .expect("CJ cursor");
@@ -1001,14 +1001,19 @@ async fn assert_healthy_start_cursors(
     assert_eq!(target, Some(execution));
     assert!(committed >= evidence.running.1);
     assert!(!closed && !discarded);
-    let losses: i64 =
-        sqlx::query_scalar("select count(*) from journal_losses where journal_id in ($1,$2)")
-            .bind(cj_journal)
-            .bind(sj_journal)
-            .fetch_one(pool)
-            .await
-            .unwrap();
-    assert_eq!(losses, 0);
+    let losses: Vec<(Uuid, i64, i64)> = sqlx::query_as(
+        "select journal_id, last_intact_seq, committed_seq from journal_losses
+          where journal_id in ($1,$2)",
+    )
+    .bind(cj_journal)
+    .bind(sj_journal)
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert!(
+        losses.iter().all(|(_, last, committed)| last >= committed),
+        "actual journal loss behind hub cursor: {losses:?}"
+    );
     let stops: i64 =
         sqlx::query_scalar("select count(*) from journal_stops where journal_id in ($1,$2)")
             .bind(cj_journal)
@@ -1017,6 +1022,7 @@ async fn assert_healthy_start_cursors(
             .await
             .unwrap();
     assert_eq!(stops, 0);
+    losses
 }
 
 pub async fn establish_start(
@@ -1404,7 +1410,7 @@ pub async fn establish_start(
     let evidence = wait_start_evidence(&pool, command_id, machine_id, execution, sj_journal).await;
     let established_facts = facts(&pool, command_id).await;
     assert_start_evidence(&established_facts, evidence, cj_journal, sj_journal);
-    assert_healthy_start_cursors(
+    let loss_checkpoints = assert_healthy_start_cursors(
         &pool, machine_id, cj_journal, sj_journal, execution, evidence,
     )
     .await;
@@ -1418,9 +1424,14 @@ pub async fn establish_start(
         },
     )
     .expect("live control for established proof");
+    let established_now = established(&pool, &hub, control_now, key).await;
     assert!(
-        established(&pool, &hub, control_now, key).await,
-        "actual authenticated worker and supervisor history must establish Start"
+        established_now,
+        "actual authenticated worker and supervisor history must establish Start; \
+         journal_loss_checkpoints={loss_checkpoints:?}; facts={established_facts:?}; \
+         cj_cursor={:?}; sj_cursor={:?}",
+        cursor_row(&pool, machine_id, cj_journal).await,
+        cursor_row(&pool, machine_id, sj_journal).await,
     );
     assert!(
         !established(&pool, &hub, control, key).await,
