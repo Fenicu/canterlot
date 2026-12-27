@@ -2268,6 +2268,7 @@ async fn cj_rejection_after_issue_keeps_paid_charge_conservative() {
     n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![rejected(&id, 1)])
         .await;
     assert_eq!(input_state(&n, draft.input).await.0, "rejected");
+    assert!(!input_state(&n, draft.input).await.1);
     assert_eq!(assignment(&n, draft.command).await.0, "uncertain");
     assert_eq!(slot(&n).await, ("free".into(), None, None));
     assert_eq!(workload(&n.f).await.active_paid, 1);
@@ -2580,7 +2581,11 @@ async fn cancel_won_after_transmission_keeps_charge() {
     assert_eq!(workload(&n.f).await.active_paid, 1);
     let (control, result) = control_state(&n, cancel_command_id).await;
     assert_eq!(control, "completed");
-    assert_eq!(result["cancelled"], true);
+    assert_eq!(result["cancelled"], false);
+    assert_eq!(result["reason"], "conflicting_evidence");
+    let (state, cancel_requested, _, _) = input_state(&n, draft.input).await;
+    assert_eq!(state, "transmitting");
+    assert!(!cancel_requested);
 }
 
 #[tokio::test]
@@ -4117,6 +4122,379 @@ async fn terminal_execution_without_run_finished_stays_conservative() {
         (workload.active_paid, workload.awaiting_reflection_paid),
         (1, 0)
     );
+}
+
+#[tokio::test]
+async fn repeated_owner_cancel_after_cancel_lost_creates_no_orphan_control() {
+    let n = Native::new(testkit::db().await).await;
+    let draft = Draft::new("synthetic repeated cancel");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+        .await;
+    let CancelOutcome::CancelRequested {
+        cancel_command_id: old_cancel,
+    } = cancel_input(
+        &n.f.pool,
+        n.owner(),
+        draft.input,
+        "cancel-lost-old-key",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("dispatched native input must create a cancel control");
+    };
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        3,
+        vec![cancel_lost(&id, 1, "too_late")],
+    )
+    .await;
+    assert_eq!(
+        control_state(&n, old_cancel).await,
+        (
+            "completed".into(),
+            serde_json::json!({"reason": "too_late"})
+        )
+    );
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    assert!(!input_state(&n, draft.input).await.1);
+    assert_eq!(assignment(&n, draft.command).await.0, "assigned");
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(1))
+    );
+    assert_eq!(workload(&n.f).await.active_paid, 1);
+    let events = input_events(&n, draft.input).await;
+    let old_replay = cancel_input(
+        &n.f.pool,
+        n.owner(),
+        draft.input,
+        "cancel-lost-old-key",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        old_replay,
+        CancelOutcome::CancelRequested {
+            cancel_command_id: old_cancel
+        }
+    );
+    let again = cancel_input(
+        &n.f.pool,
+        n.owner(),
+        draft.input,
+        "cancel-lost-new-key",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        again,
+        CancelOutcome::TooLate {
+            state: InputState::OnMachine
+        }
+    );
+    assert_eq!(
+        cancel_input(
+            &n.f.pool,
+            n.owner(),
+            draft.input,
+            "cancel-lost-new-key",
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap(),
+        CancelOutcome::TooLate {
+            state: InputState::OnMachine
+        }
+    );
+    let controls: i64 = sqlx::query_scalar(
+        "select count(*) from commands where conversation_id=$1 and kind='cancel_input'",
+    )
+    .bind(n.conversation)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(controls, 1);
+    assert_eq!(input_events(&n, draft.input).await, events);
+    assert!(!input_state(&n, draft.input).await.1);
+    assert_eq!(assignment(&n, draft.command).await.0, "assigned");
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(1))
+    );
+    assert_eq!(workload(&n.f).await.active_paid, 1);
+    let pending: i64 = sqlx::query_scalar(
+        "select count(*) from commands
+          where conversation_id=$1 and kind in ('cancel_input','withdraw_input')
+            and delivery_state<>'completed'",
+    )
+    .bind(n.conversation)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 0);
+}
+
+#[tokio::test]
+async fn repeated_owner_stop_after_withdraw_refused_creates_no_orphan_control() {
+    let n = Native::new(testkit::db().await).await;
+    let draft = Draft::new("synthetic repeated withdraw");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+        .await;
+    let first = request_stop(
+        &n.f.pool,
+        n.owner(),
+        n.conversation,
+        "withdraw-refused-old-key",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let StopOutcome::Requested {
+        interrupt_command_id: Some(_),
+        withdraw_command_id: Some(withdraw),
+    } = &first
+    else {
+        panic!("first stop must create a withdraw control");
+    };
+    let withdraw = *withdraw;
+    n.commit_ingest(
+        JournalKind::Cj,
+        n.cj,
+        3,
+        vec![withdraw_refused(&id, 1, "too_late")],
+    )
+    .await;
+    assert_eq!(
+        control_state(&n, withdraw).await,
+        (
+            "completed".into(),
+            serde_json::json!({"refused": "too_late"})
+        )
+    );
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    assert!(!input_state(&n, draft.input).await.1);
+    assert_eq!(assignment(&n, draft.command).await.0, "assigned");
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(1))
+    );
+    assert_eq!(workload(&n.f).await.active_paid, 1);
+    let old_replay = request_stop(
+        &n.f.pool,
+        n.owner(),
+        n.conversation,
+        "withdraw-refused-old-key",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(old_replay, first);
+    let again = request_stop(
+        &n.f.pool,
+        n.owner(),
+        n.conversation,
+        "withdraw-refused-new-key",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let StopOutcome::Requested {
+        withdraw_command_id: None,
+        ..
+    } = again
+    else {
+        panic!("already refused withdraw must not create a new control");
+    };
+    let controls: i64 = sqlx::query_scalar(
+        "select count(*) from commands where conversation_id=$1 and kind='withdraw_input'",
+    )
+    .bind(n.conversation)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(controls, 1);
+    let pending: i64 = sqlx::query_scalar(
+        "select count(*) from commands
+          where conversation_id=$1 and kind in ('cancel_input','withdraw_input')
+            and delivery_state<>'completed'",
+    )
+    .bind(n.conversation)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert_eq!(pending, 0);
+    assert_eq!(input_state(&n, draft.input).await.0, "on_machine");
+    assert!(!input_state(&n, draft.input).await.1);
+    assert_eq!(assignment(&n, draft.command).await.0, "assigned");
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(1))
+    );
+    assert_eq!(workload(&n.f).await.active_paid, 1);
+}
+
+#[tokio::test]
+async fn contradictory_input_withdrawn_retires_controls_truthfully_without_refund() {
+    let n = Native::new(testkit::db().await).await;
+    let sj = n.sj.unwrap();
+    let draft = Draft::new("synthetic contradictory withdraw");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+        .await;
+    let CancelOutcome::CancelRequested { cancel_command_id } = cancel_input(
+        &n.f.pool,
+        n.owner(),
+        draft.input,
+        "contradiction-cancel",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap() else {
+        panic!("dispatched native input must create a cancel control");
+    };
+    let StopOutcome::Requested {
+        withdraw_command_id: Some(withdraw),
+        ..
+    } = request_stop(
+        &n.f.pool,
+        n.owner(),
+        n.conversation,
+        "contradiction-withdraw",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("stop must create a withdraw control");
+    };
+    n.commit_ingest(JournalKind::Sj, sj, 4, vec![transmission(&id, 1)])
+        .await;
+    n.commit_ingest(JournalKind::Sj, sj, 5, vec![input_withdrawn(&id, 1)])
+        .await;
+    let expected = serde_json::json!({
+        "cancelled": false,
+        "reason": "conflicting_evidence"
+    });
+    assert_eq!(
+        control_state(&n, cancel_command_id).await,
+        ("completed".into(), expected.clone())
+    );
+    assert_eq!(
+        control_state(&n, withdraw).await,
+        ("completed".into(), expected)
+    );
+    let (state, cancel_requested, _, _) = input_state(&n, draft.input).await;
+    assert_eq!(state, "transmitting");
+    assert!(!cancel_requested);
+    assert_eq!(assignment(&n, draft.command).await.0, "active");
+    assert_eq!(
+        slot(&n).await,
+        ("dispatching".into(), Some(draft.input), Some(1))
+    );
+    assert_eq!(workload(&n.f).await.active_paid, 1);
+    let unissued: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_native_journal_facts
+          where command_id=$1 and fact='unissued')",
+    )
+    .bind(draft.command)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert!(!unissued);
+}
+
+#[tokio::test]
+async fn late_cancel_won_after_finish_retires_controls_without_false_cancellation() {
+    let n = Native::new(testkit::db().await).await;
+    let sj = n.sj.unwrap();
+    let draft = Draft::new("synthetic late cancel won");
+    n.submit(&draft).await.unwrap();
+    n.issue(&draft, Uuid::now_v7()).await.unwrap();
+    let id = draft.command.to_string();
+    n.commit_ingest(JournalKind::Cj, n.cj, 2, vec![stored(&id, 1)])
+        .await;
+    let CancelOutcome::CancelRequested { cancel_command_id } = cancel_input(
+        &n.f.pool,
+        n.owner(),
+        draft.input,
+        "late-won-cancel",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap() else {
+        panic!("dispatched native input must create a cancel control");
+    };
+    let StopOutcome::Requested {
+        withdraw_command_id: Some(withdraw),
+        ..
+    } = request_stop(
+        &n.f.pool,
+        n.owner(),
+        n.conversation,
+        "late-won-withdraw",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap()
+    else {
+        panic!("stop must create a withdraw control");
+    };
+    n.commit_ingest(JournalKind::Sj, sj, 4, vec![transmission(&id, 1)])
+        .await;
+    n.commit_ingest(JournalKind::Sj, sj, 5, vec![accepted(&id, 1)])
+        .await;
+    n.commit_ingest(
+        JournalKind::Sj,
+        sj,
+        6,
+        vec![run_finished(n.execution, draft.command, false)],
+    )
+    .await;
+    let events = input_events(&n, draft.input).await;
+    n.commit_ingest(JournalKind::Sj, sj, 7, vec![cancel_won(&id, 1)])
+        .await;
+    let expected = serde_json::json!({
+        "cancelled": false,
+        "reason": "conflicting_evidence"
+    });
+    assert_eq!(
+        control_state(&n, cancel_command_id).await,
+        ("completed".into(), expected.clone())
+    );
+    assert_eq!(
+        control_state(&n, withdraw).await,
+        ("completed".into(), expected)
+    );
+    let (state, cancel_requested, _, _) = input_state(&n, draft.input).await;
+    assert_eq!(state, "accepted");
+    assert!(!cancel_requested);
+    assert_eq!(assignment(&n, draft.command).await.0, "completed");
+    assert_eq!(assignment(&n, draft.command).await.2, Some(1));
+    assert_eq!(slot(&n).await, ("free".into(), None, None));
+    assert_eq!(workload(&n.f).await.awaiting_reflection_paid, 1);
+    assert_eq!(input_events(&n, draft.input).await, events);
+    let unissued: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_native_journal_facts
+          where command_id=$1 and fact='unissued')",
+    )
+    .bind(draft.command)
+    .fetch_one(&n.f.pool)
+    .await
+    .unwrap();
+    assert!(!unissued);
 }
 
 #[sqlx::test(migrations = false)]
