@@ -1075,12 +1075,13 @@ pub async fn establish_start(
         "registered native profile",
     )
     .await;
-    let cj_journal: Uuid = sqlx::query_scalar("select cj_journal_id from machines where id=$1")
-        .bind(machine_id)
-        .fetch_one(&pool)
-        .await
-        .unwrap()
-        .expect("registered machine CJ journal");
+    let cj_journal: Uuid =
+        sqlx::query_scalar::<_, Option<Uuid>>("select cj_journal_id from machines where id=$1")
+            .bind(machine_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+            .expect("registered machine CJ journal");
 
     let scope = approval::Scope {
         owner,
@@ -1555,6 +1556,7 @@ pub async fn establish_start(
     assert_eq!(ownership.phase, OwnershipPhase::Released as i32);
     let receipt = store
         .command_state(&start.command_id)
+        .unwrap()
         .expect("durable Start receipt");
     assert_eq!(receipt.attempt, start.dispatch_attempt);
     assert_eq!(receipt.class, ReceiptClass::Stored);
