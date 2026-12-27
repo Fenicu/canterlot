@@ -10,6 +10,7 @@
 pub(crate) mod history;
 mod purged;
 
+pub(crate) use history::native_workload_in_tx;
 pub use history::turn_workload_in_tx;
 
 pub(crate) use purged::archive_purged_workload_in_tx;

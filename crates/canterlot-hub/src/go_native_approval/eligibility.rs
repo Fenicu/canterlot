@@ -129,7 +129,7 @@ pub(super) async fn check_proved_operation_in_tx(
         return Ok(Denied(Denial::ReserveActive));
     }
     let (thresholds, turn_cost) = go_accounts::load_choice_admission_in_tx(tx, scope.owner).await?;
-    let workload = quota_turns::turn_workload_in_tx(tx, scope.owner, pair).await?;
+    let workload = quota_turns::native_workload_in_tx(tx, scope.owner, pair).await?;
     let forecasts = load_native_forecasts(tx, &proof, snapshot, proposed.account_revision).await?;
     let thresholds_by_window = [thresholds.five_hour, thresholds.weekly, thresholds.monthly];
     let readings = [&snapshot.rolling, &snapshot.weekly, &snapshot.monthly];
