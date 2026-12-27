@@ -186,10 +186,11 @@ impl<'a> Lane<'a> {
     }
 
     pub(super) async fn progress(&mut self) {
+        let deadline = self.queued.as_ref().map(|(deadline, _)| *deadline);
         tokio::select! {
             () = async { self.probing.as_mut().unwrap().await }, if self.probing.is_some() => self.probing = None,
             () = async { self.observing.as_mut().unwrap().await }, if self.observing.is_some() => self.finish(),
-            () = async { sleep_until(self.queued.as_ref().unwrap().0).await }, if self.queued.is_some() => self.finish(),
+            () = async { sleep_until(deadline.unwrap()).await }, if deadline.is_some() => self.finish(),
         }
     }
 
