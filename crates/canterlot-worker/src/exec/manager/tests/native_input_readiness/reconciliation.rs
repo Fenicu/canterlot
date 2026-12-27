@@ -1,6 +1,10 @@
+mod continuity;
+
 use super::*;
+use crate::store::{NativeInputIssuance, NativeInputObservation};
 use crate::{exec::NativeInputWitness, store::NativeInputObservation::*};
 use canterlot_proto::worker::v1::TextBlock;
+use prost::Message as _;
 
 async fn text_fixture() -> Fixture {
     let mut fixture = Fixture::start().await;
@@ -38,10 +42,15 @@ async fn delayed_delivery(stored: bool, replace: bool) {
             .manager
             .reconcile_native_input(witness.clone(), offer.clone())
             .await,
-        PreIpc {
-            cj: cursor.clone(),
-            sj: fixture.journal,
-            inbox_seq: before.0
+        if replace {
+            Unknown
+        } else {
+            PreIpc {
+                cj: cursor.clone(),
+                sj: fixture.journal,
+                inbox_seq: before.0,
+                issuance: fixture.issuance(&offer),
+            }
         }
     );
     assert_eq!(
@@ -124,6 +133,35 @@ async fn g2_584_current_text_offer_writes_once() {
 }
 
 impl Fixture {
+    fn issuance(&self, offer: &GoNativeInputDelivery) -> Box<NativeInputIssuance> {
+        let down::Msg::GoNativeInputDelivery(frame) = partial_write::expected_delivery(offer)
+        else {
+            unreachable!()
+        };
+        let delivery = frame.delivery.unwrap();
+        Box::new(NativeInputIssuance {
+            probe: offer.correlation.clone().unwrap(),
+            offer_id: offer.offer_id.clone(),
+            attachment_epoch: self.actor.attachment_epoch,
+            command_digest: Sha256::digest(offer.command.as_ref().unwrap().encode_to_vec())
+                .to_vec(),
+            binding_digest: Sha256::digest(delivery.binding.as_ref().unwrap().encode_to_vec())
+                .to_vec(),
+            delivery_digest: Sha256::digest(delivery.encode_to_vec()).to_vec(),
+        })
+    }
+
+    async fn candidate(&self, offer: &GoNativeInputDelivery) -> NativeInputObservation {
+        let (seq, reserved) = self.receipt().await;
+        assert!(reserved);
+        RequiresSupervisor {
+            cj: self.cursor().await,
+            sj: self.journal,
+            inbox_seq: seq.unwrap(),
+            issuance: self.issuance(offer),
+        }
+    }
+
     fn witness(&self) -> NativeInputWitness {
         self.manager
             .native_input_witness(self.actor.id)
@@ -187,7 +225,10 @@ async fn paused_input(cut: Cut, replace: bool) {
                     .manager
                     .native_hub_link(prior.connection_id, Some(prior.admission));
             }
-            let observation = f.manager.reconcile_native_input(witness, offer).await;
+            let observation = f
+                .manager
+                .reconcile_native_input(witness, offer.clone())
+                .await;
             resume.send(()).unwrap();
             observation
         })
@@ -204,13 +245,16 @@ async fn paused_input(cut: Cut, replace: bool) {
     assert_eq!(handed, matches!(cut, Cut::AfterReservation));
     assert_eq!(
         observed,
-        if handed {
-            RequiresSupervisor
+        if replace {
+            Unknown
+        } else if handed {
+            f.candidate(&offer).await
         } else {
             PreIpc {
                 cj: f.cursor().await,
                 sj: f.journal,
                 inbox_seq: seq,
+                issuance: f.issuance(&offer),
             }
         }
     );
@@ -272,8 +316,10 @@ async fn g2_584_sibling_revocation_and_old_ack_cannot_retire_successor() {
         assert_eq!(frame.offer_id, fresh.offer_id);
         assert!(f.no_frame());
         assert_eq!(
-            f.manager.reconcile_native_input(f.witness(), fresh).await,
-            RequiresSupervisor
+            f.manager
+                .reconcile_native_input(f.witness(), fresh.clone())
+                .await,
+            f.candidate(&fresh).await
         );
         f.close().await;
     }
@@ -471,7 +517,7 @@ async fn g2_584_partial_frame_needs_supervisor_even_after_retirement() {
         assert!(length > capacity);
         assert_eq!(
             f.manager.reconcile_native_input(witness, offer).await,
-            RequiresSupervisor
+            Unknown
         );
         send.await.unwrap();
         let mut frame = prefix.to_vec();
@@ -510,8 +556,10 @@ async fn g2_584_delayed_delivery_reply_does_not_consume_successor() {
     };
     drop(permit);
     assert_eq!(
-        f.manager.reconcile_native_input(f.witness(), old).await,
-        RequiresSupervisor
+        f.manager
+            .reconcile_native_input(f.witness(), old.clone())
+            .await,
+        f.candidate(&old).await
     );
     let reserved = f.receipt().await;
     let next = f.ready().await;

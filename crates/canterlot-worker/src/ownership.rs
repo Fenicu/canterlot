@@ -324,6 +324,11 @@ impl OwnershipStore {
             .unwrap_or(0)
     }
 
+    #[cfg(feature = "test-seams")]
+    pub(crate) fn observation_journal(&self) -> &Journal {
+        &self.journal
+    }
+
     pub(crate) fn is_poisoned(&self) -> bool {
         self.poisoned
     }

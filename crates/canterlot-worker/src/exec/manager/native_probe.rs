@@ -26,6 +26,8 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 pub(in crate::exec) struct ProbeRoute {
+    #[cfg(feature = "test-seams")]
+    registration: mpsc::WeakUnboundedSender<Msg>,
     epoch: u64,
     generation: u64,
     send: mpsc::Sender<Ingress>,
@@ -57,9 +59,7 @@ struct Ready {
     fingerprint: Option<Vec<u8>>,
     claimed: bool,
     #[cfg(feature = "test-seams")]
-    journal: Option<Uuid>,
-    #[cfg(feature = "test-seams")]
-    observed_handoff: bool,
+    trace: reconciliation::Trace,
 }
 
 impl Drop for Ready {
@@ -182,6 +182,8 @@ impl NativeHubLink {
         {
             return;
         }
+        #[cfg(feature = "test-seams")]
+        let projection = reconciliation::Trace::project(&wrapper);
         let correlation = wrapper.correlation.as_ref().expect("validated correlation");
         let id = Uuid::parse_str(&correlation.execution_id).expect("validated execution");
         let routes = self
@@ -227,6 +229,8 @@ impl NativeHubLink {
                 .is_ok()
         {
             ready.fingerprint = Some(fingerprint);
+            #[cfg(feature = "test-seams")]
+            ready.trace.queued(projection, route.epoch);
         }
     }
 }
@@ -257,6 +261,8 @@ impl ProbeAttachment {
             .insert(
                 actor.id,
                 ProbeRoute {
+                    #[cfg(feature = "test-seams")]
+                    registration: actor.registration.clone().expect("registered actor"),
                     epoch: actor.attachment_epoch,
                     generation: actor.generation,
                     send,
@@ -466,6 +472,14 @@ impl Actor {
         {
             return;
         }
+        #[cfg(feature = "test-seams")]
+        let trace = reconciliation::Trace::new(
+            self,
+            (
+                Uuid::parse_str(&original.request.command_id).expect("validated command"),
+                original.request.dispatch_attempt,
+            ),
+        );
         let Some(attachment) = &mut self.native_probe else {
             return;
         };
@@ -504,11 +518,6 @@ impl Actor {
             .is_ok()
             && let Some(id) = ready
         {
-            #[cfg(feature = "test-seams")]
-            let key = (
-                Uuid::parse_str(&original.request.command_id).expect("validated command"),
-                original.request.dispatch_attempt,
-            );
             *available = Some(Ready {
                 dispatch: original.dispatch.for_input_offer(),
                 original,
@@ -516,9 +525,7 @@ impl Actor {
                 fingerprint: None,
                 claimed: false,
                 #[cfg(feature = "test-seams")]
-                journal: self.journal_id,
-                #[cfg(feature = "test-seams")]
-                observed_handoff: self.native_received.contains(&key) || self.handed.contains(&key),
+                trace,
             });
         }
     }
@@ -689,6 +696,8 @@ impl Actor {
         {
             return Ok(());
         }
+        #[cfg(feature = "test-seams")]
+        self.trace_offer(&dispatch, |trace| trace.check_frame(&frame));
         #[cfg(test)]
         pause_input(&self.shared.native_preparation_barrier).await;
         if !self
@@ -709,6 +718,8 @@ impl Actor {
             offer_id: Some(frame.offer_id.clone()),
         });
         self.handed.insert(key);
+        #[cfg(feature = "test-seams")]
+        self.trace_offer(&dispatch, |trace| trace.writing(true));
         // Погашение и квитанция предшествуют любому байту. При обрыве записи
         // закрываем поток целиком и сохраняем возможную передачу в квитанции.
         tokio::select! {
@@ -716,7 +727,23 @@ impl Actor {
             () = dispatch.live.cancelled() => self.link_lost(),
             _ = self.send(down::Msg::GoNativeInputDelivery(frame)) => {}
         }
+        #[cfg(feature = "test-seams")]
+        self.trace_offer(&dispatch, |trace| trace.writing(false));
         Ok(())
+    }
+
+    #[cfg(feature = "test-seams")]
+    fn trace_offer(
+        &self,
+        dispatch: &NativeDispatch,
+        update: impl FnOnce(&mut reconciliation::Trace),
+    ) {
+        if let Some(attachment) = &self.native_probe
+            && let Some(ready) = attachment.ready.lock().expect("offer lock").as_mut()
+            && ready.dispatch.same_link(dispatch)
+        {
+            update(&mut ready.trace);
+        }
     }
 
     pub(super) async fn reserve_offered_input(
@@ -728,6 +755,11 @@ impl Actor {
     ) -> Result<bool, ExecError> {
         let authority = dispatch.clone();
         let shared = self.shared.clone();
+        #[cfg(feature = "test-seams")]
+        let offer = self
+            .native_probe
+            .as_ref()
+            .map(|attachment| attachment.ready.clone());
         let reservation = self
             .shared
             .store
@@ -739,7 +771,23 @@ impl Actor {
                 {
                     return Ok(None);
                 }
-                Ok(store.reserve_native_handoff(&command, authority.admission)?)
+                let result = store.reserve_native_handoff(&command, authority.admission)?;
+                #[cfg(feature = "test-seams")]
+                if let (Some(slot), Some(reserved)) = (offer, result.as_ref())
+                    && let Some(ready) = slot.lock().expect("offer lock").as_mut()
+                    && ready.dispatch.same_link(&authority)
+                    && ready.claimed
+                    && authority.is_live()
+                {
+                    ready.trace.reserved(
+                        reserved,
+                        store.native_pending_inbox_seq(
+                            &command.command_id,
+                            command.dispatch_attempt,
+                        ),
+                    );
+                }
+                Ok(result)
             })
             .await?;
         match reservation {

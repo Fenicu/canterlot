@@ -25,9 +25,11 @@ use crate::ownership::OwnershipStore;
 
 mod native;
 #[cfg(feature = "test-seams")]
-#[doc(hidden)]
-pub use native::NativeInputObservation;
+pub(crate) use native::InputReservation;
 use native::{NATIVE_IDENTITY_VERSION, NativeAssignment, NativeCommandKind};
+#[cfg(feature = "test-seams")]
+#[doc(hidden)]
+pub use native::{NativeInputIssuance, NativeInputObservation};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Accept {
@@ -1179,6 +1181,8 @@ pub struct WorkerStore {
     // UUID журнала, не может подтвердить непрерывность старого допуска.
     #[cfg(feature = "test-seams")]
     opening: Uuid,
+    #[cfg(feature = "test-seams")]
+    input_lineage: Option<native::InputLineage>,
     #[cfg(feature = "fault-injection")]
     probe: Option<crate::fault_injection::StoreProbe>,
     poisoned: bool,
@@ -1292,6 +1296,8 @@ impl WorkerStore {
                 return Err(StoreError::InsecureDataDir);
             }
         }
+        #[cfg(feature = "test-seams")]
+        let local_history = native::local_history_intact(data_dir);
         let cj = open_journal(&data_dir.join("cj"))?;
         if cj.is_sealed().is_some() {
             return Err(StoreError::CjSealed);
@@ -1324,6 +1330,10 @@ impl WorkerStore {
         let mut store = Self {
             #[cfg(feature = "test-seams")]
             opening: Uuid::now_v7(),
+            #[cfg(feature = "test-seams")]
+            input_lineage: local_history
+                .then(|| native::InputLineage::capture(data_dir, inbox.last_seq()))
+                .flatten(),
             #[cfg(feature = "fault-injection")]
             probe,
             poisoned: false,
@@ -3742,6 +3752,13 @@ impl WorkerStore {
     /// либо новый журнал; незавершённый обмен дочищает [`recover_receipts_rewrite`] при
     /// открытии хранилища.
     fn rewrite_receipts(&mut self, live: &[ReceiptEntry]) -> Result<(), StoreError> {
+        // Замена каталога стирает и карантин. Переносим доверие только
+        // с целого журнала, пока старый писатель ещё владеет им.
+        #[cfg(feature = "test-seams")]
+        let lineage = self
+            .input_lineage
+            .take()
+            .filter(|lineage| lineage.receipts_intact(&self.data_dir, &self.receipts));
         let staging = self.data_dir.join(RECEIPTS_REWRITE);
         let previous = self.data_dir.join(RECEIPTS_PREVIOUS);
         remove_dir_if_exists(&staging)?;
@@ -3763,6 +3780,10 @@ impl WorkerStore {
         let new = open_journal(&receipts)?;
         let old = std::mem::replace(&mut self.receipts, new);
         drop(old);
+        #[cfg(feature = "test-seams")]
+        {
+            self.input_lineage = lineage.and_then(|lineage| lineage.after_rewrite(&receipts));
+        }
         remove_dir_if_exists(&previous)?;
         sync_data_dir(&self.data_dir)?;
         Ok(())

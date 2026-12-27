@@ -25,7 +25,7 @@ pub(super) async fn bounded_fixture() -> (Fixture, usize) {
     (fixture, capacity)
 }
 
-fn expected_delivery(offer: &GoNativeInputDelivery) -> down::Msg {
+pub(super) fn expected_delivery(offer: &GoNativeInputDelivery) -> down::Msg {
     let command = offer.command.as_ref().unwrap();
     let wrapper = IpcDelivery {
         correlation: offer.correlation.clone(),
@@ -42,7 +42,10 @@ fn expected_delivery(offer: &GoNativeInputDelivery) -> down::Msg {
     down::Msg::GoNativeInputDelivery(wrapper)
 }
 
-async fn send_and_read(fixture: &mut Fixture, offer: GoNativeInputDelivery) -> down::Msg {
+pub(super) async fn send_and_read(
+    fixture: &mut Fixture,
+    offer: GoNativeInputDelivery,
+) -> down::Msg {
     fixture.control.try_input_delivery(offer, true);
     let native_probe::Ingress::Delivery(delivery) = fixture.ingress().await else {
         panic!("expected matching delivery ingress");
@@ -133,7 +136,7 @@ pub(super) async fn reopen(mut fixture: Fixture) -> Fixture {
     fixture
 }
 
-async fn revoke_during_write(
+pub(super) async fn revoke_during_write(
     fixture: &mut Fixture,
     capacity: usize,
     offer: &GoNativeInputDelivery,
