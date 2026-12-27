@@ -875,8 +875,33 @@ async fn admission_rechecks_the_execution_after_waiting_for_the_queue() {
     .fetch_one(&mut *writer)
     .await
     .unwrap();
+    let mut observer = h.f.pool.acquire().await.unwrap();
+    let mut tx = h.f.pool.begin().await.unwrap();
+    let waiter = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let check = async {
+        let result = testkit::native_start_established_in_tx(
+            &mut tx,
+            &h.f.hub.registry,
+            h.control(),
+            h.key(),
+            &LimitsConfig::default(),
+        )
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+        result
+    };
     let retire = async {
-        wait_blocking_query(&h.f.pool, pid, "select not closed from queue_state%").await;
+        wait_for_issuance_lock(
+            &mut observer,
+            pid,
+            Some(waiter),
+            "select not closed from queue_state%for update",
+        )
+        .await;
         sqlx::query("update executions set state='stopping' where id=$1")
             .bind(h.execution)
             .execute(&mut *writer)
@@ -884,7 +909,7 @@ async fn admission_rechecks_the_execution_after_waiting_for_the_queue() {
             .unwrap();
         writer.commit().await.unwrap();
     };
-    let (eligible, ()) = tokio::join!(h.established(), retire);
+    let (eligible, ()) = tokio::join!(check, retire);
     assert!(!eligible);
 }
 

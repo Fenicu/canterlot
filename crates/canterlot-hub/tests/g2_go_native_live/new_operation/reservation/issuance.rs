@@ -878,6 +878,42 @@ async fn transfer_intent_committed_while_permanent_purge_waits_is_archived() {
     );
 }
 
+// Наблюдатель получает отдельное соединение до начала гонки. Пул занят
+// также фоновыми задачами хаба. При отказе показываем только этап и замки.
+async fn wait_for_issuance_lock(
+    observer: &mut sqlx::PgConnection,
+    holder: i32,
+    waiter: Option<i32>,
+    prefix: &str,
+) -> i32 {
+    let mut last = Vec::new();
+    observe_backend(async || {
+        let rows: Vec<(i32, Vec<i32>, bool, Option<String>)> = sqlx::query_as(
+            "select pid,pg_blocking_pids(pid),query like $1,wait_event
+               from pg_stat_activity where datname=current_database() and pid<>pg_backend_pid()
+                 and (wait_event_type='Lock' or pid=$2 or pid=$3)",
+        )
+        .bind(prefix)
+        .bind(holder)
+        .bind(waiter)
+        .fetch_all(&mut *observer)
+        .await
+        .unwrap();
+        let matched = rows
+            .iter()
+            .find(|(pid, blockers, expected, _)| {
+                waiter.is_none_or(|id| id == *pid) && *expected && blockers.contains(&holder)
+            })
+            .map(|row| row.0);
+        last = rows;
+        matched
+    })
+    .await
+    .unwrap_or_else(|| {
+        panic!("expected {prefix} behind {holder}, waiter={waiter:?}, observed={last:?}")
+    })
+}
+
 #[tokio::test]
 async fn transfer_intent_refuses_purge_winner_and_unavailable_queue() {
     let reserved = ReservedPaid::new(testkit::db().await, true).await;
@@ -917,21 +953,30 @@ async fn transfer_intent_refuses_purge_winner_and_unavailable_queue() {
         .execute(&mut *blocker)
         .await
         .unwrap();
+    let mut observer = f.pool.acquire().await.unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    let waiter = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
     let release = async {
-        let purge_pid = wait_blocking_query(
-            &f.pool,
-            holder,
-            "select q.conversation_id from queue_state q%",
-        )
-        .await;
+        let purge_pid = wait_for_issuance_lock(
+            &mut observer, holder, None,
+            "select q.conversation_id from queue_state q%order by q.conversation_id for update of q",
+        ).await;
         let record = async {
-            let mut tx = f.pool.begin().await.unwrap();
             let result = record_intent(f, &mut tx, control, reserved.key(), Uuid::now_v7()).await;
             tx.rollback().await.unwrap();
             result
         };
         let resume_purge = async {
-            wait_blocking_query(&f.pool, purge_pid, "select pg_advisory_xact_lock%").await;
+            wait_for_issuance_lock(
+                &mut observer,
+                purge_pid,
+                Some(waiter),
+                "select pg_advisory_xact_lock%",
+            )
+            .await;
             blocker.commit().await.unwrap();
         };
         let (result, ()) = tokio::join!(record, resume_purge);
