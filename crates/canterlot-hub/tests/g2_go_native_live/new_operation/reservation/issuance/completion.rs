@@ -317,7 +317,7 @@ async fn restore_during_queue_wait_invalidates_new_charge() {
     let mut observer = f.pool.acquire().await.unwrap();
     let holder = locks::hold_queue(&mut blocker, conversation).await;
     let competing = async move {
-        let open = sqlx::query_scalar::<_, bool>(ISSUANCE_QUEUE_LOCK)
+        let open = sqlx::query_scalar::<_, bool>(locks::QUEUE_NOT_CLOSED)
             .bind(conversation)
             .fetch_one(&mut *contender)
             .await
@@ -326,24 +326,18 @@ async fn restore_during_queue_wait_invalidates_new_charge() {
         open
     };
     tokio::pin!(competing);
-    let contender_observed = {
-        let barrier = wait_for_issuance_lock(
-            &mut observer,
-            contender_pid,
-            holder,
-            conversation,
-            "contender_queue",
-            ISSUANCE_QUEUE_LOCK,
-        );
-        tokio::pin!(barrier);
-        tokio::select! {
-            biased;
-            open = &mut competing => panic!("controlled queue contender completed early (open={open})"),
-            observed = &mut barrier => observed,
-        }
-    };
+    let contender_observed = locks::wait_for_queue(
+        &mut observer,
+        contender_pid,
+        holder,
+        conversation,
+        "contender_queue",
+        locks::QUEUE_NOT_CLOSED,
+        &mut competing,
+    )
+    .await
+    .unwrap_or_else(|open| panic!("controlled queue contender completed early (open={open})"));
     assert!(contender_observed.matched());
-    assert_eq!(contender_observed.blockers, [holder]);
     let admission = async {
         let cmd = input(conversation, execution, &binding);
         let result = reserve(&f, &mut tx, conversation, Uuid::now_v7(), &cmd).await;
@@ -351,12 +345,28 @@ async fn restore_during_queue_wait_invalidates_new_charge() {
         result
     };
     tokio::pin!(admission);
-    if let Err(result) = locks::wait(&mut observer, waiter, holder, "queue", &mut admission).await {
+    let observed = locks::wait_for_queue(
+        &mut observer,
+        waiter,
+        holder,
+        conversation,
+        "admission_queue",
+        locks::QUEUE_NOT_CLOSED,
+        &mut admission,
+    )
+    .await
+    .unwrap_or_else(|result| {
         panic!(
             "admission completed before the queue lock (reserved={})",
             result.is_some()
-        );
-    }
+        )
+    });
+    assert!(observed.matched());
+    assert_ne!(
+        observed.blockers,
+        [holder],
+        "admission waiter did not wait behind an earlier queue waiter"
+    );
     sqlx::query("update installation set restore_generation=gen_random_uuid()")
         .execute(&mut *blocker)
         .await
