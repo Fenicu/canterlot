@@ -31,6 +31,7 @@ pub(crate) async fn visible_intents(
             Some(Body::CancelWon(f)) => &f.command_id,
             Some(Body::CancelLost(f)) => &f.command_id,
             Some(Body::InputWithdrawn(f)) => &f.command_id,
+            Some(Body::WithdrawRefused(f)) => &f.command_id,
             Some(Body::RunFinished(f)) => &f.input_command_id,
             Some(Body::JournalOpened(f)) if record.seq == 1 => {
                 opened = f.execution_id.parse::<Uuid>().ok();

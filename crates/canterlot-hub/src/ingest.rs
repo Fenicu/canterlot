@@ -705,42 +705,73 @@ impl Ingest {
                 let _ = tx.rollback().await;
                 return Err(error);
             }
-            let position = native_journal::Position {
-                journal: journal_id,
-                seq,
-                intents,
-            };
-            let ignored = match apply_journal_body(
-                &mut tx,
-                machine_id,
-                kind,
-                position,
-                body,
-                correlation_id,
-                &mut execution_id,
-            )
-            .await
+            let ignored = if let Some(command_id) =
+                crate::go_native_approval::lifecycle::native_input_control_command_id(body)
+                && command_kind_in_tx(&mut tx, command_id).await?.as_deref()
+                    == Some("go_native_input")
             {
-                Ok(Some(ignored)) => ignored,
-                Ok(None) => match apply_body(
+                let now = chrono::Utc::now();
+                if let Some(authority) =
+                    crate::go_native_approval::lifecycle::native_input_authority_in_tx(
+                        &mut tx, machine_id, command_id,
+                    )
+                    .await?
+                {
+                    crate::go_native_approval::lifecycle::prelock_native_input_authority_in_tx(
+                        &mut tx, &authority, now,
+                    )
+                    .await?;
+                }
+                crate::go_native_approval::lifecycle::apply_native_input_control_in_tx(
                     &mut tx,
                     machine_id,
+                    JournalKind::Cj,
+                    journal_id,
+                    seq,
+                    &intents,
+                    body,
+                    now,
+                    correlation_id,
+                )
+                .await?
+            } else {
+                let position = native_journal::Position {
+                    journal: journal_id,
+                    seq,
+                    intents,
+                };
+                match apply_journal_body(
+                    &mut tx,
+                    machine_id,
+                    kind,
+                    position,
                     body,
                     correlation_id,
-                    current_epoch.as_deref(),
-                    Some(position),
+                    &mut execution_id,
                 )
                 .await
                 {
-                    Ok(ignored) => ignored,
+                    Ok(Some(ignored)) => ignored,
+                    Ok(None) => match apply_body(
+                        &mut tx,
+                        machine_id,
+                        body,
+                        correlation_id,
+                        current_epoch.as_deref(),
+                        Some(position),
+                    )
+                    .await
+                    {
+                        Ok(ignored) => ignored,
+                        Err(error) => {
+                            let _ = tx.rollback().await;
+                            return Err(error);
+                        }
+                    },
                     Err(error) => {
                         let _ = tx.rollback().await;
                         return Err(error);
                     }
-                },
-                Err(error) => {
-                    let _ = tx.rollback().await;
-                    return Err(error);
                 }
             };
             if let Err(error) = sqlx::query("update journal_cursors set committed_seq = $3, last_record_digest = $4, updated_at = clock_timestamp() where machine_id = $1 and journal_id = $2")
@@ -1489,6 +1520,7 @@ impl Ingest {
                             now,
                             &prices,
                             &mut record_poll_demand,
+                            correlation_id,
                         )
                         .await?;
                     return Ok((ignored, None, false));

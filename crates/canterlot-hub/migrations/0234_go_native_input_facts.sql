@@ -5,7 +5,7 @@ create table go_native_input_facts (
     command_id uuid not null references go_native_reservations(command_id) on delete cascade,
     fact text not null check (fact in (
         'transmission', 'accepted', 'adapter_rejected', 'unconfirmed',
-        'finished', 'withdrawn', 'cancel_won', 'cancel_lost'
+        'finished', 'withdrawn', 'cancel_won', 'cancel_lost', 'withdraw_refused'
     )),
     journal_id uuid not null,
     seq bigint not null check (seq > 0),

@@ -18,6 +18,7 @@ use serde_json::json;
 #[cfg(any(test, feature = "testkit"))]
 use sqlx::{Acquire, Postgres, Transaction};
 use sqlx::{PgConnection, types::Json};
+use std::collections::BTreeSet;
 use uuid::Uuid;
 
 #[cfg(any(test, feature = "testkit"))]
@@ -335,7 +336,7 @@ async fn submit_native_input_inner(
             select 1 from inputs i
              where i.conversation_id=$1 and i.id<>$2
                and (i.state in ('queued','dispatched','on_machine','transmitting','acceptance_unconfirmed')
-                    or (i.state='accepted' and not exists(
+                    or (i.state='accepted' and not i.service_note and not exists(
                         select 1 from runs r where r.input_command_id=i.command_id
                            and r.finished_at is not null)))
         ) or exists(
@@ -1040,9 +1041,32 @@ pub(crate) async fn is_native_input_command_in_tx(
 
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub(crate) struct NativeInputAuthority {
+    pub(crate) owner_id: Uuid,
     pub(crate) subscription: String,
     pub(crate) account: String,
     pub(crate) billing: String,
+}
+
+/// Взять пару и строку опроса до очереди — тот же порядок, что у SJ-пачки.
+pub(crate) async fn prelock_native_input_authority_in_tx(
+    conn: &mut PgConnection,
+    authority: &NativeInputAuthority,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let mut pairs = BTreeSet::new();
+    pairs.insert((authority.subscription.clone(), authority.account.clone()));
+    crate::limits::lock_provider(&mut *conn, &authority.subscription, &authority.account).await?;
+    crate::limits::lock_limit_pair_advisories_in_tx(&mut *conn, authority.owner_id, &pairs).await?;
+    if authority.billing == "paid" {
+        crate::go_usage::lock_or_create_poll_state_in_tx(
+            &mut *conn,
+            authority.owner_id,
+            &authority.account,
+            now,
+        )
+        .await?;
+    }
+    Ok(())
 }
 
 /// Предварительное чтение пары и назначения нативного ввода для захвата
@@ -1053,7 +1077,7 @@ pub(crate) async fn native_input_authority_in_tx(
     turn_id: Uuid,
 ) -> Result<Option<NativeInputAuthority>, sqlx::Error> {
     sqlx::query_as(
-        "select a.subscription,a.account,a.billing
+        "select a.owner_id,a.subscription,a.account,a.billing
            from commands c
            join go_native_reservations r on r.command_id=c.id
            join conversations conv on conv.id=r.conversation_id
@@ -1078,19 +1102,82 @@ pub(crate) async fn native_input_authority_in_tx(
     .await
 }
 
+pub(crate) fn native_input_control_command_id(body: &Body) -> Option<Uuid> {
+    let id = match body {
+        Body::CancelWon(f) => &f.command_id,
+        Body::CancelLost(f) => &f.command_id,
+        Body::InputWithdrawn(f) => &f.command_id,
+        Body::WithdrawRefused(f) => &f.command_id,
+        _ => return None,
+    };
+    Uuid::parse_str(id).ok().filter(|id| !id.is_nil())
+}
+
 pub(crate) fn native_input_sj_command_id(body: &Body) -> Option<Uuid> {
+    if let Some(command_id) = native_input_control_command_id(body) {
+        return Some(command_id);
+    }
     let id = match body {
         Body::TransmissionStarted(f) => &f.command_id,
         Body::InputAccepted(f) => &f.command_id,
         Body::InputRejected(f) => &f.command_id,
         Body::AcceptanceUnconfirmed(f) => &f.command_id,
-        Body::CancelWon(f) => &f.command_id,
-        Body::CancelLost(f) => &f.command_id,
-        Body::InputWithdrawn(f) => &f.command_id,
         Body::RunFinished(f) => &f.input_command_id,
         _ => return None,
     };
     Uuid::parse_str(id).ok().filter(|id| !id.is_nil())
+}
+
+struct NativeInputControlSpec {
+    command_id: Uuid,
+    attempt: u32,
+    fact: &'static str,
+    control_kind: &'static str,
+    won: bool,
+    result: serde_json::Value,
+}
+
+fn native_input_control_spec(body: &Body) -> Option<NativeInputControlSpec> {
+    let command_id = native_input_control_command_id(body)?;
+    let (attempt, fact, control_kind, won, result) = match body {
+        Body::CancelWon(f) => (
+            f.dispatch_attempt,
+            "cancel_won",
+            "cancel_input",
+            true,
+            json!({"cancelled": true}),
+        ),
+        Body::InputWithdrawn(f) => (
+            f.dispatch_attempt,
+            "withdrawn",
+            "withdraw_input",
+            true,
+            json!({"cancelled": true}),
+        ),
+        Body::CancelLost(f) => (
+            f.dispatch_attempt,
+            "cancel_lost",
+            "cancel_input",
+            false,
+            json!({"reason": crate::delivery::receipts::sanitize_reason(&f.reason)}),
+        ),
+        Body::WithdrawRefused(f) => (
+            f.dispatch_attempt,
+            "withdraw_refused",
+            "withdraw_input",
+            false,
+            json!({"refused": crate::delivery::receipts::sanitize_reason(&f.reason)}),
+        ),
+        _ => return None,
+    };
+    Some(NativeInputControlSpec {
+        command_id,
+        attempt,
+        fact,
+        control_kind,
+        won,
+        result,
+    })
 }
 
 #[derive(sqlx::FromRow)]
@@ -1253,6 +1340,27 @@ async fn valid_native_journal_in_tx(
     .bind(execution_id)
     .bind(execution_generation)
     .fetch_one(&mut *conn)
+    .await
+}
+
+async fn valid_native_cj_journal_in_tx(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    journal_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(
+            select 1 from machines m
+              join journal_cursors j
+                on j.machine_id=m.id and j.journal_id=m.cj_journal_id
+             where m.id=$1 and m.cj_journal_id=$2
+               and j.kind='cj' and not j.closed and not j.discarded
+               and not exists(select 1 from journal_losses l where l.journal_id=j.journal_id)
+        )",
+    )
+    .bind(machine_id)
+    .bind(journal_id)
+    .fetch_one(conn)
     .await
 }
 
@@ -1431,10 +1539,17 @@ async fn pending_control_matches_in_tx(
     kind: &str,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "select exists(select 1 from commands
-          where target_command_id=$1 and kind=$2 and machine_id=$3
-            and delivery_state<>'completed'
-            and payload->>'target_dispatch_attempt'=$4::text)",
+        "select exists(
+            select 1 from commands ctrl
+              join commands target on target.id=ctrl.target_command_id
+             where ctrl.target_command_id=$1 and ctrl.kind=$2 and ctrl.machine_id=$3
+               and ctrl.delivery_state<>'completed'
+               and ctrl.payload->>'target_dispatch_attempt'=$4::text
+               and target.kind='go_native_input'
+               and ctrl.execution_id=target.execution_id
+               and ctrl.execution_generation=target.execution_generation
+               and ctrl.conversation_id=target.conversation_id
+        )",
     )
     .bind(command_id)
     .bind(kind)
@@ -1444,24 +1559,287 @@ async fn pending_control_matches_in_tx(
     .await
 }
 
-async fn complete_target_controls_in_tx(
+#[allow(clippy::too_many_arguments)]
+async fn complete_target_control_in_tx(
     conn: &mut PgConnection,
     command_id: Uuid,
     attempt: i32,
+    machine_id: Uuid,
+    kind: &str,
     result: serde_json::Value,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "update commands set delivery_state='completed',
-                completed_at=coalesce(completed_at,now()),result=$3
-          where target_command_id=$1 and kind in ('cancel_input','withdraw_input')
-            and delivery_state<>'completed' and payload->>'target_dispatch_attempt'=$2::text",
+        "update commands ctrl set delivery_state='completed',
+                completed_at=coalesce(completed_at,now()),result=$5
+          where ctrl.target_command_id=$1 and ctrl.kind=$4 and ctrl.machine_id=$3
+            and ctrl.delivery_state<>'completed'
+            and ctrl.payload->>'target_dispatch_attempt'=$2::text
+            and exists(select 1 from commands target
+                        where target.id=ctrl.target_command_id
+                          and target.kind='go_native_input'
+                          and ctrl.execution_id=target.execution_id
+                          and ctrl.execution_generation=target.execution_generation
+                          and ctrl.conversation_id=target.conversation_id)",
     )
     .bind(command_id)
     .bind(attempt.to_string())
+    .bind(machine_id)
+    .bind(kind)
     .bind(result)
     .execute(conn)
     .await?;
     Ok(())
+}
+
+async fn complete_prevented_target_controls_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    attempt: i32,
+    machine_id: Uuid,
+    result: serde_json::Value,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "update commands ctrl set delivery_state='completed',
+                completed_at=coalesce(completed_at,now()),result=$4
+          where ctrl.target_command_id=$1 and ctrl.kind in ('cancel_input','withdraw_input')
+            and ctrl.machine_id=$3 and ctrl.delivery_state<>'completed'
+            and ctrl.payload->>'target_dispatch_attempt'=$2::text
+            and exists(select 1 from commands target
+                        where target.id=ctrl.target_command_id
+                          and target.kind='go_native_input'
+                          and ctrl.execution_id=target.execution_id
+                          and ctrl.execution_generation=target.execution_generation
+                          and ctrl.conversation_id=target.conversation_id)",
+    )
+    .bind(command_id)
+    .bind(attempt.to_string())
+    .bind(machine_id)
+    .bind(result)
+    .execute(conn)
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn apply_native_input_control_in_tx(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    journal_kind: crate::ingest::JournalKind,
+    journal_id: Uuid,
+    seq: i64,
+    intents: &[Uuid],
+    body: &Body,
+    _now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<bool, crate::ingest::IngestError> {
+    let Some(spec) = native_input_control_spec(body) else {
+        return Ok(true);
+    };
+    let Ok(attempt) = i32::try_from(spec.attempt) else {
+        return Ok(true);
+    };
+    let Some(base) = load_native_input_base_in_tx(&mut *conn, machine_id, spec.command_id).await?
+    else {
+        return Ok(true);
+    };
+    let Some(input_id) = base.input_id else {
+        return Ok(true);
+    };
+    let Some(payload) = base.envelope.as_deref() else {
+        return Ok(true);
+    };
+    let Some(command) = decode_native_command(payload) else {
+        return Ok(true);
+    };
+    let Some(Kind::GoNativeInput(body_input)) = command.kind.as_ref() else {
+        return Ok(true);
+    };
+    let Some(binding) = body_input.binding.as_ref() else {
+        return Ok(true);
+    };
+    if !validate_native_input_command(&base, binding, &command, Some(attempt)) {
+        return Ok(true);
+    }
+    let execution_exists: bool = sqlx::query_scalar(
+        "select exists(select 1 from executions
+          where id=$1 and conversation_id=$2 and generation=$3)",
+    )
+    .bind(base.execution_id)
+    .bind(base.conversation_id)
+    .bind(base.execution_generation)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !execution_exists {
+        return Ok(true);
+    }
+    let healthy = match journal_kind {
+        crate::ingest::JournalKind::Cj => {
+            valid_native_cj_journal_in_tx(&mut *conn, machine_id, journal_id).await?
+        }
+        crate::ingest::JournalKind::Sj => {
+            valid_native_journal_in_tx(
+                &mut *conn,
+                machine_id,
+                journal_id,
+                base.execution_id,
+                base.execution_generation,
+            )
+            .await?
+        }
+    };
+    if !healthy
+        || has_disputed_or_lost_in_tx(&mut *conn, spec.command_id, journal_id).await?
+        || !intent_matches_for_input_in_tx(
+            &mut *conn,
+            spec.command_id,
+            base.dispatch_attempt,
+            intents,
+            binding,
+        )
+        .await?
+    {
+        return Ok(true);
+    }
+
+    let mut queue: LockedQueue =
+        sqlx::query_as("select * from queue_state where conversation_id=$1 for update")
+            .bind(base.conversation_id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .ok_or(crate::ingest::IngestError::Database)?;
+    let current: Option<String> =
+        sqlx::query_scalar("select state from inputs where id=$1 for update")
+            .bind(input_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(current) = current else {
+        return Ok(true);
+    };
+    let assignment: Option<(String, String, String, String, Uuid, Uuid, String)> = sqlx::query_as(
+        "select state,billing,subscription,account,owner_id,conversation_id,harness
+           from quota_turn_assignments where turn_id=$1 for update",
+    )
+    .bind(spec.command_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((
+        assignment_state,
+        billing,
+        subscription,
+        account,
+        assign_owner,
+        assign_conv,
+        assign_harness,
+    )) = assignment
+    else {
+        return Ok(true);
+    };
+    if assign_owner != base.owner_id
+        || assign_conv != base.conversation_id
+        || assign_harness != base.conv_harness
+        || billing != "paid"
+        || subscription != GO_SUBSCRIPTION
+        || account != binding.usage_source
+    {
+        return Ok(true);
+    }
+    if !pending_control_matches_in_tx(
+        &mut *conn,
+        spec.command_id,
+        base.dispatch_attempt,
+        machine_id,
+        spec.control_kind,
+    )
+    .await?
+    {
+        return Ok(true);
+    }
+    if !record_input_fact_in_tx(&mut *conn, spec.command_id, spec.fact, journal_id, seq).await? {
+        return Ok(true);
+    }
+    if spec.won {
+        complete_prevented_target_controls_in_tx(
+            &mut *conn,
+            spec.command_id,
+            base.dispatch_attempt,
+            machine_id,
+            spec.result.clone(),
+        )
+        .await?;
+    } else {
+        complete_target_control_in_tx(
+            &mut *conn,
+            spec.command_id,
+            base.dispatch_attempt,
+            machine_id,
+            spec.control_kind,
+            spec.result.clone(),
+        )
+        .await?;
+    }
+
+    let clean_win = spec.won
+        && matches!(current.as_str(), "dispatched" | "on_machine")
+        && assignment_state == "assigned"
+        && !fact_exists_in_tx(&mut *conn, spec.command_id, "transmission").await?
+        && !fact_exists_in_tx(&mut *conn, spec.command_id, "accepted").await?
+        && !fact_exists_in_tx(&mut *conn, spec.command_id, "unconfirmed").await?
+        && !fact_exists_in_tx(&mut *conn, spec.command_id, "finished").await?
+        && !fact_exists_in_tx(&mut *conn, spec.command_id, "adapter_rejected").await?
+        && !cj_rejected_in_tx(&mut *conn, spec.command_id).await?;
+    if clean_win {
+        quota_turns::cancel_turn_before_transmission_in_tx(
+            &mut *conn,
+            base.owner_id,
+            spec.command_id,
+            _now,
+        )
+        .await
+        .map_err(turn_error)?;
+        record_unissued_in_tx(&mut *conn, spec.command_id, journal_id, seq).await?;
+        let changed = sqlx::query(
+            "update inputs set state='cancelled',cancel_requested=false
+              where id=$1 and state in ('dispatched','on_machine')",
+        )
+        .bind(input_id)
+        .execute(&mut *conn)
+        .await?
+        .rows_affected();
+        if changed == 1 {
+            if queue.slot()?
+                == (RunSlot::Dispatching {
+                    input_id,
+                    attempt: base.dispatch_attempt,
+                })
+            {
+                queue
+                    .save(
+                        &mut *conn,
+                        &RunSlot::Free,
+                        Some(base.execution_id),
+                        correlation_id,
+                    )
+                    .await?;
+            }
+            input_transition_event(
+                &mut *conn,
+                base.conversation_id,
+                base.execution_id,
+                input_id,
+                InputState::Cancelled,
+                base.dispatch_attempt,
+                spec.fact,
+                correlation_id,
+            )
+            .await?;
+        }
+    } else if matches!(spec.fact, "cancel_won" | "cancel_lost") {
+        sqlx::query("update inputs set cancel_requested=false where id=$1 and cancel_requested")
+            .bind(input_id)
+            .execute(&mut *conn)
+            .await?;
+    }
+    Ok(false)
 }
 
 /// Применить факт SJ к нативному вводу. Вызывается под замком очереди после
@@ -1478,7 +1856,28 @@ pub(crate) async fn apply_native_input_sj_in_tx(
     now: DateTime<Utc>,
     prices: &crate::pricing::PriceBook,
     poll_demand: &mut bool,
+    correlation_id: Uuid,
 ) -> Result<bool, crate::ingest::IngestError> {
+    if matches!(
+        body,
+        Body::CancelWon(_)
+            | Body::CancelLost(_)
+            | Body::InputWithdrawn(_)
+            | Body::WithdrawRefused(_)
+    ) {
+        return apply_native_input_control_in_tx(
+            conn,
+            machine_id,
+            crate::ingest::JournalKind::Sj,
+            journal_id,
+            seq,
+            intents,
+            body,
+            now,
+            correlation_id,
+        )
+        .await;
+    }
     let Some(command_id) = native_input_sj_command_id(body) else {
         return Ok(true);
     };
@@ -1764,6 +2163,17 @@ pub(crate) async fn apply_native_input_sj_in_tx(
             if !inserted {
                 return Ok(true);
             }
+            complete_prevented_target_controls_in_tx(
+                &mut *conn,
+                command_id,
+                base.dispatch_attempt,
+                machine_id,
+                json!({
+                    "rejected": true,
+                    "reason": crate::delivery::receipts::sanitize_reason(&fact.reason),
+                }),
+            )
+            .await?;
             if fact_exists_in_tx(&mut *conn, command_id, "finished").await?
                 || fact_exists_in_tx(&mut *conn, command_id, "accepted").await?
                 || assignment_state == "completed"
@@ -1889,146 +2299,6 @@ pub(crate) async fn apply_native_input_sj_in_tx(
                 base.dispatch_attempt,
                 "acceptance_undetermined",
                 correlation_id,
-            )
-            .await?;
-            Ok(false)
-        }
-        Body::CancelWon(_) | Body::InputWithdrawn(_) => {
-            let fact = if matches!(body, Body::CancelWon(_)) {
-                "cancel_won"
-            } else {
-                "withdrawn"
-            };
-            let control_kind = if fact == "cancel_won" {
-                "cancel_input"
-            } else {
-                "withdraw_input"
-            };
-            if !pending_control_matches_in_tx(
-                &mut *conn,
-                command_id,
-                base.dispatch_attempt,
-                machine_id,
-                control_kind,
-            )
-            .await?
-            {
-                return Ok(true);
-            }
-            let inserted =
-                record_input_fact_in_tx(&mut *conn, command_id, fact, journal_id, seq).await?;
-            if !inserted {
-                return Ok(true);
-            }
-            if fact_exists_in_tx(&mut *conn, command_id, "transmission").await?
-                || fact_exists_in_tx(&mut *conn, command_id, "accepted").await?
-                || fact_exists_in_tx(&mut *conn, command_id, "unconfirmed").await?
-                || fact_exists_in_tx(&mut *conn, command_id, "finished").await?
-                || matches!(
-                    assignment_state.as_str(),
-                    "active" | "uncertain" | "completed"
-                )
-            {
-                return Ok(true);
-            }
-            let now_cancel = sqlx::query_scalar("select clock_timestamp()")
-                .fetch_one(&mut *conn)
-                .await?;
-            if assignment_state == "assigned" {
-                quota_turns::cancel_turn_before_transmission_in_tx(
-                    &mut *conn,
-                    base.owner_id,
-                    command_id,
-                    now_cancel,
-                )
-                .await
-                .map_err(turn_error)?;
-            }
-            record_unissued_in_tx(&mut *conn, command_id, journal_id, seq).await?;
-            sqlx::query(
-                "update inputs set state='cancelled',cancel_requested=false
-                  where id=$1 and state not in ('accepted','rejected','cancelled')",
-            )
-            .bind(input_id)
-            .execute(&mut *conn)
-            .await?;
-            if queue.slot()?
-                == (RunSlot::Dispatching {
-                    input_id,
-                    attempt: base.dispatch_attempt,
-                })
-            {
-                queue
-                    .save(
-                        &mut *conn,
-                        &RunSlot::Free,
-                        Some(base.execution_id),
-                        correlation_id,
-                    )
-                    .await?;
-            }
-            complete_target_controls_in_tx(
-                &mut *conn,
-                command_id,
-                base.dispatch_attempt,
-                json!({"cancelled": true}),
-            )
-            .await?;
-            input_transition_event(
-                &mut *conn,
-                base.conversation_id,
-                base.execution_id,
-                input_id,
-                InputState::Cancelled,
-                base.dispatch_attempt,
-                fact,
-                correlation_id,
-            )
-            .await?;
-            Ok(false)
-        }
-        Body::CancelLost(fact) => {
-            if !pending_control_matches_in_tx(
-                &mut *conn,
-                command_id,
-                base.dispatch_attempt,
-                machine_id,
-                "cancel_input",
-            )
-            .await?
-            {
-                return Ok(true);
-            }
-            let inserted =
-                record_input_fact_in_tx(&mut *conn, command_id, "cancel_lost", journal_id, seq)
-                    .await?;
-            if !inserted {
-                return Ok(true);
-            }
-            if fact_exists_in_tx(&mut *conn, command_id, "finished").await?
-                || matches!(assignment_state.as_str(), "completed" | "cancelled")
-            {
-                return Ok(true);
-            }
-            if assignment_state == "assigned" {
-                quota_turns::mark_turn_transmission_started_in_tx(
-                    &mut *conn,
-                    base.owner_id,
-                    command_id,
-                    now,
-                )
-                .await
-                .map_err(turn_error)?;
-            }
-            sqlx::query("update inputs set cancel_requested=false where id=$1")
-                .bind(input_id)
-                .execute(&mut *conn)
-                .await?;
-            complete_target_controls_in_tx(
-                &mut *conn,
-                command_id,
-                base.dispatch_attempt,
-                json!({"reason": crate::delivery::receipts::sanitize_reason(&fact.reason)}),
             )
             .await?;
             Ok(false)
