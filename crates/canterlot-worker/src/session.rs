@@ -1263,6 +1263,17 @@ enum PollKind {
 
 const LEGACY_GO_RETIRED: &str = "legacy-go-retired";
 
+// При umask 0002 обычное создание оставляет группу с правом записи,
+// и воркер отвергает собственную отметку при проверке квитанции.
+fn create_legacy_go_marker(path: &Path) -> std::io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
 fn legacy_go_retired(dir: &Path) -> bool {
     !matches!(fs::symlink_metadata(dir.join(LEGACY_GO_RETIRED)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
@@ -1297,7 +1308,7 @@ fn read_legacy_shutdown(dir: &Path) -> std::io::Result<(fs::File, String)> {
 fn persist_legacy_shutdown(dir: &Path) -> std::io::Result<String> {
     use std::io::{ErrorKind, Write};
     let path = dir.join(LEGACY_GO_RETIRED);
-    let fence = match fs::File::create_new(&path) {
+    let fence = match create_legacy_go_marker(&path) {
         Ok(mut file) => {
             let fence = Uuid::now_v7().to_string();
             file.write_all(fence.as_bytes())?;
@@ -1439,10 +1450,7 @@ async fn legacy_go_poll(
     let dir = data_dir.clone();
     let started = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         use std::io::Write;
-        let mut marker = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(begin)?;
+        let mut marker = create_legacy_go_marker(&begin)?;
         marker.write_all(account.as_bytes())?;
         marker.sync_all()?;
         fs::File::open(dir)?.sync_all()

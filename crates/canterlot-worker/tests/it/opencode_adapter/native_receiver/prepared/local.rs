@@ -34,6 +34,7 @@ pub(super) struct Local {
 impl Local {
     pub(super) fn new(dir: &Path, harness: &str, model: &str) -> Self {
         let data = dir.join("data");
+        fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         fs::set_permissions(&data, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let mut config: WorkerConfig = toml::from_str(&format!(
             r#"

@@ -1980,6 +1980,9 @@ mod legacy_go_suppression_tests {
             ..Default::default()
         })
         .await;
+        // Реестр проверяет также родителя хранилища. При umask 0002 временный
+        // каталог стенда по умолчанию доступен группе для записи.
+        super::make_writable(hub.config.data_dir.parent().unwrap());
         launch(hub, store, mode, poll_start).await
     }
 
@@ -2103,15 +2106,21 @@ mod legacy_go_suppression_tests {
         .await;
     }
 
-    async fn expect_announcement(hub: &mut support::ProtocolHub, expected: &str) {
+    async fn expect_announcement(
+        hub: &mut support::ProtocolHub,
+        expected: &str,
+        interrupted: &str,
+    ) {
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if let support::Observed::Control(message) = hub.event().await
                     && let Some(control_up::Msg::GoLegacyAccount(GoLegacyAccount {
-                        account, ..
+                        account,
+                        interrupted_account,
                     })) = message.msg
                 {
                     assert_eq!(account, expected);
+                    assert_eq!(interrupted_account, interrupted);
                     break;
                 }
             }
@@ -2201,7 +2210,7 @@ mod legacy_go_suppression_tests {
                 .any(|cap| cap == "go_legacy_suppression_v1"),
             "release seam must advertise legacy suppression sync"
         );
-        expect_announcement(&mut worker.hub, "legacy-a").await;
+        expect_announcement(&mut worker.hub, "legacy-a", "").await;
 
         // Before the authoritative status only legacy opencode is held back.
         send_poll(&worker.hub, "opencode", "legacy-a").await;
@@ -2500,6 +2509,12 @@ mod legacy_go_suppression_tests {
         caps
     }
 
+    fn assert_private_marker(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = path.metadata().unwrap().permissions().mode() & 0o7777;
+        assert_eq!(mode, 0o600, "{path:?} has mode {mode:04o}");
+    }
+
     #[tokio::test]
     async fn orderly_shutdown_finishes_the_active_legacy_read() {
         let (mut worker, mut calls, gate, _) =
@@ -2510,7 +2525,7 @@ mod legacy_go_suppression_tests {
         send_poll(&worker.hub, "opencode", "legacy-a").await;
         assert_eq!(next_call(&mut calls).await.0, "opencode");
         let marker = worker.hub.config.data_dir.join("legacy-go-in-flight");
-        assert!(marker.exists());
+        assert_private_marker(&marker);
         worker.stop.send_replace(true);
         worker
             .state
@@ -2547,14 +2562,7 @@ mod legacy_go_suppression_tests {
         let (mut worker, calls, _, mut status) =
             launch(worker.hub, store, ReleaseMode::GoUsagePollSeam, Some(start)).await;
         let hello = next_hello(&mut worker.hub).await;
-        loop {
-            if let support::Observed::Control(message) = worker.hub.event().await
-                && let Some(control_up::Msg::GoLegacyAccount(announcement)) = message.msg
-            {
-                assert_eq!(announcement.interrupted_account, "legacy-a");
-                break;
-            }
-        }
+        expect_announcement(&mut worker.hub, "legacy-a", "legacy-a").await;
         let request = GoLegacyDrain {
             inspected_fence: String::new(),
             machine_shutdown: false,
@@ -2771,6 +2779,7 @@ mod legacy_go_suppression_tests {
         .unwrap();
         assert_eq!(ack.request, Some(request));
         assert_eq!(ack.worker_fence, fence);
+        assert_private_marker(&marker);
         worker.hub.fail(tonic::Status::unavailable("drop")).await;
         let _ = next_hello(&mut worker.hub).await;
         wait_live(&mut worker).await;
@@ -2782,6 +2791,45 @@ mod legacy_go_suppression_tests {
         stop(worker).await;
     }
 
+    fn write_interrupted_marker(path: &std::path::Path) {
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path)
+            .unwrap()
+            .write_all(b"legacy-a")
+            .unwrap();
+    }
+
+    #[test]
+    fn group_writable_markers_are_rejected_without_repair() {
+        use crate::session::{
+            LEGACY_GO_IN_FLIGHT, LEGACY_GO_RETIRED, LegacyGoUncertain as Evidence,
+        };
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let fence = uuid::Uuid::now_v7().to_string();
+        for (name, value) in [
+            (LEGACY_GO_RETIRED, fence.as_str()),
+            (LEGACY_GO_IN_FLIGHT, "legacy-a"),
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let dir = root.path();
+            let path = dir.join(name);
+            fs::write(&path, value).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o664)).unwrap();
+            let evidence = Evidence::load(dir);
+            if name == LEGACY_GO_IN_FLIGHT {
+                assert!(matches!(evidence, Some(Evidence::Unknown)));
+            }
+            assert!(Evidence::fence(dir, evidence.as_ref()).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), value);
+            assert_eq!(path.metadata().unwrap().permissions().mode() & 0o777, 0o664);
+        }
+    }
+
     #[test]
     fn restart_marker_fences_only_the_recorded_legacy_account() {
         use crate::session::{LEGACY_GO_IN_FLIGHT, LegacyGoUncertain};
@@ -2789,7 +2837,7 @@ mod legacy_go_suppression_tests {
         let root = tempfile::tempdir().unwrap();
         assert!(LegacyGoUncertain::load(root.path()).is_none());
         let marker = root.path().join(LEGACY_GO_IN_FLIGHT);
-        std::fs::write(&marker, "legacy-a").unwrap();
+        write_interrupted_marker(&marker);
         let recovered = LegacyGoUncertain::load(root.path()).expect("interrupted legacy work");
         assert!(recovered.concerns("legacy-a"));
         assert!(!recovered.concerns("sibling"));
@@ -2805,7 +2853,7 @@ mod legacy_go_suppression_tests {
         let root = tempfile::tempdir().unwrap();
         let dir = root.path();
         let marker = dir.join(LEGACY_GO_IN_FLIGHT);
-        std::fs::write(&marker, "legacy-a").unwrap();
+        write_interrupted_marker(&marker);
         let observed = Evidence::load(dir).unwrap();
         let first = Evidence::fence(dir, Some(&observed)).unwrap();
         assert_eq!(
@@ -2813,7 +2861,7 @@ mod legacy_go_suppression_tests {
             Evidence::fence(dir, Evidence::load(dir).as_ref()).unwrap()
         );
         std::fs::rename(&marker, dir.join("old")).unwrap();
-        std::fs::write(&marker, "legacy-a").unwrap();
+        write_interrupted_marker(&marker);
         assert!(Evidence::fence(dir, Some(&observed)).is_err());
         assert_ne!(
             first,

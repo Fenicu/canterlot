@@ -1448,7 +1448,15 @@ async fn establish_start_fixture<'a>(
     let restore = config.restore_generation;
 
     if path == StartPath::HttpRecovery {
-        fs::write(config.data_dir.join("legacy-go-in-flight"), "archive").unwrap();
+        use std::{io::Write, os::unix::fs::OpenOptionsExt};
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(config.data_dir.join("legacy-go-in-flight"))
+            .unwrap()
+            .write_all(b"archive")
+            .unwrap();
     }
     let initial = SessionProbe::default();
     let inbox = StoreProbe::default();
