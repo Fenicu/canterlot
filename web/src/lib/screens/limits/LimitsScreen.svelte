@@ -44,13 +44,13 @@
   /** Провайдеры с несколькими учётными записями: графики и расход подписываются именем записи так же, как карточки. */
   const accounts = $derived(multiAccountProviders(runtime?.list.limits ?? []));
   const groups = $derived(usageGroups(usageRows(usage, days.at(-1) ?? '', runtime?.list.items ?? new Map(), weekly), accounts));
-  const subtitle = $derived(limitsSubtitle(runtime?.list.limits ?? []));
   const machineRecords = $derived(runtime ? [...runtime.machines.items.values()] : []);
   const catalogWarnings = $derived(goMissingMachines(machineRecords));
   const blocks = $derived(currentBlocks(runtime?.list.limits ?? [], now, limitThresholds, machineRecords));
   const charts = $derived(alignCharts(historyCharts(series, days, zone, accounts), blocks));
   const strip = $derived(limitStrip(runtime?.list.limits ?? [], now, limitThresholds));
   let trials = $state<GoAccountView[]>([]);
+  const subtitle = $derived(limitsSubtitle([...(runtime?.list.limits ?? []), ...(trials.length ? [{ provider: "opencode" }] : [])]));
   let refreshTrials = $state(0);
   const minute = $derived(Math.floor(ticker.second / 60));
   $effect(() => {
@@ -207,7 +207,7 @@
         <article class="trial">
           <h3>OpenCode Go · {account.account}</h3>
           <GoTrialWindows {account} {now} />
-          <p class="note">{poll.freshnessText} · {poll.lastGood ?? poll.evidence}</p>
+          <p class="note">{#if poll.freshness !== "fresh"}{poll.freshnessText} · {/if}{poll.lastGood ?? poll.evidence}</p>
         </article>
       {/each}
       {#if trials.length}<p class="note">Пробные замеры не участвуют в Авто и не разрешают расход.</p>{/if}
@@ -227,7 +227,7 @@
   </div></div>
 </main>
 <style>
-  .trial { display: grid; gap: var(--s3); padding: var(--s4); border: var(--hairline) solid var(--line); border-radius: var(--radius-card); overflow-wrap: anywhere; }
+  .trial { margin-block-start: var(--s4); display: grid; gap: var(--s3); padding: var(--s4); border: var(--hairline) solid var(--line); border-radius: var(--radius-card); overflow-wrap: anywhere; }
   .trial h3 { margin: var(--s0); }
   /* Экран лимитов — сводка, а не текст: колонка шире колонки чтения, шапка расширяется вместе с ней. */
   .limits-screen { --reading-max: calc(var(--index-max) * 4 / 3); }
