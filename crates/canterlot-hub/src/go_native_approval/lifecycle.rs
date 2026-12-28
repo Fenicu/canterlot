@@ -683,7 +683,28 @@ impl GrantDecision {
             return Ok(None);
         }
         match self.price {
-            ReservedPrice::Paid(paid) => Ok(paid.deadline(tx).await?),
+            ReservedPrice::Paid(paid) => {
+                // Замки базы не удерживают прежний канал другой машины.
+                // Сверяем его и после ожидания пробы и журналов, вплоть до выдачи кадра.
+                let Some(Kind::GoNativeInput(input)) = key.command.kind.as_ref() else {
+                    return Ok(None);
+                };
+                let Some(binding) = input.binding.as_ref() else {
+                    return Ok(None);
+                };
+                if super::proof::verified_activation_in_tx(
+                    tx,
+                    registry,
+                    control.scope(),
+                    &binding.usage_source,
+                )
+                .await?
+                .is_none()
+                {
+                    return Ok(None);
+                }
+                Ok(paid.deadline(tx).await?)
+            }
             ReservedPrice::Free => {
                 // Проверяем текущую цену и ограничения после ожиданий при выдаче.
                 // Билет готовности сохраняет собственную исходную границу времени.

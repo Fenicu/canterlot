@@ -1357,6 +1357,7 @@ async fn named_poll_requires_current_drain_acknowledgment() -> TestResult {
     legacy
         .send(control_up::Msg::GoLegacySuppressionAck(
             GoLegacySuppressionAck {
+                worker_fence: String::new(),
                 request: Some(wrong),
             },
         ))
@@ -1364,6 +1365,7 @@ async fn named_poll_requires_current_drain_acknowledgment() -> TestResult {
     legacy
         .send(control_up::Msg::GoLegacySuppressionAck(
             GoLegacySuppressionAck {
+                worker_fence: String::new(),
                 request: Some(first),
             },
         ))
@@ -1375,6 +1377,7 @@ async fn named_poll_requires_current_drain_acknowledgment() -> TestResult {
     legacy
         .send(control_up::Msg::GoLegacySuppressionAck(
             GoLegacySuppressionAck {
+                worker_fence: String::new(),
                 request: Some(second.clone()),
             },
         ))
@@ -1382,6 +1385,7 @@ async fn named_poll_requires_current_drain_acknowledgment() -> TestResult {
     legacy
         .send(control_up::Msg::GoLegacySuppressionAck(
             GoLegacySuppressionAck {
+                worker_fence: String::new(),
                 request: Some(second),
             },
         ))

@@ -12,9 +12,11 @@
     goAccountsUnavailable,
     previewGoConversion,
     putGoNativePair,
+    putGoLegacyDecision,
     putGoPermissions,
     putGoSelectionSettings
   } from '#lib/go/api.js';
+  import LegacyPolling from './LegacyPolling.svelte';
   import GoNativePair from './GoNativePair.svelte';
   import { goControlsEnabled } from '#lib/go/release.js';
   import {
@@ -36,6 +38,7 @@
     GoConversionPreviewView,
     GoLegacyScopeView,
     GoMachineOption,
+    GoLegacyDecision,
     GoNativePairDecision
   } from './types.js';
 
@@ -60,7 +63,7 @@
 
   interface ActiveOperation {
     id: number;
-    kind: 'native' | 'load' | 'preview' | 'permission' | 'turn-cost' | 'confirm';
+    kind: 'legacy' | 'native' | 'load' | 'preview' | 'permission' | 'turn-cost' | 'confirm';
     label: string;
   }
 
@@ -208,6 +211,27 @@
     if (!enabled) return;
     void loadView(true);
   });
+
+  async function saveLegacy(body: GoLegacyDecision): Promise<void> {
+    if (unavailable) return;
+    const op = beginOperation('legacy', 'Проверяю состояние старого опроса…');
+    if (!op) return;
+    pairWarning = '';
+    success = '';
+    try {
+      const scope = `go-legacy:${body.machine_id}:${body.action}:${body.revision}`;
+      try {
+        await intents.run(scope, (key) => putGoLegacyDecision(body, key));
+      } catch (error) {
+        pairWarning = error instanceof ApiError && error.code === 'go_accounts_conflict'
+          ? 'Условия изменились или срок проверки истёк. Проверьте машину заново.'
+          : 'Нет подтверждения от хаба. Сверьте состояние перед повтором.';
+      }
+      await performLoad();
+    } finally {
+      endOperation(op);
+    }
+  }
 
   async function savePair(body: GoNativePairDecision): Promise<void> {
     if (unavailable) return;
@@ -545,7 +569,9 @@
         const answer = await intents.run(scope, (key) => confirmGoConversion(body, key));
         const data = answer.data;
         if (conversion?.token !== token) return;
+        const needsPreview = !!view?.legacy_polling;
         acceptView(data);
+        if (needsPreview) await performLoad();
         conversionToken += 1;
         conversionSeq += 1;
         conversion = null;
@@ -604,7 +630,7 @@
   }
 </script>
 
-{#if enabled && !unsupported && !(view && view.accounts.length === 0)}
+{#if enabled && !unsupported && !(view && view.accounts.length === 0 && !view.legacy_polling)}
   <section class="go-settings" data-go-settings>
     <div class="head">
       <h2>Подписки OpenCode Go</h2>
@@ -630,6 +656,12 @@
     {/if}
 
     {#if view}
+      {#if view.legacy_polling}
+        {#key view.legacy_polling}
+          <LegacyPolling polling={view.legacy_polling} blocked={unavailable || surfaceBusy}
+            onsave={saveLegacy} refresh={() => void loadView(false)} />
+        {/key}
+      {/if}
       <div class="cards">
         {#each view.accounts as account (account.account)}
           {@const pairs = view.native_start_available === true

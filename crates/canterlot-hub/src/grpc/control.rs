@@ -8,8 +8,11 @@ use super::{
     checked,
 };
 use crate::go_native_approval::compact::{self as native_compact, DequeueDecision};
+use crate::go_usage::legacy_drain::shutdown;
 
 mod native_outcome;
+#[cfg(test)]
+mod polling_upgrade;
 
 fn accepted_secret_v2(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid) -> bool {
     state
@@ -136,7 +139,9 @@ async fn opencode_setting_if_changed(
 #[derive(Default)]
 struct LegacySuppressionSync {
     status: Option<bool>,
+    shutdown: Option<shutdown::Target>,
     requested_epoch: Option<Uuid>,
+    requested_retirement: Option<Uuid>,
     request: Option<GoLegacyDrain>,
 }
 
@@ -149,7 +154,6 @@ async fn legacy_suppression_if_changed(
     state: &HubGrpc,
     owner_id: Uuid,
     lease: &crate::session::ControlLease,
-    connection_id: Uuid,
     account: Option<&str>,
     sent: &mut LegacySuppressionSync,
 ) -> Result<Option<ControlDown>, sqlx::Error> {
@@ -157,13 +161,14 @@ async fn legacy_suppression_if_changed(
     if !lease.is_current() {
         return Ok(None);
     }
-    let Some(account) = account.filter(|account| canterlot_proto::limits::valid_account(account))
+    let Some(account) = account
+        .filter(|account| account.is_empty() || canterlot_proto::limits::valid_account(account))
     else {
         return Ok(None);
     };
     let Some(channel) = state
         .registry
-        .legacy_control_channel_for_connection(machine_id, connection_id)
+        .legacy_control_channel_for_connection(machine_id, lease.report_link())
     else {
         return Ok(None);
     };
@@ -189,17 +194,55 @@ async fn legacy_suppression_if_changed(
         .pause(crate::fault_injection::Point::BeforeGoLegacyDrainSync)
         .await;
     let sync = async {
+        if shutdown::closed(&mut *state.pool.acquire().await?, machine_id).await? {
+            let mut tx = crate::db::begin(&state.pool).await?;
+            sqlx::query("select id from machines where id=$1 for no key update")
+                .bind(machine_id)
+                .fetch_one(&mut *tx)
+                .await?;
+            crate::go_usage::legacy_drain::lock_owner_in_tx(&mut tx, owner_id).await?;
+            let Some((request, target)) = shutdown::request(
+                &mut tx,
+                &state.registry,
+                owner_id,
+                lease,
+                account,
+                sent.shutdown,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            tx.commit().await?;
+            sent.status = Some(true);
+            sent.shutdown = Some(target);
+            sent.request = Some(request.clone());
+            return Ok(Some(control_down::Msg::GoLegacyDrain(request)));
+        }
+        if account.is_empty() || sent.shutdown.is_some() {
+            return Ok(None);
+        }
         let named: Option<Option<Uuid>> = sqlx::query_scalar(NAMED)
             .bind(owner_id)
             .bind(account)
             .fetch_optional(&state.pool)
             .await?;
-        if sent.status == Some(true)
-            && (!ack_enabled
-                || named.flatten().is_none()
-                || named.flatten() == sent.requested_epoch)
-        {
-            return Ok(None);
+        if sent.status == Some(true) {
+            let Some(epoch) = named.flatten().filter(|_| ack_enabled) else {
+                return Ok(None);
+            };
+            if Some(epoch) == sent.requested_epoch
+                && crate::go_usage::legacy_drain::current_retirement(
+                    &mut *state.pool.acquire().await?,
+                    &state.registry,
+                    owner_id,
+                    machine_id,
+                )
+                .await?
+                    == sent.requested_retirement
+            {
+                return Ok(None);
+            }
         }
         if named.is_none() && (channel.suppressed || !scope_confirmed || sent.status == Some(false))
         {
@@ -214,13 +257,14 @@ async fn legacy_suppression_if_changed(
         if !lease.is_current() {
             return Ok(None);
         }
+        crate::go_usage::legacy_drain::lock_owner_in_tx(&mut tx, owner_id).await?;
         crate::go_usage::lock_poll_pair_in_tx(&mut tx, owner_id, account).await?;
-        if !lease.is_current() {
+        if !lease.is_current() || shutdown::closed(&mut tx, machine_id).await? {
             return Ok(None);
         }
         let Some(channel) = state
             .registry
-            .legacy_control_channel_for_connection(machine_id, connection_id)
+            .legacy_control_channel_for_connection(machine_id, lease.report_link())
         else {
             return Ok(None);
         };
@@ -241,23 +285,26 @@ async fn legacy_suppression_if_changed(
             .fetch_optional(&mut *tx)
             .await?;
         if let Some(epoch) = named {
-            if let Some(epoch) =
-                epoch.filter(|epoch| ack_enabled && Some(*epoch) != sent.requested_epoch)
-            {
-                let request = crate::go_usage::legacy_drain::request_in_tx(
+            if let Some(epoch) = epoch.filter(|_| ack_enabled) {
+                let retirement = crate::go_usage::legacy_drain::current_retirement(
                     &mut tx,
+                    &state.registry,
                     owner_id,
                     machine_id,
-                    connection_id,
-                    account,
-                    epoch,
                 )
                 .await?;
-                tx.commit().await?;
-                sent.status = Some(true);
-                sent.requested_epoch = Some(epoch);
-                sent.request = Some(request.clone());
-                return Ok(Some(control_down::Msg::GoLegacyDrain(request)));
+                if Some(epoch) != sent.requested_epoch || retirement != sent.requested_retirement {
+                    let request = crate::go_usage::legacy_drain::request_in_tx(
+                        &mut tx, owner_id, lease, account, epoch, retirement,
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    sent.status = Some(true);
+                    sent.requested_epoch = Some(epoch);
+                    sent.requested_retirement = retirement;
+                    sent.request = Some(request.clone());
+                    return Ok(Some(control_down::Msg::GoLegacyDrain(request)));
+                }
             }
             if sent.status == Some(true) {
                 return Ok(None);
@@ -314,6 +361,50 @@ async fn legacy_suppression_if_changed(
     Ok(msg
         .filter(|_| lease.is_current())
         .map(|msg| ControlDown { msg: Some(msg) }))
+}
+
+async fn acknowledge_shutdown(
+    state: &HubGrpc,
+    owner_id: Uuid,
+    lease: &crate::session::ControlLease,
+    request: &GoLegacyDrain,
+    fence: &str,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = crate::db::begin(&state.pool).await?;
+    sqlx::query("select id from machines where id=$1 for no key update")
+        .bind(lease.machine_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    crate::go_usage::legacy_drain::lock_owner_in_tx(&mut tx, owner_id).await?;
+    let stored =
+        shutdown::acknowledge(&mut tx, &state.registry, owner_id, lease, request, fence).await?;
+    tx.commit().await?;
+    Ok(stored)
+}
+
+async fn acknowledge_legacy_suppression(
+    state: &HubGrpc,
+    owner_id: Uuid,
+    lease: &crate::session::ControlLease,
+    request: &GoLegacyDrain,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = crate::db::begin(&state.pool).await?;
+    sqlx::query("select id from machines where id=$1 for no key update")
+        .bind(lease.machine_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    crate::go_usage::legacy_drain::lock_owner_in_tx(&mut tx, owner_id).await?;
+    crate::go_usage::lock_poll_pair_in_tx(&mut tx, owner_id, &request.account).await?;
+    let stored = crate::go_usage::legacy_drain::acknowledge_in_tx(
+        &mut tx,
+        &state.registry,
+        owner_id,
+        lease,
+        request,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(stored)
 }
 
 async fn legacy_resync_snapshot(
@@ -504,6 +595,9 @@ async fn settle_command(
     let Some(frame) = crate::limits_boundary::quota_frame_info(command) else {
         return;
     };
+    if let Some(poll) = meta.controlled_poll {
+        crate::go_usage::legacy_drain::settle_poll(&state.pool, poll, delivered).await;
+    }
     if delivered {
         state.registry.settle_frame_delivered(
             machine_id,
@@ -733,7 +827,8 @@ impl WorkerControl for HubGrpc {
                 && caps.iter().any(|cap| cap == crate::session::CAPABILITY_PILOT_V1)
                 && !caps.iter().any(|cap| cap == crate::session::CAPABILITY_GO_LEGACY_SUPPRESSION_V1);
             let (owner_id, lease, commands) = match state.admit_control(machine_id, connection_id,
-                Uuid::parse_str(&hello.cj_journal_id).expect("validated journal"), authenticated.credential.clone(), unsuppressible_legacy).await.map_err(|error| session_log.error(error))? {
+                Uuid::parse_str(&hello.cj_journal_id).expect("validated journal"), authenticated.credential.clone(), unsuppressible_legacy,
+                caps.iter().any(|c| c==canterlot_proto::limits::CAPABILITY_GO_LEGACY_SHUTDOWN_V1)).await.map_err(|error| session_log.error(error))? {
                 Ok(session) => session,
                 Err(rejected) => {
                     session_log.reason = super::rejection_kind(rejected.reason);
@@ -986,7 +1081,6 @@ impl WorkerControl for HubGrpc {
                                     &state,
                                     owner_id,
                                     &lease,
-                                    connection_id,
                                     go_suppression_account.as_deref(),
                                     &mut go_suppression_sent,
                                 )
@@ -1060,7 +1154,6 @@ impl WorkerControl for HubGrpc {
                                 &state,
                                 owner_id,
                                 &lease,
-                                connection_id,
                                 go_suppression_account.as_deref(),
                                 &mut go_suppression_sent,
                             )
@@ -1368,20 +1461,13 @@ impl WorkerControl for HubGrpc {
                                     && request.connection_id == hello.connection_id
                                     && canterlot_proto::limits::valid_go_legacy_drain(&request)
                                 {
-                                    let apply = async {
-                                        let mut tx = crate::db::begin(&state.pool).await?;
-                                        sqlx::query("select id from machines where id=$1 for no key update")
-                                            .bind(machine_id).fetch_one(&mut *tx).await?;
-                                        crate::go_usage::lock_poll_pair_in_tx(&mut tx, owner_id, &request.account).await?;
-                                        if !lease.is_current() {
-                                            return Ok(false);
+                                    let apply = Box::pin(async {
+                                        if request.machine_shutdown {
+                                            acknowledge_shutdown(&state,owner_id,&lease,&request,&ack.worker_fence).await
+                                        } else {
+                                            acknowledge_legacy_suppression(&state,owner_id,&lease,&request).await
                                         }
-                                        let stored = crate::go_usage::legacy_drain::acknowledge_in_tx(
-                                            &mut tx, owner_id, machine_id, connection_id, &request,
-                                        ).await?;
-                                        tx.commit().await?;
-                                        Ok::<bool, sqlx::Error>(stored)
-                                    };
+                                    });
                                     match tokio::time::timeout(std::time::Duration::from_millis(250), apply).await {
                                         Ok(Ok(true)) => {
                                             go_suppression_sent.request = None;
@@ -1389,6 +1475,7 @@ impl WorkerControl for HubGrpc {
                                         }
                                         _ => {
                                             // Повтор возможен только для ещё живого потока.
+                                            go_suppression_sent.shutdown = None;
                                             go_suppression_sent.requested_epoch = None;
                                             go_suppression_sent.request = None;
                                         }
@@ -1399,7 +1486,9 @@ impl WorkerControl for HubGrpc {
                                 if !go_suppression_enabled {
                                     Err(session_log.error(Status::invalid_argument("capability_missing")))?;
                                 }
-                                if canterlot_proto::limits::valid_account(&announcement.account) {
+                                if canterlot_proto::limits::valid_account(&announcement.account)
+                                    || (announcement.account.is_empty() && negotiated(&state,machine_id,connection_id,
+                                        canterlot_proto::limits::CAPABILITY_GO_LEGACY_SHUTDOWN_V1)) {
                                     if go_suppression_disputed {
                                         // После спора новые объявления не открывают старый путь.
                                     } else {
@@ -1426,7 +1515,6 @@ impl WorkerControl for HubGrpc {
                                                 &state,
                                                 owner_id,
                                                 &lease,
-                                                connection_id,
                                                 go_suppression_account.as_deref(),
                                                 &mut go_suppression_sent,
                                             )

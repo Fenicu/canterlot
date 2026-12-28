@@ -128,13 +128,8 @@ impl Target {
         {
             return Ok(None);
         }
-        let Some(activation) =
-            go_usage::load_named_activation_in_tx(tx, owner, &row.usage_source).await?
-        else {
-            return Ok(None);
-        };
         let Some(epoch) =
-            proof::verified_activation_in_tx(tx, scope, &row.usage_source, &activation).await?
+            proof::verified_activation_in_tx(tx, registry, scope, &row.usage_source).await?
         else {
             return Ok(None);
         };

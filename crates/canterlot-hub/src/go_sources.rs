@@ -27,6 +27,8 @@ use crate::quota_lifecycle::{
     PairConfirmationExpectation, QuotaLifecycleError,
 };
 
+pub mod legacy_polling;
+
 const NOTICE: &str = "Обзор показывает проверенные объявления и режим пары; он не содержит ключей, путей профилей и не разрешает запуск сам по себе. Права пары и стоимость хода Авто меняет только владелец.";
 
 #[derive(Debug, thiserror::Error)]
@@ -290,6 +292,8 @@ pub struct GoAccountView {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GoAccountsView {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_polling: Option<legacy_polling::GoLegacyPolling>,
     pub turn_cost: GoTurnCostView,
     pub accounts: Vec<GoAccountView>,
     /// Только GET при открытом выпускном рубильнике нативного запуска.
@@ -630,6 +634,7 @@ async fn inventory_in_tx(
         None => None,
     };
     Ok(GoAccountsView {
+        legacy_polling: None,
         native_choices,
         native_pairs: None,
         native_start_available: native.map(|_| true),

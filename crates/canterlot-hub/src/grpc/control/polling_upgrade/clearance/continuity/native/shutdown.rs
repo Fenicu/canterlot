@@ -1,0 +1,491 @@
+//! Обе подписки регистрируются со стороны владельца, без тестового проверяющего.
+use super::*;
+
+mod delivery;
+
+async fn register_http(owner: &TestClient, account: &str) {
+    let response = owner
+        .send(
+            Method::POST,
+            "/api/v1/go-accounts/conversion/preview",
+            None,
+            Some(json!({"kind":"fresh","account":account,"polling_machine_id":SOURCE})),
+        )
+        .await;
+    assert_eq!(response.status.as_u16(), 200);
+    let view = response.json::<Value>();
+    assert_eq!(view["blockers"], json!([]));
+    assert_eq!(view["expected"]["snapshot_attempt"], 9);
+    let response = owner.send(Method::POST, "/api/v1/go-accounts/conversion/confirm",
+        Some(&Uuid::now_v7().to_string()), Some(json!({"kind":"fresh","account":account,
+        "preview_id":view["preview_id"],"confirmation_id":view["confirmation_id"],"expected":view["expected"]}))).await;
+    assert_eq!(response.status.as_u16(), 200, "register {account}");
+}
+
+#[sqlx::test(migrations = false)]
+async fn owner_can_retire_legacy_polling_after_two_trial_upgrade(pool: PgPool) -> Result {
+    old_schema().run(&pool).await?;
+    seed(&pool, false).await?;
+    db::MIGRATOR.run(&pool).await?;
+    let (hub, scheduler, owner, _dir) =
+        setup_with_release(&pool, ReleaseGates::tests_with_native_and_direct_poll()).await;
+    let hub = hub.with_test_go_native_execution(true);
+    let at: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    assert_eq!(
+        scheduler
+            .startup_invalidate(at - Duration::minutes(10))
+            .await?,
+        1
+    );
+    let mut link = source(&hub, true).await?;
+    let mut old = connect(&hub, LEGACY, Some("owner"), true).await?;
+    scan(&hub, &scheduler, &mut link, &ACCOUNTS).await?;
+    for label in PAIRS {
+        register_http(&owner, label).await;
+    }
+    scan(&hub, &scheduler, &mut link, &[]).await?;
+    polls(
+        &hub,
+        &scheduler,
+        &mut link,
+        at + Duration::minutes(10),
+        &["trial"],
+    )
+    .await?;
+    assert!(old.commands.is_empty());
+    let view = inventory(&owner).await;
+    choices(&view, false);
+    assert!(
+        view["native_pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|pair| pair["live_revision"].is_null())
+    );
+    println!("both registrations succeeded, only trial continued beyond the poll floor");
+    let machines = view["legacy_polling"]["machines"]
+        .as_array()
+        .expect("owner needs a supported retirement path for both historical machines");
+    assert_eq!(machines.len(), 2);
+    let unchanged: bool = sqlx::query_scalar(
+        "select not exists(select from go_legacy_shutdown)
+        and not exists(select from go_legacy_retirement)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(unchanged);
+    assert_eq!(go_usage::configured_floor(&hub.limits).as_secs(), 300);
+    age_round(&pool).await?;
+    let begin = decision(&owner, SOURCE, "begin").await;
+    assert_eq!(
+        put(&owner.clone().without_header("Cookie"), &begin).await,
+        401
+    );
+    let mut foreign = begin.clone();
+    foreign["machine_id"] = json!(LEGACY);
+    assert_eq!(put(&owner, &foreign).await, 409);
+    replay(&owner, &begin).await;
+    let journal = sqlx::query_scalar("select cj_journal_id from machines where id=$1")
+        .bind(SOURCE)
+        .fetch_one(&pool)
+        .await?;
+    let denied = hub
+        .admit_control(SOURCE, Uuid::now_v7(), journal, vec![1u8; 32], false, false)
+        .await?
+        .err()
+        .expect("an older worker with per-account suppression was admitted");
+    assert_eq!(denied.reason, pb::RejectReason::ProtocolIncompatible as i32);
+    let marker = Uuid::now_v7();
+    drain_machine(&hub, &link, "other", marker).await?;
+    let confirm = decision(&owner, SOURCE, "confirm_extinction").await;
+    replay(&owner, &confirm).await;
+    drain_machine(&hub, &link, "other", marker).await?;
+    scan(&hub, &scheduler, &mut link, &[]).await?;
+
+    assert!(
+        crunch::request_poll(
+            &pool,
+            &hub.registry,
+            "opencode",
+            "owner",
+            hub.limits.poll_min_interval,
+            at
+        )
+        .await?
+    );
+    let frame = old.commands.try_recv()?;
+    let meta = take_quota_meta(&hub, LEGACY, old.id, &frame);
+    assert!(meta.is_some());
+    replay(&owner, &decision(&owner, LEGACY, "begin").await).await;
+    assert!(matches!(
+        limits::legacy_queued_delivery_state(&pool, &hub.registry, LEGACY, old.id, &frame).await,
+        limits::LegacyQueuedState::Drop
+    ));
+    settle_command(&hub, LEGACY, old.id, &frame, meta, false, false).await;
+    assert!(
+        !crunch::request_poll(
+            &pool,
+            &hub.registry,
+            "opencode",
+            "owner",
+            hub.limits.poll_min_interval,
+            at + Duration::minutes(10)
+        )
+        .await?
+    );
+    let old_marker = Uuid::now_v7();
+    drain_machine(&hub, &old, "owner", old_marker).await?;
+    let confirm = decision(&owner, LEGACY, "confirm_extinction").await;
+    replay(&owner, &confirm).await;
+    scan(&hub, &scheduler, &mut link, &[]).await?;
+    let first = drain_machine(&hub, &old, "owner", old_marker).await?;
+    let id = old.id;
+    drop(old);
+    let old = open_link(&hub, LEGACY, id, Some("owner"), true).await?;
+    assert!(!acknowledge_shutdown(&hub, &old, &first, old_marker).await?);
+    scan(&hub, &scheduler, &mut link, &[]).await?;
+    assert_ne!(
+        drain_machine(&hub, &old, "owner", old_marker)
+            .await?
+            .request_id,
+        first.request_id
+    );
+    assert!(old.commands.is_empty());
+    scan(&hub, &scheduler, &mut link, &PAIRS).await?;
+    let ready = inventory(&owner).await;
+    let pairs = ready["native_pairs"].as_array().unwrap();
+    assert_eq!(pairs.len(), 2);
+    for pair in pairs {
+        assert!(pair["live_revision"].is_string());
+        assert_eq!(pair["owner_auto_allowed"], false);
+        assert_eq!(pair["delegate_auto_allowed"], false);
+        let res = owner
+            .send(
+                Method::PUT,
+                "/api/v1/go-accounts/native-pair",
+                Some(&Uuid::now_v7().to_string()),
+                Some(json!({"action":"confirm","revision":pair["live_revision"]})),
+            )
+            .await;
+        assert_eq!(res.status.as_u16(), 204);
+    }
+    paid(&pool, &hub, &link, false).await?;
+    scan(&hub, &scheduler, &mut link, &[]).await?;
+    age_round(&pool).await?;
+    let now = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    polls(&hub, &scheduler, &mut link, now, &PAIRS).await?;
+    choices(&inventory(&owner).await, true);
+    paid(&pool, &hub, &link, true).await?;
+    let audit:(i64,i64,i64,i64)=sqlx::query_as("select
+        (select count(*) from go_legacy_retirement where verified_at is not null and poll_route is null),
+        (select count(*) from go_usage_snapshots where poll_kind='named' and attempt in (10,11)),
+        (select count(*) from limit_polls where provider='opencode'),
+        (select count(*) from quota_pair_lifecycle where account='owner')").fetch_one(&pool).await?;
+    assert_eq!(audit, (2, 4, 0, 0));
+    let dir = tempfile::tempdir()?;
+    let archive = dir.path().join("retired.dump");
+    if dump_if_enabled(&pool, &archive).await? {
+        let copy = restore(&pool, &archive).await?;
+        paid(&copy, &hub, &link, false).await?;
+    }
+    let (restart, _, _, _restart_dir) =
+        setup_with_release(&pool, ReleaseGates::tests_with_native_and_direct_poll()).await;
+    let valid: bool =
+        sqlx::query_scalar("select exists(select from go_legacy_shutdown_check($1,$2,$3))")
+            .bind(OWNER)
+            .bind(LEGACY)
+            .bind(restart.registry.legacy_retirement_instance())
+            .fetch_one(&pool)
+            .await?;
+    assert!(!valid);
+    delivery::both(&hub, &owner, link).await?;
+    assert!(old.commands.is_empty());
+    Ok(())
+}
+
+const PATH: &str = "/api/v1/go-accounts/legacy-polling";
+
+async fn decision(owner: &TestClient, machine: Uuid, action: &str) -> Value {
+    let v = inventory(owner).await;
+    let m = v["legacy_polling"]["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["machine_id"] == json!(machine))
+        .unwrap();
+    let revision = if action == "begin" {
+        &m["preview"]
+    } else {
+        &m["challenge"]
+    };
+    assert!(revision.is_string(), "{m}");
+    json!({"machine_id":machine,"action":action,"revision":revision})
+}
+
+async fn put(owner: &TestClient, body: &Value) -> u16 {
+    owner
+        .send(
+            Method::PUT,
+            PATH,
+            Some(&Uuid::now_v7().to_string()),
+            Some(body.clone()),
+        )
+        .await
+        .status
+        .as_u16()
+}
+
+async fn replay(owner: &TestClient, body: &Value) {
+    let key = Uuid::now_v7().to_string();
+    for _ in 0..2 {
+        let response = owner
+            .send(Method::PUT, PATH, Some(&key), Some(body.clone()))
+            .await;
+        assert_eq!(
+            response.status.as_u16(),
+            204,
+            "{}",
+            response.json::<Value>()
+        );
+    }
+}
+
+async fn acknowledge_shutdown(
+    hub: &HubGrpc,
+    link: &Link,
+    request: &GoLegacyDrain,
+    marker: Uuid,
+) -> Result<bool> {
+    Ok(super::super::super::super::super::acknowledge_shutdown(
+        hub,
+        OWNER,
+        &link.lease,
+        request,
+        &marker.to_string(),
+    )
+    .await?)
+}
+
+async fn drain_machine(
+    hub: &HubGrpc,
+    link: &Link,
+    account: &str,
+    marker: Uuid,
+) -> Result<GoLegacyDrain> {
+    let down = legacy_suppression_if_changed(
+        hub,
+        OWNER,
+        &link.lease,
+        Some(account),
+        &mut LegacySuppressionSync::default(),
+    )
+    .await?
+    .expect("shutdown request");
+    let Some(Msg::GoLegacyDrain(request)) = down.msg else {
+        panic!("expected machine shutdown")
+    };
+    assert!(request.machine_shutdown && valid_go_legacy_drain(&request));
+    assert_eq!(request.account, account);
+    assert!(acknowledge_shutdown(hub, link, &request, marker).await?);
+    Ok(request)
+}
+
+// Сдвигаем только часы завершённого раунда стенда. До сдвига ручной
+// запрос остался в очереди. Срок и номер следующей попытки назначает хаб.
+async fn age_round(pool: &PgPool) -> Result {
+    let result = sqlx::query(
+        "update go_usage_poll_state set
+        last_success_received_at=last_success_received_at-interval '301 seconds',
+        last_success_fetched_at=last_success_fetched_at-interval '301 seconds',
+        next_due_at=next_due_at-interval '301 seconds'
+        where account in ('main','secondary') and outstanding_attempt is null
+          and next_due_at>=last_success_received_at+interval '300 seconds'",
+    )
+    .execute(pool)
+    .await?;
+    assert_eq!(result.rows_affected(), 2);
+    sqlx::query(
+        "update go_usage_snapshots s set
+        hub_started_at=hub_started_at-interval '301 seconds',
+        hub_received_at=hub_received_at-interval '301 seconds',
+        worker_fetched_at=worker_fetched_at-interval '301 seconds'
+        from go_usage_poll_state p where s.account=p.account and s.account in ('main','secondary')
+           and s.attempt=p.last_success_attempt",
+    )
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+async fn owner_upgrade(pool: &PgPool) -> Result<(HubGrpc, TestClient, tempfile::TempDir)> {
+    old_schema().run(pool).await?;
+    seed(pool, true).await?;
+    db::MIGRATOR.run(pool).await?;
+    let (hub, _, owner, dir) = setup_with_release(pool, ReleaseGates::RELEASE).await;
+    Ok((hub, owner, dir))
+}
+
+async fn status(owner: &TestClient, machine: Uuid) -> String {
+    let view = inventory(owner).await;
+    view["legacy_polling"]["machines"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["machine_id"] == json!(machine))
+        .unwrap()["status"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[sqlx::test(migrations = false)]
+async fn stale_challenges_and_lost_worker_marker_require_new_checks(pool: PgPool) -> Result {
+    let (hub, owner, _dir) = owner_upgrade(&pool).await?;
+    assert_eq!(status(&owner, LEGACY).await, "offline");
+    let unsupported = open_link(&hub, LEGACY, Uuid::now_v7(), Some("owner"), false).await?;
+    assert_eq!(status(&owner, LEGACY).await, "unsupported");
+    drop(unsupported);
+    let id = Uuid::now_v7();
+    let link = open_link(&hub, LEGACY, id, None, true).await?;
+    assert_eq!(status(&owner, LEGACY).await, "uncertain");
+    hub.registry.set_legacy_go_account(&link.lease, "").await;
+    let marker = Uuid::now_v7();
+    replay(&owner, &decision(&owner, LEGACY, "begin").await).await;
+    drain_machine(&hub, &link, "", marker).await?;
+    let expired = decision(&owner, LEGACY, "confirm_extinction").await;
+    sqlx::query("update go_legacy_retirement set expires_at=clock_timestamp()-interval '1 second'")
+        .execute(&pool)
+        .await?;
+    assert_eq!(put(&owner, &expired).await, 409);
+    replay(&owner, &decision(&owner, LEGACY, "begin").await).await;
+    drain_machine(&hub, &link, "", marker).await?;
+    let stale = decision(&owner, LEGACY, "confirm_extinction").await;
+    sqlx::query(
+        "update go_legacy_drain set exposure_generation=gen_random_uuid()
+        where machine_id=$1 and account='owner'",
+    )
+    .bind(LEGACY)
+    .execute(&pool)
+    .await?;
+    assert_eq!(put(&owner, &stale).await, 409);
+    replay(&owner, &decision(&owner, LEGACY, "begin").await).await;
+    drain_machine(&hub, &link, "", marker).await?;
+    let current = decision(&owner, LEGACY, "confirm_extinction").await;
+    assert_eq!(put(&owner, &stale).await, 409);
+    assert_eq!(put(&owner, &expired).await, 409);
+    replay(&owner, &current).await;
+    drain_machine(&hub, &link, "", marker).await?;
+    assert_eq!(status(&owner, LEGACY).await, "confirmed");
+    drop(link);
+    let again = open_link(&hub, LEGACY, id, None, true).await?;
+    hub.registry.set_legacy_go_account(&again.lease, "").await;
+    assert_eq!(status(&owner, LEGACY).await, "awaiting_ack");
+    drain_machine(&hub, &again, "", Uuid::now_v7()).await?;
+    assert_eq!(status(&owner, LEGACY).await, "recheck");
+    assert_eq!(put(&owner, &current).await, 409);
+    sqlx::query("delete from go_legacy_drain where account='' and machine_id=$1")
+        .bind(LEGACY)
+        .execute(&pool)
+        .await?;
+    assert_eq!(status(&owner, LEGACY).await, "uncertain");
+    let deleted = Uuid::now_v7();
+    sqlx::query("insert into go_legacy_drain(owner_id,machine_id,account,untracked,historical) values($1,$2,'',true,true)")
+        .bind(OWNER).bind(deleted).execute(&pool).await?;
+    assert_eq!(status(&owner, deleted).await, "deleted");
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn lost_admission_fence_never_reopens_old_admissions(pool: PgPool) -> Result {
+    let (hub, owner, _dir) = owner_upgrade(&pool).await?;
+    let link = connect(&hub, LEGACY, Some("owner"), true).await?;
+    replay(&owner, &decision(&owner, LEGACY, "begin").await).await;
+    let marker = Uuid::now_v7();
+    drain_machine(&hub, &link, "owner", marker).await?;
+    replay(
+        &owner,
+        &decision(&owner, LEGACY, "confirm_extinction").await,
+    )
+    .await;
+    drain_machine(&hub, &link, "owner", marker).await?;
+    assert_eq!(status(&owner, LEGACY).await, "confirmed");
+    sqlx::query("delete from go_legacy_admission_closed")
+        .execute(&pool)
+        .await?;
+    assert_eq!(status(&owner, LEGACY).await, "recheck");
+    let mut tx = db::begin(&pool).await?;
+    assert!(
+        !legacy_drain::admit_unsuppressible_in_tx(&mut tx, OWNER, SOURCE).await?,
+        "losing the owner fence reopened incompatible admission"
+    );
+    tx.rollback().await?;
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn shutdown_refuses_late_legacy_readings_before_ack(pool: PgPool) -> Result {
+    let (hub, owner, _dir) = owner_upgrade(&pool).await?;
+    let old = connect(&hub, LEGACY, Some("owner"), true).await?;
+    let at: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&pool)
+        .await?;
+    hub.registry
+        .observe_clock(LEGACY, at.timestamp_millis() as u64, at);
+    let report = |used_permille, at: DateTime<Utc>| pb::LimitsReport {
+        observations: vec![pb::LimitObservation {
+            provider: "opencode".into(),
+            account: "owner".into(),
+            window: pb::LimitWindow::FiveHour as i32,
+            used_permille,
+            resets_at_ms: (at + Duration::hours(2)).timestamp_millis() as u64,
+            observed_machine_ms: at.timestamp_millis() as u64,
+            data_confidence: pb::LimitDataConfidence::Exact as i32,
+        }],
+        ..Default::default()
+    };
+    let used = || {
+        sqlx::query_scalar::<_,i32>("select five_hour_used_permille::integer from provider_limits where provider='opencode' and account='owner'").fetch_one(&pool)
+    };
+    hub.ingest
+        .limits_report_on_connection(LEGACY, old.id, report(801, at - Duration::seconds(2)))
+        .await?;
+    assert_eq!(used().await?, 801);
+    replay(&owner, &decision(&owner, LEGACY, "begin").await).await;
+    hub.ingest
+        .limits_report_on_connection(LEGACY, old.id, report(851, at))
+        .await?;
+    assert_eq!(
+        used().await?,
+        801,
+        "late legacy reading replaced the retained value"
+    );
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn lost_shutdown_record_cannot_reopen_legacy_address(pool: PgPool) -> Result {
+    let (hub, owner, _dir) = owner_upgrade(&pool).await?;
+    let _old = connect(&hub, LEGACY, Some("owner"), true).await?;
+    let channel = hub.registry.legacy_control_channel(LEGACY).unwrap();
+    let mut conn = pool.acquire().await?;
+    assert!(
+        limits::legacy_limits_address_allowed(&mut conn, LEGACY, "opencode", "owner", &channel)
+            .await?
+    );
+    replay(&owner, &decision(&owner, LEGACY, "begin").await).await;
+    sqlx::query("delete from go_legacy_shutdown where machine_id=$1")
+        .bind(LEGACY)
+        .execute(&mut *conn)
+        .await?;
+    assert!(
+        !limits::legacy_limits_address_allowed(&mut conn, LEGACY, "opencode", "owner", &channel)
+            .await?,
+        "losing the shutdown row reopened legacy polling"
+    );
+    assert_eq!(status(&owner, LEGACY).await, "uncertain");
+    Ok(())
+}

@@ -10,8 +10,9 @@ use std::{
 use canterlot_journal::TruncationDecision;
 use canterlot_proto::{
     limits::{
-        CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1, MAX_EVENT_BATCH_BYTES, MAX_MESSAGE_BYTES,
-        PROTOCOL_VERSION, check_record_batch, valid_go_legacy_drain,
+        CAPABILITY_GO_LEGACY_SHUTDOWN_V1, CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,
+        MAX_EVENT_BATCH_BYTES, MAX_MESSAGE_BYTES, PROTOCOL_VERSION, check_record_batch,
+        valid_go_legacy_drain,
     },
     release::ReleaseGates,
     worker::v1::{
@@ -597,6 +598,7 @@ fn advertised_capabilities_with(
         capabilities.push(CAPABILITY_GO_USAGE_POLL_V1.to_owned());
         capabilities.push(CAPABILITY_GO_LEGACY_SUPPRESSION_V1.to_owned());
         capabilities.push(CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1.to_owned());
+        capabilities.push(CAPABILITY_GO_LEGACY_SHUTDOWN_V1.to_owned());
     }
     capabilities
 }
@@ -1258,6 +1260,42 @@ enum PollKind {
     OwnerRefresh,
 }
 
+const LEGACY_GO_RETIRED: &str = "legacy-go-retired";
+
+fn legacy_go_retired(dir: &Path) -> bool {
+    !matches!(fs::symlink_metadata(dir.join(LEGACY_GO_RETIRED)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
+}
+
+// Новая отметка получает новый UUID. Потеря файла между подключениями
+// требует повторной проверки владельцем, даже при том же журнале.
+fn persist_legacy_shutdown(dir: &Path) -> std::io::Result<String> {
+    use std::io::{Error, ErrorKind, Write};
+    let path = dir.join(LEGACY_GO_RETIRED);
+    let fence = match fs::File::create_new(&path) {
+        Ok(mut file) => {
+            let fence = Uuid::now_v7().to_string();
+            file.write_all(fence.as_bytes())?;
+            file.sync_all()?;
+            fence
+        }
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            let meta = fs::symlink_metadata(&path)?;
+            if !meta.is_file() || meta.len() != 36 {
+                return Err(ErrorKind::InvalidData.into());
+            }
+            let fence = fs::read_to_string(&path)?;
+            if !Uuid::parse_str(&fence).is_ok_and(|id| !id.is_nil() && id.to_string() == fence) {
+                return Err(Error::from(ErrorKind::InvalidData));
+            }
+            fs::File::open(&path)?.sync_all()?;
+            fence
+        }
+        Err(e) => return Err(e),
+    };
+    fs::File::open(dir)?.sync_all()?;
+    Ok(fence)
+}
+
 const LEGACY_GO_IN_FLIGHT: &str = "legacy-go-in-flight";
 
 enum LegacyGoUncertain {
@@ -1301,6 +1339,10 @@ async fn legacy_go_poll(
     source: std::sync::Arc<dyn crate::machine::limits::LimitsSource>,
     kind: PollKind,
 ) -> crate::machine::limits::LimitsFetch {
+    // В очереди могла остаться операция с предыдущего подключения.
+    if legacy_go_retired(&data_dir) {
+        return Default::default();
+    }
     let path = data_dir.join(LEGACY_GO_IN_FLIGHT);
     let begin = path.clone();
     let dir = data_dir.clone();
@@ -3897,7 +3939,16 @@ impl Worker {
                 .capabilities
                 .iter()
                 .any(|cap| cap == CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1);
-        let legacy_go_gate = if go_suppression_enabled {
+        let shutdown_enabled = go_drain_enabled
+            && accepted
+                .capabilities
+                .iter()
+                .any(|c| c == CAPABILITY_GO_LEGACY_SHUTDOWN_V1);
+        let mut shutdown_fence = None;
+        let legacy_go_gate = if legacy_go_retired(&self.config.data_dir) {
+            self.limits_cache.clear("opencode");
+            crate::machine::limits::LegacyOpencodeGate::retired()
+        } else if go_suppression_enabled {
             crate::machine::limits::LegacyOpencodeGate::awaiting_status()
         } else {
             crate::machine::limits::LegacyOpencodeGate::disabled()
@@ -3910,11 +3961,12 @@ impl Worker {
         }
         let legacy_opencode_account = self.config.opencode.as_ref().map(|cfg| cfg.account.clone());
         let mut legacy_go_account_outbound = legacy_opencode_account
-            .as_ref()
+            .clone()
+            .or_else(|| shutdown_enabled.then(String::new))
             .filter(|_| go_suppression_enabled)
             .map(|account| ControlUp {
                 msg: Some(control_up::Msg::GoLegacyAccount(GoLegacyAccount {
-                    account: account.clone(),
+                    account,
                 })),
             });
         #[cfg(feature = "test-seams")]
@@ -4503,13 +4555,24 @@ impl Worker {
             let running_legacy_account = legacy_go_operation
                 .as_ref()
                 .map(|(_, account, _)| account.clone());
+            let machine_draining = pending_go_drain
+                .as_ref()
+                .is_some_and(|request: &GoLegacyDrain| request.machine_shutdown);
+            let legacy_busy = legacy_go_uncertain.is_some() || running_legacy_account.is_some();
             let legacy_blocks_account = |account: &str| {
+                if machine_draining {
+                    return legacy_busy;
+                }
                 legacy_go_uncertain.is_some_and(|uncertain| uncertain.concerns(account))
                     || running_legacy_account.as_deref() == Some(account)
             };
-            let go_drain_ready = pending_go_drain
-                .as_ref()
-                .is_some_and(|request: &GoLegacyDrain| !legacy_blocks_account(&request.account));
+            let go_drain_ready =
+                pending_go_drain
+                    .as_ref()
+                    .is_some_and(|request: &GoLegacyDrain| {
+                        !legacy_blocks_account(&request.account)
+                            && (!request.machine_shutdown || shutdown_fence.is_some())
+                    });
             let can_send = heartbeat_outbound.is_some()
                 || go_drain_ready
                 || legacy_go_account_outbound.is_some()
@@ -4612,10 +4675,22 @@ impl Worker {
                         Some(control_down::Msg::GoLegacyDrain(request)) if go_drain_enabled => {
                             if valid_go_legacy_drain(&request)
                                 && request.connection_id == hello.connection_id
-                                && legacy_opencode_account.as_deref() == Some(request.account.as_str())
+                                && (if request.machine_shutdown {
+                                    shutdown_enabled && legacy_opencode_account.as_deref().unwrap_or_default() == request.account
+                                } else {
+                                    !machine_draining && legacy_opencode_account.as_deref() == Some(request.account.as_str())
+                                })
                             {
                                 legacy_go_gate.apply_status(true, true);
                                 self.limits_cache.clear("opencode");
+                                if request.machine_shutdown {
+                                    let dir = self.config.data_dir.clone();
+                                    shutdown_fence = tokio::task::spawn_blocking(move || persist_legacy_shutdown(&dir))
+                                        .await.ok().and_then(Result::ok);
+                                    if shutdown_fence.is_none() {
+                                        tracing::error!(kind="legacy_shutdown_failed", "cannot persist legacy polling shutdown");
+                                    }
+                                }
                                 pending_go_drain = Some(request);
                                 #[cfg(feature = "test-seams")]
                                 if let Some(watch) = &legacy_go_status_watch {
@@ -5040,6 +5115,7 @@ impl Worker {
                     else if let Some(message)=legacy_go_account_outbound.take() {selected=Some(message);}
                     else if go_drain_ready {selected=Some(ControlUp {
                         msg: Some(control_up::Msg::GoLegacySuppressionAck(GoLegacySuppressionAck {
+                            worker_fence: if machine_draining { shutdown_fence.take().unwrap_or_default() } else { String::new() },
                             request: pending_go_drain.take(),
                         })),
                     });}

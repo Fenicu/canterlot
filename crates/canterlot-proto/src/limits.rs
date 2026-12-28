@@ -316,11 +316,12 @@ pub fn valid_go_legacy_suppression(status: &GoLegacySuppression) -> bool {
     valid_account(&status.account)
 }
 
+pub const CAPABILITY_GO_LEGACY_SHUTDOWN_V1: &str = "go_legacy_shutdown_v1";
 pub const CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1: &str = "go_legacy_suppression_ack_v1";
 
 /// Проверка формы запроса. Принимающая сторона отдельно сверяет сеанс и пару.
 pub fn valid_go_legacy_drain(request: &crate::worker::v1::GoLegacyDrain) -> bool {
-    valid_account(&request.account)
+    (valid_account(&request.account) || (request.machine_shutdown && request.account.is_empty()))
         && valid_go_pin_uuid(&request.connection_id)
         && valid_go_pin_uuid(&request.request_id)
 }

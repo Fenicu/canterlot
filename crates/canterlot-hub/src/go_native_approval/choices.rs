@@ -138,14 +138,12 @@ async fn pairing(
         return Ok(Pairing::Blocked(Unapproved));
     };
     let account = &entry.usage_source;
-    let activation = go_usage::load_named_activation_in_tx(conn, scope.owner, account).await?;
-    let measured_epoch = match activation.as_ref().and_then(|row| row.activation_epoch) {
-        Some(epoch) if named_reading(conn, &binding, &receipt, reading).await? => Some(epoch),
+    let verified = verified_activation_in_tx(conn, registry, scope, account).await?;
+    let measured_epoch = match verified {
+        Some((epoch, _)) if named_reading(conn, &binding, &receipt, reading).await? => Some(epoch),
         _ => None,
     };
-    let free_epoch = if let Some(activation) = activation.as_ref()
-        && let Some((epoch, _)) =
-            verified_activation_in_tx(conn, scope, account, activation).await?
+    let free_epoch = if let Some((epoch, _)) = verified
         && go_usage::has_unique_poll_declaration_in_tx(conn, scope.owner, account, scope.machine)
             .await?
     {

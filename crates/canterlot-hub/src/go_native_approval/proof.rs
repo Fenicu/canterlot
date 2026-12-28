@@ -80,10 +80,15 @@ pub struct ExecutionProof {
 /// Текущая активация должна назначать эту машину и завершить старую эпоху.
 pub(super) async fn verified_activation_in_tx(
     conn: &mut PgConnection,
+    registry: &Registry,
     scope: Scope,
     account: &str,
-    activation: &go_usage::NamedActivation,
 ) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
+    let Some(activation) =
+        go_usage::load_named_activation_in_tx(conn, scope.owner, account).await?
+    else {
+        return Ok(None);
+    };
     let (Some(epoch), Some(confirmation)) =
         (activation.activation_epoch, activation.confirmation_id)
     else {
@@ -92,8 +97,15 @@ pub(super) async fn verified_activation_in_tx(
     if epoch.is_nil()
         || confirmation.is_nil()
         || activation.polling_machine_id != Some(scope.machine)
-        || !legacy_drain::cutover_matches_in_tx(conn, scope.owner, account, true, Some(epoch))
-            .await?
+        || !legacy_drain::cutover_in_tx(
+            conn,
+            Some(registry),
+            scope.owner,
+            account,
+            true,
+            Some(epoch),
+        )
+        .await?
     {
         return Ok(None);
     }
@@ -220,12 +232,8 @@ pub async fn prove_execution_in_tx(
     };
 
     let account = &binding.pins.usage_source;
-    let Some(activation) = go_usage::load_named_activation_in_tx(tx, scope.owner, account).await?
-    else {
-        return Ok(None);
-    };
     let Some((epoch, confirmation)) =
-        verified_activation_in_tx(tx, scope, account, &activation).await?
+        verified_activation_in_tx(tx, registry, scope, account).await?
     else {
         return Ok(None);
     };

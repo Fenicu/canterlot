@@ -13,6 +13,7 @@ use crate::{
         owner::{self, GoNativePairDecision},
     },
     go_policy::GoPolicyError,
+    go_sources::legacy_polling::{self, GoLegacyDecision},
     go_sources::{
         self, GoAccountPermissionsBody, GoAccountPermissionsView, GoAccountsView,
         GoConversionConfirmBody, GoConversionPreviewBody, GoConversionPreviewView, GoSourcesError,
@@ -29,6 +30,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(read))
         .routes(routes!(put_native_pair))
+        .routes(routes!(put_legacy_polling))
         .routes(routes!(put_permissions))
         .routes(routes!(put_turn_cost))
         .routes(routes!(preview_conversion))
@@ -88,19 +90,64 @@ struct PermissionsWrite {
 
 #[utoipa::path(get,path="/api/v1/go-accounts",tag="limits",responses((status=200,description="Источники, права и готовность именованных пар OpenCode Go",body=GoAccountsView)))]
 async fn read(State(s): State<AppState>, o: Owner) -> Result<Json<GoAccountsView>, ApiError> {
-    Ok(Json(
-        go_sources::owner_inventory(
-            &s.pool,
-            o.owner_id,
-            Utc::now(),
-            &s.limits,
-            s.release
-                .go_native_execution()
-                .then_some((&s.registry, s.installation.restore_generation)),
-        )
-        .await
-        .map_err(map_error)?,
-    ))
+    let mut view = go_sources::owner_inventory(
+        &s.pool,
+        o.owner_id,
+        Utc::now(),
+        &s.limits,
+        s.release
+            .go_native_execution()
+            .then_some((&s.registry, s.installation.restore_generation)),
+    )
+    .await
+    .map_err(map_error)?;
+    if s.release.go_direct_poll() && o.owner_id == s.installation.owner_id {
+        let mut tx =
+            crate::db::begin_with(&s.pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+                .await?;
+        let preview = legacy_polling::inventory(&mut tx, &s.registry, s.installation).await?;
+        tx.commit().await?;
+        if !preview.machines.is_empty() {
+            view.legacy_polling = Some(preview);
+        }
+    }
+    Ok(Json(view))
+}
+
+#[utoipa::path(put,path="/api/v1/go-accounts/legacy-polling",tag="limits",
+    params(("Idempotency-Key"=String,Header)),request_body=GoLegacyDecision,
+    responses((status=204,description="Решение принято. Перечитайте обзор"),
+    (status=409,description="Состояние изменилось или проверка невозможна",body=super::error::ErrorEnvelope),
+    (status=422,description="Некорректное решение",body=super::error::ErrorEnvelope)))]
+async fn put_legacy_polling(
+    State(s): State<AppState>,
+    o: Owner,
+    IdempotencyKey(key): IdempotencyKey,
+    ApiJson(body): ApiJson<GoLegacyDecision>,
+) -> Result<StatusCode, ApiError> {
+    if !s.release.go_direct_poll() || o.owner_id != s.installation.owner_id {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
+    let registry = s.registry.clone();
+    let installation = s.installation;
+    let request = body.clone();
+    idempotency::run_in_tx(
+        &s.pool,
+        o.owner_id,
+        &key,
+        "put_legacy_polling",
+        &request,
+        None,
+        move |conn| {
+            Box::pin(async move {
+                legacy_polling::decide(conn, &registry, installation, &body)
+                    .await
+                    .map_err(map_error)
+            })
+        },
+    )
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 #[utoipa::path(put,path="/api/v1/go-accounts/{account}/permissions",tag="limits",params(("account"=String,Path),("Idempotency-Key"=String,Header)),request_body=GoAccountPermissionsBody,responses((status=200,description="Постоянные права пары сохранены",body=GoAccountPermissionsView),(status=409,description="Ревизия прав устарела",body=super::error::ErrorEnvelope),(status=422,description="Негодный запрос прав",body=super::error::ErrorEnvelope)))]

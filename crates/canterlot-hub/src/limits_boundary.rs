@@ -473,7 +473,7 @@ pub(crate) async fn dispatch_poll_limits(
             PollRequest::NoMachine
         });
     };
-    let Some(meta) = registry.reserve_poll_order(
+    let Some(mut meta) = registry.reserve_poll_order(
         channel.machine_id,
         channel.incarnation,
         channel.report_generation,
@@ -508,11 +508,10 @@ pub(crate) async fn dispatch_poll_limits(
     let allowed = limits::legacy_queued_channel_allowed_in_tx(
         &mut tx,
         registry,
-        channel.machine_id,
-        channel.connection_id,
-        channel.incarnation,
+        &channel,
         provider,
         account,
+        &mut meta.controlled_poll,
     )
     .await?;
     if !allowed
@@ -548,6 +547,9 @@ pub(crate) async fn dispatch_poll_limits(
         permit,
         command,
     ) {
+        if let Some(poll) = meta.controlled_poll {
+            crate::go_usage::legacy_drain::settle_poll(pool, poll, false).await;
+        }
         if let Err(error) = limits::release_poll_claim(pool, provider, account, now).await {
             tracing::warn!(
                 kind = "poll_claim_release_failed",

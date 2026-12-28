@@ -2305,6 +2305,7 @@ mod legacy_go_suppression_tests {
             .await;
         assert_eq!(next_call(&mut calls).await, ("claude".into(), false, true));
         let drain = GoLegacyDrain {
+            machine_shutdown: false,
             account: "legacy-a".into(),
             connection_id: hello.connection_id.clone(),
             request_id: uuid::Uuid::now_v7().to_string(),
@@ -2438,6 +2439,96 @@ mod legacy_go_suppression_tests {
         assert_eq!(result.attempt, poll.attempt);
         assert_eq!(result.restore_generation, poll.restore_generation);
         assert_eq!(result.connection_id, poll.connection_id);
+    }
+
+    #[tokio::test]
+    async fn retired_machine_never_starts_legacy_reader_after_restart() {
+        use crate::session::{PollKind, legacy_go_poll};
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("legacy-go-retired"), "closed").unwrap();
+        let (calls, received) = mpsc::unbounded_channel();
+        let source = Arc::new(SpySource {
+            calls,
+            gate: Arc::new(tokio::sync::Mutex::new(())),
+        });
+        for (account, kind) in [
+            ("owner", PollKind::Idle),
+            ("other", PollKind::Hub),
+            ("main", PollKind::OwnerRefresh),
+        ] {
+            legacy_go_poll(root.path().into(), account.into(), source.clone(), kind).await;
+        }
+        assert!(
+            received.is_empty(),
+            "retired machine invoked a legacy reader"
+        );
+    }
+
+    #[tokio::test]
+    async fn machine_shutdown_drains_and_survives_reconnect() {
+        use canterlot_proto::{
+            limits::{CAPABILITY_GO_LEGACY_SHUTDOWN_V1, CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1},
+            worker::v1::GoLegacyDrain,
+        };
+        let mut caps = both_caps();
+        caps.extend([
+            CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1.into(),
+            CAPABILITY_GO_LEGACY_SHUTDOWN_V1.into(),
+        ]);
+        let (mut worker, mut calls, gate, mut status) =
+            live_worker(caps, ReleaseMode::Release).await;
+        let hello = next_hello(&mut worker.hub).await;
+        assert!(
+            hello
+                .optional_capabilities
+                .iter()
+                .any(|c| c == CAPABILITY_GO_LEGACY_SHUTDOWN_V1)
+        );
+        send_status(&worker.hub, "legacy-a", false).await;
+        let held = gate.lock().await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "opencode");
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        let request = GoLegacyDrain {
+            machine_shutdown: true,
+            account: "legacy-a".into(),
+            connection_id: hello.connection_id,
+            request_id: uuid::Uuid::now_v7().to_string(),
+        };
+        worker
+            .hub
+            .send(ControlDown {
+                msg: Some(control_down::Msg::GoLegacyDrain(request.clone())),
+            })
+            .await;
+        wait_status(&mut status, true).await;
+        let marker = worker.hub.config.data_dir.join("legacy-go-retired");
+        let fence = std::fs::read_to_string(&marker).unwrap();
+        assert!(uuid::Uuid::parse_str(&fence).is_ok());
+        drop(held);
+        let ack = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let support::Observed::Control(message) = worker.hub.event().await
+                    && let Some(control_up::Msg::GoLegacySuppressionAck(ack)) = message.msg
+                {
+                    break ack;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(ack.request, Some(request));
+        assert_eq!(ack.worker_fence, fence);
+        worker.hub.fail(tonic::Status::unavailable("drop")).await;
+        let _ = next_hello(&mut worker.hub).await;
+        wait_live(&mut worker).await;
+        send_status(&worker.hub, "legacy-a", false).await;
+        send_poll(&worker.hub, "opencode", "legacy-a").await;
+        send_poll(&worker.hub, "claude", "legacy-a").await;
+        assert_eq!(next_call(&mut calls).await.0, "claude");
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), fence);
+        stop(worker).await;
     }
 
     #[test]

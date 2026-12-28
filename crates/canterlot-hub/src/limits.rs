@@ -3163,7 +3163,8 @@ pub(crate) async fn legacy_limits_address_allowed_inner(
             "select exists(
                select 1 from machines m
                  join quota_pair_lifecycle l on l.owner_id=m.owner_id
-                where m.id=$1 and l.provider='opencode' and l.account=$2 and l.mode='named')",
+                where m.id=$1 and l.provider='opencode' and l.account=$2 and l.mode='named')
+           or exists(select from go_legacy_shutdown_scope where machine_id=$1)",
         )
         .bind(machine_id)
         .bind(account)
@@ -3224,12 +3225,14 @@ pub(crate) async fn legacy_poll_channel(
 pub(crate) async fn legacy_queued_channel_allowed_in_tx(
     conn: &mut PgConnection,
     registry: &Registry,
-    machine_id: Uuid,
-    connection_id: Uuid,
-    incarnation: Uuid,
+    reserved: &LegacyControlChannel,
     provider: &str,
     account: &str,
+    controlled: &mut Option<crate::go_usage::legacy_drain::ControlledPoll>,
 ) -> Result<bool, sqlx::Error> {
+    let machine_id = reserved.machine_id;
+    let connection_id = reserved.connection_id;
+    let incarnation = reserved.incarnation;
     let Some(channel) = registry.legacy_control_channel_for_connection(machine_id, connection_id)
     else {
         return Ok(false);
@@ -3276,7 +3279,11 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
     else {
         return Ok(false);
     };
-    if let Err(error) = crate::go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, account).await {
+    let lock = async {
+        crate::go_usage::legacy_drain::lock_owner_in_tx(conn, owner_id).await?;
+        crate::go_usage::lock_poll_pair_in_tx(conn, owner_id, account).await
+    };
+    if let Err(error) = lock.await {
         if error
             .as_database_error()
             .and_then(|error| error.code())
@@ -3291,7 +3298,8 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
         "select exists(
            select 1 from machines m
              join quota_pair_lifecycle l on l.owner_id=m.owner_id
-            where m.id=$1 and l.provider='opencode' and l.account=$2 and l.mode='named')",
+            where m.id=$1 and l.provider='opencode' and l.account=$2 and l.mode='named')
+           or exists(select from go_legacy_shutdown_scope where machine_id=$1)",
     )
     .bind(machine_id)
     .bind(account)
@@ -3329,8 +3337,14 @@ pub(crate) async fn legacy_queued_channel_allowed_in_tx(
         .capabilities
         .iter()
         .any(|cap| cap == canterlot_proto::limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1);
-    crate::go_usage::legacy_drain::record_exposure_in_tx(
-        conn, owner_id, machine_id, account, untracked,
+    *controlled = crate::go_usage::legacy_drain::reserve_poll_in_tx(
+        conn,
+        registry,
+        owner_id,
+        machine_id,
+        incarnation,
+        account,
+        untracked,
     )
     .await?;
     Ok(true)
@@ -3414,7 +3428,8 @@ pub(crate) async fn legacy_queued_delivery_state(
             "select exists(
                select 1 from machines m
                  join quota_pair_lifecycle l on l.owner_id=m.owner_id
-                where m.id=$1 and l.provider='opencode' and l.account=$2 and l.mode='named')",
+                where m.id=$1 and l.provider='opencode' and l.account=$2 and l.mode='named')
+           or exists(select from go_legacy_shutdown_scope where machine_id=$1)",
         )
         .bind(machine_id)
         .bind(account)

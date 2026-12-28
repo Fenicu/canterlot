@@ -234,7 +234,7 @@ impl Approved {
         let accounts: std::collections::BTreeSet<_> =
             self.choices.iter().map(|m| &m.choice.account).collect();
         for account in accounts {
-            go_usage::lock_poll_pair_in_tx(tx, owner, account).await?;
+            crate::go_usage::lock_poll_pair_in_tx(tx, owner, account).await?;
         }
         let mut candidates = Vec::new();
         for member in &self.choices {

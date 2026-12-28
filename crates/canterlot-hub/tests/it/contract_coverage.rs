@@ -1146,6 +1146,7 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
     });
     let mut go_confirm_changed = go_confirm.clone();
     go_confirm_changed["expected"]["snapshot_attempt"] = json!(999);
+    let shutdown_path = "/api/v1/go-accounts/legacy-polling";
     let native_pair_path = "/api/v1/go-accounts/native-pair";
     let native_start_path = "/api/v1/conversations/go-native";
     let native_auto_path = "/api/v1/conversations/go-native-auto";
@@ -1804,6 +1805,8 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
     assert!(fixtures.insert(("POST".into(), native_auto_path.into())));
     // Подтверждение и точный повтор по живому профилю проверяет owner_pairs.
     assert!(fixtures.insert(("PUT".into(), native_pair_path.into())));
+    // Успех и повтор обеих стадий проверяет переход с пробных опросов.
+    assert!(fixtures.insert(("PUT".into(), shutdown_path.into())));
     let without: Vec<_> = mutating.difference(&fixtures).collect();
     assert!(
         without.is_empty(),
@@ -1825,6 +1828,23 @@ async fn every_mutating_endpoint_records_its_key_once_across_the_whole_api() {
     };
     let error_code = |r: &TestResponse| r.json::<Value>()["error"]["code"].clone();
     let mut checked = BTreeMap::new();
+    let invalid = json!({"action":"begin","machine_id":machine,"revision":"stale"});
+    let missing = client
+        .send(Method::PUT, shutdown_path, None, Some(invalid.clone()))
+        .await;
+    assert_eq!(missing.status, 400);
+    let stale = client
+        .send(
+            Method::PUT,
+            shutdown_path,
+            Some("whole_api_shutdown"),
+            Some(invalid),
+        )
+        .await;
+    assert_eq!(stale.status, 409);
+    assert_eq!(error_code(&stale), "go_accounts_conflict");
+    assert_eq!(keys("whole_api_shutdown").await, 0);
+    checked.insert(format!("PUT {shutdown_path}"), stale.status.as_u16());
     let pair_key = "whole_api_native_pair";
     let pair_body = json!({"action":"confirm","revision":"Z".repeat(43)});
     let missing = client

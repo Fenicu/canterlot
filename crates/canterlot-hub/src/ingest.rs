@@ -5088,7 +5088,7 @@ impl Ingest {
                         stamp_limits_report(&mut *conn, machine_id, &initial_scope, &raw).await?,
                     );
                 }
-                let frozen_ref = frozen.as_ref().expect("frozen limits report");
+                let frozen_ref = frozen.as_mut().expect("frozen limits report");
                 let mut providers: BTreeSet<(String, String)> = BTreeSet::new();
                 for (o, _) in &frozen_ref.observations {
                     providers.insert((o.provider.clone(), o.account.clone()));
@@ -5101,6 +5101,26 @@ impl Ingest {
                 }
                 for (provider, account) in &frozen_ref.machine_pairs {
                     providers.insert((provider.clone(), account.clone()));
+                }
+                if providers.iter().any(|(provider, _)| provider == "opencode") {
+                    use crate::go_usage::legacy_drain::shutdown;
+                    shutdown::lock_intake(conn, machine_id, false).await?;
+                    if shutdown::closed(conn, machine_id).await? {
+                        providers.retain(|(provider, _)| provider != "opencode");
+                        frozen_ref
+                            .observations
+                            .retain(|(o, _)| o.provider != "opencode");
+                        frozen_ref
+                            .absences
+                            .retain(|(provider, ..)| provider != "opencode");
+                        frozen_ref
+                            .plans
+                            .retain(|(provider, ..)| provider != "opencode");
+                        frozen_ref.metadata_accounts.remove("opencode");
+                        frozen_ref
+                            .machine_pairs
+                            .retain(|(provider, _)| provider != "opencode");
+                    }
                 }
                 for (provider, account) in &providers {
                     limits::lock_provider(&mut *conn, provider, account).await?;

@@ -859,6 +859,7 @@ impl HubGrpc {
         journal_id: Uuid,
         credential: Vec<u8>,
         unsuppressible_legacy: bool,
+        shutdown_capable: bool,
     ) -> Result<
         Result<
             (
@@ -919,6 +920,15 @@ impl HubGrpc {
                 .await
                 .map_err(|_| Status::internal("database"))?;
             return Ok(Err(rejection(RejectReason::LocalStateReset)));
+        }
+        if !shutdown_capable
+            && crate::go_usage::legacy_drain::shutdown::closed(&mut tx, machine_id)
+                .await
+                .map_err(|_| Status::internal("legacy shutdown store failed"))?
+        {
+            let mut denied = rejection(RejectReason::ProtocolIncompatible);
+            denied.detail = "This machine requires persistent OpenCode polling shutdown".into();
+            return Ok(Err(denied));
         }
         if unsuppressible_legacy
             && !crate::go_usage::legacy_drain::admit_unsuppressible_in_tx(
@@ -1101,6 +1111,14 @@ impl HubGrpc {
         {
             capabilities
                 .push(canterlot_proto::limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1.into());
+            let shutdown = canterlot_proto::limits::CAPABILITY_GO_LEGACY_SHUTDOWN_V1;
+            if hello
+                .optional_capabilities
+                .iter()
+                .any(|cap| cap == shutdown)
+            {
+                capabilities.push(shutdown.into());
+            }
         }
 
         capabilities

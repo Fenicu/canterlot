@@ -20,6 +20,7 @@ const api = vi.hoisted(() => ({
   getGoAccounts: vi.fn(),
   putGoPermissions: vi.fn(),
   putGoNativePair: vi.fn(),
+  putGoLegacyDecision: vi.fn(),
   putGoSelectionSettings: vi.fn(),
   previewGoConversion: vi.fn(),
   confirmGoConversion: vi.fn(),
@@ -226,6 +227,7 @@ beforeEach(() => {
   api.getGoAccounts.mockReset();
   api.putGoPermissions.mockReset();
   api.putGoNativePair.mockReset();
+  api.putGoLegacyDecision.mockReset();
   api.putGoSelectionSettings.mockReset();
   api.previewGoConversion.mockReset();
   api.confirmGoConversion.mockReset();
@@ -256,6 +258,55 @@ afterEach(async () => {
 });
 
 describe('GoAccountsSettings owner management', () => {
+  it('separates irreversible shutdown from the current machine checklist and never carries consent forward', async () => {
+    const view = (challenge: string | null) => ({
+      data: {
+        ...settingsView(),
+        legacy_polling: {
+          admission_closed: !!challenge,
+          admission_machines: ['workstation', 'machine-b'],
+          machines: [{
+            machine_id: M1, name: 'workstation', accounts: ['owner'], unknown_addresses: true,
+            status: challenge ? 'check_processes' : 'available', closed: !!challenge,
+            preview: challenge ? null : 'scope', challenge, expires_at: '2026-12-17T10:00:00Z',
+          }],
+        },
+      },
+    });
+    api.getGoAccounts.mockResolvedValueOnce(view(null)).mockResolvedValueOnce(view('first'))
+      .mockResolvedValue(view('second'));
+    const target = await mountSettings();
+    expect(api.putGoLegacyDecision).not.toHaveBeenCalled();
+    const area = () => target.querySelector<HTMLElement>('[data-go-shutdown]')!;
+    expect(area()?.textContent).toContain('machine-b');
+    expect(area().textContent).toContain('owner');
+    button(area(), 'Начать переход')!.click();
+    await settle();
+    expect(api.putGoLegacyDecision).not.toHaveBeenCalled();
+    const begin = button(area(), 'Отключить старый опрос')!;
+    begin.click();
+    begin.click();
+    await settle();
+    expect(api.putGoLegacyDecision).toHaveBeenCalledTimes(1);
+    expect(api.putGoLegacyDecision.mock.calls[0]![0]).toEqual({
+      machine_id: M1, action: 'begin', revision: 'scope',
+    });
+    const check = () => area().querySelector<HTMLInputElement>('input[type=checkbox]')!;
+    expect(check().checked).toBe(false);
+    check().click();
+    await settle();
+    button(target, 'Обновить данные')!.click();
+    await settle();
+    expect(check().checked).toBe(false);
+    check().click();
+    await settle();
+    button(area(), 'Подтвердить проверку')!.click();
+    await settle();
+    expect(api.putGoLegacyDecision.mock.calls[1]![0]).toEqual({
+      machine_id: M1, action: 'confirm_extinction', revision: 'second',
+    });
+  });
+
   it('loads without writes and shows accounts, blockers, pollers, evidence and warnings', async () => {
     const target = await mountSettings();
     expect(api.getGoAccounts).toHaveBeenCalledOnce();

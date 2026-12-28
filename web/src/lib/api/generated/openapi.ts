@@ -1845,6 +1845,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/go-accounts/legacy-polling": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put: operations["put__api_v1_go_accounts_legacy_polling"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/go-accounts/native-pair": {
         parameters: {
             query?: never;
@@ -4695,6 +4711,7 @@ export interface components {
         };
         GoAccountsView: {
             accounts: components["schemas"]["GoAccountView"][];
+            legacy_polling?: components["schemas"]["GoLegacyPolling"] | null;
             /** @description Только GET при открытом выпускном рубильнике нативного запуска. */
             native_choices?: components["schemas"]["GoNativeChoice"][] | null;
             /** @description Предпросмотры профилей и сохранённые решения доступны только владельцу. */
@@ -4832,6 +4849,32 @@ export interface components {
         };
         /** @enum {string} */
         GoIntentKind: "explicit" | "auto";
+        /** @enum {string} */
+        GoLegacyAction: "begin" | "confirm_extinction";
+        GoLegacyDecision: {
+            action: components["schemas"]["GoLegacyAction"];
+            /** Format: uuid */
+            machine_id: string;
+            revision: string;
+        };
+        GoLegacyMachine: {
+            accounts: string[];
+            /** Format: uuid */
+            challenge?: string | null;
+            closed: boolean;
+            expires_at?: string | null;
+            /** Format: uuid */
+            machine_id: string;
+            name?: string | null;
+            preview?: string | null;
+            status: string;
+            unknown_addresses: boolean;
+        };
+        GoLegacyPolling: {
+            admission_closed: boolean;
+            admission_machines: string[];
+            machines: components["schemas"]["GoLegacyMachine"][];
+        };
         GoLegacyScopeView: {
             harness: string;
             /** Format: uuid */
@@ -15727,6 +15770,65 @@ export interface operations {
                 };
             };
             /** @description Негодная цель */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    put__api_v1_go_accounts_legacy_polling: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["GoLegacyDecision"];
+            };
+        };
+        responses: {
+            /** @description Решение принято. Перечитайте обзор */
+            204: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Состояние изменилось или проверка невозможна */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Некорректное решение */
             422: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */

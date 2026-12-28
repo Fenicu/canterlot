@@ -243,6 +243,7 @@ struct SessionEntry {
     report_scopes: Option<Vec<(String, String)>>,
     /// Объявленный на этом соединении прежний адрес OpenCode Go.
     legacy_go_account: Option<String>,
+    legacy_poll_route: Option<LegacyPollRoute>,
     /// Противоречивое повторное объявление закрывает спорный старый OpenCode
     /// на этом соединении.
     legacy_go_disputed: bool,
@@ -382,6 +383,7 @@ pub(crate) struct QuotaFrameMeta {
     pub seq: u64,
     /// Момент резервирования опроса в `limit_polls`; снимки его не занимают.
     pub poll_claim: Option<DateTime<Utc>>,
+    pub controlled_poll: Option<crate::go_usage::legacy_drain::ControlledPoll>,
 }
 
 impl QuotaFrameMeta {
@@ -390,6 +392,7 @@ impl QuotaFrameMeta {
             generation,
             seq,
             poll_claim: None,
+            controlled_poll: None,
         }
     }
 }
@@ -479,6 +482,25 @@ impl SessionEntry {
                 .insert((provider.to_owned(), account.to_owned()), generation);
         }
     }
+}
+
+/// Начало непрерывной серии отчётов об одном точном адресе. Возврат
+/// прежнего адреса после пропуска или спора начинает другую серию.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct LegacyPollRoute {
+    pub owner: Uuid,
+    pub restore: Uuid,
+    pub connection: Uuid,
+    pub incarnation: Uuid,
+    pub account: String,
+    first_generation: u64,
+}
+
+fn exact_legacy_account(scopes: &[(String, String)]) -> Option<&str> {
+    let mut accounts = scopes.iter().filter(|(provider, _)| provider == "opencode");
+    let account = &accounts.next()?.1;
+    (accounts.next().is_none() && canterlot_proto::limits::valid_account(account))
+        .then_some(account)
 }
 
 /// Согласованные возможности, объявленный прежний адрес и отправитель одного
@@ -752,6 +774,8 @@ pub(crate) enum CommandSendError {
 pub struct Registry {
     pub(crate) schedule_release: ReleaseGates,
     entries: Arc<Mutex<HashMap<Uuid, SessionEntry>>>,
+    // Живёт только в экземпляре хаба, чтобы восстановленная база не вернула допуск.
+    legacy_retirement_instance: Uuid,
     timers: HubTimers,
     changes: broadcast::Sender<(Uuid, Availability)>,
     /// Моменты ухода машин, ещё не записанные проекцией. Обрыв короче одного прохода
@@ -847,6 +871,7 @@ impl Registry {
         Self {
             schedule_release: ReleaseGates::RELEASE,
             entries: Arc::new(Mutex::new(HashMap::new())),
+            legacy_retirement_instance: Uuid::now_v7(),
             timers,
             changes: broadcast::channel(256).0,
             disconnects: Arc::default(),
@@ -869,6 +894,67 @@ impl Registry {
             #[cfg(feature = "testkit")]
             limits_snapshot_pauses: Default::default(),
         }
+    }
+
+    pub(crate) fn legacy_retirement_instance(&self) -> Uuid {
+        self.legacy_retirement_instance
+    }
+
+    pub(crate) fn legacy_poll_route(&self, machine: Uuid) -> Option<LegacyPollRoute> {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get_mut(&machine)?;
+        if entry.revoked.load(Ordering::SeqCst)
+            || entry.cancel.is_cancelled()
+            || self.refresh(entry) != Availability::Available
+            || entry.report_apply_pending
+            || entry.report_sync_pending
+            || entry.legacy_go_disputed
+            || entry.legacy_go_suppressed
+            || !entry.legacy_go_status_allowed
+            || ![
+                CAPABILITY_PILOT_V1,
+                CAPABILITY_GO_DECLARATIONS_V1,
+                CAPABILITY_GO_USAGE_POLL_V1,
+                CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
+                canterlot_proto::limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,
+            ]
+            .iter()
+            .all(|cap| entry.capabilities.iter().any(|known| known == *cap))
+        {
+            return None;
+        }
+        let route = entry.legacy_poll_route.as_ref()?;
+        (entry.legacy_go_account.as_deref() == Some(route.account.as_str())).then(|| route.clone())
+    }
+
+    /// Проверяется только после независимого доказательства по всей машине.
+    /// Потеря heartbeat не скрывает известный адрес живого воплощения.
+    pub(crate) fn legacy_retirement_route_drained(
+        &self,
+        machine: Uuid,
+        account: &str,
+        drained_incarnation: Option<Uuid>,
+    ) -> bool {
+        let entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get(&machine) else {
+            return true;
+        };
+        let Some(known) = entry
+            .report_scopes
+            .as_deref()
+            .and_then(exact_legacy_account)
+        else {
+            return false;
+        };
+        !entry.legacy_go_disputed
+            && !entry.report_apply_pending
+            && !entry.report_sync_pending
+            && entry.legacy_go_account.as_deref() == Some(known)
+            && entry
+                .capabilities
+                .iter()
+                .any(|c| c == CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+            && (known != account || drained_incarnation == Some(entry.key))
     }
 
     /// Явная инъекция шва политики в общий реестр для инструментов и очереди.
@@ -1101,6 +1187,23 @@ impl Registry {
         entry.readiness.clear();
         entry.report_generation = entry.report_generation.saturating_add(1);
         let generation = entry.report_generation;
+        entry.legacy_poll_route = exact_legacy_account(&scopes)
+            .zip(publication.restore_generation)
+            .map(|(account, restore)| {
+                let owner = publication.owner_id;
+                entry
+                    .legacy_poll_route
+                    .take()
+                    .filter(|r| r.owner == owner && r.restore == restore && r.account == account)
+                    .unwrap_or_else(|| LegacyPollRoute {
+                        owner,
+                        restore,
+                        account: account.into(),
+                        connection: entry.info.connection_id,
+                        incarnation: entry.key,
+                        first_generation: generation,
+                    })
+            });
         entry.report_scopes = Some(scopes);
         entry.report_sync_pending = true;
         entry.report_dirty_pairs.clear();
@@ -1497,6 +1600,7 @@ impl Registry {
             generation: expected_generation,
             seq,
             poll_claim: Some(claimed_at),
+            controlled_poll: None,
         })
     }
 
@@ -3711,6 +3815,7 @@ impl Registry {
             clock_samples: VecDeque::new(),
             report_scopes: None,
             legacy_go_account: None,
+            legacy_poll_route: None,
             legacy_go_disputed: false,
             legacy_go_suppressed: false,
             report_sync_pending: false,

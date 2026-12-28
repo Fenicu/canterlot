@@ -1881,6 +1881,7 @@ async fn provenance_upgrade_fences_former_legacy_scopes(pool: PgPool) -> TestRes
 
     crate::db::MIGRATOR.run(&pool).await?;
     let mut tx = crate::db::begin(&pool).await?;
+    let registry = crate::session::Registry::new(Default::default());
     let mut readiness = Vec::new();
     for owner in [clean, OWNER, OWNER_B] {
         lock_poll_pair_in_tx(&mut tx, owner, "former-account").await?;
@@ -1898,8 +1899,10 @@ async fn provenance_upgrade_fences_former_legacy_scopes(pool: PgPool) -> TestRes
             activation_epoch: Some(epoch),
             named: true,
         };
-        readiness
-            .push(crate::go_usage::legacy_drain::cutover_ready_in_tx(&mut tx, &candidate).await?);
+        readiness.push(
+            crate::go_usage::legacy_drain::cutover_ready_in_tx(&mut tx, &registry, &candidate)
+                .await?,
+        );
     }
     assert_eq!(
         readiness,
@@ -1973,6 +1976,7 @@ async fn provenance_upgrade_fences_token_reset_before_first_report(pool: PgPool)
 
     crate::db::MIGRATOR.run(&pool).await?;
     let fresh = crate::machines::add(&pool, fresh_owner, "synthetic-fresh").await?;
+    let registry = crate::session::Registry::new(Default::default());
     let mut readiness = Vec::new();
     for (owner, machine) in [
         (pending_owner, pending.machine_id),
@@ -1996,8 +2000,10 @@ async fn provenance_upgrade_fences_token_reset_before_first_report(pool: PgPool)
             activation_epoch: Some(epoch),
             named: true,
         };
-        readiness
-            .push(crate::go_usage::legacy_drain::cutover_ready_in_tx(&mut tx, &candidate).await?);
+        readiness.push(
+            crate::go_usage::legacy_drain::cutover_ready_in_tx(&mut tx, &registry, &candidate)
+                .await?,
+        );
         tx.rollback().await?;
     }
     assert_eq!(

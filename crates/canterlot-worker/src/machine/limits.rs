@@ -251,6 +251,13 @@ enum LegacyOpencodeGateState {
 }
 
 impl LegacyOpencodeGate {
+    /// Локальный запрет переживает замену хаба и откат протокола.
+    pub(crate) fn retired() -> Self {
+        Self {
+            state: Mutex::new(LegacyOpencodeGateState::Suppressed),
+        }
+    }
+
     /// Возможность не согласована: обычный локальный путь не меняется.
     pub fn disabled() -> Self {
         Self {

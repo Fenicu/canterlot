@@ -11624,6 +11624,105 @@
         }
       }
     },
+    "/api/v1/go-accounts/legacy-polling": {
+      "put": {
+        "tags": [
+          "limits"
+        ],
+        "operationId": "put__api_v1_go_accounts_legacy_polling",
+        "parameters": [
+          {
+            "name": "Idempotency-Key",
+            "in": "header",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/GoLegacyDecision"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "204": {
+            "description": "Решение принято. Перечитайте обзор",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            }
+          },
+          "409": {
+            "description": "Состояние изменилось или проверка невозможна",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Некорректное решение",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/go-accounts/native-pair": {
       "put": {
         "tags": [
@@ -25977,6 +26076,16 @@
               "$ref": "#/components/schemas/GoAccountView"
             }
           },
+          "legacy_polling": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/GoLegacyPolling"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "native_choices": {
             "type": [
               "array",
@@ -26481,6 +26590,115 @@
           "explicit",
           "auto"
         ]
+      },
+      "GoLegacyAction": {
+        "type": "string",
+        "enum": [
+          "begin",
+          "confirm_extinction"
+        ]
+      },
+      "GoLegacyDecision": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "action",
+          "revision"
+        ],
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/GoLegacyAction"
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "revision": {
+            "type": "string"
+          }
+        },
+        "additionalProperties": false
+      },
+      "GoLegacyMachine": {
+        "type": "object",
+        "required": [
+          "machine_id",
+          "accounts",
+          "unknown_addresses",
+          "closed",
+          "status"
+        ],
+        "properties": {
+          "accounts": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "challenge": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "closed": {
+            "type": "boolean"
+          },
+          "expires_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "machine_id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "preview": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "status": {
+            "type": "string"
+          },
+          "unknown_addresses": {
+            "type": "boolean"
+          }
+        }
+      },
+      "GoLegacyPolling": {
+        "type": "object",
+        "required": [
+          "admission_closed",
+          "admission_machines",
+          "machines"
+        ],
+        "properties": {
+          "admission_closed": {
+            "type": "boolean"
+          },
+          "admission_machines": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "machines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/GoLegacyMachine"
+            }
+          }
+        }
       },
       "GoLegacyScopeView": {
         "type": "object",

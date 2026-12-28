@@ -188,6 +188,7 @@ message ControlUp {
 // Локальная учётная запись старого канала `opencode`, согласованная воркером
 // для этого соединения. Только выбор строки для ответа; владелец и решение о
 // подавлении берутся хабом из авторизованного соединения и lifecycle.
+// При go_legacy_shutdown_v1 пустая строка явно означает отсутствие адреса.
 message GoLegacyAccount {
   string account = 1;
 }
@@ -2142,10 +2143,14 @@ message GoLegacyDrain {
   string account = 1;
   string connection_id = 2;
   string request_id = 3;
+  // Только с go_legacy_shutdown_v1. Навсегда закрыть все старые адреса машины.
+  bool machine_shutdown = 4;
 }
 
 message GoLegacySuppressionAck {
   GoLegacyDrain request = 1;
+  // UUID долговечной отметки воркера, только при machine_shutdown.
+  string worker_fence = 2;
 }
 
 // Отдельный именованный опрос Go. Личность машины и владельца берётся из

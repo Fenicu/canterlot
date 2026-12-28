@@ -292,7 +292,7 @@ impl GoUsageScheduler {
             super::legacy_drain::lock_owner_in_tx(tx, candidate.owner_id).await?;
         }
         lock_poll_pair_in_tx(tx, candidate.owner_id, &candidate.account).await?;
-        if !super::legacy_drain::cutover_ready_in_tx(tx, candidate).await? {
+        if !super::legacy_drain::cutover_ready_in_tx(tx, &self.registry, candidate).await? {
             return Ok(None);
         }
 

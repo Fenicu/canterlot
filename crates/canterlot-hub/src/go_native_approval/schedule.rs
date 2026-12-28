@@ -14,7 +14,7 @@ use crate::{
     config::LimitsConfig,
     go_accounts, go_declarations,
     go_named::{GoPricing, NamedError},
-    go_usage, quota_lifecycle,
+    quota_lifecycle,
     schedules::{
         self, Schedule, ScheduleError, ScheduleGoIntent, ScheduleRun, ScheduleTarget,
         go::{self, GoScheduleError, NamedRuntime},
@@ -250,10 +250,7 @@ async fn inspect(
         .await
         .map_err(|ApprovalError::Db(error)| error)?
         .ok_or_else(refused)?;
-    let activation = go_usage::load_named_activation_in_tx(conn, owner, account)
-        .await?
-        .ok_or_else(refused)?;
-    let (epoch, _) = verified_activation_in_tx(conn, scope, account, &activation)
+    let (epoch, _) = verified_activation_in_tx(conn, registry, scope, account)
         .await?
         .ok_or_else(refused)?;
     let price = registry

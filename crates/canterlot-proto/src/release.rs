@@ -149,6 +149,15 @@ impl ReleaseGates {
         }
     }
 
+    /// Проверка полного перехода через HTTP с прямым опросом и нативным вводом.
+    #[cfg(feature = "test-seams")]
+    pub const fn tests_with_native_and_direct_poll() -> Self {
+        Self {
+            go_native_execution: true,
+            ..Self::RELEASE
+        }
+    }
+
     /// Тестовый шов только нативной возможности для отрицательных проверок:
     /// прежние рубильники Go остаются закрытыми.
     #[cfg(feature = "test-seams")]
