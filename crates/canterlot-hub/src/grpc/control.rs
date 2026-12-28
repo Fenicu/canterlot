@@ -1488,6 +1488,13 @@ impl WorkerControl for HubGrpc {
                             && matches!(&_start.kind, Some(command::Kind::GoNativeStart(_)))
                         {
                             if let crate::session::CommandFrameKind::NativeStart(handoff) = _kind {
+                                #[cfg(feature = "fault-injection")]
+                                tokio::select! {
+                                    biased;
+                                    _ = state.shutdown.cancelled() => break,
+                                    _ = lease.cancel.cancelled() => break,
+                                    _ = state.faults.pause(crate::fault_injection::Point::BeforeNativeStartSend) => {},
+                                }
                                 let scope = handoff.scope();
                                 if state.go_native_execution
                                     && scope.owner == owner_id && scope.machine == machine_id

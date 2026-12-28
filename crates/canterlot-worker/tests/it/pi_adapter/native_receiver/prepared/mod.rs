@@ -636,6 +636,13 @@ async fn authenticated_hub_establishes_reserved_native_pi_start_and_stops() {
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn g2_664_pi_free_http_start_behind_limits_snapshot() {
+    let pool = canterlot_hub::testkit::db().await;
+    reserved_start(pool, crate::native_input::StartPath::HttpFreeSnapshot).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn g2_609_pi_start_keeps_original_control_and_data() {
     let pool = canterlot_hub::testkit::db().await;
     reserved_start(pool, crate::native_input::StartPath::Original).await;

@@ -776,9 +776,14 @@ impl Catalogs {
         &self,
         capabilities: &[String],
         connection_epoch: Option<u64>,
+        updates: &mut watch::Receiver<Arc<MachineReport>>,
         send: impl FnOnce(ControlUp),
     ) -> Result<(), super::WorkerError> {
         let _publication = self.report_lock.lock().expect("report publication lock");
+        // Между выбором отправки и получением слота могла завершиться проба.
+        // Её результат уже войдёт в этот кадр. Под тем же замком отмечаем
+        // уведомление прочитанным, иначе повтор сменит поколение билета Start.
+        updates.borrow_and_update();
         let native = match connection_epoch {
             Some(epoch) => {
                 let slot = self
@@ -3160,15 +3165,8 @@ executable = "/opt/codex"
         assert!(reports.borrow().go_native_catalog.is_none());
     }
 
-    #[test]
-    fn ordinary_emit_cannot_publish_old_ready_after_newer_invalidation() {
-        let root = tempfile::TempDir::new().unwrap();
-        let config = test_config(root.path());
-        std::fs::create_dir_all(&config.data_dir).unwrap();
-        let catalogs = Arc::new(Catalogs::new());
-        let mut reports = catalogs.subscribe();
-        reports.borrow_and_update();
-        let ready = canterlot_proto::worker::v1::GoNativeCatalog {
+    fn ready_catalog() -> GoNativeCatalog {
+        GoNativeCatalog {
             pending_profiles: Vec::new(),
             schema_version: canterlot_proto::go_native_catalog::SCHEMA_VERSION,
             entries: vec![canterlot_proto::worker::v1::GoNativeCatalogEntry {
@@ -3184,7 +3182,52 @@ executable = "/opt/codex"
                     default_effort: "default".into(),
                 }],
             }],
+        }
+    }
+
+    #[test]
+    fn g2_664_ready_in_first_report_consumes_its_pending_notification() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        let catalogs = Catalogs::new();
+        let epoch = catalogs.begin_native_view(&config);
+        let mut updates = catalogs.subscribe();
+        updates.borrow_and_update();
+        // Первая отправка уже выбрана. До сборки кадра завершилась проба.
+        let ready = ready_catalog();
+        assert!(catalogs.publish_native_catalog(&config, epoch, ready.clone()));
+        assert!(updates.has_changed().unwrap());
+        let capabilities = [
+            crate::session::CAPABILITY_GO_DECLARATIONS_V1.into(),
+            crate::session::CAPABILITY_GO_NATIVE_CATALOG_V1.into(),
+        ];
+        let mut sent = None;
+        catalogs
+            .send_machine_report(&capabilities, Some(epoch), &mut updates, |frame| {
+                sent = frame.msg
+            })
+            .unwrap();
+        let Some(control_up::Msg::MachineReport(report)) = sent else {
+            panic!("expected first machine report");
         };
+        assert_eq!(report.go_native_catalog, Some(ready));
+        assert!(
+            !updates.has_changed().unwrap(),
+            "Ready already sent but its notification will issue a second report generation"
+        );
+        assert!(catalogs.invalidate_native_catalog_entry(&config, epoch, "main"));
+        assert!(updates.has_changed().unwrap(), "lost later invalidation");
+    }
+
+    #[test]
+    fn ordinary_emit_cannot_publish_old_ready_after_newer_invalidation() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Arc::new(Catalogs::new());
+        let mut reports = catalogs.subscribe();
+        reports.borrow_and_update();
+        let ready = ready_catalog();
         let epoch = catalogs.begin_native_catalog(&config, ready);
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();

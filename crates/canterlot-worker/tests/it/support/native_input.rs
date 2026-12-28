@@ -639,6 +639,7 @@ pub enum StartPath {
     Reconcile,
     Http,
     HttpFree,
+    HttpFreeSnapshot,
     Delegate { free: bool },
     HttpReconcile,
 }
@@ -713,11 +714,15 @@ async fn wait_live_catalog(
         if !info.data_attached || !hub.registry.is_reconciled(machine_id) {
             return false;
         }
-        if hub
-            .registry
-            .test_readiness_scope(owner, machine_id, info.connection_id, restore)
-            .is_none()
-        {
+        // Оба профиля стенда входят в одно поколение. Позднее разрешение
+        // личности соседнего профиля заменит даже уже готовую запись цели.
+        let Some((scope, catalog)) =
+            hub.registry
+                .test_readiness_scope(owner, machine_id, info.connection_id, restore)
+        else {
+            return false;
+        };
+        if !catalog.pending_profiles.is_empty() {
             return false;
         }
         let mut conn = pool.acquire().await.unwrap();
@@ -735,7 +740,11 @@ async fn wait_live_catalog(
         let Some(candidate) = candidate else {
             return false;
         };
-        let matches = candidate.harness == pin.harness
+        let matches = hub
+            .registry
+            .test_readiness_scope(owner, machine_id, info.connection_id, restore)
+            .is_some_and(|(current, _)| current == scope)
+            && candidate.harness == pin.harness
             && candidate.native_profile_id.to_string() == pin.native_profile_id
             && candidate.native_revision.to_string() == pin.native_revision
             && candidate.usage_source == pin.usage_source
@@ -1336,12 +1345,15 @@ async fn establish_start_fixture<'a>(
 ) -> Established<'a> {
     let via_http = matches!(
         path,
-        StartPath::Http | StartPath::HttpFree | StartPath::HttpReconcile
+        StartPath::Http
+            | StartPath::HttpFree
+            | StartPath::HttpFreeSnapshot
+            | StartPath::HttpReconcile
     );
     let delegating = matches!(path, StartPath::Delegate { .. });
     let free = matches!(
         path,
-        StartPath::HttpFree | StartPath::Delegate { free: true }
+        StartPath::HttpFree | StartPath::HttpFreeSnapshot | StartPath::Delegate { free: true }
     );
     let pricing = if free {
         // Явная цена стенда для той же модели, которую объявляет дочерний процесс.
@@ -1572,7 +1584,24 @@ async fn establish_start_fixture<'a>(
     // HTTP ставит билет в очередь до возврата ответа. Перехватываем
     // выдачу заранее, чтобы проверить резерв до приёма воркером.
     let dequeue =
-        (path != StartPath::Replay).then(|| hub.faults.pause_next(Point::BeforeCommandSend));
+        (path != StartPath::Replay).then(|| hub.faults.pause_next(Point::BeforeNativeStartSend));
+    // Начальные снимки лимитов идут через ту же очередь. Воспроизводим
+    // случай, когда один из них ещё впереди билета при установке паузы.
+    let snapshot = if path == StartPath::HttpFreeSnapshot {
+        let paused = hub.faults.pause_next(Point::BeforeCommandSend);
+        let sent = canterlot_hub::limits::push_limits_snapshot(
+            &pool,
+            &hub.registry,
+            "pi",
+            config.account_for_harness("pi"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent, 1);
+        Some(paused)
+    } else {
+        None
+    };
     let mut delegate = None;
     let (conversation, execution, command_id, operation, delivery) = if path == StartPath::Replay {
         let (conversation, start, issuance) =
@@ -1750,7 +1779,7 @@ async fn establish_start_fixture<'a>(
     assert_eq!((launches)(), 0);
     assert!((prompts)().is_empty());
 
-    let connected = if let Some(dequeue) = dequeue {
+    let connected = if let Some(mut dequeue) = dequeue {
         let mut tx = pool.begin().await.unwrap();
         let eligible = testkit::check_native_reserved_eligibility_in_tx(
             &mut tx,
@@ -1776,6 +1805,27 @@ async fn establish_start_fixture<'a>(
             ticket.enqueue().unwrap();
         }
 
+        if let Some(snapshot) = snapshot {
+            let first = timeout(WAIT, async {
+                tokio::select! {
+                    pause = snapshot => Ok(pause.unwrap()),
+                    pause = &mut dequeue => Err(pause.unwrap()),
+                }
+            })
+            .await
+            .unwrap();
+            let Ok(release) = first else {
+                stop_worker(registration_shutdown, registration_task).await;
+                hub.shutdown.send(()).unwrap();
+                timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
+                assert!(guard.members().is_empty());
+                assert!(hub.faults.commands().is_empty());
+                assert!(facts(&pool, command_id).await.is_empty());
+                drop(first);
+                panic!("limits snapshot consumed the Start barrier before eligible HTTP Start");
+            };
+            release.send(()).unwrap();
+        }
         // Следующий heartbeat обрабатывает тот же читатель Control уже после
         // решения о выдаче. Так отличаем отброшенный запуск от задержки журналов.
         let resume = timeout(WAIT, dequeue).await.unwrap().unwrap();
@@ -1794,13 +1844,21 @@ async fn establish_start_fixture<'a>(
         })
         .await;
         if hub.faults.commands().is_empty() {
+            let generation = hub
+                .registry
+                .testkit_report_sync_state(machine_id, connection_id);
+            let attached = initial.data_attaches();
             stop_worker(registration_shutdown, registration_task).await;
             hub.shutdown.send(()).unwrap();
             timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
             assert!(guard.members().is_empty());
             assert!(prompts().is_empty());
             assert!(facts(&pool, command_id).await.is_empty());
-            panic!("Control consumed Start without sending it before the next heartbeat");
+            panic!(
+                "Control consumed Start without sending it before the next heartbeat; \
+                 issued generation={}, observed (generation, pending)={generation:?}, Data attaches={attached}",
+                live.report_generation
+            );
         }
 
         // Сравниваем байты на принимающей стороне до возможной очистки

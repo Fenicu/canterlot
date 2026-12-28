@@ -55,8 +55,7 @@ async fn post(client: &TestClient, key: &str, body: &Value) -> TestResponse {
         .await
 }
 
-pub(super) async fn free_fixture(pool: PgPool, harness: &str) -> GrantFixture {
-    let mut g = GrantFixture::new(pool, &[CAPABILITY_INSTRUCTIONS_V1], None, |_| {}).await;
+fn free_report(harness: &str) -> pb::MachineReport {
     let mut report = start_report(harness);
     report.go_native_catalog.as_mut().unwrap().entries[0]
         .models
@@ -64,8 +63,70 @@ pub(super) async fn free_fixture(pool: PgPool, harness: &str) -> GrantFixture {
             model(FREE_MODEL, &["low"], "low"),
             model(MODEL_SECOND, &["low"], "low"),
         ]);
+    report
+}
+
+pub(super) async fn free_fixture(pool: PgPool, harness: &str) -> GrantFixture {
+    let mut g = GrantFixture::new(pool, &[CAPABILITY_INSTRUCTIONS_V1], None, |_| {}).await;
+    let report = free_report(harness);
     publish(&g.f.hub, &g.f.machine, &mut g.f.peer, report).await;
     g
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_664_identical_report_at_dequeue_fences_original_http_start() {
+    use canterlot_hub::{fault_injection::Point, grpc::Ingest as _};
+
+    let pool = testkit::db().await;
+    let mut g = free_fixture(pool, "pi").await;
+    let f = &mut g.f;
+    activate(f).await;
+    f.approve(MAIN.0).await;
+    let owner = client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
+    let rows = inventory(&owner).await;
+    let body = start_body(f, model_choice(&rows, FREE_MODEL));
+    let registry = &f.hub.registry;
+    let Scope {
+        owner: id,
+        machine,
+        control: connection,
+        restore,
+    } = f.scope();
+    let current = || {
+        registry
+            .test_readiness_scope(id, machine, connection, restore)
+            .unwrap()
+    };
+    let (before, catalog) = current();
+    let paused = f.hub.faults.pause_next(Point::BeforeNativeStartSend);
+    let first = post(&owner, KEY, &body).await;
+    assert_eq!(first.status.as_u16(), 201);
+    let release = timeout(WAIT, paused).await.unwrap().unwrap();
+    assert_eq!(current().0, before);
+
+    // Читатель Control уже снял билет. Ранее принятый отчёт завершает
+    // обработку в отдельной очереди CJ на том же соединении.
+    let link = registry.report_link(machine, connection).unwrap();
+    let ingest = Ingest::new(f.pool.clone()).with_registry(registry.clone());
+    ingest
+        .machine_report_commit(machine, link, free_report("pi"))
+        .await
+        .unwrap();
+    ingest.machine_report_snapshot(machine, link).await.unwrap();
+    let (after, same) = current();
+    assert_eq!(same, catalog);
+    assert_eq!(after.report_generation, before.report_generation + 1);
+    assert_eq!(after.incarnation, before.incarnation);
+    release.send(()).unwrap();
+    let end = marker(f, Uuid::now_v7());
+    assert!(starts(drain_until_marker(&mut f.peer, end).await).is_empty());
+    let replay = post(&owner, KEY, &body).await;
+    assert_eq!(replay.status.as_u16(), 201);
+    assert_eq!(replay.body, first.body);
+    let end = marker(f, Uuid::now_v7());
+    assert!(starts(drain_until_marker(&mut f.peer, end).await).is_empty());
+    assert_eq!(counts(f).await, (1, 1, 1, 1, 1, 0, 0));
 }
 
 async fn creates_exactly_once(pool: PgPool, harness: &str, pricing: pb::GoPricing) {

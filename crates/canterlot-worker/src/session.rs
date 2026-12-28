@@ -5090,6 +5090,7 @@ impl Worker {
                         self.catalogs.send_machine_report(
                             &accepted.capabilities,
                             native_epoch,
+                            &mut catalog_updates,
                             |message| permit.send(message),
                         )?;
                         continue;
