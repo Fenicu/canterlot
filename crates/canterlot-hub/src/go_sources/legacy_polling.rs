@@ -69,7 +69,7 @@ pub(crate) async fn inventory(
 ) -> Result<GoLegacyPolling, sqlx::Error> {
     let owner = installation.owner_id;
     let instance = registry.legacy_retirement_instance();
-    let states:Vec<State>=sqlx::query_as(
+    let states: Vec<State> = sqlx::query_as(concat!(
         "with needed as (
             select machine_id from go_legacy_drain d where owner_id=$1 and exposed
              and (untracked or exists(select from quota_pair_lifecycle l where l.owner_id=$1
@@ -83,9 +83,17 @@ pub(crate) async fn inventory(
                 s.shutdown_id,s.request_incarnation,s.request_account,c.*
          from needed n left join machines m on m.id=n.machine_id and m.owner_id=$1
          left join go_legacy_shutdown s on s.machine_id=n.machine_id and s.owner_id=$1
-         left join lateral go_legacy_shutdown_check($1,n.machine_id,$2) c on true
-         order by n.machine_id")
-        .bind(owner).bind(instance).fetch_all(&mut *conn).await?;
+         left join ",
+        shutdown::latest_check!("$2"),
+        "c on c.installation_id=$3 and c.restore_generation=$4
+         order by n.machine_id"
+    ))
+    .bind(owner)
+    .bind(instance)
+    .bind(installation.installation_id)
+    .bind(installation.restore_generation)
+    .fetch_all(&mut *conn)
+    .await?;
     let fence: Option<Uuid> =
         sqlx::query_scalar("select fence from go_legacy_admission_closed where owner_id=$1")
             .bind(owner)

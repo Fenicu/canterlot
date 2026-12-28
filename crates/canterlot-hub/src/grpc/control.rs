@@ -195,6 +195,9 @@ async fn legacy_suppression_if_changed(
         .await;
     let sync = async {
         if shutdown::closed(&mut *state.pool.acquire().await?, machine_id).await? {
+            if owner_id != state.installation.owner_id {
+                return Ok(None);
+            }
             let mut tx = crate::db::begin(&state.pool).await?;
             sqlx::query("select id from machines where id=$1 for no key update")
                 .bind(machine_id)
@@ -204,7 +207,7 @@ async fn legacy_suppression_if_changed(
             let Some((request, target)) = shutdown::request(
                 &mut tx,
                 &state.registry,
-                owner_id,
+                state.installation,
                 lease,
                 account,
                 sent.shutdown,
@@ -376,10 +379,21 @@ async fn acknowledge_shutdown(
         .fetch_one(&mut *tx)
         .await?;
     crate::go_usage::legacy_drain::lock_owner_in_tx(&mut tx, owner_id).await?;
-    let stored =
-        shutdown::acknowledge(&mut tx, &state.registry, owner_id, lease, request, fence).await?;
+    if owner_id != state.installation.owner_id
+        || !shutdown::acknowledge(
+            &mut tx,
+            &state.registry,
+            state.installation,
+            lease,
+            request,
+            fence,
+        )
+        .await?
+    {
+        return Ok(false);
+    }
     tx.commit().await?;
-    Ok(stored)
+    Ok(true)
 }
 
 async fn acknowledge_legacy_suppression(

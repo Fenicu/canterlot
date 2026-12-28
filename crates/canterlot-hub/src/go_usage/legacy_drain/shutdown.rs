@@ -2,7 +2,7 @@
 //! воплощению Control и не заменяет проверку прежних процессов владельцем.
 
 use super::*;
-use crate::session::Availability;
+use crate::{installation::Installation, session::Availability};
 use canterlot_proto::limits::CAPABILITY_GO_LEGACY_SHUTDOWN_V1;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -78,10 +78,62 @@ pub(crate) struct Target {
     verified: bool,
 }
 
+// Для запроса, квитанции, экрана и допуска выбираем одну и ту же последнюю
+// запись среди всех экземпляров хаба до проверки её пригодности. Сверяем
+// снимок через исходный экземпляр, сохраняя проверку базы, ограждения,
+// журнала и поколений. Между экземплярами переносим только решение владельца.
+// s — строка go_legacy_shutdown. Квитанцию всегда сверяем с живым Control.
+macro_rules! latest_check {
+    ($instance:literal) => {
+        concat!(
+            " lateral (
+                select c.*,r.installation_id,r.restore_generation
+                from (select * from go_legacy_retirement
+                      where owner_id=s.owner_id and machine_id=s.machine_id
+                      order by sequence desc limit 1) r
+                cross join lateral go_legacy_shutdown_check(s.owner_id,s.machine_id,r.hub_instance) c
+                where c.challenge=r.challenge and r.journal_id is not null
+                  and r.generations=s.obligations
+                  and (c.verified or r.hub_instance=", $instance, ")
+              ) "
+        )
+    };
+}
+pub(crate) use latest_check;
+
+async fn current_target(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    installation: Installation,
+    machine: Uuid,
+    live: &Route,
+) -> Result<Target, sqlx::Error> {
+    Ok(sqlx::query_as(concat!(
+        "select c.challenge,c.verified from go_legacy_shutdown s cross join ",
+        latest_check!("$3"),
+        " c where s.owner_id=$1 and s.machine_id=$2 and c.check_account=$4
+          and (c.verified or c.check_incarnation=$5)
+          and c.installation_id=$6 and c.restore_generation=$7"
+    ))
+    .bind(installation.owner_id)
+    .bind(machine)
+    .bind(registry.legacy_retirement_instance())
+    .bind(&live.account)
+    .bind(live.incarnation)
+    .bind(installation.installation_id)
+    .bind(installation.restore_generation)
+    .fetch_optional(conn)
+    .await?
+    .unwrap_or(Target {
+        challenge: None,
+        verified: false,
+    }))
+}
+
 pub(crate) async fn request(
     conn: &mut PgConnection,
     registry: &Registry,
-    owner: Uuid,
+    installation: Installation,
     lease: &ControlLease,
     account: &str,
     sent: Option<Target>,
@@ -93,26 +145,21 @@ pub(crate) async fn request(
     if live.incarnation != lease.key || live.account != account {
         return Ok(None);
     }
-    let target: Target = sqlx::query_as(
-        "select challenge,coalesce(verified,false) as verified
-         from go_legacy_shutdown_check($1,$2,$3)",
-    )
-    .bind(owner)
-    .bind(machine)
-    .bind(registry.legacy_retirement_instance())
-    .fetch_optional(&mut *conn)
-    .await?
-    .unwrap_or(Target {
-        challenge: None,
-        verified: false,
-    });
+    let target = current_target(conn, registry, installation, machine, &live).await?;
     if Some(target) == sent {
         return Ok(None);
     }
     let id = Uuid::now_v7();
-    sqlx::query(
-        "update go_legacy_shutdown set request_id=$2,request_incarnation=$3,request_account=$4,
-        request_challenge=$5,request_verified=$6,acknowledged_at=null where machine_id=$1",
+    // Если пропала сама отметка в базе или изменился адрес, последующая
+    // квитанция с прежним значением не должна оживить старую проверку.
+    let result = sqlx::query(
+        "update go_legacy_shutdown s set request_id=$2,request_incarnation=$3,request_account=$4,
+         request_challenge=$5,request_verified=$6,acknowledged_at=null,
+         shutdown_id=case when $5::uuid is null and exists (
+            select from go_legacy_retirement r where r.owner_id=s.owner_id and r.machine_id=s.machine_id
+            and r.shutdown_id=s.shutdown_id and r.verified_at is not null)
+            then gen_random_uuid() else s.shutdown_id end
+         where machine_id=$1 and owner_id=$7",
     )
     .bind(machine)
     .bind(id)
@@ -120,8 +167,12 @@ pub(crate) async fn request(
     .bind(account)
     .bind(target.challenge)
     .bind(target.verified)
+    .bind(installation.owner_id)
     .execute(conn)
     .await?;
+    if result.rows_affected() != 1 || route(registry, machine).as_ref() != Ok(&live) {
+        return Ok(None);
+    }
     Ok(Some((
         GoLegacyDrain {
             account: account.into(),
@@ -136,7 +187,7 @@ pub(crate) async fn request(
 pub(crate) async fn acknowledge(
     conn: &mut PgConnection,
     registry: &Registry,
-    owner: Uuid,
+    installation: Installation,
     lease: &ControlLease,
     request: &GoLegacyDrain,
     fence: &str,
@@ -158,17 +209,27 @@ pub(crate) async fn acknowledge(
     {
         return Ok(false);
     }
+    let target = current_target(conn, registry, installation, machine, &live).await?;
     // Потеря отметки навсегда обесценивает прежнюю проверку, в том числе
     // при последующем возврате старой копии файла.
-    let result=sqlx::query("update go_legacy_shutdown s
-        set acknowledged_at=clock_timestamp(),request_id=null,worker_fence=$7,
-            shutdown_id=case when worker_fence is not null and worker_fence<>$7
-                             then gen_random_uuid() else shutdown_id end
-        where owner_id=$1 and machine_id=$2 and request_id=$3 and request_incarnation=$4
-          and request_account=$5 and request_challenge is not distinct from
-            (select challenge from go_legacy_shutdown_check($1,$2,$6))
-          and request_verified=coalesce((select verified from go_legacy_shutdown_check($1,$2,$6)),false)")
-        .bind(owner).bind(machine).bind(id).bind(lease.key).bind(&live.account)
-        .bind(registry.legacy_retirement_instance()).bind(marker).execute(conn).await?;
-    Ok(result.rows_affected() == 1)
+    let result = sqlx::query(
+        "update go_legacy_shutdown
+         set acknowledged_at=clock_timestamp(),request_id=null,worker_fence=$7,
+             shutdown_id=case when worker_fence is not null and worker_fence<>$7
+                              then gen_random_uuid() else shutdown_id end
+         where owner_id=$1 and machine_id=$2 and request_id=$3 and request_incarnation=$4
+           and request_account=$5 and request_challenge is not distinct from $6
+           and request_verified=$8",
+    )
+    .bind(installation.owner_id)
+    .bind(machine)
+    .bind(id)
+    .bind(lease.key)
+    .bind(&live.account)
+    .bind(target.challenge)
+    .bind(marker)
+    .bind(target.verified)
+    .execute(conn)
+    .await?;
+    Ok(result.rows_affected() == 1 && route(registry, machine).as_ref() == Ok(&live))
 }

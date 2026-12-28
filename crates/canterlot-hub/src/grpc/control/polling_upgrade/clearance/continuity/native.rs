@@ -16,14 +16,33 @@ mod rollback;
 mod shutdown;
 
 async fn source(hub: &HubGrpc, routed: bool) -> Result<Link> {
-    let registry = &hub.registry;
     let id = Uuid::now_v7();
+    source_connection(
+        hub,
+        routed,
+        id,
+        PAIRS.map(|_| (Uuid::now_v7(), Uuid::now_v7())),
+        true,
+    )
+    .await
+}
+
+async fn source_connection(
+    hub: &HubGrpc,
+    routed: bool,
+    id: Uuid,
+    pins: [(Uuid, Uuid); 2],
+    initial: bool,
+) -> Result<Link> {
+    let registry = &hub.registry;
     let digest = vec![1u8; 32];
-    sqlx::query("insert into machine_credentials(machine_id,token_sha256) values($1,$2)")
-        .bind(SOURCE)
-        .bind(&digest)
-        .execute(&hub.pool)
-        .await?;
+    if initial {
+        sqlx::query("insert into machine_credentials(machine_id,token_sha256) values($1,$2)")
+            .bind(SOURCE)
+            .bind(&digest)
+            .execute(&hub.pool)
+            .await?;
+    }
     let (lease, commands) = registry.register(SOURCE, id, digest.clone()).unwrap();
     let caps = [
         session::CAPABILITY_PILOT_V1,
@@ -47,19 +66,22 @@ async fn source(hub: &HubGrpc, routed: bool) -> Result<Link> {
             ("opencode", if routed { "low" } else { "default" }),
             ("pi", "low"),
         ])
-        .map(|(name, (harness, effort))| pb::GoNativeCatalogEntry {
-            harness: harness.into(),
-            profile_name: name.into(),
-            usage_source: name.into(),
-            native_profile_id: Uuid::now_v7().to_string(),
-            native_revision: Uuid::now_v7().to_string(),
-            catalog_state: pb::GoCatalogState::Ready as i32,
-            models: vec![pb::GoLaunchModel {
-                model: MODEL.into(),
-                efforts: vec![effort.into()],
-                default_effort: effort.into(),
-            }],
-        })
+        .zip(pins)
+        .map(
+            |((name, (harness, effort)), (profile, revision))| pb::GoNativeCatalogEntry {
+                harness: harness.into(),
+                profile_name: name.into(),
+                usage_source: name.into(),
+                native_profile_id: profile.to_string(),
+                native_revision: revision.to_string(),
+                catalog_state: pb::GoCatalogState::Ready as i32,
+                models: vec![pb::GoLaunchModel {
+                    model: MODEL.into(),
+                    efforts: vec![effort.into()],
+                    default_effort: effort.into(),
+                }],
+            },
+        )
         .collect();
     let mut report = pb::MachineReport {
         worker_version: "fixture".into(),
@@ -117,17 +139,19 @@ async fn source(hub: &HubGrpc, routed: bool) -> Result<Link> {
         session::SnapshotFinish::Sent(0)
     ));
     registry.set_legacy_go_account(&lease, "other").await;
-    let down = legacy_suppression_if_changed(
-        hub,
-        OWNER,
-        &lease,
-        Some("other"),
-        &mut LegacySuppressionSync::default(),
-    )
-    .await?
-    .unwrap();
-    assert!(matches!(down.msg,Some(Msg::GoLegacySuppression(s)) if !s.suppressed));
-    registry.mark_legacy_go_status_allowed(&lease);
+    if initial {
+        let down = legacy_suppression_if_changed(
+            hub,
+            OWNER,
+            &lease,
+            Some("other"),
+            &mut LegacySuppressionSync::default(),
+        )
+        .await?
+        .unwrap();
+        assert!(matches!(down.msg,Some(Msg::GoLegacySuppression(s)) if !s.suppressed));
+        registry.mark_legacy_go_status_allowed(&lease);
+    }
     Ok(Link {
         id,
         lease,

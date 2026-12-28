@@ -310,9 +310,11 @@ pub(crate) async fn cutover_in_tx(
         shutdown_incarnation: Option<Uuid>,
         shutdown_account: Option<String>,
     }
-    let outstanding: Vec<Obligation> = sqlx::query_as(
-        "select unresolved.machine_id, proof.challenge, proof.poll_route, drain_ack.drained_incarnation,
-                s.machine_id is not null or proof.shutdown_id is not null as machine_shutdown,
+    let outstanding: Vec<Obligation> = sqlx::query_as(concat!(
+        "select unresolved.machine_id, coalesce(c.challenge,proof.challenge) as challenge,
+                proof.poll_route, drain_ack.drained_incarnation,
+                exists(select from go_legacy_shutdown_scope where machine_id=unresolved.machine_id)
+                    as machine_shutdown,
                 case when c.verified and c.acknowledged and c.check_account=s.request_account
                      then s.request_incarnation end as shutdown_incarnation,
                 s.request_account as shutdown_account
@@ -324,13 +326,14 @@ pub(crate) async fn cutover_in_tx(
              where owner_id=$1 and (obligations ? $2 or obligations ? '')
          ) unresolved
          left join go_legacy_shutdown s on s.machine_id=unresolved.machine_id and s.owner_id=$1
-         left join lateral go_legacy_shutdown_check($1,s.machine_id,$4) c on s.machine_id is not null
+         left join ", shutdown::latest_check!("$4"), "c on c.verified
          left join lateral go_legacy_current_check($1,unresolved.machine_id,$4) proof
-           on proof.verified_at is not null and (proof.poll_route is null or proof.named_sources ? $2)
+           on s.machine_id is null and proof.verified_at is not null
+          and (proof.poll_route is null or proof.named_sources ? $2)
          left join go_legacy_drain drain_ack
            on drain_ack.owner_id=$1 and drain_ack.machine_id=unresolved.machine_id and drain_ack.account=$2
-          and drain_ack.drained_retirement=proof.challenge and drain_ack.drained_epoch=$3",
-    )
+          and drain_ack.drained_retirement=proof.challenge and drain_ack.drained_epoch=$3"
+    ))
     .bind(owner)
     .bind(account)
     .bind(epoch)

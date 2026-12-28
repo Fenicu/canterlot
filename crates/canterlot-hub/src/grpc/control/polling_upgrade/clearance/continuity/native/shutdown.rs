@@ -2,6 +2,7 @@
 use super::*;
 
 mod delivery;
+mod restart;
 
 async fn register_http(owner: &TestClient, account: &str) {
     let response = owner
