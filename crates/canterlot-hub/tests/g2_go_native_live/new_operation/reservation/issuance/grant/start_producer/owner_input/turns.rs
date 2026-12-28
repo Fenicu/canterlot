@@ -1,5 +1,5 @@
 use super::{
-    super::http::{FREE_MODEL, free_fixture, inventory, model_choice, start_body},
+    super::http::{FREE_MODEL, free_fixture, inventory, model_choice, native_auto, start_body},
     *,
 };
 use canterlot_hub::{
@@ -81,6 +81,18 @@ impl Chat {
         let (conversation, start) =
             Self::launch_with_price(f, &owner, harness, approval.request_id, "create", pricing)
                 .await;
+        Self::establish_chat(worker, owner, conversation, start, pricing, launch).await
+    }
+
+    async fn establish_chat(
+        worker: GrantFixture,
+        owner: TestClient,
+        conversation: Uuid,
+        start: pb::Command,
+        pricing: pb::GoPricing,
+        launch: impl FnOnce(Uuid) -> Vec<Body>,
+    ) -> Self {
+        let f = &worker.f;
         let execution = start.execution_id.parse().unwrap();
         let start_id: Uuid = start.command_id.parse().unwrap();
         let start_operation = sqlx::query_scalar(

@@ -221,7 +221,7 @@ pub(super) async fn settled(
            and c.side_of is null and c.worktree is null and not c.canonical_workdir
            and c.pending_settings='{}'::jsonb and c.instruction_profile='clean'
            and r.authority_actor='owner' and r.authority_initiator=c.owner_id
-           and r.authority_selection='explicit' and r.authority_origin='direct'
+           and r.authority_selection in ('explicit','auto') and r.authority_origin='direct'
            and r.authority_grant_id is null
            and not go_native_execution_conflicts(e.id)
            and not exists(select 1 from go_chat_bindings where conversation_id=c.id)

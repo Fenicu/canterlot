@@ -3,7 +3,7 @@
   import Button from '#lib/ui/Button.svelte';
   import type { GoNativePairDecision, GoNativePairView } from './types.js';
 
-  type Action = GoNativePairDecision['action'];
+  type Action = Extract<GoNativePairDecision['action'], 'confirm' | 'grant' | 'revoke' | 'disable'>;
   let { pair, blocked, onsave }: {
     pair: GoNativePairView;
     blocked: boolean;

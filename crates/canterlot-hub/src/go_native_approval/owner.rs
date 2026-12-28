@@ -25,6 +25,10 @@ pub struct GoNativePairView {
     pub approved: bool,
     pub delegates_allowed: bool,
     pub delegation_revision: i64,
+    #[serde(default)]
+    pub owner_auto_allowed: bool,
+    #[serde(default)]
+    pub delegate_auto_allowed: bool,
     /// Для отзыва или отключения сохранённого решения.
     pub revision: String,
     /// Для подтверждения или выдачи разрешения. Не означает допуск к оплате.
@@ -39,6 +43,10 @@ pub enum GoNativePairAction {
     Disable,
     Grant,
     Revoke,
+    GrantOwnerAuto,
+    RevokeOwnerAuto,
+    GrantDelegateAuto,
+    RevokeDelegateAuto,
 }
 
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
@@ -77,14 +85,19 @@ struct Snapshot {
     view: GoNativePairView,
     preview: Option<Preview>,
     change: Option<authority::DelegationChange>,
+    auto_revision: i64,
 }
 
 impl Snapshot {
     fn matches(&self, decision: &GoNativePairDecision) -> bool {
         use GoNativePairAction::*;
         match decision.action {
-            Confirm | Grant => self.view.live_revision.as_ref() == Some(&decision.revision),
-            Disable | Revoke => self.view.revision == decision.revision,
+            Confirm | Grant | GrantOwnerAuto | GrantDelegateAuto => {
+                self.view.live_revision.as_ref() == Some(&decision.revision)
+            }
+            Disable | Revoke | RevokeOwnerAuto | RevokeDelegateAuto => {
+                self.view.revision == decision.revision
+            }
         }
     }
 }
@@ -172,16 +185,17 @@ impl Target {
         let mut change = None;
         let mut delegates_allowed = false;
         let mut delegation_revision = 0;
+        let mut auto = authority::AutoGrants::default();
         if let Some(saved) = &approval {
-            let state = authority::read_in_tx(tx, owner, saved.request_id)
+            auto = authority::auto_grants(tx, owner, saved.request_id)
                 .await?
-                .ok_or_else(|| sqlx::Error::Protocol("missing native approval".into()))?;
-            delegation_revision = state.revision;
-            delegates_allowed = state.grant_id.is_some();
+                .ok_or_else(|| sqlx::Error::Protocol("missing active native approval".into()))?;
+            delegation_revision = auto.delegation_revision;
+            delegates_allowed = auto.delegation_grant_id.is_some();
             change = Some(authority::DelegationChange {
                 owner,
                 approval_id: saved.request_id,
-                expected_revision: state.revision,
+                expected_revision: auto.delegation_revision,
             });
         }
         // Внешняя ссылка не содержит идентификаторов. В её расчёт входят обе
@@ -206,6 +220,12 @@ impl Target {
                 delegation_revision,
             ),
         );
+        // До первого решения сохраняем действительность прежнего предпросмотра.
+        let saved = if auto.auto_revision == 0 {
+            saved
+        } else {
+            idempotency::request_hash("go_native_auto_pair", &(saved, auto.auto_revision))
+        };
         let revision = URL_SAFE_NO_PAD.encode(saved);
         let (preview, live_revision) = if check_live {
             self.live(tx, registry, owner, &revision).await?.unzip()
@@ -221,6 +241,8 @@ impl Target {
             account_revision: row.account_revision,
             approved: approval.is_some(),
             delegates_allowed,
+            owner_auto_allowed: auto.owner_auto_grant_id.is_some(),
+            delegate_auto_allowed: auto.delegate_auto_grant_id.is_some(),
             delegation_revision,
             revision,
             live_revision,
@@ -229,6 +251,7 @@ impl Target {
             view,
             preview,
             change,
+            auto_revision: auto.auto_revision,
         })
     }
 }
@@ -330,7 +353,10 @@ pub(crate) async fn decide_in_tx(
     decision: &GoNativePairDecision,
 ) -> Result<bool, ApprovalError> {
     use GoNativePairAction::*;
-    let enabling = matches!(decision.action, Confirm | Grant);
+    let enabling = matches!(
+        decision.action,
+        Confirm | Grant | GrantOwnerAuto | GrantDelegateAuto
+    );
     crate::conversations::lock_owner(tx, owner).await?;
     for mut target in targets(tx, owner, restore).await? {
         if !target
@@ -388,6 +414,32 @@ pub(crate) async fn decide_in_tx(
                     .is_some())
             }
             (Revoke, _, Some(change)) => Ok(authority::revoke_in_tx(tx, change).await?.is_some()),
+            (
+                action
+                @ (GrantOwnerAuto | GrantDelegateAuto | RevokeOwnerAuto | RevokeDelegateAuto),
+                preview,
+                Some(change),
+            ) => {
+                if enabling {
+                    let Some(preview) = preview else {
+                        return Ok(false);
+                    };
+                    if !super::validate_live_preview(tx, registry, &preview.binding).await? {
+                        return Ok(false);
+                    }
+                }
+                let delegate = matches!(action, GrantDelegateAuto | RevokeDelegateAuto);
+                let grant = enabling.then(Uuid::now_v7);
+                let result = sqlx::query(
+                    "update go_native_owner_approvals set auto_revision=auto_revision+1,
+                       owner_auto_grant_id=case when $4 then owner_auto_grant_id else $5 end,
+                       delegate_auto_grant_id=case when $4 then $5 else delegate_auto_grant_id end
+                     where owner_id=$1 and request_id=$2 and state='active' and auto_revision=$3
+                       and ($5::uuid is null or (case when $4 then delegate_auto_grant_id else owner_auto_grant_id end) is null)"
+                ).bind(owner).bind(change.approval_id).bind(current.auto_revision).bind(delegate).bind(grant)
+                 .execute(&mut **tx).await?;
+                Ok(result.rows_affected() == 1)
+            }
             _ => Ok(false),
         };
     }

@@ -18,6 +18,7 @@ use crate::{
     executions::StartedExecution,
     go_native_approval::{
         ApprovalError,
+        auto::{self, NativeAutoBody},
         reservation::ReservationError,
         start::{self, NativeStartBody, NativeStartError, NativeStartTicket},
     },
@@ -26,7 +27,9 @@ use crate::{
 };
 
 pub(super) fn routes() -> OpenApiRouter<AppState> {
-    OpenApiRouter::new().routes(routes!(create_native_go))
+    OpenApiRouter::new()
+        .routes(routes!(create_native_go))
+        .routes(routes!(create_native_go_auto))
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -34,6 +37,32 @@ struct NativeStartReceipt {
     conversation_id: Uuid,
     /// Запись создания ещё не подтверждает запуск воркером.
     started: bool,
+}
+
+#[derive(Serialize, Deserialize, ToSchema)]
+struct NativeAutoReceipt {
+    conversation_id: Uuid,
+    started: bool,
+    label: String,
+    harness: String,
+    model: String,
+    effort: String,
+    reason: String,
+    candidate_index: usize,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(untagged)]
+enum Creation {
+    Manual(NativeStartBody),
+    Auto(NativeAutoBody),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(untagged)]
+enum Receipt {
+    Auto(NativeAutoReceipt),
+    Manual(NativeStartReceipt),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -63,23 +92,62 @@ async fn create_native_go(
     IdempotencyKey(key): IdempotencyKey,
     ApiJson(body): ApiJson<NativeStartBody>,
 ) -> Result<(StatusCode, Json<NativeStartReceipt>), ApiError> {
+    let Receipt::Manual(receipt) =
+        create(state, owner.owner_id, key, Creation::Manual(body)).await?
+    else {
+        return Err(ApiError::new(ErrorCode::Internal));
+    };
+    Ok((StatusCode::CREATED, Json(receipt)))
+}
+
+#[utoipa::path(post,path="/api/v1/conversations/go-native-auto",tag="conversations",
+    params(("Idempotency-Key"=String,Header)),request_body=NativeAutoBody,
+    responses(
+        (status=201,description="Подписка выбрана, пустая сессия сохранена. Запуск ещё не подтверждён",body=NativeAutoReceipt),
+        (status=400,description="Неподдерживаемые параметры выбора",body=super::error::ErrorEnvelope),
+        (status=401,description="Нет сеанса владельца",body=super::error::ErrorEnvelope),
+        (status=403,description="Запрос не прошёл проверку CSRF",body=super::error::ErrorEnvelope),
+        (status=404,description="Машина не найдена",body=super::error::ErrorEnvelope),
+        (status=409,description="Нет подходящей пары, запуск закрыт или ключ занят другим запросом",body=super::error::ErrorEnvelope),
+        (status=422,description="Недопустимый каталог или режим разрешений",body=super::error::ErrorEnvelope),
+        (status=503,description="Хаб недоступен для записи",body=super::error::ErrorEnvelope)
+    ))]
+async fn create_native_go_auto(
+    State(state): State<AppState>,
+    owner: Owner,
+    IdempotencyKey(key): IdempotencyKey,
+    ApiJson(body): ApiJson<NativeAutoBody>,
+) -> Result<(StatusCode, Json<NativeAutoReceipt>), ApiError> {
+    let Receipt::Auto(receipt) = create(state, owner.owner_id, key, Creation::Auto(body)).await?
+    else {
+        return Err(ApiError::new(ErrorCode::Internal));
+    };
+    Ok((StatusCode::CREATED, Json(receipt)))
+}
+
+async fn create(
+    state: AppState,
+    owner: Uuid,
+    key: String,
+    body: Creation,
+) -> Result<Receipt, ApiError> {
     let correlation = current_correlation().unwrap_or_default();
     // Отмена HTTP не должна отбирать билет, пока PostgreSQL завершает commit.
     let receipt = tokio::spawn(with_correlation(
         correlation,
-        commit_and_enqueue(state, owner.owner_id, key, body),
+        commit_and_enqueue(state, owner, key, body),
     ))
     .await
     .map_err(|error| sqlx::Error::Protocol(format!("native Go Start task failed: {error}")))??;
-    Ok((StatusCode::CREATED, Json(receipt)))
+    Ok(receipt)
 }
 
 async fn commit_and_enqueue(
     state: AppState,
     owner: Uuid,
     key: String,
-    body: NativeStartBody,
-) -> Result<NativeStartReceipt, ApiError> {
+    body: Creation,
+) -> Result<Receipt, ApiError> {
     let pool = state.pool.clone();
     let request = body.clone();
     let shutdown = state.shutdown.clone();
@@ -87,7 +155,10 @@ async fn commit_and_enqueue(
         &pool,
         owner,
         &key,
-        start::CREATE_OPERATION,
+        match &body {
+            Creation::Manual(_) => start::CREATE_OPERATION,
+            Creation::Auto(_) => "create_go_native_auto",
+        },
         &request,
         // После удаления чата ключ всё ещё относится к исходному созданию.
         None,
@@ -97,24 +168,67 @@ async fn commit_and_enqueue(
                     return Err(ApiError::new(ErrorCode::CapabilityMissing));
                 }
                 check_writable(&state)?;
-                validate(&body)?;
-                let ticket = start::reserve_owner_in_tx(
-                    tx,
-                    &state.registry,
-                    owner,
-                    state.installation.restore_generation,
-                    &body,
-                    &state.limits,
-                )
-                .await
-                .map_err(map_error)?
-                .ok_or_else(|| ApiError::new(ErrorCode::GoAccountsConflict))?;
+                let (ticket, receipt) = match body {
+                    Creation::Manual(body) => {
+                        validate(&body)?;
+                        let ticket = start::reserve_owner_in_tx(
+                            tx,
+                            &state.registry,
+                            owner,
+                            state.installation.restore_generation,
+                            &body,
+                            &state.limits,
+                        )
+                        .await
+                        .map_err(map_error)?
+                        .ok_or_else(|| ApiError::new(ErrorCode::GoAccountsConflict))?;
+                        let receipt = NativeStartReceipt {
+                            conversation_id: ticket.conversation(),
+                            started: false,
+                        };
+                        (ticket, Receipt::Manual(receipt))
+                    }
+                    Creation::Auto(body) => {
+                        validate_auto(&body)?;
+                        if body.task_type.is_some() && !state.routing_enabled {
+                            return Err(ApiError::new(ErrorCode::CapabilityMissing));
+                        }
+                        let (ticket, choice) = auto::reserve_owner_in_tx(
+                            tx,
+                            &state.registry,
+                            owner,
+                            state.installation.restore_generation,
+                            &body,
+                            &state.limits,
+                            &state.guards,
+                        )
+                        .await
+                        .map_err(map_error)?
+                        .map_err(|detail| {
+                            ApiError::new(ErrorCode::InvalidState).with_details(
+                                super::error::ErrorDetails {
+                                    reason: Some("go_policy_refused".into()),
+                                    detail: Some(detail.into()),
+                                    ..Default::default()
+                                },
+                            )
+                        })?;
+                        let receipt = NativeAutoReceipt {
+                            conversation_id: ticket.conversation(),
+                            started: false,
+                            label: choice.binding.usage_source,
+                            harness: choice.binding.harness,
+                            model: choice.binding.model,
+                            effort: choice.effort,
+                            reason: choice.pin.reason,
+                            candidate_index: choice.pin.candidate_index,
+                        };
+                        (ticket, Receipt::Auto(receipt))
+                    }
+                };
                 check_writable(&state)?;
                 Ok::<_, ApiError>(CommittedStart {
-                    receipt: NativeStartReceipt {
-                        conversation_id: ticket.conversation(),
-                        started: false,
-                    },
+                    receipt,
                     ticket: Some(ticket),
                 })
             })
@@ -124,9 +238,11 @@ async fn commit_and_enqueue(
     .value;
     if !shutdown.is_cancelled()
         && let Some(ticket) = created.ticket
-        && let Err(error) = ticket.enqueue()
     {
-        tracing::debug!(%error, conversation_id = %created.receipt.conversation_id, "native Go Start handoff unavailable");
+        let conversation_id = ticket.conversation();
+        if let Err(error) = ticket.enqueue() {
+            tracing::debug!(%error, %conversation_id, "native Go Start handoff unavailable");
+        }
     }
     Ok(created.receipt)
 }
@@ -199,6 +315,40 @@ pub(super) async fn resume(
 fn check_writable(state: &AppState) -> Result<(), ApiError> {
     if state.shutdown.is_cancelled() {
         return Err(ApiError::new(ErrorCode::DbUnavailable));
+    }
+    Ok(())
+}
+
+fn validate_auto(body: &NativeAutoBody) -> Result<(), ApiError> {
+    if body.harness.is_some() == body.task_type.is_some()
+        || body
+            .harness
+            .as_deref()
+            .is_some_and(|h| !matches!(h, "pi" | "opencode"))
+    {
+        return Err(invalid_field("harness"));
+    }
+    if body.level.as_deref().is_some_and(|level| {
+        body.task_type.is_none() || !crate::session_tools::routing::LEVELS.contains(&level)
+    }) {
+        return Err(invalid_field("level"));
+    }
+    if body.machine_id.is_nil() {
+        return Err(invalid_field("machine_id"));
+    }
+    if !valid_launch_model(&body.model) {
+        return Err(invalid_field("model"));
+    }
+    if (body.harness.is_some() && body.effort.is_none())
+        || body
+            .effort
+            .as_deref()
+            .is_some_and(|e| !valid_launch_effort(e))
+    {
+        return Err(invalid_field("effort"));
+    }
+    if body.permission_mode.is_empty() || body.permission_mode.contains('\0') {
+        return Err(invalid_field("permission_mode"));
     }
     Ok(())
 }

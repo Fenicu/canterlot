@@ -560,3 +560,6 @@ async fn native_http_refusals_leave_no_work() {
 
 #[path = "link.rs"]
 mod link;
+
+#[path = "native_auto.rs"]
+pub(super) mod native_auto;

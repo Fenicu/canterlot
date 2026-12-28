@@ -252,11 +252,18 @@ pub(super) struct StoredAuthority {
     authority_origin: Option<String>,
     authority_selection: Option<String>,
     authority_grant_id: Option<Uuid>,
+    pub(super) auto_selection: Option<sqlx::types::Json<super::auto::Pin>>,
 }
 
 impl StoredAuthority {
     pub(super) fn for_owner(&self, owner: Uuid) -> Option<OperationAuthority> {
-        if self.authority_selection.as_deref() != Some("explicit") {
+        if self.authority_selection.as_deref()
+            != Some(if self.auto_selection.is_some() {
+                "auto"
+            } else {
+                "explicit"
+            })
+        {
             return None;
         }
         if self.authority_origin.as_deref() == Some("schedule") {
@@ -297,10 +304,34 @@ pub(super) async fn load_in_tx(
 ) -> Result<Option<StoredAuthority>, sqlx::Error> {
     sqlx::query_as(
         "select authority_actor,authority_initiator,authority_origin,
-                authority_selection,authority_grant_id
+                authority_selection,authority_grant_id,provenance->'auto_selection' as auto_selection
            from go_native_reservations where command_id=$1",
     )
     .bind(command_id)
     .fetch_optional(&mut **tx)
+    .await
+}
+
+#[derive(Default, sqlx::FromRow)]
+pub(super) struct AutoGrants {
+    pub auto_revision: i64,
+    pub delegation_revision: i64,
+    pub owner_auto_grant_id: Option<Uuid>,
+    pub delegate_auto_grant_id: Option<Uuid>,
+    pub delegation_grant_id: Option<Uuid>,
+}
+
+pub(super) async fn auto_grants(
+    conn: &mut sqlx::PgConnection,
+    owner: Uuid,
+    approval: Uuid,
+) -> Result<Option<AutoGrants>, sqlx::Error> {
+    sqlx::query_as(
+        "select auto_revision,delegation_revision,owner_auto_grant_id,delegate_auto_grant_id,delegation_grant_id
+           from go_native_owner_approvals where owner_id=$1 and request_id=$2 and state='active'",
+    )
+    .bind(owner)
+    .bind(approval)
+    .fetch_optional(conn)
     .await
 }

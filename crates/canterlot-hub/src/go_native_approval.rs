@@ -20,6 +20,7 @@ use crate::go_declarations::{self, NativeCatalogCandidate, SourceState};
 use crate::session::{EffectiveNativeSource, Registry};
 
 pub(crate) mod authority;
+pub(crate) mod auto;
 pub mod choices;
 pub(crate) mod compact;
 mod eligibility;

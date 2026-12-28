@@ -737,6 +737,27 @@ fn select_explicit(input: &SelectionInput<'_>, target: &str) -> SelectionDecisio
     SelectionDecision { outcome, accounts }
 }
 
+/// Общий порядок для управляемых аккаунтов и готовых профилей.
+/// Меньшая идентичность побеждает при равных показаниях.
+pub(crate) fn paid_preferred(
+    (score, margin, id): (f64, f64, &AccountIdentity),
+    (other_score, other_margin, other_id): (f64, f64, &AccountIdentity),
+) -> bool {
+    score
+        .partial_cmp(&other_score)
+        .unwrap_or(Ordering::Equal)
+        .then_with(|| margin.partial_cmp(&other_margin).unwrap_or(Ordering::Equal))
+        .then_with(|| other_id.cmp(id))
+        == Ordering::Greater
+}
+
+pub(crate) fn free_preferred(
+    candidate: (u64, &AccountIdentity),
+    other: (u64, &AccountIdentity),
+) -> bool {
+    candidate < other
+}
+
 fn best_paid_candidate(
     accounts: &[AccountInput],
     candidates: &[(usize, ScoreFacts)],
@@ -745,17 +766,18 @@ fn best_paid_candidate(
     for candidate in candidates {
         let better = match &best {
             None => true,
-            Some((best_index, best_facts)) => {
-                match candidate.1.score.partial_cmp(&best_facts.score) {
-                    Some(Ordering::Greater) => true,
-                    Some(Ordering::Less) => false,
-                    _ => match candidate.1.margin.partial_cmp(&best_facts.margin) {
-                        Some(Ordering::Greater) => true,
-                        Some(Ordering::Less) => false,
-                        _ => accounts[candidate.0].identity < accounts[*best_index].identity,
-                    },
-                }
-            }
+            Some((best_index, best_facts)) => paid_preferred(
+                (
+                    candidate.1.score,
+                    candidate.1.margin,
+                    &accounts[candidate.0].identity,
+                ),
+                (
+                    best_facts.score,
+                    best_facts.margin,
+                    &accounts[*best_index].identity,
+                ),
+            ),
         };
         if better {
             best = Some((candidate.0, candidate.1.clone()));
@@ -772,11 +794,10 @@ fn best_free_candidate(
     for &(index, workload) in candidates {
         let better = match best {
             None => true,
-            Some((best_index, best_workload)) => {
-                workload < best_workload
-                    || (workload == best_workload
-                        && accounts[index].identity < accounts[best_index].identity)
-            }
+            Some((best_index, best_workload)) => free_preferred(
+                (workload, &accounts[index].identity),
+                (best_workload, &accounts[best_index].identity),
+            ),
         };
         if better {
             best = Some((index, workload));

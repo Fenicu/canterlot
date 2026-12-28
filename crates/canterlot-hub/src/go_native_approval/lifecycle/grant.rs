@@ -254,6 +254,9 @@ async fn verify_grant_identity_in_tx(
                 r.authority_grant_id
            from commands c join go_native_reservations r on r.command_id=c.id
           where c.id=$1 and r.owner_id=$2
+            and exists(select 1 from go_native_reservations s where s.execution_id=r.execution_id
+                and s.start_anchor and s.authority_selection=r.authority_selection
+                and s.provenance->'auto_selection' is not distinct from r.provenance->'auto_selection')
           for key share of c,r",
     )
     .bind(binding.command_id)
@@ -295,7 +298,10 @@ async fn verify_grant_identity_in_tx(
         && row.authority_actor.as_deref() == Some(actor)
         && row.authority_initiator == Some(initiator)
         && row.authority_origin.as_deref() == Some(authority.origin())
-        && row.authority_selection.as_deref() == Some("explicit")
+        && matches!(
+            row.authority_selection.as_deref(),
+            Some("explicit" | "auto")
+        )
         && row.authority_grant_id == grant;
     if !exact_row {
         return Ok(false);

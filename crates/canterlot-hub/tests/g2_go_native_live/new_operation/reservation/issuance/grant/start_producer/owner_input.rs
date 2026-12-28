@@ -252,7 +252,7 @@ fn is_input_frame(message: Option<&pb::control_down::Msg>) -> bool {
     )
 }
 
-fn batch(journal: Uuid, bodies: Vec<Body>) -> pb::JournalRecords {
+pub(super) fn batch(journal: Uuid, bodies: Vec<Body>) -> pb::JournalRecords {
     pb::JournalRecords {
         journal_id: journal.to_string(),
         records: (1..)

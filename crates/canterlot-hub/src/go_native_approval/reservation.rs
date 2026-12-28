@@ -9,6 +9,7 @@ use sqlx::{Acquire, Postgres, Transaction};
 use uuid::Uuid;
 
 use super::authority::{self, OperationAuthority};
+use super::auto;
 use super::eligibility::{PaidProjection, check_proved_operation_in_tx};
 use super::{
     ApprovalError, ExecutionControl, ExecutionMeasurement, ExecutionProof, NewOperationDecision,
@@ -278,7 +279,7 @@ async fn revalidate_proved_authority_in_tx(
     op: &Operation<'_>,
     command_id: Uuid,
     proof: &ExecutionProof,
-) -> Result<Option<i64>, ApprovalError> {
+) -> Result<Option<(i64, Option<auto::Pin>)>, ApprovalError> {
     let OperationKey {
         conversation,
         operation_id,
@@ -307,10 +308,10 @@ async fn revalidate_proved_authority_in_tx(
     let Some((target,)) = row else {
         return Ok(None);
     };
-    let Some(authority) = authority::load_in_tx(tx, command_id)
-        .await?
-        .and_then(|row| row.for_owner(scope.owner))
-    else {
+    let Some(stored) = authority::load_in_tx(tx, command_id).await? else {
+        return Ok(None);
+    };
+    let Some(authority) = stored.for_owner(scope.owner) else {
         return Ok(None);
     };
     if !policy_matches_command(authority, command) {
@@ -326,6 +327,20 @@ async fn revalidate_proved_authority_in_tx(
             op.input,
         )
         .await?;
+    let Some(mut minutes) = minutes else {
+        return Ok(None);
+    };
+    let pin = stored.auto_selection.map(|value| value.0);
+    if let Some(pin) = &pin {
+        if !pin
+            .valid(tx, scope.owner, proof.approval.request_id, false)
+            .await?
+        {
+            return Ok(None);
+        }
+        minutes = pin.expected_minutes;
+    }
+    let minutes = Some((minutes, pin));
     match (op.running, target) {
         (Some(_), Some(target)) => Ok(
             if stored_authority_matches(tx, scope.owner, target, authority).await? {
@@ -396,6 +411,18 @@ pub async fn reserve_in_tx(
     authority: OperationAuthority,
     limits: &LimitsConfig,
 ) -> Result<Option<Reservation>, ReservationError> {
+    reserve_selected_in_tx(tx, registry, control, key, authority, limits, None).await
+}
+
+pub(super) async fn reserve_selected_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    authority: OperationAuthority,
+    limits: &LimitsConfig,
+    initial: Option<&auto::Pin>,
+) -> Result<Option<Reservation>, ReservationError> {
     let OperationKey {
         conversation,
         operation_id,
@@ -429,7 +456,7 @@ pub async fn reserve_in_tx(
     if !policy_matches_command(authority, command) {
         return Ok(None);
     }
-    let Some(expected_minutes) = authority
+    let Some(mut expected_minutes) = authority
         .authorized_minutes_in_tx(
             tx,
             scope.owner,
@@ -508,6 +535,43 @@ pub async fn reserve_in_tx(
     {
         return Ok(None);
     }
+    // У повторного запуска и всех последующих операций выбор наследуется
+    // только от исходной команды. Клиент не может передать новое согласие.
+    let start = op.kind == "go_native_start";
+    let inherited = if start && generation == 1 {
+        None
+    } else {
+        let anchor: Option<Option<sqlx::types::Json<auto::Pin>>> = sqlx::query_scalar(
+            "select provenance->'auto_selection' from go_native_reservations
+              where conversation_id=$1 and execution_generation=$2 and start_anchor and owner_id=$3"
+        ).bind(conversation).bind(if start {generation-1}else{generation}).bind(scope.owner)
+        .fetch_optional(&mut **tx).await?;
+        let Some(pin) = anchor else { return Ok(None) };
+        pin
+    };
+    if initial.is_some()
+        && (!start
+            || generation != 1
+            || initial.and_then(|p| p.delegation) != authority.columns().2)
+    {
+        return Ok(None);
+    }
+    let selection = initial.or(inherited.as_deref());
+    if let Some(pin) = selection {
+        if !pin
+            .valid(
+                tx,
+                scope.owner,
+                proof.approval.request_id,
+                start && generation == 1,
+            )
+            .await?
+            || !auto::available(tx, scope.owner, op.binding, Some(conversation)).await?
+        {
+            return Ok(None);
+        }
+        expected_minutes = pin.expected_minutes;
+    }
     let binding = op.binding.encode_to_vec();
     let payload = json!({"native_command": STANDARD.encode(command.encode_to_vec())});
     let mut target = None;
@@ -531,6 +595,7 @@ pub async fn reserve_in_tx(
                 and r.conversation_id=$5 and r.execution_id=$6 and r.execution_generation=$7
                 and r.machine_id=$8 and r.binding=$9 and r.activation_epoch=$10
                 and r.confirmation_id=$11 and r.target_command_id is not distinct from $14
+                and r.provenance->'auto_selection' is not distinct from $15
            from go_native_reservations r join commands c on c.id=r.command_id
           where r.owner_id=$12 and r.operation_id=$13",
     )
@@ -548,6 +613,7 @@ pub async fn reserve_in_tx(
     .bind(scope.owner)
     .bind(operation_id)
     .bind(target)
+    .bind(selection.map(sqlx::types::Json))
     .fetch_optional(&mut **tx)
     .await?;
 
@@ -583,7 +649,6 @@ pub async fn reserve_in_tx(
         return Ok(None);
     }
 
-    let start = op.kind == "go_native_start";
     if let Some(Kind::GoNativeStart(body)) = command.kind.as_ref() {
         let Some(body) = &body.start else {
             return Ok(None);
@@ -642,7 +707,7 @@ pub async fn reserve_in_tx(
             return Ok(None);
         }
     }
-    if !start {
+    if !start || initial.is_some() {
         proof = match check_proved_operation_in_tx(
             tx,
             control,
@@ -650,6 +715,7 @@ pub async fn reserve_in_tx(
             proof,
             PaidProjection::NewTurn,
             expected_minutes,
+            selection.map(|_| limits),
         )
         .await?
         {
@@ -666,11 +732,14 @@ pub async fn reserve_in_tx(
             "completion_boundary": sample.completion_boundary,
         })),
     };
-    let provenance = json!({
+    let mut provenance = json!({
         "control": scope.control, "incarnation": control.incarnation(),
         "attempt_floor": proof.approval.attempt_floor,
         "checked_at": proof.checked_at, "measurement": measurement,
     });
+    if let Some(pin) = selection {
+        provenance["auto_selection"] = json!(pin);
+    }
     let (actor, initiator, grant_id) = authority.columns();
     let mut write = tx.begin().await?; // db::begin: savepoint
     let result: Result<_, ReservationError> = async {
@@ -702,7 +771,7 @@ pub async fn reserve_in_tx(
                 start_anchor,input_id,target_command_id,running_command_id,
                 authority_actor,authority_initiator,authority_origin,authority_selection,authority_grant_id)
              values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
-                     $17,$18,$20,'explicit',$19)
+                     $17,$18,$20,$21,$19)
              on conflict do nothing",
         )
         .bind(command_id)
@@ -725,6 +794,7 @@ pub async fn reserve_in_tx(
         .bind(initiator)
         .bind(grant_id)
         .bind(authority.origin())
+        .bind(if selection.is_some() {"auto"} else {"explicit"})
         .execute(&mut *write)
         .await?;
         if inserted.rows_affected() != 1 {

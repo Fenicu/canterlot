@@ -23,7 +23,7 @@ use super::{
             PaidValidity, ReservedPrice, TransferIntentResult, check_reserved_eligibility_in_tx,
             record_transfer_intent_in_tx,
         },
-        reserve_in_tx,
+        reserve_selected_in_tx,
     },
     resolve_live_candidate_with_incarnation,
 };
@@ -280,6 +280,7 @@ pub(super) enum StartOrigin<'a> {
         price: GoPricing,
     },
     Owner(Option<&'a str>),
+    Auto(&'a super::auto::Selected),
     Resume(&'a resume::Previous),
     Delegate(DelegateOrigin),
 }
@@ -417,6 +418,18 @@ pub(super) async fn reserve_start_in_tx(
             manual_reading = Some(Box::new(reading));
         }
     }
+    let selection = match &origin {
+        StartOrigin::Auto(selected) => {
+            if binding != selected.binding
+                || proof.activation_epoch != selected.activation_epoch
+                || control != selected.control
+            {
+                return Ok(None);
+            }
+            Some(&selected.pin)
+        }
+        _ => None,
+    };
     let previous = match &origin {
         StartOrigin::Resume(previous) => Some(*previous),
         _ => None,
@@ -439,7 +452,7 @@ pub(super) async fn reserve_start_in_tx(
             group_ids.extend(group);
             (authority, None, Some(title), Default::default())
         }
-        StartOrigin::Owner(_) | StartOrigin::Resume(_) => (
+        StartOrigin::Owner(_) | StartOrigin::Auto(_) | StartOrigin::Resume(_) => (
             OperationAuthority::DirectOwner { owner },
             None,
             None,
@@ -553,7 +566,7 @@ pub(super) async fn reserve_start_in_tx(
     };
     let issuance = Uuid::now_v7();
     if (previous.is_none() && started.generation != 1)
-        || !reserve_in_tx(tx, registry, control, key, actor, limits)
+        || !reserve_selected_in_tx(tx, registry, control, key, actor, limits, selection)
             .await?
             .is_some_and(|reserved| reserved.assignment.is_none())
         || record_transfer_intent_in_tx(tx, registry, control, key, issuance, limits).await?

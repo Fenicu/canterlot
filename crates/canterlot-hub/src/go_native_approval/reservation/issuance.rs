@@ -124,7 +124,7 @@ pub async fn check_reserved_eligibility_in_tx(
     if locked.len() != 1 + usize::from(op.running.is_some()) {
         return Ok(None);
     }
-    let Some(expected_minutes) =
+    let Some((expected_minutes, selection)) =
         revalidate_proved_authority_in_tx(tx, key, &op, command_id, &proof).await?
     else {
         return Ok(None);
@@ -199,6 +199,16 @@ pub async fn check_reserved_eligibility_in_tx(
             return Ok(None);
         }
     }
+    if let Some(pin) = &selection
+        && (!auto::available(tx, scope.owner, op.binding, Some(key.conversation)).await?
+            || (op.kind == "go_native_start"
+                && generation == 1
+                && !pin
+                    .valid(tx, scope.owner, proof.approval.request_id, true)
+                    .await?))
+    {
+        return Ok(None);
+    }
     let decision = check_proved_operation_in_tx(
         tx,
         control,
@@ -206,6 +216,7 @@ pub async fn check_reserved_eligibility_in_tx(
         proof,
         PaidProjection::CurrentWorkload,
         expected_minutes,
+        selection.as_ref().map(|_| limits),
     )
     .await?;
     let proof = match decision {

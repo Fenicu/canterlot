@@ -43,7 +43,7 @@ async fn stopped(pool: PgPool) -> Chat {
 }
 
 async fn stopped_with_reason(pool: PgPool, reason: &str) -> Chat {
-    let mut chat = Chat::create_with_launch(pool, "opencode", pb::GoPricing::Free, |execution| {
+    let chat = Chat::create_with_launch(pool, "opencode", pb::GoPricing::Free, |execution| {
         let mut launch = launch_body(execution);
         let Some(Body::ExecutionState(running)) = launch.last_mut() else {
             unreachable!()
@@ -52,6 +52,10 @@ async fn stopped_with_reason(pool: PgPool, reason: &str) -> Chat {
         launch
     })
     .await;
+    stop_after_first(chat, reason).await
+}
+
+async fn stop_after_first(mut chat: Chat, reason: &str) -> Chat {
     let first = chat.issue(1, "first", TEXT).await;
     chat.accept(&first).await;
     chat.finish(&first).await;
@@ -327,4 +331,50 @@ async fn owner_resume_requires_exact_terminal_body() {
     .unwrap();
     assert_eq!(changed.rows_affected(), 1);
     refused(&chat, "missing-digest").await;
+}
+
+#[tokio::test]
+async fn native_auto_preserves_original_start_through_input_resume_and_purge() {
+    let pool = testkit::db().await;
+    let mut worker = free_fixture(pool.clone(), "opencode").await;
+    let f = &mut worker.f;
+    activate(f).await;
+    f.approve(MAIN.0).await;
+    let mut app = f.hub.app().clone();
+    app.release = ReleaseGates::tests_with_native_input_and_catalog();
+    let owner = TestClient::in_process(router(app)).as_owner();
+    let (conversation, start) = native_auto::launch_auto(f, &owner, "opencode", FREE_MODEL).await;
+    let chat = Chat::establish_chat(
+        worker,
+        owner,
+        conversation,
+        start,
+        pb::GoPricing::Free,
+        |execution| {
+            let mut launch = launch_body(execution);
+            let Some(Body::ExecutionState(running)) = launch.last_mut() else {
+                unreachable!()
+            };
+            running.native_conversation_id = SESSION.into();
+            launch
+        },
+    )
+    .await;
+    let mut chat = stop_after_first(chat, "user_stop").await;
+    let launch = resume(&chat, &chat.owner, "resume").await;
+    assert_eq!(launch.status.as_u16(), 201);
+    assert_eq!(resume(&chat, &chat.owner, "resume").await.body, launch.body);
+    let f = &mut chat.native.worker.f;
+    let end = marker(f, chat.native.execution);
+    let [frame]: [pb::Command; 1] = starts(drain_until_marker(&mut f.peer, end).await)
+        .try_into()
+        .unwrap();
+    let Some(pb::command::Kind::GoNativeStart(body)) = frame.kind else {
+        unreachable!()
+    };
+    assert_eq!(body.start.unwrap().native_conversation_id, SESSION);
+    native_auto::assert_pin(&pool, conversation, 3).await;
+    trash_reserved_chat(f, conversation).await;
+    purge_reserved_chat(f, conversation).await;
+    assert_eq!(counts(f).await.3, 0);
 }

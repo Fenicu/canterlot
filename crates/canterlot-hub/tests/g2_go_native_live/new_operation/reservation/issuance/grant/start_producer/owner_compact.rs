@@ -890,3 +890,45 @@ async fn owner_compact_http_waits_for_stored_delegate_brief() {
     assert!(chat.drain_commands().await.is_empty());
     assert_eq!(counts(&chat.worker.f).await, (1, 1, 1, 1, 1, 0, 0));
 }
+
+#[tokio::test]
+async fn native_auto_paid_compact_uses_original_selection() {
+    let pool = testkit::db().await;
+    let mut worker = GrantFixture::new(
+        pool.clone(),
+        &[CAPABILITY_INSTRUCTIONS_V1, CAPABILITY_COMPACT_V1],
+        None,
+        |_| {},
+    )
+    .await;
+    let f = &mut worker.f;
+    publish(&f.hub, &f.machine, &mut f.peer, start_report("pi")).await;
+    activate(f).await;
+    f.approve(MAIN.0).await;
+    reading_now(f).await;
+    let mut app = f.hub.app().clone();
+    app.release = ReleaseGates::tests_with_go_native_execution();
+    let owner = TestClient::in_process(router(app)).as_owner();
+    let (conversation, start) = http::native_auto::launch_auto(f, &owner, "pi", MODEL).await;
+    let mut chat = Chat {
+        worker,
+        conversation,
+        start,
+        sj: Uuid::now_v7(),
+    };
+    chat.cj(1, stored_body(&chat.start.command_id, 1)).await;
+    chat.sj(1, launch_body(chat.start.execution_id.parse().unwrap()))
+        .await;
+    let posted = chat.compact(&owner, "compact").await;
+    assert_eq!(posted.status.as_u16(), 200);
+    let [frame]: [pb::Command; 1] = chat.drain_commands().await.try_into().unwrap();
+    assert!(matches!(
+        frame.kind,
+        Some(pb::command::Kind::GoNativeCompact(_))
+    ));
+    assert_eq!(
+        chat.accounting(requested(&posted)).await,
+        ("paid".into(), "assigned".into(), None)
+    );
+    http::native_auto::assert_pin(&pool, conversation, 2).await;
+}

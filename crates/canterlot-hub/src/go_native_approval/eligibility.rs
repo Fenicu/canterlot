@@ -97,6 +97,7 @@ pub(super) async fn check_new_turn_in_tx(
         proof,
         PaidProjection::NewTurn,
         expected_minutes,
+        None,
     )
     .await
 }
@@ -114,6 +115,7 @@ pub(super) async fn check_proved_operation_in_tx(
     proof: ExecutionProof,
     projection: PaidProjection,
     expected_minutes: i64,
+    auto_limits: Option<&LimitsConfig>,
 ) -> Result<NewOperationDecision, ApprovalError> {
     use NewOperationDecision::Denied;
     use NewOperationDenial as Denial;
@@ -156,7 +158,17 @@ pub(super) async fn check_proved_operation_in_tx(
     if reserve == Some(true) {
         return Ok(Denied(Denial::ReserveActive));
     }
-    let (thresholds, turn_cost) = go_accounts::load_choice_admission_in_tx(tx, scope.owner).await?;
+    let (mut thresholds, turn_cost) =
+        go_accounts::load_choice_admission_in_tx(tx, scope.owner).await?;
+    // Для Авто прогноз и запас считают до начала резерва. Флаг уже
+    // действующего удержания выше остаётся отдельным запретом.
+    if let Some(limits) = auto_limits
+        && let Some(boundary) = crate::limit_settings::effective(tx, scope.owner, limits)
+            .await?
+            .reserve_threshold_permille()
+    {
+        thresholds.weekly = thresholds.weekly.min(f64::from(boundary) / 10.0);
+    }
     let workload = quota_turns::native_workload_in_tx(tx, scope.owner, pair).await?;
     let forecasts = load_native_forecasts(tx, &proof, snapshot, proposed.account_revision).await?;
     let thresholds_by_window = [thresholds.five_hour, thresholds.weekly, thresholds.monthly];

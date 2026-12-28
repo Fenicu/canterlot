@@ -1495,3 +1495,38 @@ pub use crate::go_native_approval::lifecycle::{
     NativeInputError, NativeInputOutcome, NativeInputRequest, NativeIssueOutcome,
     materialize_native_input_issue_in_tx, submit_native_input_in_tx,
 };
+
+/// Для проверки общего выбора до подключения потребителя делегатов.
+/// Транзакция не выдаёт команды и не сохраняет результат.
+pub async fn native_auto_delegate_grants(
+    pool: &PgPool,
+    registry: &crate::session::Registry,
+    scope: crate::go_native_approval::Scope,
+    model: &str,
+    harness: &str,
+    effort: &str,
+) -> Result<Option<(Uuid, Uuid)>, crate::go_native_approval::ApprovalError> {
+    use crate::go_native_approval::auto;
+    let mut tx = crate::db::begin(pool).await?;
+    let request = auto::Request {
+        scope,
+        delegate: true,
+        model,
+        workdir: "/tmp/synthetic",
+        level: None,
+        required_effort: Some(effort),
+        expected_minutes: 35,
+        route_revisions: Some((1, 1)),
+        candidates: &[auto::Candidate {
+            index: 0,
+            harness,
+            effort: Some(effort),
+            mode: "bypass",
+        }],
+    };
+    let choice = auto::select_in_tx(&mut tx, registry, request, &Default::default()).await?;
+    tx.rollback().await?;
+    Ok(choice
+        .ok()
+        .and_then(|c| c.pin.delegation.map(|id| (c.pin.grant, id))))
+}

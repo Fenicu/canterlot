@@ -695,6 +695,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/conversations/go-native-auto": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_conversations_go_native_auto"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations/{id}": {
         parameters: {
             query?: never;
@@ -4810,7 +4826,7 @@ export interface components {
         /** @enum {string} */
         GoNativeChoiceStatus: "unsupported" | "source_unavailable" | "unapproved" | "awaiting_measurement" | "measured" | "known_free";
         /** @enum {string} */
-        GoNativePairAction: "confirm" | "disable" | "grant" | "revoke";
+        GoNativePairAction: "confirm" | "disable" | "grant" | "revoke" | "grant_owner_auto" | "revoke_owner_auto" | "grant_delegate_auto" | "revoke_delegate_auto";
         GoNativePairDecision: {
             action: components["schemas"]["GoNativePairAction"];
             revision: string;
@@ -4819,6 +4835,7 @@ export interface components {
             /** Format: int64 */
             account_revision: number;
             approved: boolean;
+            delegate_auto_allowed?: boolean;
             delegates_allowed: boolean;
             /** Format: int64 */
             delegation_revision: number;
@@ -4828,6 +4845,7 @@ export interface components {
             /** @description Для подтверждения или выдачи разрешения. Не означает допуск к оплате. */
             live_revision?: string | null;
             machine_name: string;
+            owner_auto_allowed?: boolean;
             profile: string;
             /** @description Для отзыва или отключения сохранённого решения. */
             revision: string;
@@ -6563,6 +6581,32 @@ export interface components {
             images?: boolean | null;
             resolved?: components["schemas"]["ResolutionView"] | null;
             title: string;
+        };
+        NativeAutoBody: {
+            effort?: string | null;
+            /** @description Указывают либо харнесс, либо тип задачи из политики владельца. */
+            harness?: string | null;
+            kind: components["schemas"]["NativeAutoKind"];
+            level?: string | null;
+            /** Format: uuid */
+            machine_id: string;
+            model: string;
+            permission_mode: string;
+            task_type?: string | null;
+            workdir: string;
+        };
+        /** @enum {string} */
+        NativeAutoKind: "native_auto";
+        NativeAutoReceipt: {
+            candidate_index: number;
+            /** Format: uuid */
+            conversation_id: string;
+            effort: string;
+            harness: string;
+            label: string;
+            model: string;
+            reason: string;
+            started: boolean;
         };
         /** @description Ручной выбор из обзора владельца. Метка относится к подписке. */
         NativeStartBody: {
@@ -11370,6 +11414,122 @@ export interface operations {
                 };
             };
             /** @description Рабочая папка или режим разрешений не разрешены */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Хаб недоступен для записи */
+            503: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_conversations_go_native_auto: {
+        parameters: {
+            query?: never;
+            header: {
+                "Idempotency-Key": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NativeAutoBody"];
+            };
+        };
+        responses: {
+            /** @description Подписка выбрана, пустая сессия сохранена. Запуск ещё не подтверждён */
+            201: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativeAutoReceipt"];
+                };
+            };
+            /** @description Неподдерживаемые параметры выбора */
+            400: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Нет сеанса владельца */
+            401: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Запрос не прошёл проверку CSRF */
+            403: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Машина не найдена */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Нет подходящей пары, запуск закрыт или ключ занят другим запросом */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Недопустимый каталог или режим разрешений */
             422: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */
