@@ -240,3 +240,75 @@ async fn replacement_cannot_inherit_or_be_changed_by_old_decisions() {
     );
     assert_eq!(f.eligible(MAIN.0).await, Eligibility::Unapproved);
 }
+
+#[tokio::test]
+async fn fresh_registration_recognizes_only_the_matching_live_native_catalog() {
+    let pool = testkit::db().await;
+    let (mut f, _tx, _down) = Fixture::with_start_data(pool, catalog()).await;
+    let owner = client(&f, true).as_owner();
+    let disabled = client(&f, false).as_owner();
+    let machine = f.scope().machine;
+    let preview = async |http: &TestClient| {
+        let response = http
+            .send(
+                Method::POST,
+                "/api/v1/go-accounts/conversion/preview",
+                None,
+                Some(json!({"kind":"fresh","account":MAIN.1,"polling_machine_id":machine})),
+            )
+            .await;
+        assert_eq!(response.status.as_u16(), 200);
+        response.json::<Value>()
+    };
+    let blocked = |view: &Value, code: &str| {
+        view["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|b| b["code"] == code)
+    };
+    assert!(blocked(&preview(&owner).await, "snapshot_missing"));
+    let trial = reading_now(&f).await;
+    assert!(blocked(&preview(&disabled).await, "catalog_missing"));
+    let live = preview(&owner).await;
+    assert_eq!(live["expected"]["launches"], json!([]));
+    assert_eq!(live["expected"]["snapshot_attempt"], trial.attempt);
+    assert_eq!(live["blockers"], json!([]));
+    assert_eq!(live["status"], "ready");
+    let view = inventory(&owner).await;
+    let row = view["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["account"] == MAIN.1)
+        .unwrap();
+    assert!(!blocked(row, "catalog_missing"));
+    assert!(blocked(row, "pair_not_named"));
+    assert_eq!(row["consumers"], json!([]));
+    assert!(pair(&owner, MAIN.0).await["live_revision"].is_null());
+
+    // Предпросмотр с нативным каталогом не переносится на хаб без этой возможности.
+    let response = disabled
+        .send(
+            Method::POST,
+            "/api/v1/go-accounts/conversion/confirm",
+            Some("native-preview-on-legacy"),
+            Some(json!({
+                "preview_id":live["preview_id"], "confirmation_id":live["confirmation_id"],
+                "kind":"fresh", "account":MAIN.1, "expected":live["expected"]
+            })),
+        )
+        .await;
+    assert_eq!(response.status.as_u16(), 409);
+    assert_eq!(
+        response.json::<Value>()["error"]["details"]["detail"],
+        "preview_changed"
+    );
+    assert!(pair(&owner, MAIN.0).await["live_revision"].is_null());
+
+    // Соседний готовый профиль не заменяет исчезнувший каталог этой подписки.
+    let mut other = catalog();
+    other.entries.remove(0);
+    f.report("only-pi", declarations(), other).await;
+    assert!(blocked(&preview(&owner).await, "catalog_missing"));
+}

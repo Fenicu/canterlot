@@ -233,6 +233,82 @@ impl Target {
     }
 }
 
+/// Для новой подписки проверяем тот же живой профиль ещё до активации
+/// источника. Регистрация квоты не заменяет последующее решение о запуске.
+pub(crate) async fn registration_revision_in_tx(
+    conn: &mut sqlx::PgConnection,
+    registry: &Registry,
+    owner: Uuid,
+    machine: Uuid,
+    restore: Uuid,
+    account: &str,
+) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    let Some(control) = registry.connection_id(machine) else {
+        return Ok(None);
+    };
+    let Some(live) = registry.native_catalog_snapshot(owner, machine, control, restore) else {
+        return Ok(None);
+    };
+    let Some(entry) = live
+        .catalog
+        .entries
+        .iter()
+        .find(|e| e.usage_source == account)
+    else {
+        return Ok(None);
+    };
+    let scope = Scope {
+        owner,
+        machine,
+        control,
+        restore,
+    };
+    let Some(preview) = preview_in_tx(conn, registry, scope, &entry.profile_name)
+        .await
+        .map_err(|ApprovalError::Db(error)| error)?
+    else {
+        return Ok(None);
+    };
+    let b = preview.binding;
+    let Some(credential) =
+        registry.control_credential_for_incarnation(machine, control, live.incarnation)
+    else {
+        return Ok(None);
+    };
+    if b.pins.usage_source != account
+        || b.control_incarnation != live.incarnation
+        || !crate::machines::credential_active(conn, machine, &credential).await?
+        || registry
+            .go_native_start_data(crate::session::NativeCommandScope {
+                owner,
+                machine,
+                connection: control,
+                restore,
+                incarnation: live.incarnation,
+                report_generation: live.report_generation,
+            })
+            .is_none()
+    {
+        return Ok(None);
+    }
+    Ok(Some(idempotency::request_hash(
+        "go_native_registration",
+        &(
+            restore,
+            control,
+            b.control_incarnation,
+            b.harness,
+            b.profile_name,
+            b.pair_generation,
+            b.pins.native_profile_id,
+            b.pins.native_revision,
+            b.pins.source_profile_id,
+            b.pins.source_binding_revision,
+            b.pins.account_revision,
+        ),
+    )))
+}
+
 pub(crate) async fn inventory_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,

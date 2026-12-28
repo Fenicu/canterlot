@@ -186,9 +186,18 @@ async fn preview_conversion(
     ApiJson(body): ApiJson<GoConversionPreviewBody>,
 ) -> Result<Json<GoConversionPreviewView>, ApiError> {
     Ok(Json(
-        go_sources::preview_conversion(&s.pool, o.owner_id, &body, Utc::now(), &s.limits)
-            .await
-            .map_err(map_error)?,
+        go_sources::preview_for_owner(
+            &s.pool,
+            o.owner_id,
+            &body,
+            Utc::now(),
+            &s.limits,
+            s.release
+                .go_native_execution()
+                .then_some((&s.registry, s.installation.restore_generation)),
+        )
+        .await
+        .map_err(map_error)?,
     ))
 }
 
@@ -205,19 +214,28 @@ async fn confirm_conversion(
     }
     let owner = o.owner_id;
     let request = body.clone();
-    let now = Utc::now();
     let limits = (*s.limits).clone();
-    let outcome = idempotency::run_in_tx(
+    let native = s
+        .release
+        .go_native_execution()
+        .then_some((s.registry.clone(), s.installation.restore_generation));
+    let outcome = idempotency::run_with_transaction(
         &s.pool,
         owner,
         &key,
         "confirm_go_conversion",
         &request,
         None,
-        move |conn| {
+        move |tx| {
             let body = body.clone();
             Box::pin(async move {
-                go_sources::confirm_conversion_in_tx(conn, owner, &body, now, &limits)
+                let native = native
+                    .as_ref()
+                    .map(|(registry, restore)| (registry, *restore));
+                go_sources::register_in_tx(tx, owner, &body, &limits, native)
+                    .await
+                    .map_err(map_error)?;
+                go_sources::owner_inventory_in_tx(tx, native, owner, Utc::now(), &limits)
                     .await
                     .map_err(map_error)
             })

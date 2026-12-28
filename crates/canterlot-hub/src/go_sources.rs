@@ -533,6 +533,8 @@ fn parse_scopes(scopes: &[GoLegacyScopeView]) -> Result<Vec<LegacyFreeScope>, Go
     Ok(out)
 }
 
+type NativeCatalog<'a> = Option<(&'a crate::session::Registry, Uuid)>;
+
 type LifecycleRow = (
     String,
     String,
@@ -553,7 +555,7 @@ type RuleRow = (
 
 async fn inventory_in_tx(
     conn: &mut PgConnection,
-    native: Option<(&crate::session::Registry, Uuid)>,
+    native: NativeCatalog<'_>,
     owner_id: Uuid,
     now: DateTime<Utc>,
     limits: &LimitsConfig,
@@ -613,7 +615,7 @@ async fn inventory_in_tx(
             continue;
         }
         let (view, reading) =
-            account_view_in_tx(conn, owner_id, &account, now, &names, limits).await?;
+            account_view_in_tx(conn, owner_id, &account, now, &names, limits, native).await?;
         out.push(view);
         if native.is_some()
             && let Some(reading) = reading
@@ -647,6 +649,7 @@ async fn account_view_in_tx(
     now: DateTime<Utc>,
     names: &BTreeMap<Uuid, String>,
     limits: &LimitsConfig,
+    native: NativeCatalog<'_>,
 ) -> Result<(GoAccountView, Option<quota_lifecycle::CurrentGoSnapshot>), GoSourcesError> {
     let permission = go_policy::load_account_permissions_in_tx(&mut *conn, owner_id, account)
         .await
@@ -835,7 +838,11 @@ async fn account_view_in_tx(
             ),
         }
     }
-    if consumers.is_empty() {
+    if consumers.is_empty()
+        && registration_revision(conn, native, owner_id, account, &sources)
+            .await?
+            .is_none()
+    {
         push_blocker(
             &mut blockers,
             &mut missing,
@@ -1079,19 +1086,30 @@ pub(crate) async fn owner_inventory(
     owner_id: Uuid,
     now: DateTime<Utc>,
     limits: &LimitsConfig,
-    native: Option<(&crate::session::Registry, Uuid)>,
+    native: NativeCatalog<'_>,
 ) -> Result<GoAccountsView, GoSourcesError> {
     let mut tx =
         crate::db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
-    let mut view = inventory_in_tx(&mut tx, native, owner_id, now, limits).await?;
+    let view = owner_inventory_in_tx(&mut tx, native, owner_id, now, limits).await?;
+    tx.commit().await?;
+    Ok(view)
+}
+
+pub(crate) async fn owner_inventory_in_tx(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    native: NativeCatalog<'_>,
+    owner_id: Uuid,
+    now: DateTime<Utc>,
+    limits: &LimitsConfig,
+) -> Result<GoAccountsView, GoSourcesError> {
+    let mut view = inventory_in_tx(tx, native, owner_id, now, limits).await?;
     if let Some((registry, restore)) = native {
         view.native_pairs = Some(
-            owner::inventory_in_tx(&mut tx, registry, owner_id, restore)
+            owner::inventory_in_tx(tx, registry, owner_id, restore)
                 .await
                 .map_err(|ApprovalError::Db(error)| error)?,
         );
     }
-    tx.commit().await?;
     Ok(view)
 }
 
@@ -1233,6 +1251,27 @@ fn preview_hash(material: &serde_json::Value) -> String {
         .join("")
 }
 
+async fn registration_revision(
+    conn: &mut PgConnection,
+    native: NativeCatalog<'_>,
+    owner_id: Uuid,
+    account: &str,
+    sources: &[GoDeclaredSourceView],
+) -> Result<Option<Vec<u8>>, sqlx::Error> {
+    let (Some((registry, restore)), [source]) = (native, sources) else {
+        return Ok(None);
+    };
+    owner::registration_revision_in_tx(
+        conn,
+        registry,
+        owner_id,
+        source.machine_id,
+        restore,
+        account,
+    )
+    .await
+}
+
 async fn build_preview_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -1240,6 +1279,7 @@ async fn build_preview_in_tx(
     confirmation_id: Option<Uuid>,
     now: DateTime<Utc>,
     limits: &LimitsConfig,
+    native: NativeCatalog<'_>,
 ) -> Result<PreviewBuild, GoSourcesError> {
     if owner_id.is_nil() || !valid_account(&body.account) || body.polling_machine_id.is_nil() {
         return Err(GoSourcesError::Invalid("conversion_target"));
@@ -1369,7 +1409,16 @@ async fn build_preview_in_tx(
             generation: *generation,
         })
         .collect();
-    if launches.is_empty() {
+    // Источник только для опроса не объявляет управляемых запусков v1.
+    // Перевод старых подписок по-прежнему требует их прежнего каталога.
+    let native_revision =
+        if launches.is_empty() && body.kind == GoConversionKind::Fresh && expected_source.is_some()
+        {
+            registration_revision(conn, native, owner_id, &body.account, &sources).await?
+        } else {
+            None
+        };
+    if launches.is_empty() && native_revision.is_none() {
         blockers.push(Blocker::new(
             "catalog_missing",
             "На машине опросчика нет объявленного каталога запуска этой пары",
@@ -1683,7 +1732,7 @@ async fn build_preview_in_tx(
     } else {
         GoAccountStatus::Ready
     };
-    let material = preview_material(
+    let mut material = preview_material(
         owner_id,
         confirmation_id,
         body.kind,
@@ -1692,6 +1741,9 @@ async fn build_preview_in_tx(
         &affected,
         &blockers,
     );
+    if let Some(revision) = native_revision {
+        material["native_revision"] = serde_json::json!(revision);
+    }
     let preview_id = preview_hash(&material);
     let view = GoConversionPreviewView {
         preview_id,
@@ -1719,9 +1771,20 @@ pub async fn preview_conversion(
     now: DateTime<Utc>,
     limits: &LimitsConfig,
 ) -> Result<GoConversionPreviewView, GoSourcesError> {
+    preview_for_owner(pool, owner_id, body, now, limits, None).await
+}
+
+pub(crate) async fn preview_for_owner(
+    pool: &PgPool,
+    owner_id: Uuid,
+    body: &GoConversionPreviewBody,
+    now: DateTime<Utc>,
+    limits: &LimitsConfig,
+    native: NativeCatalog<'_>,
+) -> Result<GoConversionPreviewView, GoSourcesError> {
     let mut tx =
         crate::db::begin_with(pool, "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY").await?;
-    let build = build_preview_in_tx(&mut tx, owner_id, body, None, now, limits).await?;
+    let build = build_preview_in_tx(&mut tx, owner_id, body, None, now, limits, native).await?;
     tx.commit().await?;
     Ok(build.view)
 }
@@ -1762,9 +1825,20 @@ pub async fn confirm_conversion_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     body: &GoConversionConfirmBody,
-    now: DateTime<Utc>,
+    _now: DateTime<Utc>,
     limits: &LimitsConfig,
 ) -> Result<GoAccountsView, GoSourcesError> {
+    register_in_tx(conn, owner_id, body, limits, None).await?;
+    inventory_in_tx(conn, None, owner_id, Utc::now(), limits).await
+}
+
+pub(crate) async fn register_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    body: &GoConversionConfirmBody,
+    limits: &LimitsConfig,
+    native: NativeCatalog<'_>,
+) -> Result<(), GoSourcesError> {
     if owner_id.is_nil()
         || !valid_account(&body.account)
         || body.confirmation_id.is_nil()
@@ -1775,7 +1849,6 @@ pub async fn confirm_conversion_in_tx(
     }
     crate::conversations::lock_owner(&mut *conn, owner_id).await?;
     go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, &body.account).await?;
-    let _ = now;
     let now = Utc::now();
     let preview_body = GoConversionPreviewBody {
         kind: body.kind,
@@ -1794,6 +1867,7 @@ pub async fn confirm_conversion_in_tx(
         Some(body.confirmation_id),
         now,
         limits,
+        native,
     )
     .await?;
     if built.view.preview_id != body.preview_id || built.view.expected != body.expected {
@@ -1845,7 +1919,7 @@ pub async fn confirm_conversion_in_tx(
             .await?;
         }
     }
-    inventory_in_tx(&mut *conn, None, owner_id, now, limits).await
+    Ok(())
 }
 
 #[allow(dead_code, reason = "Читатели проекции появятся в следующем срезе")]
