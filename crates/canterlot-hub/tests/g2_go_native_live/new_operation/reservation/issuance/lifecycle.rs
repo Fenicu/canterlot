@@ -1117,6 +1117,8 @@ async fn mutated_established_launch_and_binding_are_refused() {
                     .unwrap();
             }
             "pending_settings" => {
+                // Как и проектор активности, берём очередь до изменения разговора.
+                locks::hold_queue(&mut tx, n.conversation).await;
                 sqlx::query("update conversations set pending_settings='{\"model\":\"opencode-go/other\"}'::jsonb where id=$1")
                     .bind(n.conversation)
                     .execute(&mut *tx)
@@ -1124,6 +1126,7 @@ async fn mutated_established_launch_and_binding_are_refused() {
                     .unwrap();
             }
             "model" => {
+                locks::hold_queue(&mut tx, n.conversation).await;
                 sqlx::query("update conversations set model='opencode-go/other' where id=$1")
                     .bind(n.conversation)
                     .execute(&mut *tx)
@@ -1964,6 +1967,7 @@ async fn issue_honors_pause_hold_busy_fifo_rewind_guard_and_request_guards() {
             "rewind" => insert_pending_rewind(&n, &mut tx, draft.input).await,
             "guard" => insert_guarded_copy(&n, &mut tx).await,
             "pending" => {
+                locks::hold_queue(&mut tx, n.conversation).await;
                 sqlx::query(
                     "update conversations set pending_settings='{\"model\":\"other\"}'::jsonb where id=$1",
                 )
