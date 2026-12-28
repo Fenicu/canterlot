@@ -34,7 +34,46 @@ async fn native_id(est: &Established<'_>) -> String {
         .unwrap()
 }
 
-pub(super) async fn exercise(est: Established<'_>, free: bool, prepare_resume: impl FnOnce(&str)) {
+async fn purge_stop_events(est: &Established<'_>) {
+    let reason: String = sqlx::query_scalar(
+        "select payload->>'reason' from events where execution_id=$1
+           and kind='journal_closed' and payload->>'journal_id'=$2",
+    )
+    .bind(est.execution)
+    .bind(est.sj_journal.to_string())
+    .fetch_one(&est.pool)
+    .await
+    .unwrap();
+    assert_eq!(reason, "user_stop");
+    // Состарим только журнал событий. Авторизация и замеры остаются свежими.
+    let aged = sqlx::query("update events set committed_at=committed_at - interval '8 days'")
+        .execute(&est.pool)
+        .await
+        .unwrap()
+        .rows_affected();
+    let purged = canterlot_hub::events::purge_older_than(
+        &est.pool,
+        std::time::Duration::from_secs(7 * 86400),
+    )
+    .await
+    .unwrap();
+    assert_eq!(purged, aged);
+    let remaining: i64 = sqlx::query_scalar(
+        "select count(*) from events where execution_id=$1 and kind='journal_closed'",
+    )
+    .bind(est.execution)
+    .fetch_one(&est.pool)
+    .await
+    .unwrap();
+    assert_eq!(remaining, 0);
+}
+
+pub(super) async fn exercise(
+    est: Established<'_>,
+    free: bool,
+    purge: bool,
+    prepare_resume: impl FnOnce(&str),
+) {
     let (mut est, first) = first_http_turn(est).await;
     let client = http::owner_client(&est.hub);
     let path = format!("/api/v1/conversations/{}", est.conversation);
@@ -51,7 +90,7 @@ pub(super) async fn exercise(est: Established<'_>, free: bool, prepare_resume: i
             .await
             .unwrap();
     assert_eq!(terminal, ("user_stop".into(), true));
-    let before = conversation_counts(&est.pool, est.conversation).await;
+    let mut before = conversation_counts(&est.pool, est.conversation).await;
     let body = json!({"content":[{"type":"text","text":NEXT}],"device_id":"phone"});
     let input = || client.send(Method::POST, &inputs, Some("next"), Some(body.clone()));
     assert!(input().await.status.is_client_error());
@@ -113,6 +152,17 @@ pub(super) async fn exercise(est: Established<'_>, free: bool, prepare_resume: i
     } else {
         est.connection
     };
+    if purge {
+        assert!(before.input_events > 0);
+        purge_stop_events(&est).await;
+        before.input_events = 0;
+        assert_eq!(
+            conversation_counts(&est.pool, est.conversation).await,
+            before
+        );
+        assert_eq!(native_id(&est).await, original);
+        assert_eq!(assignment_row(&est.pool, first.command).await, first_charge);
+    }
     prepare_resume(&original);
     let post = || {
         client.send(

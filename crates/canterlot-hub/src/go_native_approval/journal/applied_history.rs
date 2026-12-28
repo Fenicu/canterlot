@@ -1,4 +1,4 @@
-use canterlot_proto::worker::v1::{JournalRecord, RecordBody, record_body::Body};
+use canterlot_proto::worker::v1::{JournalClosed, JournalRecord, RecordBody, record_body::Body};
 use prost::Message;
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
@@ -56,6 +56,19 @@ fn canonical_uuid(value: &str) -> bool {
     value
         .parse::<Uuid>()
         .is_ok_and(|id| id.to_string() == value)
+}
+
+/// Формат last_record_digest в приёме SJ. Для закрытия нужен только конец
+/// журнала, поэтому отдельная копия отпечатка в истории не требуется.
+pub(crate) fn user_stop_digest(execution: Uuid, generation: u64) -> Vec<u8> {
+    let body = RecordBody {
+        body: Some(Body::JournalClosed(JournalClosed {
+            execution_id: execution.to_string(),
+            generation,
+            reason: "user_stop".into(),
+        })),
+    };
+    Sha256::digest(body.encode_to_vec()).to_vec()
 }
 
 /// Прежний формат тега сохраняется для записей без метаданных запуска.
@@ -241,7 +254,30 @@ pub(crate) async fn screen(
     let tag = body(record).and_then(equality_tag);
     let seq = record.seq as i64;
     for (command, class) in targets {
-        let applied = if ignored == Some(false) {
+        let applied = if ignored != Some(false) {
+            false
+        } else if let Some(Body::JournalClosed(fact)) = body(record) {
+            // Приём уже проверил исполнение и поколение. Только применённый
+            // user_stop на последней позиции получает неизменяемое свидетельство.
+            // Старые строки noop и повторы его не создают.
+            if let Some(id) = execution
+                && fact.reason == "user_stop"
+            {
+                sqlx::query_scalar(
+                    "select exists(select 1 from journal_cursors
+                      where journal_id=$1 and execution_id=$2 and committed_seq=$3
+                        and kind='sj' and closed and not discarded and last_record_digest=$4)",
+                )
+                .bind(journal.id)
+                .bind(id)
+                .bind(seq)
+                .bind(user_stop_digest(id, fact.generation))
+                .fetch_one(&mut *conn)
+                .await?
+            } else {
+                false
+            }
+        } else {
             sqlx::query_scalar(
                 "select exists (
                     select 1 from go_native_journal_facts
@@ -256,8 +292,6 @@ pub(crate) async fn screen(
             .bind(seq)
             .fetch_one(&mut *conn)
             .await?
-        } else {
-            false
         };
         let outcome = match (ignored, applied) {
             (None, _) => "contained",

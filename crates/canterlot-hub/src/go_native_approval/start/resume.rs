@@ -254,10 +254,12 @@ pub(super) async fn settled(
             select 1 from journal_cursors j
               join go_native_screened_records h on h.journal_id=j.journal_id
                 and h.seq=j.committed_seq and h.command_id=$1 and h.class='closed'
-                and h.outcome='noop'
-              join events ev on ev.execution_id=j.execution_id and ev.kind='journal_closed'
-                and ev.payload->>'journal_id'=j.journal_id::text and ev.payload->>'reason'='user_stop'
+                and h.outcome='applied'
              where j.journal_id=$2 and j.native_screen_floor=1 and j.native_screen_head=j.committed_seq
+               and j.closed and not j.discarded and j.last_record_digest=$5
+               and not exists(select 1 from go_native_screened_records prior
+                               where prior.command_id=$1 and prior.class='closed'
+                                 and (prior.journal_id,prior.seq)<>(h.journal_id,h.seq))
                and not exists(select 1 from journal_losses l where l.journal_id=j.journal_id)
                and not exists(select 1 from journal_cursors other where other.execution_id=j.execution_id
                               and other.journal_id<>j.journal_id))
@@ -288,6 +290,7 @@ pub(super) async fn settled(
     .bind(sj)
     .bind(conversation)
     .bind(machine)
+    .bind(journal::applied_history::user_stop_digest(execution, generation as u64))
     .fetch_one(&mut **tx)
     .await
 }

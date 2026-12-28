@@ -30,7 +30,19 @@ async fn stop(chat: &Chat, key: &str) {
     ));
 }
 
+fn closure(execution: Uuid, reason: &str) -> Body {
+    Body::JournalClosed(pb::JournalClosed {
+        execution_id: execution.to_string(),
+        generation: 1,
+        reason: reason.into(),
+    })
+}
+
 async fn stopped(pool: PgPool) -> Chat {
+    stopped_with_reason(pool, "user_stop").await
+}
+
+async fn stopped_with_reason(pool: PgPool, reason: &str) -> Chat {
     let mut chat = Chat::create_with_launch(pool, "opencode", pb::GoPricing::Free, |execution| {
         let mut launch = launch_body(execution);
         let Some(Body::ExecutionState(running)) = launch.last_mut() else {
@@ -58,7 +70,7 @@ async fn stopped(pool: PgPool) -> Chat {
                 ..Default::default()
             }),
             Body::ExecutionState(pb::ExecutionState {
-                execution_id: execution_id.clone(),
+                execution_id,
                 generation: 1,
                 state: "stopped".into(),
                 outcome: "user_stop".into(),
@@ -75,15 +87,8 @@ async fn stopped(pool: PgPool) -> Chat {
             .as_u16(),
         409
     );
-    chat.journal(
-        9,
-        vec![Body::JournalClosed(pb::JournalClosed {
-            execution_id,
-            generation: 1,
-            reason: "user_stop".into(),
-        })],
-    )
-    .await;
+    chat.journal(9, vec![closure(chat.native.execution, reason)])
+        .await;
     assert_eq!(counts(&chat.native.worker.f).await, (1, 1, 1, 2, 2, 1, 0));
     chat
 }
@@ -240,4 +245,86 @@ async fn owner_resume_stop_before_dequeue_blocks_launch_even_after_pause_clear()
     release.send(()).unwrap();
     assert!(starts(drain_until_marker(&mut f.peer, end).await).is_empty());
     assert_eq!(counts(f).await, (1, 2, 2, 3, 3, 1, 0));
+}
+
+async fn refused(chat: &Chat, key: &str) {
+    let response = resume(chat, &chat.owner, key).await;
+    assert_eq!(response.status.as_u16(), 409, "resume accepted {key}");
+    assert_eq!(counts(&chat.native.worker.f).await, (1, 1, 1, 2, 2, 1, 0));
+}
+
+#[tokio::test]
+async fn owner_resume_refuses_wrong_and_ambiguous_closure() {
+    let pool = testkit::db().await;
+    let mut chat = stopped_with_reason(pool, "supervisor_died").await;
+    refused(&chat, "wrong-reason").await;
+    // Новая позиция не может исправить другую причину закрытия того же SJ.
+    chat.journal(10, vec![closure(chat.native.execution, "user_stop")])
+        .await;
+    refused(&chat, "two-closures").await;
+}
+
+#[tokio::test]
+async fn owner_resume_refuses_disputed_closure_even_after_exact_replay() {
+    let pool = testkit::db().await;
+    let mut chat = stopped(pool.clone()).await;
+    let execution = chat.native.execution;
+    chat.journal(9, vec![closure(execution, "supervisor_died")])
+        .await;
+    chat.journal(9, vec![closure(execution, "user_stop")]).await;
+    let disputes: i64 = sqlx::query_scalar(
+        "select count(*) from go_native_screened_records
+          where journal_id=$1 and seq=9 and class='closed' and dispute",
+    )
+    .bind(chat.sj)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(disputes, 1);
+    refused(&chat, "disputed").await;
+}
+
+#[tokio::test]
+async fn owner_resume_refuses_legacy_closure_despite_cursor_event_and_exact_replay() {
+    let pool = testkit::db().await;
+    let mut chat = stopped(pool.clone()).await;
+    // Старый снимок до сохранения доказательства. Событие и курсор не меняем.
+    let mut tx = pool.begin().await.unwrap();
+    let command: Uuid = sqlx::query_scalar(
+        "delete from go_native_screened_records
+          where journal_id=$1 and seq=9 and class='closed' and not dispute returning command_id",
+    )
+    .bind(chat.sj)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_native_screened_records(command_id,journal_id,seq,class,outcome)
+         values ($1,$2,9,'closed','noop')",
+    )
+    .bind(command)
+    .bind(chat.sj)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    chat.journal(9, vec![closure(chat.native.execution, "user_stop")])
+        .await;
+    refused(&chat, "legacy-closure").await;
+}
+
+#[tokio::test]
+async fn owner_resume_requires_exact_terminal_body() {
+    let pool = testkit::db().await;
+    let chat = stopped(pool.clone()).await;
+    let changed = sqlx::query(
+        "update journal_cursors set last_record_digest=null
+          where journal_id=$1 and committed_seq=9 and last_record_digest is not null",
+    )
+    .bind(chat.sj)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    refused(&chat, "missing-digest").await;
 }

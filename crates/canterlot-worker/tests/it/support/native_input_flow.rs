@@ -2109,7 +2109,7 @@ mod observation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InputPath {
-    HttpResume { free: bool },
+    HttpResume { free: bool, purge: bool },
     HttpCompact { free: bool },
     Settle,
     OriginalSettle,
@@ -2144,11 +2144,12 @@ pub async fn exercise_native_input(
 ) -> Option<Uuid> {
     let est = establish_start_fixture(
         match path {
-            InputPath::HttpResume { free: true } | InputPath::HttpCompact { free: true } => {
-                StartPath::HttpFree
-            }
-            InputPath::HttpResume { free: false } | InputPath::HttpCompact { free: false } => {
-                StartPath::Http
+            InputPath::HttpResume { free, .. } | InputPath::HttpCompact { free } => {
+                if free {
+                    StartPath::HttpFree
+                } else {
+                    StartPath::Http
+                }
             }
             InputPath::Settle => StartPath::Replay,
             InputPath::OriginalSettle => StartPath::Original,
@@ -2168,8 +2169,8 @@ pub async fn exercise_native_input(
         &launches,
     )
     .await;
-    if let InputPath::HttpResume { free } = path {
-        Box::pin(resume::exercise(est, free, prepare_resume)).await;
+    if let InputPath::HttpResume { free, purge } = path {
+        Box::pin(resume::exercise(est, free, purge, prepare_resume)).await;
         return None;
     }
     if let InputPath::HttpCompact { free } = path {

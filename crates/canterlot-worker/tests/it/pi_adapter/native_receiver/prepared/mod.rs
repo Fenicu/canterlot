@@ -732,7 +732,10 @@ async fn g2_661_pi_owner_http_resume_paid_continues_exact_history() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(
         pool,
-        crate::native_input::InputPath::HttpResume { free: false },
+        crate::native_input::InputPath::HttpResume {
+            purge: false,
+            free: false,
+        },
     )
     .await;
 }
@@ -743,7 +746,38 @@ async fn g2_661_pi_owner_http_resume_free_continues_exact_history() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(
         pool,
-        crate::native_input::InputPath::HttpResume { free: true },
+        crate::native_input::InputPath::HttpResume {
+            purge: false,
+            free: true,
+        },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_672_pi_owner_http_resume_paid_after_event_purge() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpResume {
+            purge: true,
+            free: false,
+        },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_672_pi_owner_http_resume_free_after_event_purge() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpResume {
+            purge: true,
+            free: true,
+        },
     )
     .await;
 }
