@@ -2980,6 +2980,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/schedules/native-auto-preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_schedules_native_auto_preview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/schedules/preview": {
         parameters: {
             query?: never;
@@ -6667,6 +6683,8 @@ export interface components {
             cron: string;
             go_intent?: components["schemas"]["ScheduleGoIntentValue"] | null;
             name: string;
+            /** @description Ревизия показанного набора профилей при создании из редактора. */
+            native_auto_revision?: string | null;
             overlap?: components["schemas"]["OverlapPolicy"] | null;
             precheck?: string | null;
             /** Format: int32 */
@@ -6988,6 +7006,8 @@ export interface components {
             cron?: string | null;
             go_intent?: components["schemas"]["ScheduleGoIntentValue"] | null;
             name?: string | null;
+            /** @description При явном выборе native_auto в HTTP обязательна ревизия из предпросмотра. */
+            native_auto_revision?: string | null;
             overlap?: components["schemas"]["OverlapPolicy"] | null;
             precheck?: string | null;
             /** Format: int32 */
@@ -8146,6 +8166,33 @@ export interface components {
             title_template: string;
             /** Format: date-time */
             updated_at: string;
+        };
+        ScheduleAutoCandidate: {
+            effort: string;
+            harness: string;
+            label: string;
+            model: string;
+        };
+        /** @enum {string} */
+        ScheduleAutoOrigin: "owner" | "delegate";
+        ScheduleAutoPreview: {
+            /** @description Новый выбор для заданной цели. Лимиты проверяются при запуске. */
+            candidates: components["schemas"]["ScheduleAutoCandidate"][];
+            origin: components["schemas"]["ScheduleAutoOrigin"];
+            /** @description Для сверки при сохранении. Сама по себе не даёт прав. */
+            revision?: string | null;
+            /** @description Сохранённые профили могут уже не иметь действующего допуска. */
+            saved: components["schemas"]["ScheduleAutoCandidate"][];
+        };
+        ScheduleAutoPreviewBody: {
+            /** Format: int64 */
+            base_revision?: number | null;
+            /**
+             * Format: uuid
+             * @description При правке обязательны оба поля. Для нового расписания оба отсутствуют.
+             */
+            schedule_id?: string | null;
+            target: components["schemas"]["ScheduleTarget"];
         };
         ScheduleBody: {
             attachment_ids?: string[];
@@ -20161,6 +20208,76 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ScheduleDefaults"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_schedules_native_auto_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ScheduleAutoPreviewBody"];
+            };
+        };
+        responses: {
+            /** @description Сохранённые профили и новый выбор без запуска */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ScheduleAutoPreview"];
+                };
+            };
+            /** @description Расписание не найдено */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Устаревшая ревизия */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Недоступная цель или выбор */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */

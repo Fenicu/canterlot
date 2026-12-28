@@ -607,6 +607,17 @@ async fn proposed_choice(
         .await;
         assert_eq!(invalid.error_code, "invalid_arguments");
     }
+    let schedule = approve_schedule(f, &client, parent, execution, after).await;
+    (worker, schedule, grant, receipt)
+}
+
+async fn approve_schedule(
+    f: &Fixture,
+    client: &TestClient,
+    parent: Uuid,
+    execution: Uuid,
+    after: Value,
+) -> Schedule {
     let response = delegate::agent_call(
         f,
         execution,
@@ -663,29 +674,30 @@ async fn proposed_choice(
             .fetch_one(&mut *conn)
             .await
             .expect("approved agent schedule");
-    let schedule = schedules::get(&mut conn, f.scope().owner, schedule_id)
+    schedules::get(&mut conn, f.scope().owner, schedule_id)
         .await
         .unwrap()
-        .unwrap();
-    (worker, schedule, grant, receipt)
+        .unwrap()
 }
 
 #[tokio::test]
 async fn explicit_schedule_agent_preserves_grant_and_occurrence() {
-    check_agent_choice(agent_choice(testkit::db().await).await).await;
+    check_agent_choice(agent_choice(testkit::db().await).await, MAIN.0).await;
 }
 
 #[tokio::test]
 async fn native_auto_schedule_agent_preserves_grant_and_occurrence() {
     let pool = testkit::db().await;
-    check_agent_choice(proposed_choice(pool, true).await).await;
+    check_agent_choice(proposed_choice(pool, true).await, MAIN.0).await;
 }
 
 async fn check_agent_choice(
-    (mut worker, schedule, grant, _): (GrantFixture, Schedule, Uuid, ApprovalReceipt),
+    (mut worker, schedule, grant, receipt): (GrantFixture, Schedule, Uuid, ApprovalReceipt),
+    profile: &str,
 ) {
     let f = &mut worker.f;
-    let (_, run) = fire(f, &schedule).await;
+    let expected = binding_for_profile(f, &receipt, profile).await;
+    let (claim, run) = fire(f, &schedule).await;
     assert_eq!(run.state, RunState::Started, "{}", run.detail);
     let conversation = run.session_id.unwrap();
     let end = marker(f, conversation);
@@ -695,6 +707,7 @@ async fn check_agent_choice(
     let Some(pb::command::Kind::GoNativeStart(body)) = &start.kind else {
         unreachable!()
     };
+    assert_eq!(body.binding.as_ref(), Some(&expected));
     assert_eq!(body.start.as_ref().unwrap().permission_mode, "ask");
     assert_eq!(counts(f).await, (2, 2, 1, 1, 1, 0, 0));
     let mut native = OwnerInput {
@@ -709,12 +722,14 @@ async fn check_agent_choice(
     let Some(pb::command::Kind::GoNativeInput(body)) = &command.kind else {
         panic!("protected schedule input required")
     };
+    assert_eq!(body.binding.as_ref(), Some(&expected));
     let input = body.input.as_ref().unwrap();
     assert!(!input.direct_owner_input);
     assert!(matches!(input.content.as_slice(), [block]
         if matches!(&block.block, Some(pb::content_block::Block::Text(text)) if text.text == PROMPT)));
     delegate::finish_input(&mut native, &command.command_id, 2, 3).await;
     let f = &native.worker.f;
+    admit(&f.hub.app().scheduler, claim).await;
     let records:i64=sqlx::query_scalar(
         "select count(*) from go_native_reservations r join conversations c on c.id=r.conversation_id
          where r.conversation_id=$1 and c.parent_conversation_id is null and r.authority_actor='delegate'
@@ -722,6 +737,7 @@ async fn check_agent_choice(
         .bind(conversation).bind(run.id).bind(grant).fetch_one(&f.pool).await.unwrap();
     assert_eq!(records, 2);
     assert_eq!(native.counts().await, (1, 1, 1, 1, 1));
+    native.assert_no_input_frame().await;
 }
 
 #[tokio::test]
@@ -1164,4 +1180,278 @@ async fn native_auto_schedule_agent_rename_cannot_replace_the_approved_grant() {
         "{}",
         edit.error_message
     );
+}
+
+const PREVIEW: &str = "/api/v1/schedules/native-auto-preview";
+
+async fn change_auto(owner: &TestClient, account: &str, action: &str) {
+    assert_eq!(
+        paired::change(owner, &paired::pair(owner, account).await, action).await,
+        204
+    );
+}
+
+async fn split_schedule(
+    pool: PgPool,
+) -> (GrantFixture, TestClient, Schedule, Uuid, ApprovalReceipt) {
+    let (worker, owner, main, pi) = paired::paired_modes(
+        pool,
+        &[
+            CAPABILITY_INSTRUCTIONS_V1,
+            canterlot_hub::session::CAPABILITY_SESSION_TOOLS_V1,
+            canterlot_hub::memory::CAPABILITY_MEMORY_SCOPE_V1,
+        ],
+        true,
+    )
+    .await;
+    let f = &worker.f;
+    paired::sample(f, MAIN.1, [1; 3], false).await;
+    paired::sample(f, PI.1, [18; 3], false).await;
+    paired::allow(&owner, MAIN.1).await;
+    let grant = set_grant(f, &binding_for_profile(f, &pi, PI.0).await, 0).await;
+    for label in [MAIN.1, PI.1] {
+        change_auto(&owner, label, "grant_delegate_auto").await;
+    }
+    let (parent, execution) = target(f, &active_binding(f, &main).await).await;
+    sqlx::query(
+        "update conversations set permission_mode='ask', memory_domain='personal' where id=$1",
+    )
+    .bind(parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("update executions set state='running' where id=$1")
+        .bind(execution)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let cron = (f.now().await + TimeDelta::hours(12))
+        .format("0 %H * * *")
+        .to_string();
+    let after = json!({
+        "name":"Synthetic schedule", "cron":cron, "timezone":"UTC", "enabled":true,
+        "target":{"kind":"new_session", "machine_id":f.scope().machine, "workdir":"/tmp/synthetic",
+                  "route":{"task_type":"shared"}, "permission_mode":"ask"},
+        "go_intent":{"kind":"native_auto"}, "prompt":PROMPT
+    });
+    let schedule = approve_schedule(f, &owner, parent, execution, after).await;
+    assert_secondary(f, &schedule).await;
+    (worker, owner, schedule, grant, pi)
+}
+
+async fn assert_secondary(f: &Fixture, schedule: &Schedule) {
+    let row = schedule_row(f, schedule.id).await;
+    assert_eq!(row["agent_origin"], true);
+    let members = row["go_native_choice"]["choices"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["choice"]["account"], PI.1);
+}
+
+fn preview_body(schedule: &Schedule) -> Value {
+    json!({"schedule_id":schedule.id,"base_revision":schedule.revision,"target":schedule.target})
+}
+
+async fn preview_auto(owner: &TestClient, body: Value) -> Value {
+    let result = owner.send(Method::POST, PREVIEW, None, Some(body)).await;
+    assert_eq!(
+        result.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&result.body)
+    );
+    result.json()
+}
+
+async fn reselect(
+    owner: &TestClient,
+    schedule: &Schedule,
+    revision: Option<&Value>,
+    status: u16,
+) -> Value {
+    let mut body = json!({"base_revision":schedule.revision,"go_intent":{"kind":"native_auto"}});
+    if let Some(revision) = revision {
+        body["native_auto_revision"] = revision.clone();
+    }
+    let result = owner
+        .send(
+            Method::PATCH,
+            &format!("/api/v1/schedules/{}", schedule.id),
+            Some(&Uuid::now_v7().to_string()),
+            Some(body),
+        )
+        .await;
+    assert_eq!(
+        result.status.as_u16(),
+        status,
+        "{}",
+        String::from_utf8_lossy(&result.body)
+    );
+    result.json()
+}
+
+#[tokio::test]
+async fn native_auto_schedule_delegate_opt_in_alone_does_not_authorize_edit() {
+    let (worker, owner, schedule, _, _) = split_schedule(testkit::db().await).await;
+    let before = schedule_row(&worker.f, schedule.id).await;
+    change_auto(&owner, PI.1, "revoke").await;
+    let view = preview_auto(&owner, preview_body(&schedule)).await;
+    assert_eq!(view["candidates"], json!([]));
+    assert!(view["revision"].is_null());
+    assert_eq!(
+        reselect(&owner, &schedule, None, 422).await["error"]["details"]["field"],
+        "go_intent"
+    );
+    assert_eq!(schedule_row(&worker.f, schedule.id).await, before);
+}
+
+#[tokio::test]
+async fn native_auto_schedule_reselection_requires_shown_set() {
+    let (worker, owner, schedule, _, _) = split_schedule(testkit::db().await).await;
+    let before = schedule_row(&worker.f, schedule.id).await;
+    reselect(&owner, &schedule, None, 422).await;
+    assert_eq!(schedule_row(&worker.f, schedule.id).await, before);
+}
+
+#[tokio::test]
+async fn native_auto_schedule_preview_follows_saved_origin_and_regrant() {
+    let (worker, owner, schedule, grant, pi) = split_schedule(testkit::db().await).await;
+    let f = &worker.f;
+    let before = schedule_row(f, schedule.id).await;
+    let delegated = preview_auto(&owner, preview_body(&schedule)).await;
+    let secondary = json!([{"label":PI.1,"harness":"pi","model":MODEL,"effort":"low"}]);
+    assert!(delegated["revision"].is_string());
+    assert_eq!(
+        delegated,
+        json!({"origin":"delegate","saved":secondary,"candidates":secondary,"revision":delegated["revision"]})
+    );
+    let new = preview_auto(&owner, json!({"target":schedule.target})).await;
+    assert_eq!(new["origin"], "owner");
+    assert_eq!(
+        new["candidates"],
+        json!([{"label":MAIN.1,"harness":"opencode","model":MODEL,"effort":"low"}])
+    );
+    assert_eq!(new["saved"], json!([]));
+    reselect(&owner, &schedule, Some(&new["revision"]), 422).await;
+    change_auto(&owner, MAIN.1, "revoke_owner_auto").await;
+    change_auto(&owner, PI.1, "revoke_delegate_auto").await;
+    let empty = preview_auto(&owner, preview_body(&schedule)).await;
+    assert_eq!(empty["saved"], secondary);
+    assert_eq!(empty["candidates"], json!([]));
+    assert!(empty["revision"].is_null());
+    change_auto(&owner, PI.1, "grant_delegate_auto").await;
+    let fresh = preview_auto(&owner, preview_body(&schedule)).await;
+    assert_eq!(fresh["candidates"], secondary);
+    assert_ne!(fresh["revision"], delegated["revision"]);
+    reselect(&owner, &schedule, Some(&delegated["revision"]), 422).await;
+    assert_eq!(schedule_row(f, schedule.id).await, before);
+    let edited =
+        serde_json::from_value(reselect(&owner, &schedule, Some(&fresh["revision"]), 200).await)
+            .unwrap();
+    assert_secondary(f, &edited).await;
+    check_agent_choice((worker, edited, grant, pi), PI.0).await;
+}
+
+#[tokio::test]
+async fn native_auto_schedule_delegate_regrant_without_edit_stays_blocked() {
+    let (worker, owner, schedule, _, _) = split_schedule(testkit::db().await).await;
+    change_auto(&owner, PI.1, "revoke_delegate_auto").await;
+    change_auto(&owner, PI.1, "grant_delegate_auto").await;
+    let (_, run) = fire(&worker.f, &schedule).await;
+    assert!(run.session_id.is_none() && run.input_id.is_none());
+    assert_eq!(counts(&worker.f).await, (1, 1, 0, 0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn native_auto_schedule_preview_checks_scope_and_never_reserves() {
+    let (worker, owner, schedule, _) = auto_schedule(testkit::db().await).await;
+    let f = &worker.f;
+    let before = schedule_row(f, schedule.id).await;
+    let body = preview_body(&schedule);
+    let anonymous = owner.clone().without_header("Cookie");
+    let disabled = http::client(f, ReleaseGates::RELEASE).as_owner();
+    for (client, status) in [(&anonymous, 401), (&disabled, 422)] {
+        assert_eq!(
+            client
+                .send(Method::POST, PREVIEW, None, Some(body.clone()))
+                .await
+                .status
+                .as_u16(),
+            status
+        );
+    }
+    for (field, value, status) in [
+        ("agent_origin", json!(true), 400),
+        ("schedule_id", json!(Uuid::now_v7()), 404),
+        ("schedule_id", Value::Null, 422),
+        ("base_revision", json!(schedule.revision + 1), 409),
+    ] {
+        let mut bad = body.clone();
+        bad[field] = value;
+        assert_eq!(
+            owner
+                .send(Method::POST, PREVIEW, None, Some(bad))
+                .await
+                .status
+                .as_u16(),
+            status
+        );
+    }
+    let view = preview_auto(&owner, body).await;
+    assert_eq!(view["origin"], "owner");
+    assert_eq!(view["saved"], view["candidates"]);
+    assert_eq!(view["saved"].as_array().unwrap().len(), 2);
+    let new = preview_auto(&owner, json!({"target":schedule.target})).await;
+    assert_eq!(new["candidates"], view["candidates"]);
+    assert_ne!(new["revision"], view["revision"]);
+    change_auto(&owner, PI.1, "revoke_owner_auto").await;
+    reselect(&owner, &schedule, Some(&view["revision"]), 422).await;
+    let current = preview_auto(&owner, preview_body(&schedule)).await;
+    assert_eq!(current["saved"], view["saved"]);
+    assert_eq!(current["candidates"].as_array().unwrap().len(), 1);
+    assert_eq!(schedule_row(f, schedule.id).await, before);
+    assert_eq!(counts(f).await, (0, 0, 0, 0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn native_auto_schedule_create_compares_owner_preview_before_saving() {
+    let (worker, owner, schedule, _) = auto_schedule(testkit::db().await).await;
+    let f = &worker.f;
+    let target = json!({"target":schedule.target});
+    let prior = preview_auto(&owner, target.clone()).await;
+    change_auto(&owner, PI.1, "revoke_owner_auto").await;
+    let fresh = preview_auto(&owner, target).await;
+    let mut body = json!({
+        "name":"New owner schedule", "cron":schedule.cron, "timezone":"UTC",
+        "target":schedule.target, "prompt":PROMPT, "go_intent":{"kind":"native_auto"},
+        "native_auto_revision":prior["revision"]
+    });
+    let stale = owner
+        .send(
+            Method::POST,
+            "/api/v1/schedules",
+            Some("create-preview"),
+            Some(body.clone()),
+        )
+        .await;
+    assert_eq!(stale.status.as_u16(), 422);
+    assert_eq!(
+        stale.json::<Value>()["error"]["details"]["field"],
+        "go_intent"
+    );
+    body["native_auto_revision"] = fresh["revision"].clone();
+    let result = owner
+        .send(
+            Method::POST,
+            "/api/v1/schedules",
+            Some("create-preview"),
+            Some(body),
+        )
+        .await;
+    assert_eq!(result.status.as_u16(), 200);
+    let created: Schedule = result.json();
+    let row = schedule_row(f, created.id).await;
+    assert_eq!(row["agent_origin"], false);
+    let members = row["go_native_choice"]["choices"].as_array().unwrap();
+    assert_eq!(members.len(), 1);
+    assert_eq!(members[0]["choice"]["account"], MAIN.1);
 }

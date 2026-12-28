@@ -44,6 +44,7 @@ pub(crate) struct Choice {
 }
 
 mod approved;
+pub(crate) mod preview;
 use approved::Approved;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

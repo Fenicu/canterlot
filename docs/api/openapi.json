@@ -19264,6 +19264,121 @@
         }
       }
     },
+    "/api/v1/schedules/native-auto-preview": {
+      "post": {
+        "tags": [
+          "schedules"
+        ],
+        "operationId": "post__api_v1_schedules_native_auto_preview",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/ScheduleAutoPreviewBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "description": "Сохранённые профили и новый выбор без запуска",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ScheduleAutoPreview"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Расписание не найдено",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "Устаревшая ревизия",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "422": {
+            "description": "Недоступная цель или выбор",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/schedules/preview": {
       "post": {
         "tags": [
@@ -32532,6 +32647,13 @@
           "name": {
             "type": "string"
           },
+          "native_auto_revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Ревизия показанного набора профилей при создании из редактора."
+          },
           "overlap": {
             "oneOf": [
               {
@@ -33632,6 +33754,13 @@
               "string",
               "null"
             ]
+          },
+          "native_auto_revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "При явном выборе native_auto в HTTP обязательна ревизия из предпросмотра."
           },
           "overlap": {
             "oneOf": [
@@ -37259,6 +37388,97 @@
             "format": "date-time"
           }
         }
+      },
+      "ScheduleAutoCandidate": {
+        "type": "object",
+        "required": [
+          "label",
+          "harness",
+          "model",
+          "effort"
+        ],
+        "properties": {
+          "effort": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "label": {
+            "type": "string"
+          },
+          "model": {
+            "type": "string"
+          }
+        }
+      },
+      "ScheduleAutoOrigin": {
+        "type": "string",
+        "enum": [
+          "owner",
+          "delegate"
+        ]
+      },
+      "ScheduleAutoPreview": {
+        "type": "object",
+        "required": [
+          "origin",
+          "saved",
+          "candidates"
+        ],
+        "properties": {
+          "candidates": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleAutoCandidate"
+            },
+            "description": "Новый выбор для заданной цели. Лимиты проверяются при запуске."
+          },
+          "origin": {
+            "$ref": "#/components/schemas/ScheduleAutoOrigin"
+          },
+          "revision": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Для сверки при сохранении. Сама по себе не даёт прав."
+          },
+          "saved": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ScheduleAutoCandidate"
+            },
+            "description": "Сохранённые профили могут уже не иметь действующего допуска."
+          }
+        }
+      },
+      "ScheduleAutoPreviewBody": {
+        "type": "object",
+        "required": [
+          "target"
+        ],
+        "properties": {
+          "base_revision": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "schedule_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid",
+            "description": "При правке обязательны оба поля. Для нового расписания оба отсутствуют."
+          },
+          "target": {
+            "$ref": "#/components/schemas/ScheduleTarget"
+          }
+        },
+        "additionalProperties": false
       },
       "ScheduleBody": {
         "type": "object",

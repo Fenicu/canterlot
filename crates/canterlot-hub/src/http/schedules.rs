@@ -4,6 +4,7 @@ use super::{
     error::{ApiError, ErrorCode, ErrorEnvelope},
     extract::{ApiJson, ApiPath, ApiQuery},
 };
+use crate::go_native_approval::schedule::preview::{self as native_auto, ScheduleAutoPreview};
 use crate::schedules::{
     self, NewSchedule, PatchSchedule, Schedule, ScheduleGoIntent, ScheduleRun,
     ScheduleUpdateRequest,
@@ -18,6 +19,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list, create))
         .routes(routes!(preview))
+        .routes(routes!(preview_native_auto))
         .routes(routes!(defaults))
         .routes(routes!(get, update, delete))
         .routes(routes!(pause))
@@ -180,6 +182,46 @@ async fn create(
         .await
         .map_err(map)?,
     ))
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ScheduleAutoPreviewBody {
+    /// При правке обязательны оба поля. Для нового расписания оба отсутствуют.
+    schedule_id: Option<Uuid>,
+    base_revision: Option<i64>,
+    target: schedules::ScheduleTarget,
+}
+
+#[utoipa::path(post,path="/api/v1/schedules/native-auto-preview",tag="schedules",
+    request_body=ScheduleAutoPreviewBody,
+    responses(
+        (status=200,description="Сохранённые профили и новый выбор без запуска",body=ScheduleAutoPreview),
+        (status=404,description="Расписание не найдено",body=ErrorEnvelope),
+        (status=409,description="Устаревшая ревизия",body=ErrorEnvelope),
+        (status=422,description="Недоступная цель или выбор",body=ErrorEnvelope)
+    )
+)]
+async fn preview_native_auto(
+    State(state): State<AppState>,
+    owner: Owner,
+    ApiJson(req): ApiJson<ScheduleAutoPreviewBody>,
+) -> Result<Json<ScheduleAutoPreview>, ApiError> {
+    if !state.routing_enabled || !state.release.go_native_execution() {
+        return Err(map(schedules::ScheduleError::Invalid(
+            "native_go_choice_unavailable",
+        )));
+    }
+    let edit = match (req.schedule_id, req.base_revision) {
+        (None, None) => None,
+        (Some(id), Some(base)) => Some((id, base)),
+        _ => return Err(ApiError::new(ErrorCode::ScheduleInvalid)),
+    };
+    let mut tx = state.pool.begin().await?;
+    let result =
+        native_auto::preview(&mut tx, &state.registry, owner.owner_id, edit, &req.target).await;
+    tx.rollback().await?;
+    result.map(Json).map_err(map)
 }
 
 #[utoipa::path(post,path="/api/v1/schedules/preview",tag="schedules",request_body=PreviewBody,responses((status=200,description="Следующие моменты в UTC",body=Vec<String>),(status=422,description="Некорректное выражение",body=ErrorEnvelope)))]

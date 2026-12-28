@@ -96,6 +96,10 @@ impl Member {
 }
 
 impl Approved {
+    pub(super) fn choices(&self) -> impl Iterator<Item = &Choice> {
+        self.choices.iter().map(|member| &member.choice)
+    }
+
     pub(super) async fn capture(
         conn: &mut PgConnection,
         registry: &Registry,

@@ -34,6 +34,7 @@ describe('HTTP POST idempotency allowlist', () => {
     '/api/v1/search',
     '/api/v1/routing-policy/preview',
     '/api/v1/schedules/preview',
+    '/api/v1/schedules/native-auto-preview',
     '/api/v1/conversations/go-native-auto/preview',
     '/api/v1/limit-sources/preview',
     '/api/v1/machines/m-1/opencode-catalog/preview',
@@ -53,6 +54,7 @@ describe('HTTP POST idempotency allowlist', () => {
     const calls = stubFetch();
     const blocked = [
       '/api/v1/unknown/preview',
+      '/api/v1/schedules/native-auto-preview/extra',
       '/api/v1/conversations/go-native-auto',
       '/api/v1/go-accounts/conversion/preview/extra',
       '/api/v1/go-accounts/conversion/preview/nested/preview',

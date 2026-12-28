@@ -827,6 +827,7 @@ fn new_schedule(target: ScheduleTarget) -> NewSchedule {
         catch_up_minutes: Some(60),
         overlap: Some(OverlapPolicy::Allow),
         title_template: None,
+        native_auto_revision: None,
         go_intent: None,
     }
 }
@@ -1047,6 +1048,7 @@ async fn cosmetic_edit_does_not_launder_agent_origin_to_owner() -> TestResult {
         catch_up_minutes: None,
         overlap: None,
         title_template: None,
+        native_auto_revision: None,
         go_intent: None,
     };
     update_in_tx_with_go_intent(
@@ -2064,6 +2066,7 @@ async fn save_rejects_unsupported_named_go_targets_without_waiting_for_fire() ->
                 catch_up_minutes: None,
                 overlap: None,
                 title_template: None,
+                native_auto_revision: None,
                 go_intent: None,
             },
             go_intent: Some(ScheduleGoIntent::Explicit(ACC_A.into())),
@@ -3317,6 +3320,7 @@ async fn public_create_update_wrappers_keep_embedded_go_intent_and_reject_confli
         catch_up_minutes: None,
         overlap: None,
         title_template: None,
+        native_auto_revision: None,
         go_intent: Some(Some(ScheduleGoIntentValue::Explicit {
             account: ACC_A.into(),
         })),
@@ -3378,6 +3382,7 @@ async fn public_create_update_wrappers_keep_embedded_go_intent_and_reject_confli
         catch_up_minutes: None,
         overlap: None,
         title_template: None,
+        native_auto_revision: None,
         go_intent: None,
     };
     let preserved = super::update(
@@ -3408,6 +3413,7 @@ async fn public_create_update_wrappers_keep_embedded_go_intent_and_reject_confli
         catch_up_minutes: None,
         overlap: None,
         title_template: None,
+        native_auto_revision: None,
         go_intent: Some(None),
     };
     let cleared = super::update(

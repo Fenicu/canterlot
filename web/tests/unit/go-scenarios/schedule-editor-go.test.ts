@@ -42,6 +42,7 @@ function envelope(code: string, message: string, details?: Record<string, unknow
 let calls: Call[] = [];
 let patchBodies: Record<string, unknown>[] = [];
 let createBodies: Record<string, unknown>[] = [];
+let previewAuto: () => Response | Promise<Response>;
 let nextPatchFailure: Response | null = null;
 let nextCreateFailure: Response | null = null;
 let component: ReturnType<typeof mount> | undefined;
@@ -84,6 +85,7 @@ beforeEach(() => {
   calls = [];
   patchBodies = [];
   createBodies = [];
+  previewAuto = () => jsonResponse({ origin: 'owner', saved: [], candidates: [], revision: null });
   nextPatchFailure = null;
   nextCreateFailure = null;
   done = vi.fn();
@@ -109,6 +111,7 @@ beforeEach(() => {
       if (method === 'GET' && path === '/api/v1/schedules/defaults') {
         return jsonResponse({ timezone: 'UTC' });
       }
+      if (method === 'POST' && path === '/api/v1/schedules/native-auto-preview') return previewAuto();
       if (method === 'POST' && path === '/api/v1/schedules/preview') {
         return jsonResponse([]);
       }
@@ -413,6 +416,106 @@ describe('ScheduleEditor Go intent', () => {
     expect(createBodies[0]?.go_intent).toEqual({ kind: 'explicit', account: 'go-only' });
   });
 
+  function splitAuto(ownerAllowed: boolean) {
+    const candidates = ['opencode', 'pi'].map((harness) => ({ harness, model: MODEL, effort: 'high' }));
+    routingTasks = { bugfix: { isolated: false, candidates } };
+    const [main, secondary] = candidates.map((candidate, i) => ({
+      ...candidate, label: i ? 'secondary' : 'main',
+    }));
+    accountsData = Object.assign(accountsView('none'), {
+      native_start_available: true,
+      native_choices: [main, secondary].map((candidate, i) => ({
+        ...candidate, machine_id: M1, owner_auto_allowed: !i && ownerAllowed,
+        revision: String(i), status: 'measured',
+      })),
+    });
+    const data = { origin: 'delegate', saved: [main], candidates: [secondary], revision: 'regrant' };
+    previewAuto = () => jsonResponse(data);
+    return data;
+  }
+
+  it.each([true, false])('uses delegated native Auto after regrant with owner consent %s', async (ownerAllowed) => {
+    splitAuto(ownerAllowed);
+    const schedule = scheduleFixture({ go_intent: { kind: 'native_auto' }, go_account: null });
+    const root = await openEditor(schedule);
+    const block = root.querySelector('[data-schedule-go]')!;
+    expect(block.textContent).toContain('secondary');
+    expect(block.querySelector('[data-auto-saved]')?.textContent).toContain('main');
+    const fresh = block.querySelector('[data-auto-candidates]')!;
+    expect(fresh.textContent).toContain('secondary');
+    expect(fresh.textContent).not.toContain('main');
+    expect(calls.find((c) => c.path.endsWith('/native-auto-preview'))?.body).toEqual({
+      target: schedule.target, schedule_id: schedule.id, base_revision: schedule.revision,
+    });
+    reselectAuto(block);
+    await settle();
+    saveButton(root).click();
+    await settle();
+    expect(patchBodies[0]).toMatchObject({ go_intent: { kind: 'native_auto' }, native_auto_revision: 'regrant' });
+  });
+
+  function reselectAuto(root: ParentNode) {
+    const button = [...root.querySelectorAll('button')].find((item) => item.textContent?.includes('Снова выбрать Авто'));
+    expect(button).toBeDefined();
+    button!.click();
+    flushSync();
+  }
+
+  it('discards late native Auto previews and never submits a changed target without reselection', async () => {
+    const data = splitAuto(true);
+    const root = await openEditor(scheduleFixture({ go_intent: { kind: 'native_auto' }, go_account: null }));
+    reselectAuto(root);
+    let resolve!: (response: Response) => void;
+    previewAuto = () => new Promise<Response>((done) => { resolve = done; });
+    setValue(field(root, 'Рабочая папка'), '/old');
+    await settle();
+    expect(root.querySelector('[data-auto-candidates]')).toBeNull();
+    previewAuto = () => jsonResponse({ ...data, revision: 'current' });
+    setValue(field(root, 'Рабочая папка'), '/current');
+    await settle();
+    resolve(jsonResponse({ ...data, candidates: data.saved, revision: 'late' }));
+    await settle();
+    expect(root.querySelector('[data-auto-candidates]')?.textContent).toContain('secondary');
+    saveButton(root).click();
+    await settle();
+    expect(patchBodies).toHaveLength(0);
+    reselectAuto(root);
+    saveButton(root).click();
+    await settle();
+    expect(patchBodies[0]).toMatchObject({ target: { workdir: '/current' }, native_auto_revision: 'current' });
+  });
+
+  it('requires a new deliberate choice after native Auto refusal', async () => {
+    const data = splitAuto(false);
+    const root = await openEditor(scheduleFixture({ go_intent: { kind: 'native_auto' }, go_account: null }));
+    reselectAuto(root);
+    nextPatchFailure = envelope('schedule_invalid', 'Отказ', { field: 'go_intent' });
+    previewAuto = () => jsonResponse({ ...data, candidates: data.saved, revision: 'replacement' });
+    saveButton(root).click();
+    await settle();
+    expect(root.querySelector('[data-auto-candidates]')?.textContent).toContain('main');
+    saveButton(root).click();
+    await settle();
+    expect(patchBodies).toHaveLength(1);
+    reselectAuto(root);
+    saveButton(root).click();
+    await settle();
+    expect(patchBodies[1]?.native_auto_revision).toBe('replacement');
+  });
+
+  it('keeps saved native Auto by omission if the preview fails without falling back to owner labels', async () => {
+    splitAuto(true);
+    previewAuto = () => envelope('schedule_invalid', 'Отказ');
+    const root = await openEditor(scheduleFixture({ go_intent: { kind: 'native_auto' }, go_account: null }));
+    expect(root.querySelector('[data-schedule-go]')?.textContent).not.toContain('main');
+    setValue(field(root, 'Название'), 'Проверка');
+    saveButton(root).click();
+    await settle();
+    expect(patchBodies).toHaveLength(1);
+    expect(patchBodies[0]).not.toHaveProperty('go_intent');
+    expect(patchBodies[0]).not.toHaveProperty('native_auto_revision');
+  });
+
   it('keeps native Auto distinct on a paired schedule until deliberately selected', async () => {
     const candidates = ['pi', 'opencode'].map((harness) => ({ harness, model: MODEL, effort: 'high' }));
     routingTasks = { bugfix: { isolated: false, candidates } };
@@ -422,6 +525,10 @@ describe('ScheduleEditor Go intent', () => {
         ...candidate, machine_id: M1, owner_auto_allowed: true,
         label: 'go-' + candidate.harness, revision: candidate.harness, status: 'measured'
       }))
+    });
+    previewAuto = () => jsonResponse({
+      origin: 'owner', saved: [], revision: 'new-owner',
+      candidates: candidates.map((row) => ({ ...row, label: 'go-' + row.harness })),
     });
     const target = await openEditor(null);
     setValue(field(target, 'Название'), 'Проверка');
@@ -437,6 +544,9 @@ describe('ScheduleEditor Go intent', () => {
     saveButton(target).click();
     await settle();
     expect(createBodies[0]?.go_intent).toEqual({ kind: 'native_auto' });
+    expect(createBodies[0]?.native_auto_revision).toBe('new-owner');
+    const previews = calls.filter((c) => c.path.endsWith('/native-auto-preview'));
+    expect(previews.map((c) => c.body)).toEqual([{ target: createBodies[0]?.target }]);
   });
 
   it('creates a route schedule without go_intent by default and sends auto only when chosen', async () => {

@@ -345,6 +345,7 @@ impl ScheduleValue {
             catch_up_minutes: Some(self.catch_up_minutes),
             overlap: Some(self.overlap),
             title_template: Some(self.title_template.clone()),
+            native_auto_revision: None,
             go_intent: None,
         }
     }
@@ -362,6 +363,7 @@ impl ScheduleValue {
             catch_up_minutes: Some(self.catch_up_minutes),
             overlap: Some(self.overlap),
             title_template: Some(self.title_template.clone()),
+            native_auto_revision: None,
             go_intent: None,
         }
     }

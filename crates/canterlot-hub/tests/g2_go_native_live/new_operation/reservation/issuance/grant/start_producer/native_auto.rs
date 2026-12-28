@@ -14,6 +14,14 @@ pub(in super::super) async fn paired_with(
     pool: PgPool,
     caps: &[&str],
 ) -> (GrantFixture, TestClient, ApprovalReceipt, ApprovalReceipt) {
+    paired_modes(pool, caps, false).await
+}
+
+pub(in super::super) async fn paired_modes(
+    pool: PgPool,
+    caps: &[&str],
+    ask: bool,
+) -> (GrantFixture, TestClient, ApprovalReceipt, ApprovalReceipt) {
     let mut g = GrantFixture::new(pool, caps, None, |_| {}).await;
     let f = &mut g.f;
     let mut report = free_report("opencode");
@@ -36,6 +44,11 @@ pub(in super::super) async fn paired_with(
                 model(FREE_MODEL, &["low"], "low"),
             ],
         ));
+    if ask {
+        for harness in &mut report.harnesses {
+            harness.permission_modes.push("ask".into());
+        }
+    }
     publish(&f.hub, &f.machine, &mut f.peer, report).await;
     activate(f).await;
     sqlx::query(

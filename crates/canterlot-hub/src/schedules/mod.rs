@@ -282,6 +282,9 @@ pub struct NewSchedule {
     pub overlap: Option<OverlapPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_template: Option<String>,
+    /// Ревизия показанного набора профилей при создании из редактора.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_auto_revision: Option<String>,
     /// Необязательное намерение именованного Go; отсутствие или `null` — прежний путь.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub go_intent: Option<ScheduleGoIntentValue>,
@@ -315,6 +318,9 @@ pub struct PatchSchedule {
     pub overlap: Option<OverlapPolicy>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title_template: Option<String>,
+    /// При явном выборе native_auto в HTTP обязательна ревизия из предпросмотра.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_auto_revision: Option<String>,
     /// Пропуск сохраняет прежний выбор, `null` очищает, объект заменяет.
     #[serde(
         default,
@@ -1100,6 +1106,9 @@ pub(crate) async fn create_in_tx_with_go_intent(
         agent.is_some(),
     )
     .await?;
+    if req.native_auto_revision.is_some() {
+        native::preview::verify(None, choice.as_ref(), req.native_auto_revision.as_deref())?;
+    }
     if let Some((context, request)) = agent {
         native::verify_proposal(conn, owner_id, request, &choice).await?;
         let draft = agent::ScheduleDraft {
@@ -1557,6 +1566,15 @@ pub(crate) async fn update_in_tx_with_go_intent(
         }
         saved
     };
+    if agent.is_none() && go_intent.is_some() {
+        native::preview::verify(
+            Some((id, base_revision)),
+            choice.as_ref(),
+            patch.native_auto_revision.as_deref(),
+        )?;
+    } else if patch.native_auto_revision.is_some() {
+        return Err(ScheduleError::Invalid("native_go_choice_changed"));
+    }
     if let Some((_, request)) = agent {
         native::verify_proposal(conn, owner_id, request, &choice).await?;
         if choice.is_none() {

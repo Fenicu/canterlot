@@ -333,6 +333,7 @@ fn exempt(method: &str, path: &str) -> bool {
         || (method == "POST" && path == "/api/v1/go-accounts/conversion/preview")
         || (method == "POST" && path == "/api/v1/search")
         || (method == "POST" && path == "/api/v1/schedules/preview")
+        || (method == "POST" && path == "/api/v1/schedules/native-auto-preview")
         // Отметка присутствия — идемпотентный образец: ключ повтора ничего не добавит.
         || (method == "POST" && path == "/api/v1/presence")
         // Прогрев идемпотентен сам и ограничен слотом на владельца: ключ повтора не нужен.

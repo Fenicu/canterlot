@@ -2220,6 +2220,14 @@ export function previewSchedule(
   return http("POST", "/api/v1/schedules/preview", body, opts);
 }
 
+/** Тот же набор профилей, который хаб закрепит при явном выборе Авто. */
+export function previewScheduleAuto(
+  body: Body<operations["post__api_v1_schedules_native_auto_preview"]>,
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["post__api_v1_schedules_native_auto_preview"]>>> {
+  return http("POST", "/api/v1/schedules/native-auto-preview", body, opts);
+}
+
 /** Умолчания редактора: пояс владельца из настроек пушей. */
 export function getScheduleDefaults(
   opts?: RequestOptions,
