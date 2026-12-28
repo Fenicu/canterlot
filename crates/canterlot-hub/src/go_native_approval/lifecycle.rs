@@ -292,7 +292,8 @@ async fn submit_native_input_inner(
         command: &start_command,
     };
     if !established_in_tx(&mut *tx, registry, control, start_key, limits).await?
-        || !input_authority_allowed_in_tx(tx, registry, req.owner, start_key, req.authority).await?
+        || !input_authority_allowed_in_tx(tx, registry, req.owner, start_key, req.authority, limits)
+            .await?
     {
         return Err(NativeInputError::Refused);
     }
@@ -558,6 +559,7 @@ async fn input_authority_allowed_in_tx(
     owner: Uuid,
     start: OperationKey<'_>,
     authority: OperationAuthority,
+    limits: &LimitsConfig,
 ) -> Result<bool, sqlx::Error> {
     let Some(launch_authority) = reserved_authority(tx, owner, start.command).await? else {
         return Ok(false);
@@ -585,6 +587,7 @@ async fn input_authority_allowed_in_tx(
         launch_authority,
         start.operation_id,
         start.conversation,
+        limits,
     )
     .await
 }
@@ -603,6 +606,11 @@ fn validate_request(
         || req.owner != control.scope().owner
         || req.binding.target_machine_id != control.scope().machine.to_string()
         || match req.authority {
+            OperationAuthority::Schedule { owner, run, .. } => {
+                owner != req.owner
+                    || run.is_nil()
+                    || req.origin != Some(&json!({"kind":"schedule","chain_depth":0}))
+            }
             OperationAuthority::DirectOwner { owner } => owner != req.owner || req.origin.is_some(),
             OperationAuthority::DirectDelegate {
                 owner,
@@ -910,7 +918,8 @@ async fn prepare_gates_in_tx(
         command: &start_command,
     };
     if !established_in_tx(&mut *tx, registry, control, start_key, limits).await?
-        || !input_authority_allowed_in_tx(tx, registry, scope.owner, start_key, authority).await?
+        || !input_authority_allowed_in_tx(tx, registry, scope.owner, start_key, authority, limits)
+            .await?
     {
         return Ok(None);
     }
@@ -995,7 +1004,7 @@ async fn prepare_gates_in_tx(
     let Ok(input_id) = deliver.input_id.parse::<Uuid>() else {
         return Ok(None);
     };
-    if matches!(authority, OperationAuthority::DirectDelegate { .. }) {
+    if !is_owner(authority) {
         let staged: bool = sqlx::query_scalar(
             "select exists(select 1 from go_native_delegate_tasks
               where conversation_id=$1 and input_id=$2 and state='input'
@@ -1440,10 +1449,11 @@ async fn load_native_input_base_in_tx(
                 join commands sc on sc.id=sr.command_id and sc.kind='go_native_start'
                     and sc.delivery_state='native_reserved'
                where sr.start_anchor
-                 and ((sr.authority_actor=r.authority_actor
+                 and ((sr.authority_origin=r.authority_origin and sr.authority_actor=r.authority_actor
                        and sr.authority_initiator=r.authority_initiator
                        and sr.authority_grant_id is not distinct from r.authority_grant_id)
-                      or (sr.authority_actor='delegate' and r.authority_actor='owner'
+                      or (sr.authority_origin='direct' and r.authority_origin='direct'
+                          and sr.authority_actor='delegate' and r.authority_actor='owner'
                           and r.authority_initiator=r.owner_id and r.authority_grant_id is null
                           and i.input_seq>1 and i.owner_authored and i.direct_owner_input
                           and i.origin is null and not i.service_note))

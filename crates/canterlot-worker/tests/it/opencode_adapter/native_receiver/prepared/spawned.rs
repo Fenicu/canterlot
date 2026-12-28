@@ -749,6 +749,17 @@ async fn authenticated_hub_http_free_native_opencode_input_runs_without_paid_pol
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn explicit_schedule_opencode_reaches_one_process_prompt() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::Schedule { free: false },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn g2_650_opencode_explicit_native_delegate_paid_delivers_once_and_respects_revoke() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(

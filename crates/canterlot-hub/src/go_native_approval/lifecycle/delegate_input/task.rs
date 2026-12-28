@@ -91,6 +91,7 @@ async fn load(conn: &mut PgConnection, child: Uuid) -> Result<Option<Stored>, sq
         "select t.state,i.state as input_state,t.deadline<=clock_timestamp() as expired,
                 r.owner_id,r.machine_id,s.connection_id,s.control_incarnation,s.restore_generation,
                 s.report_generation::text,t.data_key,
+                (r.authority_origin='schedule' and r.authority_actor='owner') or
                 exists(select 1 from go_native_owner_approvals a
                         where a.owner_id=r.owner_id and a.machine_id=r.machine_id
                           and a.delegation_grant_id=r.authority_grant_id and a.state='active') as granted
@@ -198,8 +199,10 @@ impl RefusedBrief {
                join go_native_reservations r on r.command_id=i.command_id and r.input_id=i.id
                     and r.owner_id=i.owner_id and r.conversation_id=i.conversation_id
                     and r.execution_id=sr.execution_id and r.execution_generation=sr.execution_generation
-                    and r.authority_actor='delegate' and sr.authority_actor=r.authority_actor
-                    and r.authority_initiator=sr.authority_initiator and r.authority_grant_id=sr.authority_grant_id
+                    and (r.authority_actor='delegate' or r.authority_origin='schedule')
+                    and sr.authority_origin=r.authority_origin and sr.authority_actor=r.authority_actor
+                    and r.authority_initiator=sr.authority_initiator
+                    and r.authority_grant_id is not distinct from sr.authority_grant_id
                join commands c on c.id=r.command_id and c.kind='go_native_input'
                     and c.delivery_state='native_reserved' and c.dispatch_attempt=1
                join quota_turn_assignments a on a.turn_id=r.command_id and a.owner_id=r.owner_id
@@ -246,26 +249,31 @@ pub(super) async fn hold_in_tx(
     if let Some(refusal) = refusal {
         refusal.cancel_in_tx(conn, owner, child).await?;
     }
-    let held: Option<(Option<String>, Uuid)> = sqlx::query_as(
+    let held: Option<(Option<String>, Uuid, String)> = sqlx::query_as(
         "update go_native_delegate_tasks t set state='held'
           from go_native_reservations r
           where t.conversation_id=$1 and t.state in ('pending','input')
             and r.command_id=t.start_command_id and r.owner_id=$2
             and not exists(select 1 from inputs i
                             where i.id=t.input_id and i.conversation_id=$1 and i.state='accepted')
-          returning t.brief,r.operation_id",
+          returning t.brief,r.operation_id,r.authority_origin",
     )
     .bind(child)
     .bind(owner)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((brief, operation)) = held else {
+    let Some((brief, operation, origin)) = held else {
         return Ok(());
     };
     // Это запись закрытого служебного ввода только в ленте ребёнка. В
     // межсессионные уведомления и квитанцию исходный текст не выносится.
     let mut content = vec![ContentBlock::Text {
-        text: "Задание делегата удержано. Доставка не подтверждена.".to_owned(),
+        text: if origin == "schedule" {
+            "Задание расписания удержано. Доставка не подтверждена."
+        } else {
+            "Задание делегата удержано. Доставка не подтверждена."
+        }
+        .to_owned(),
     }];
     if let Some(brief) = brief {
         content.push(ContentBlock::Text { text: brief });

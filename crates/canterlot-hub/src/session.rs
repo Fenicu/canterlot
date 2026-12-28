@@ -750,6 +750,7 @@ pub(crate) enum CommandSendError {
 
 #[derive(Clone)]
 pub struct Registry {
+    pub(crate) schedule_release: ReleaseGates,
     entries: Arc<Mutex<HashMap<Uuid, SessionEntry>>>,
     timers: HubTimers,
     changes: broadcast::Sender<(Uuid, Availability)>,
@@ -844,6 +845,7 @@ enum ProbeFailure {
 impl Registry {
     pub fn new(timers: HubTimers) -> Self {
         Self {
+            schedule_release: ReleaseGates::RELEASE,
             entries: Arc::new(Mutex::new(HashMap::new())),
             timers,
             changes: broadcast::channel(256).0,

@@ -264,14 +264,21 @@ pub(crate) struct DelegateStart<'a> {
     pub(crate) crunch: conversations::CrunchSetting,
 }
 
-struct DelegateOrigin {
+pub(super) struct DelegateOrigin {
     authority: OperationAuthority,
     parent: conversations::ParentLink,
     title: Option<String>,
     crunch: conversations::CrunchSetting,
 }
 
-enum StartOrigin<'a> {
+pub(super) enum StartOrigin<'a> {
+    Schedule {
+        authority: OperationAuthority,
+        title: String,
+        group: Option<Uuid>,
+        epoch: Uuid,
+        price: GoPricing,
+    },
     Owner(Option<&'a str>),
     Resume(&'a resume::Previous),
     Delegate(DelegateOrigin),
@@ -351,7 +358,7 @@ pub(crate) async fn reserve_delegate_in_tx(
     reserve_start_in_tx(tx, registry, control, &request, origin, limits).await
 }
 
-async fn reserve_start_in_tx(
+pub(super) async fn reserve_start_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,
     control: ExecutionControl,
@@ -414,7 +421,24 @@ async fn reserve_start_in_tx(
         StartOrigin::Resume(previous) => Some(*previous),
         _ => None,
     };
+    let mut group_ids = Vec::new();
     let (actor, parent, title, crunch) = match origin {
+        StartOrigin::Schedule {
+            authority,
+            title,
+            group,
+            epoch,
+            price,
+        } => {
+            if proof.activation_epoch != epoch
+                || binding.pricing != price.to_wire()
+                || registry.native_input_data(control.command_scope()) != Some(data_key)
+            {
+                return Ok(None);
+            }
+            group_ids.extend(group);
+            (authority, None, Some(title), Default::default())
+        }
         StartOrigin::Owner(_) | StartOrigin::Resume(_) => (
             OperationAuthority::DirectOwner { owner },
             None,
@@ -450,14 +474,20 @@ async fn reserve_start_in_tx(
                 instruction_profile: Some("clean".to_owned()),
                 title,
                 color: None,
-                group_ids: Vec::new(),
+                group_ids,
                 crunch,
                 start: false,
                 resume_native_id: None,
                 parent,
                 worktree_source: None,
                 branch_from: None,
-                canonical_workdir: false,
+                canonical_workdir: matches!(
+                    actor,
+                    OperationAuthority::Schedule {
+                        grant_id: Some(_),
+                        ..
+                    }
+                ),
             },
             limits.clone(),
             request.operation_id,
@@ -532,7 +562,7 @@ async fn reserve_start_in_tx(
     {
         return Ok(None);
     }
-    if previous.is_none() && matches!(actor, OperationAuthority::DirectOwner { .. }) {
+    if previous.is_none() && parent.is_none() {
         conversations::emit_created_in_tx(tx, owner, conversation, request.operation_id).await?;
     }
     Ok(Some(NativeStartTicket {
@@ -551,7 +581,7 @@ async fn reserve_start_in_tx(
     }))
 }
 
-async fn derive_binding(
+pub(super) async fn derive_binding(
     conn: &mut PgConnection,
     registry: &Registry,
     control: ExecutionControl,
@@ -744,7 +774,7 @@ async fn authorize_in_transaction(
                and i.control_incarnation=$4 and i.report_generation=$5::text::numeric
                and i.restore_generation=$6 and i.source_profile_id::text=$7
                and r.start_anchor and r.authority_actor=$8 and r.authority_initiator=$9
-               and r.authority_grant_id is not distinct from $10 and i.dispatch_attempt=1
+               and r.authority_grant_id is not distinct from $10 and r.authority_origin=$11 and i.dispatch_attempt=1
                and not exists(select 1 from go_native_journal_facts f where f.command_id=i.command_id)
                and not exists(select 1 from go_native_reservations other
                                where other.execution_id=r.execution_id and other.command_id<>r.command_id)
@@ -760,6 +790,7 @@ async fn authorize_in_transaction(
     .bind(actor)
     .bind(initiator)
     .bind(grant)
+    .bind(handoff.authority.origin())
     .fetch_one(&mut *tx)
     .await?;
     if !original
@@ -769,12 +800,13 @@ async fn authorize_in_transaction(
             handoff.authority,
             handoff.operation,
             handoff.conversation,
+            limits,
         )
         .await?
     {
         return Ok(None);
     }
-    if matches!(handoff.authority, OperationAuthority::DirectDelegate { .. }) {
+    if !matches!(handoff.authority, OperationAuthority::DirectOwner { .. }) {
         let pending: bool = sqlx::query_scalar(
             "select exists(select 1 from go_native_delegate_tasks
               where conversation_id=$1 and start_command_id=$2 and data_key=$3

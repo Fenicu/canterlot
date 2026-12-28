@@ -1,0 +1,681 @@
+use super::*;
+use canterlot_hub::{
+    schedules::{self, ClaimedRun, RunState, Schedule, ScheduleRun, admission::admit},
+    session_tools::routing,
+};
+
+const PROMPT: &str = "Synthetic scheduled task";
+
+async fn configure(f: &Fixture, harness: &str, model: &str) -> (TestClient, Value) {
+    let owner = f.scope().owner;
+    let policy: routing::Policy = serde_json::from_value(json!({
+        "task_types": {"fixed": {
+            "title": "Synthetic schedule",
+            "isolated": false,
+            "candidates": [{"harness":harness,"model":model,"effort":"low"}]
+        }},
+        "providers": {"opencode": {
+            "max_five_hour_percent":100, "max_weekly_percent":100, "max_monthly_percent":100
+        }}
+    }))
+    .unwrap();
+    let mut tx = f.pool.begin().await.unwrap();
+    sqlx::query("update owners set spawn_whitelist=$2,spawn_whitelist_revision=1 where id=$1")
+        .bind(owner)
+        .bind(json!([{"harness":harness,"model":model}]))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    routing::save_policy(&mut tx, owner, Some(&policy), None)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let mut app = f.hub.app().clone();
+    app.release = ReleaseGates::tests_with_go_native_execution();
+    let client = TestClient::in_process(router(app)).as_owner();
+    let inventory = http::inventory(&client).await;
+    let choice = http::model_choice(&inventory, model);
+    assert_eq!(choice["harness"], harness);
+    assert_eq!(
+        choice["status"],
+        if model == MODEL {
+            "measured"
+        } else {
+            "known_free"
+        }
+    );
+    assert!(choice["revision"].is_string());
+
+    // Срабатывание в будущем заберёт только наш тик, фоновый планировщик его не видит.
+    let cron = (f.now().await + TimeDelta::hours(12))
+        .format("0 %H * * *")
+        .to_string();
+    let body = json!({
+        "name":"Synthetic schedule", "cron":cron, "timezone":"UTC",
+        "target":{"kind":"new_session", "machine_id":f.scope().machine,
+                  "workdir":"/tmp/synthetic", "route":{"task_type":"fixed"}, "permission_mode":"bypass"},
+        "go_intent":{"kind":"explicit","account":MAIN.1}, "prompt":PROMPT
+    });
+    (client, body)
+}
+
+async fn save(f: &Fixture, harness: &str, model: &str) -> Schedule {
+    let (client, body) = configure(f, harness, model).await;
+    let response = client
+        .send(
+            Method::POST,
+            "/api/v1/schedules",
+            Some("schedule-native"),
+            Some(body),
+        )
+        .await;
+    assert_eq!(
+        response.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    response.json()
+}
+
+async fn fire(f: &Fixture, schedule: &Schedule) -> (ClaimedRun, ScheduleRun) {
+    let mut tx = f.pool.begin().await.unwrap();
+    let [claimed]: [ClaimedRun; 1] = schedules::claim_due(&mut tx, schedule.next_fire_at, 32)
+        .await
+        .unwrap()
+        .try_into()
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(claimed.schedule.id, schedule.id);
+    assert_eq!(claimed.schedule.go_account.as_deref(), Some(MAIN.1));
+    assert!(!claimed.run.manual && !claimed.run.run_anyway);
+    let scheduler = &f.hub.app().scheduler;
+    admit(scheduler, claimed.clone()).await;
+    // Повтор той же заявки после фиксации не должен получить второй билет.
+    admit(scheduler, claimed.clone()).await;
+    let mut conn = f.pool.acquire().await.unwrap();
+    let run = schedules::get_run(&mut conn, f.scope().owner, claimed.run.id)
+        .await
+        .unwrap()
+        .unwrap();
+    (claimed, run)
+}
+
+async fn scheduled_turn(pool: PgPool, harness: &str, pricing: pb::GoPricing) {
+    let (mut worker, receipt, model, billing) = if pricing == pb::GoPricing::Free {
+        let worker = http::free_fixture(pool, harness).await;
+        activate(&worker.f).await;
+        let receipt = worker.f.approve(MAIN.0).await;
+        (worker, receipt, http::FREE_MODEL, "free")
+    } else {
+        let (worker, receipt) = ready(pool, harness).await;
+        (worker, receipt, MODEL, "paid")
+    };
+    let f = &mut worker.f;
+    let schedule = save(f, harness, model).await;
+    let mut expected = active_binding(f, &receipt).await;
+    expected.model = model.into();
+    expected.pricing = pricing as i32;
+    let mut tx = f.pool.begin().await.unwrap();
+    let decision = native(f, &mut tx, &expected).await;
+    assert!(
+        matches!(
+            (pricing, &decision),
+            (pb::GoPricing::Free, Decision::Free(_)) | (pb::GoPricing::Paid, Decision::Paid { .. })
+        ),
+        "native operation control: {decision:?}"
+    );
+    tx.rollback().await.unwrap();
+    let (claim, run) = fire(f, &schedule).await;
+    assert_eq!(
+        run.state,
+        RunState::Started,
+        "eligible {harness} {billing} schedule: {}",
+        run.detail
+    );
+    let conversation = run.session_id.unwrap();
+    let end = marker(f, conversation);
+    let frames = drain_until_marker(&mut f.peer, end).await;
+    assert!(
+        frames
+            .iter()
+            .all(|frame| !is_input_frame(frame.msg.as_ref()))
+    );
+    let [start]: [pb::Command; 1] = starts(frames).try_into().expect("one scheduled Start");
+    let Some(pb::command::Kind::GoNativeStart(body)) = &start.kind else {
+        unreachable!()
+    };
+    assert_eq!(body.binding.as_ref(), Some(&expected));
+    let options = body.start.as_ref().unwrap();
+    assert_eq!(options.conversation_id, conversation.to_string());
+    assert_eq!(options.permission_mode, "bypass");
+    assert_eq!(options.effort, "low");
+    assert!(
+        !start
+            .encode_to_vec()
+            .windows(PROMPT.len())
+            .any(|part| part == PROMPT.as_bytes())
+    );
+    assert_eq!(counts(f).await, (1, 1, 1, 1, 1, 0, 0));
+    let start_operation = sqlx::query_scalar(
+        "select operation_id from go_native_reservations where conversation_id=$1 and start_anchor",
+    )
+    .bind(conversation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let mut native = OwnerInput {
+        worker,
+        conversation,
+        execution: start.execution_id.parse().unwrap(),
+        start_operation,
+        start,
+    };
+    assert_eq!(native.counts().await, (0, 0, 0, 0, 0));
+    native.establish().await;
+    let command = native.deliver().await.command.unwrap();
+    let Some(pb::command::Kind::GoNativeInput(body)) = &command.kind else {
+        panic!("scheduled prompt requires protected delivery");
+    };
+    assert_eq!(body.binding.as_ref(), Some(&expected));
+    assert_eq!(command.execution_id, native.start.execution_id);
+    let input = body.input.as_ref().unwrap();
+    assert!(!input.direct_owner_input);
+    assert_eq!(input.conversation_id, conversation.to_string());
+    assert!(matches!(input.content.as_slice(), [block]
+        if matches!(&block.block, Some(pb::content_block::Block::Text(text)) if text.text == PROMPT)));
+    delegate::finish_input(&mut native, &command.command_id, 2, 3).await;
+    let f = &native.worker.f;
+    admit(&f.hub.app().scheduler, claim).await;
+    let saved: Value = sqlx::query_scalar(
+        "select jsonb_build_array(i.state,i.direct_owner_input,r.authority_actor,r.authority_origin,
+                   r.authority_grant_id,t.connection_id,a.billing,a.state,a.completion_seq)
+          from inputs i join go_native_reservations r using(command_id)
+          join go_native_transfer_intents t using(command_id)
+          join quota_turn_assignments a on a.turn_id=i.command_id
+          join schedule_runs s on s.session_id=i.conversation_id and s.input_id=i.id
+          where s.id=$1 and i.command_id=$2 and r.owner_id=$3",
+    )
+    .bind(run.id)
+    .bind(command.command_id.parse::<Uuid>().unwrap())
+    .bind(f.scope().owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        saved,
+        json!([
+            "accepted",
+            false,
+            "owner",
+            "schedule",
+            null,
+            f.scope().control,
+            billing,
+            "completed",
+            (pricing == pb::GoPricing::Paid).then_some(1)
+        ])
+    );
+    assert_eq!(counts(f).await, (1, 1, 1, 2, 2, 1, 0));
+    assert_eq!(native.counts().await, (1, 1, 1, 1, 1));
+    native.assert_no_input_frame().await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_paid_pi() {
+    scheduled_turn(testkit::db().await, "pi", pb::GoPricing::Paid).await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_paid_opencode() {
+    scheduled_turn(testkit::db().await, "opencode", pb::GoPricing::Paid).await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_free_pi() {
+    scheduled_turn(testkit::db().await, "pi", pb::GoPricing::Free).await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_free_opencode() {
+    scheduled_turn(testkit::db().await, "opencode", pb::GoPricing::Free).await;
+}
+
+async fn refused(f: &mut Fixture, schedule: &Schedule) {
+    let (_, run) = fire(f, schedule).await;
+    assert!(
+        matches!(
+            run.state,
+            RunState::Failed | RunState::SkippedChanged | RunState::SkippedLimits
+        ),
+        "{}",
+        run.detail
+    );
+    assert!(run.session_id.is_none() && run.input_id.is_none());
+    assert_eq!(counts(f).await, (0, 0, 0, 0, 0, 0, 0));
+    let end = marker(f, Uuid::now_v7());
+    let frames = drain_until_marker(&mut f.peer, end).await;
+    assert!(
+        frames
+            .iter()
+            .all(|frame| !is_input_frame(frame.msg.as_ref()))
+    );
+    assert!(starts(frames).is_empty());
+}
+
+#[tokio::test]
+async fn explicit_schedule_agent_without_grant_cannot_use_owner_approval() {
+    let pool = testkit::db().await;
+    let (mut worker, _) = ready(pool, "pi").await;
+    let f = &mut worker.f;
+    let schedule = save(f, "pi", MODEL).await;
+    // Воспроизводим сохранённое происхождение после одобрения карточки.
+    sqlx::query(
+        "update schedules set agent_origin=true,agent_origin_harness='pi',
+                 agent_origin_mode='bypass',agent_origin_machine_id=$2 where id=$1",
+    )
+    .bind(schedule.id)
+    .bind(f.scope().machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    refused(f, &schedule).await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_same_label_new_approval_cannot_inherit_choice() {
+    let pool = testkit::db().await;
+    let (mut worker, old) = ready(pool, "opencode").await;
+    let f = &mut worker.f;
+    let schedule = save(f, "opencode", MODEL).await;
+    let mut report = start_report("opencode");
+    report.go_native_catalog.as_mut().unwrap().entries[0].native_revision =
+        Uuid::now_v7().to_string();
+    publish(&f.hub, &f.machine, &mut f.peer, report).await;
+    let new = f.approve(MAIN.0).await;
+    assert_ne!(old.request_id, new.request_id);
+    reading_now(f).await;
+    assert!(proves(f, &active_binding(f, &new).await).await);
+    refused(f, &schedule).await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_paid_reserve_blocks_launch() {
+    let pool = testkit::db().await;
+    let (mut worker, receipt) = ready(pool, "pi").await;
+    let f = &mut worker.f;
+    let schedule = save(f, "pi", MODEL).await;
+    let binding = active_binding(f, &receipt).await;
+    let mut tx = f.pool.begin().await.unwrap();
+    sqlx::query("update provider_limits set weekly_reserve_active=true where provider='opencode' and account=$1")
+        .bind(MAIN.1).execute(&mut *tx).await.unwrap();
+    assert!(matches!(
+        native(f, &mut tx, &binding).await,
+        Decision::Denied(Denial::ReserveActive)
+    ));
+    tx.commit().await.unwrap();
+    refused(f, &schedule).await;
+}
+
+async fn agent_choice(pool: PgPool) -> (GrantFixture, Schedule, Uuid, ApprovalReceipt) {
+    let mut worker = GrantFixture::new(
+        pool,
+        &[
+            CAPABILITY_INSTRUCTIONS_V1,
+            canterlot_hub::session::CAPABILITY_SESSION_TOOLS_V1,
+            canterlot_hub::memory::CAPABILITY_MEMORY_SCOPE_V1,
+        ],
+        None,
+        |_| {},
+    )
+    .await;
+    let f = &mut worker.f;
+    let mut report = start_report("pi");
+    report
+        .harnesses
+        .last_mut()
+        .unwrap()
+        .permission_modes
+        .push("ask".into());
+    publish(&f.hub, &f.machine, &mut f.peer, report).await;
+    activate(f).await;
+    let receipt = f.approve(MAIN.0).await;
+    reading_now(f).await;
+    let binding = active_binding(f, &receipt).await;
+    let grant = set_grant(f, &binding, 0).await;
+    let (parent, execution) = target(f, &binding).await;
+    sqlx::query(
+        "update conversations set permission_mode='ask', memory_domain='personal' where id=$1",
+    )
+    .bind(parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("update executions set state='running' where id=$1")
+        .bind(execution)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (client, mut after) = configure(f, "pi", MODEL).await;
+    after["target"]["permission_mode"] = json!("ask");
+    after["enabled"] = json!(true);
+    let response = delegate::agent_call(
+        f,
+        execution,
+        Uuid::now_v7(),
+        "settings.propose",
+        &json!({
+            "setting":"schedule","after":after,"reason":"scheduled check","base_revision":0
+        }),
+    )
+    .await;
+    assert!(
+        response.error_code.is_empty(),
+        "schedule proposal: {} {}",
+        response.error_code,
+        response.error_message
+    );
+    let answer: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request: Uuid = serde_json::from_value(answer["request_id"].clone()).unwrap();
+    let approved = client
+        .send(
+            Method::POST,
+            &format!("/api/v1/conversations/{parent}/requests/{request}/decision"),
+            Some("allow-schedule"),
+            Some(json!({"kind":"permission","behavior":"allow","message":null})),
+        )
+        .await;
+    assert_eq!(approved.status.as_u16(), 200);
+    f.hub.app().scheduler.tick(f.now().await).await.unwrap();
+    let mut conn = f.pool.acquire().await.unwrap();
+    // Фоновый тик тоже разбужен решением. Если он успел забрать задание,
+    // наш тик пропускает заблокированную строку. Ждём фиксацию победителя.
+    let job: (String, Option<Value>) = sqlx::query_as(
+        "select state,result from scheduled_jobs where conversation_id=$1
+           and payload->>'action'='settings_change' and payload->>'request_id'=$2 for update",
+    )
+    .bind(parent)
+    .bind(request.to_string())
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    let state: String = sqlx::query_scalar("select state from requests where id=$1")
+        .bind(request)
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    if state != "decision_applied" {
+        let detail:Vec<String>=sqlx::query_scalar("select payload->>'text' from scheduled_jobs where conversation_id=$1 and payload->>'action'='note'")
+            .bind(parent).fetch_all(&mut *conn).await.unwrap();
+        panic!("decision {state}, job {job:?}, notes {detail:?}");
+    }
+    let schedule_id =
+        sqlx::query_scalar("select id from schedules where owner_id=$1 and agent_origin")
+            .bind(f.scope().owner)
+            .fetch_one(&mut *conn)
+            .await
+            .expect("approved agent schedule");
+    let schedule = schedules::get(&mut conn, f.scope().owner, schedule_id)
+        .await
+        .unwrap()
+        .unwrap();
+    (worker, schedule, grant, receipt)
+}
+
+#[tokio::test]
+async fn explicit_schedule_agent_preserves_grant_and_occurrence() {
+    let (mut worker, schedule, grant, _) = agent_choice(testkit::db().await).await;
+    let f = &mut worker.f;
+    let (_, run) = fire(f, &schedule).await;
+    assert_eq!(run.state, RunState::Started, "{}", run.detail);
+    let conversation = run.session_id.unwrap();
+    let end = marker(f, conversation);
+    let [start]: [pb::Command; 1] = starts(drain_until_marker(&mut f.peer, end).await)
+        .try_into()
+        .unwrap();
+    let Some(pb::command::Kind::GoNativeStart(body)) = &start.kind else {
+        unreachable!()
+    };
+    assert_eq!(body.start.as_ref().unwrap().permission_mode, "ask");
+    assert_eq!(counts(f).await, (2, 2, 1, 1, 1, 0, 0));
+    let mut native = OwnerInput {
+        worker,
+        conversation,
+        execution: start.execution_id.parse().unwrap(),
+        start_operation: run.id,
+        start,
+    };
+    native.establish().await;
+    let command = native.deliver().await.command.unwrap();
+    let Some(pb::command::Kind::GoNativeInput(body)) = &command.kind else {
+        panic!("protected schedule input required")
+    };
+    let input = body.input.as_ref().unwrap();
+    assert!(!input.direct_owner_input);
+    assert!(matches!(input.content.as_slice(), [block]
+        if matches!(&block.block, Some(pb::content_block::Block::Text(text)) if text.text == PROMPT)));
+    delegate::finish_input(&mut native, &command.command_id, 2, 3).await;
+    let f = &native.worker.f;
+    let records:i64=sqlx::query_scalar(
+        "select count(*) from go_native_reservations r join conversations c on c.id=r.conversation_id
+         where r.conversation_id=$1 and c.parent_conversation_id is null and r.authority_actor='delegate'
+           and r.authority_origin='schedule' and r.authority_initiator=$2 and r.authority_grant_id=$3")
+        .bind(conversation).bind(run.id).bind(grant).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(records, 2);
+    assert_eq!(native.counts().await, (1, 1, 1, 1, 1));
+}
+
+#[tokio::test]
+async fn explicit_schedule_agent_regrant_requires_reselection() {
+    let (mut worker, schedule, grant, receipt) = agent_choice(testkit::db().await).await;
+    let f = &mut worker.f;
+    replace_grant(f, grant, &receipt).await;
+    let (_, run) = fire(f, &schedule).await;
+    assert!(run.session_id.is_none());
+    assert_eq!(counts(f).await, (1, 1, 0, 0, 0, 0, 0));
+}
+
+async fn replace_grant(f: &Fixture, grant: Uuid, receipt: &ApprovalReceipt) {
+    let mut tx = f.pool.begin().await.unwrap();
+    testkit::revoke_native_delegation_in_tx(
+        &mut tx,
+        testkit::DelegationChange {
+            owner: f.scope().owner,
+            approval_id: receipt.request_id,
+            expected_revision: 1,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    tx.commit().await.unwrap();
+    let replacement = set_grant(f, &active_binding(f, receipt).await, 2).await;
+    assert_ne!(replacement, grant);
+}
+
+#[tokio::test]
+async fn explicit_schedule_historical_label_cannot_acquire_native_authority() {
+    let (mut worker, _) = ready(testkit::db().await, "pi").await;
+    let f = &mut worker.f;
+    let schedule = save(f, "pi", MODEL).await;
+    sqlx::query("update schedules set go_native_choice=null where id=$1")
+        .bind(schedule.id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    refused(f, &schedule).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn explicit_schedule_agent_replacement_at_delivery_refuses_input() {
+    use canterlot_hub::fault_injection::Point;
+    let (mut worker, schedule, grant, receipt) = agent_choice(testkit::db().await).await;
+    let f = &mut worker.f;
+    let (_, run) = fire(f, &schedule).await;
+    assert_eq!(run.state, RunState::Started, "{}", run.detail);
+    let conversation = run.session_id.unwrap();
+    let end = marker(f, conversation);
+    let [start]: [pb::Command; 1] = starts(drain_until_marker(&mut f.peer, end).await)
+        .try_into()
+        .unwrap();
+    let mut native = OwnerInput {
+        worker,
+        conversation,
+        execution: start.execution_id.parse().unwrap(),
+        start_operation: run.id,
+        start,
+    };
+    native.establish().await;
+    let probe = native.probe().await;
+    let paused = native
+        .worker
+        .f
+        .hub
+        .faults
+        .pause_next(Point::BeforeCommandSend);
+    native.ready(&probe).await;
+    let resume = timeout(WAIT, paused).await.unwrap().unwrap();
+    let f = &mut native.worker.f;
+    replace_grant(f, grant, &receipt).await;
+    let end = marker(f, conversation);
+    resume.send(()).unwrap();
+    assert!(
+        drain_until_marker(&mut f.peer, end)
+            .await
+            .iter()
+            .all(|frame| !is_input_frame(frame.msg.as_ref()))
+    );
+    let original:i64=sqlx::query_scalar("select count(*) from go_native_reservations
+        where conversation_id=$1 and authority_origin='schedule' and authority_initiator=$2 and authority_grant_id=$3")
+        .bind(conversation).bind(run.id).bind(grant).fetch_one(&f.pool).await.unwrap();
+    assert_eq!(original, 2);
+    native.assert_no_input_frame().await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn explicit_schedule_deleted_before_delivery_preserves_evidence_until_purge() {
+    use canterlot_hub::{deletion, fault_injection::Point};
+    let (mut worker, _) = ready(testkit::db().await, "pi").await;
+    let f = &mut worker.f;
+    let schedule = save(f, "pi", MODEL).await;
+    let (_, run) = fire(f, &schedule).await;
+    assert_eq!(run.state, RunState::Started, "{}", run.detail);
+    let conversation = run.session_id.unwrap();
+    let end = marker(f, conversation);
+    let [start]: [pb::Command; 1] = starts(drain_until_marker(&mut f.peer, end).await)
+        .try_into()
+        .unwrap();
+    let mut native = OwnerInput {
+        worker,
+        conversation,
+        execution: start.execution_id.parse().unwrap(),
+        start_operation: run.id,
+        start,
+    };
+    native.establish().await;
+    let probe = native.probe().await;
+    let paused = native
+        .worker
+        .f
+        .hub
+        .faults
+        .pause_next(Point::BeforeCommandSend);
+    native.ready(&probe).await;
+    let resume = timeout(WAIT, paused).await.unwrap().unwrap();
+    let f = &mut native.worker.f;
+    let owner = f.scope().owner;
+    schedules::delete(
+        &f.pool,
+        owner,
+        schedule.id,
+        "remove-schedule",
+        schedule.revision,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let end = marker(f, conversation);
+    resume.send(()).unwrap();
+    assert!(
+        drain_until_marker(&mut f.peer, end)
+            .await
+            .iter()
+            .all(|frame| !is_input_frame(frame.msg.as_ref()))
+    );
+    assert_eq!(counts(f).await, (1, 1, 1, 2, 2, 1, 0));
+    sqlx::query(
+        "update executions set state='stopped',outcome='user_stop' where conversation_id=$1",
+    )
+    .bind(conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    deletion::trash(
+        &f.pool,
+        owner,
+        conversation,
+        "trash-scheduled",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    deletion::purge(
+        &f.pool,
+        f.hub.app().blobs.as_ref(),
+        owner,
+        conversation,
+        f.now().await,
+        "purge-scheduled",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(counts(f).await, (0, 0, 0, 0, 0, 0, 0));
+}
+
+#[tokio::test]
+async fn explicit_schedule_fixed_route_duration_is_pinned() {
+    let (mut worker, _) = ready(testkit::db().await, "pi").await;
+    let f = &mut worker.f;
+    let (client, body) = configure(f, "pi", MODEL).await;
+    let mut conn = f.pool.acquire().await.unwrap();
+    let (mut policy, revision) = routing::load_policy(&mut conn, f.scope().owner)
+        .await
+        .unwrap();
+    policy.task_types.get_mut("fixed").unwrap().expected_minutes = 95;
+    routing::save_policy(&mut conn, f.scope().owner, Some(&policy), Some(revision))
+        .await
+        .unwrap();
+    let response = client
+        .send(
+            Method::POST,
+            "/api/v1/schedules",
+            Some("duration"),
+            Some(body),
+        )
+        .await;
+    assert_eq!(
+        response.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let schedule: Schedule = response.json();
+    let minutes: Option<i64> = sqlx::query_scalar(
+        "select (go_native_choice->>'expected_minutes')::bigint from schedules where id=$1",
+    )
+    .bind(schedule.id)
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert_eq!(minutes, Some(95));
+    policy.task_types.get_mut("fixed").unwrap().expected_minutes = 60;
+    routing::save_policy(&mut conn, f.scope().owner, Some(&policy), None)
+        .await
+        .unwrap();
+    drop(conn);
+    refused(f, &schedule).await;
+}

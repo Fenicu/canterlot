@@ -340,6 +340,39 @@ describe('ScheduleEditor Go intent', () => {
     expect(Object.prototype.hasOwnProperty.call(patchBodies[0]!, 'go_intent')).toBe(false);
   });
 
+  it.each(['pi', 'opencode'])('saves an explicit native %s subscription without enabling auto', async (harness) => {
+    const row = {
+      machine_id: M1, harness, model: MODEL, effort: 'high',
+      label: 'go-only', revision: 'confirmed', status: 'measured',
+    };
+    routingTasks = { bugfix: { candidates: [{ harness, model: MODEL, effort: 'high' }] } };
+    accountsData = Object.assign(accountsView('none'), {
+      native_start_available: true,
+      native_choices: [
+        row,
+        { ...row, label: 'wrong-machine', machine_id: 'other' },
+        { ...row, label: 'wrong-effort', effort: 'low' },
+        { ...row, label: 'not-approved', status: 'unapproved', revision: null },
+        { ...row, label: 'ambiguous' },
+        { ...row, label: 'ambiguous', revision: 'different' },
+      ],
+    });
+    const target = await openEditor(null);
+    setValue(field(target, 'Название'), 'Проверка');
+    setValue(field(target, 'Машина'), M1);
+    setValue(field(target, 'Рабочая папка'), '/work');
+    setValue(field(target, 'Тип задачи'), 'bugfix');
+    setValue(field(target, 'Подсказка'), 'Прогони тесты');
+    await settle();
+    const select = target.querySelector<HTMLSelectElement>('[data-schedule-go] select');
+    expect(select).not.toBeNull();
+    expect(values(select!)).toEqual(['absent', 'explicit:go-only']);
+    setValue(select!, 'explicit:go-only');
+    saveButton(target).click();
+    await settle();
+    expect(createBodies[0]?.go_intent).toEqual({ kind: 'explicit', account: 'go-only' });
+  });
+
   it('creates a route schedule without go_intent by default and sends auto only when chosen', async () => {
     const target = await openEditor(null);
     setValue(field(target, 'Название'), 'Новое расписание');

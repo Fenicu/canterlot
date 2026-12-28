@@ -1300,7 +1300,7 @@ fn normalize_workdir(path: &str) -> String {
 }
 
 /// Первый префикс, под которым лежит рабочий каталог (сравнение по компонентам).
-fn excluded_prefix<'a>(prefixes: &'a [String], workdir: &str) -> Option<&'a str> {
+pub(crate) fn excluded_prefix<'a>(prefixes: &'a [String], workdir: &str) -> Option<&'a str> {
     let path = normalize_workdir(workdir);
     let here: Vec<&str> = path.split('/').filter(|part| !part.is_empty()).collect();
     prefixes.iter().find_map(|prefix| {

@@ -464,6 +464,7 @@
             enabled
             view={goProjection.view}
             scope={goProjection.scope}
+            nativeLabels={goProjection.nativeLabels ?? []}
             value={goChoice}
             onchange={(next: GoChoice) => {
               goChoice = next;

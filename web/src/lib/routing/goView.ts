@@ -2,6 +2,7 @@
 // проверяет точные харнесс, модель и усилие, а расписание — готовые пары
 // кандидатов выбранного типа задачи на выбранной машине. Общий каталог и
 // вход OpenCode для этого не нужны.
+import { nativeCatalog, selectable } from '#lib/go/native.js';
 import type { GoAccountsView, GoConsumerScope, GoConsumerView } from '#lib/go/types.js';
 
 const PROJECTED_MACHINE = '00000000-0000-4000-8000-00000000fe01';
@@ -92,6 +93,24 @@ function candidateApplies(candidate: GoScheduleCandidate, level: string): boolea
   return levels.length === 0 || levels.includes(level);
 }
 
+/** Несколько усилий одной подтверждённой пары дают один явный выбор.
+ * Нативная пара не объявляет потребителя и не даёт разрешения на Авто. */
+function nativeScheduleLabels(
+  view: GoAccountsView,
+  machineId: string,
+  candidate: GoScheduleCandidate,
+): string[] {
+  if (!view.native_start_available) return [];
+  const revisions = new Map<string, string | null>();
+  for (const row of nativeCatalog(view, machineId, candidate.harness)) {
+    if (row.model !== candidate.model || (candidate.effort && candidate.effort !== row.effort)) continue;
+    const previous = revisions.get(row.label);
+    revisions.set(row.label, selectable(row) && (previous === undefined || previous === row.revision)
+      ? row.revision : null);
+  }
+  return [...revisions].filter(([, revision]) => revision !== null).map(([label]) => label);
+}
+
 /**
  * Расписание новой сессии по маршруту: только те аккаунты, чьи объявления на
  * выбранной машине дают модель, харнесс и точное усилие хотя бы одного
@@ -102,10 +121,10 @@ export function projectGoViewForSchedule(
   machineId: string,
   candidates: readonly GoScheduleCandidate[] = [],
   level = '',
-): { view: GoAccountsView | null; scope: GoConsumerScope } {
+): { view: GoAccountsView | null; scope: GoConsumerScope; nativeLabels?: string[] } {
   if (!view || !machineId) return emptyProjection();
   const active = candidates.filter((candidate) => candidateApplies(candidate, level));
-  return project(view, (consumer) => {
+  const managed = project(view, (consumer) => {
     if (consumer.machine_id !== machineId) return false;
     if (consumer.harness !== 'pi' && consumer.harness !== 'opencode') return false;
     return active.some((candidate) => {
@@ -117,4 +136,7 @@ export function projectGoViewForSchedule(
       return !effort || declared.efforts.includes(effort);
     });
   });
+  const candidate = active[0];
+  if (!candidate || candidates.length !== 1) return managed;
+  return { ...managed, nativeLabels: nativeScheduleLabels(view, machineId, candidate) };
 }

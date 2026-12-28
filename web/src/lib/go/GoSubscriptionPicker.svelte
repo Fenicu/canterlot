@@ -9,6 +9,7 @@
   let {
     view = null,
     scope,
+    nativeLabels = [],
     value = $bindable({ kind: 'absent' } as GoChoice),
     onchange = undefined,
     actor = 'owner',
@@ -22,6 +23,7 @@
   }: {
     view?: GoAccountsView | null;
     scope: GoConsumerScope;
+    nativeLabels?: readonly string[];
     value?: GoChoice;
     onchange?: (choice: GoChoice) => void;
     actor?: 'owner' | 'delegate';
@@ -37,6 +39,7 @@
 
   const id = $props.id();
   const offers = $derived(view ? goOffersFor(view, scope, actor) : []);
+  const labels = $derived(new Set([...offers.map((offer) => offer.account), ...nativeLabels]));
   const autoAvailable = $derived(offers.some((offer) => offer.auto));
   const explicitAccount = $derived(value.kind === 'explicit' ? value.account : null);
   const selectedOffer = $derived(
@@ -44,22 +47,22 @@
   );
   const missingSaved = $derived(
     explicitAccount !== null
-      ? !offers.some((offer) => offer.account === explicitAccount)
+      ? !labels.has(explicitAccount)
       : value.kind === 'auto'
         ? !autoAvailable
         : false
   );
-  const visible = $derived(enabled && (offers.length > 0 || value.kind !== 'absent'));
+  const visible = $derived(enabled && (labels.size > 0 || value.kind !== 'absent'));
   const selectDisabled = $derived(disabled || loading || unavailable);
   const refusalText = $derived(goRefusalText(refusal));
 
   const options = $derived.by(() => {
     const list: { value: string; label: string }[] = [{ value: 'absent', label: absentLabel }];
-    for (const offer of offers) {
-      list.push({ value: `explicit:${offer.account}`, label: offer.account });
+    for (const account of labels) {
+      list.push({ value: `explicit:${account}`, label: account });
     }
     if (autoAvailable || value.kind === 'auto') list.push({ value: 'auto', label: 'Авто' });
-    if (explicitAccount !== null && !offers.some((offer) => offer.account === explicitAccount)) {
+    if (explicitAccount !== null && !labels.has(explicitAccount)) {
       list.push({ value: `explicit:${explicitAccount}`, label: explicitAccount });
     }
     return list;
@@ -78,6 +81,9 @@
       return autoAvailable
         ? 'Авто выберет подходящую подписку на сервере по доступности, правам, лимитам и запасу.'
         : 'Для Авто нет включённых подписок: включите «Участвует в Авто» в настройках.';
+    }
+    if (nativeLabels.includes(value.account)) {
+      return 'При сохранении хаб закрепит подтверждённый профиль. Перед каждым запуском он проверит доступ и лимиты.';
     }
     if (!selectedOffer) return 'Сохранённый выбор не объявлен для этой машины, модели и усилия.';
     const reasons = selectedOffer.blockers.map((blocker) => goBlockerText(blocker.code));

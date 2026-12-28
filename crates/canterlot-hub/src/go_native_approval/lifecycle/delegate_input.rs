@@ -24,8 +24,28 @@ pub(crate) async fn current_sender_in_tx(
     authority: OperationAuthority,
     operation: Uuid,
     conversation: Uuid,
+    limits: &LimitsConfig,
 ) -> Result<bool, sqlx::Error> {
     match authority {
+        OperationAuthority::Schedule {
+            owner,
+            run,
+            grant_id,
+        } => {
+            if run != operation {
+                return Ok(false);
+            }
+            crate::go_native_approval::schedule::current(
+                tx,
+                registry,
+                limits,
+                owner,
+                run,
+                conversation,
+                grant_id,
+            )
+            .await
+        }
         OperationAuthority::DirectOwner { .. } => Ok(true),
         OperationAuthority::DirectDelegate { owner, sender, .. } => {
             crate::session_tools::spawn::native::sender_allowed(
@@ -67,7 +87,7 @@ impl Launch {
                  (conversation_id,start_command_id,data_key,deadline,chain_depth,brief)
              select r.conversation_id,r.command_id,$3,clock_timestamp()+$4 * interval '1 second',$5,$6
                from go_native_reservations r where r.conversation_id=$1 and r.command_id=$2
-                 and r.start_anchor and r.authority_actor='delegate'",
+                 and r.start_anchor and (r.authority_actor='delegate' or r.authority_origin='schedule')",
         )
         .bind(self.conversation)
         .bind(self.start_id())
@@ -204,9 +224,6 @@ impl Launch {
         if data() != Some(self.data_key) {
             return Err(NativeInputError::Refused);
         }
-        let OperationAuthority::DirectDelegate { sender, .. } = self.authority else {
-            return Err(NativeInputError::Refused);
-        };
         let mut tx = crate::db::begin(&context.pool).await?;
         crate::conversations::lock_owner(&mut tx, scope.owner).await?;
         let staged: Option<(String, i32)> = sqlx::query_as(
@@ -222,21 +239,42 @@ impl Launch {
         let Some((brief, chain_depth)) = staged else {
             return Err(NativeInputError::Refused);
         };
-        let sender = access::caller_in_tx(&mut tx, scope.owner, sender)
-            .await
-            .map_err(|_| NativeInputError::Refused)?
-            .sender();
-        let content = [ContentBlock::Text {
-            text: origin::spawn_text(&sender, None, &brief),
-        }];
-        let origin = origin::spawn_origin(&sender, chain_depth);
+        let (text, origin, input_id, input_key) = match self.authority {
+            OperationAuthority::DirectDelegate { sender, .. } => {
+                let sender = access::caller_in_tx(&mut tx, scope.owner, sender)
+                    .await
+                    .map_err(|_| NativeInputError::Refused)?
+                    .sender();
+                (
+                    origin::spawn_text(&sender, None, &brief),
+                    origin::spawn_origin(&sender, chain_depth),
+                    Uuid::now_v7(),
+                    format!("native-delegate-input:{}", self.operation),
+                )
+            }
+            OperationAuthority::Schedule { run, .. } => {
+                let id = sqlx::query_scalar("select r.input_id from schedule_runs r
+                       join schedules s on s.id=r.schedule_id and s.owner_id=r.owner_id
+                     where r.id=$1 and r.owner_id=$2 and r.session_id=$3 and r.state='started'
+                       and r.input_id is not null and s.revision=r.claimed_revision and s.prompt=$4")
+                    .bind(run).bind(scope.owner).bind(self.conversation).bind(&brief)
+                    .fetch_optional(&mut *tx).await?.ok_or(NativeInputError::Refused)?;
+                (
+                    brief,
+                    json!({"kind":"schedule","chain_depth":0}),
+                    id,
+                    format!("scheduled-input:{run}"),
+                )
+            }
+            OperationAuthority::DirectOwner { .. } => return Err(NativeInputError::Refused),
+        };
+        let content = [ContentBlock::Text { text }];
         let binding = start_binding(&self.frame).ok_or(NativeInputError::Refused)?;
         let execution = self
             .frame
             .execution_id
             .parse()
             .map_err(|_| NativeInputError::Refused)?;
-        let input_key = format!("native-delegate-input:{}", self.operation);
         let req = NativeInputRequest {
             owner: scope.owner,
             conversation: self.conversation,
@@ -245,7 +283,7 @@ impl Launch {
             binding: &binding,
             operation_id: Uuid::now_v7(),
             command_id: Uuid::now_v7(),
-            input_id: Uuid::now_v7(),
+            input_id,
             idempotency_key: &input_key,
             content: &content,
             received_at: Utc::now(),
@@ -257,7 +295,7 @@ impl Launch {
         let hash = idempotency::request_hash(
             OPERATION,
             &json!({
-                "native_delegate_spawn": self.operation,
+                (if matches!(self.authority,OperationAuthority::Schedule{..}) {"schedule_run"} else {"native_delegate_spawn"}): self.operation,
                 "conversation_id": self.conversation,
                 "content": content,
                 "origin": origin,

@@ -39,7 +39,7 @@ impl ExecutionControl {
         })
     }
 
-    pub(super) fn scope(self) -> Scope {
+    pub(crate) fn scope(self) -> Scope {
         self.scope
     }
 

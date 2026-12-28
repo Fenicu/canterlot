@@ -224,7 +224,7 @@ pub struct OperationKey<'a> {
 
 fn policy_matches_command(authority: OperationAuthority, command: &Command) -> bool {
     !matches!((authority, &command.kind),
-        (OperationAuthority::DirectDelegate { .. }, Some(Kind::GoNativeInput(body)))
+        (OperationAuthority::DirectDelegate { .. } | OperationAuthority::Schedule { .. }, Some(Kind::GoNativeInput(body)))
             if body.input.as_ref().is_some_and(|input| input.direct_owner_input))
 }
 
@@ -265,7 +265,11 @@ pub async fn revalidate_authority_in_tx(
     else {
         return Ok(false);
     };
-    revalidate_proved_authority_in_tx(tx, key, &op, command_id, &proof).await
+    Ok(
+        revalidate_proved_authority_in_tx(tx, key, &op, command_id, &proof)
+            .await?
+            .is_some(),
+    )
 }
 
 async fn revalidate_proved_authority_in_tx(
@@ -274,7 +278,7 @@ async fn revalidate_proved_authority_in_tx(
     op: &Operation<'_>,
     command_id: Uuid,
     proof: &ExecutionProof,
-) -> Result<bool, ApprovalError> {
+) -> Result<Option<i64>, ApprovalError> {
     let OperationKey {
         conversation,
         operation_id,
@@ -301,27 +305,37 @@ async fn revalidate_proved_authority_in_tx(
     .fetch_optional(&mut **tx)
     .await?;
     let Some((target,)) = row else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(authority) = authority::load_in_tx(tx, command_id)
         .await?
         .and_then(|row| row.for_owner(scope.owner))
     else {
-        return Ok(false);
+        return Ok(None);
     };
-    if !policy_matches_command(authority, command)
-        || !authority
-            .valid_in_tx(tx, scope.owner, proof.approval.request_id, op.kind)
-            .await?
-    {
-        return Ok(false);
+    if !policy_matches_command(authority, command) {
+        return Ok(None);
     }
+    let minutes = authority
+        .authorized_minutes_in_tx(
+            tx,
+            scope.owner,
+            proof.approval.request_id,
+            op.kind,
+            key,
+            op.input,
+        )
+        .await?;
     match (op.running, target) {
-        (Some(_), Some(target)) => {
-            Ok(stored_authority_matches(tx, scope.owner, target, authority).await?)
-        }
-        (None, None) => Ok(true),
-        _ => Ok(false),
+        (Some(_), Some(target)) => Ok(
+            if stored_authority_matches(tx, scope.owner, target, authority).await? {
+                minutes
+            } else {
+                None
+            },
+        ),
+        (None, None) => Ok(minutes),
+        _ => Ok(None),
     }
 }
 
@@ -412,13 +426,22 @@ pub async fn reserve_in_tx(
         return Ok(None);
     };
     let scope = control.scope();
-    if !policy_matches_command(authority, command)
-        || !authority
-            .valid_in_tx(tx, scope.owner, proof.approval.request_id, op.kind)
-            .await?
-    {
+    if !policy_matches_command(authority, command) {
         return Ok(None);
     }
+    let Some(expected_minutes) = authority
+        .authorized_minutes_in_tx(
+            tx,
+            scope.owner,
+            proof.approval.request_id,
+            op.kind,
+            key,
+            op.input,
+        )
+        .await?
+    else {
+        return Ok(None);
+    };
     // Очередь берётся после доказательства и до строк исполнения и команд.
     let open: Option<bool> = sqlx::query_scalar(
         "select not closed from queue_state where conversation_id=$1 for update",
@@ -626,6 +649,7 @@ pub async fn reserve_in_tx(
             op.binding,
             proof,
             PaidProjection::NewTurn,
+            expected_minutes,
         )
         .await?
         {
@@ -678,7 +702,7 @@ pub async fn reserve_in_tx(
                 start_anchor,input_id,target_command_id,running_command_id,
                 authority_actor,authority_initiator,authority_origin,authority_selection,authority_grant_id)
              values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
-                     $17,$18,'direct','explicit',$19)
+                     $17,$18,$20,'explicit',$19)
              on conflict do nothing",
         )
         .bind(command_id)
@@ -700,6 +724,7 @@ pub async fn reserve_in_tx(
         .bind(actor)
         .bind(initiator)
         .bind(grant_id)
+        .bind(authority.origin())
         .execute(&mut *write)
         .await?;
         if inserted.rows_affected() != 1 {

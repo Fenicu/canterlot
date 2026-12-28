@@ -666,7 +666,11 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
         std::sync::Arc::new(crate::go_policy::PolicyNamedAuthority::new(
             crate::pricing::PriceBook::with_overrides(&pricing),
         ));
-    let registry = Registry::new(timers.clone()).with_named_authority(named_authority.clone());
+    let mut registry = Registry::new(timers.clone()).with_named_authority(named_authority.clone());
+    if test_go_native_execution {
+        registry.schedule_release =
+            canterlot_proto::release::ReleaseGates::tests_with_go_native_execution();
+    }
     let (dispatcher, dispatch_rx) = dispatcher::Dispatcher::channel();
     let (secrets_ready, mut secrets_started) = tokio::sync::watch::channel(false);
     let mut state =

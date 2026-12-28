@@ -7,7 +7,7 @@ use crate::{
     model::{HoldReason, PauseReason, RunSlot},
 };
 
-pub(super) struct Previous {
+pub(in crate::go_native_approval) struct Previous {
     pub(super) conversation: Uuid,
     pub(super) native: String,
     generation: i64,

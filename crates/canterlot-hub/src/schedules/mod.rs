@@ -19,7 +19,9 @@ use uuid::Uuid;
 
 use crate::{
     events::{self, NewEvent, Scope},
+    go_native_approval::schedule as native,
     idempotency,
+    session::Registry,
 };
 
 pub use cron::{CronError, CronSchedule};
@@ -748,10 +750,34 @@ pub async fn create_with_go_intent(
     pool: &PgPool,
     owner_id: Uuid,
     key: &str,
+    req: NewSchedule,
+    go_intent: ScheduleGoIntent,
+    now: DateTime<Utc>,
+    correlation_id: Uuid,
+) -> Result<Schedule, ScheduleError> {
+    create_with_registry(
+        pool,
+        owner_id,
+        key,
+        req,
+        go_intent,
+        now,
+        correlation_id,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn create_with_registry(
+    pool: &PgPool,
+    owner_id: Uuid,
+    key: &str,
     mut req: NewSchedule,
     go_intent: ScheduleGoIntent,
     now: DateTime<Utc>,
     correlation_id: Uuid,
+    registry: Option<Registry>,
 ) -> Result<Schedule, ScheduleError> {
     let go_intent = merge_create_intent(&mut req, go_intent)?;
     go_intent.validate()?;
@@ -800,6 +826,7 @@ pub async fn create_with_go_intent(
                         correlation_id,
                     },
                     None,
+                    registry.as_ref(),
                 )
                 .await
             })
@@ -988,10 +1015,13 @@ pub(crate) async fn validate_agent_go_intent_proposal(
     owner_id: Uuid,
     target: &ScheduleTarget,
     intent: &ScheduleGoIntent,
-    agent: bool,
+    registry: &Registry,
 ) -> Result<(), ScheduleError> {
     validate_go_intent_target(&mut *conn, owner_id, target, intent).await?;
-    if agent {
+    if native::select(conn, Some(registry), owner_id, target, intent, true)
+        .await?
+        .is_none()
+    {
         validate_agent_go_intent(&mut *conn, owner_id, target, intent).await?;
     }
     Ok(())
@@ -1012,7 +1042,8 @@ pub(crate) async fn create_in_tx_with_go_intent(
     conn: &mut PgConnection,
     owner_id: Uuid,
     write: NewScheduleWrite,
-    agent: Option<&agent::AgentScheduleContext<'_>>,
+    agent: Option<(&agent::AgentScheduleContext<'_>, Uuid)>,
+    registry: Option<&Registry>,
 ) -> Result<Schedule, ScheduleError> {
     let NewScheduleWrite {
         request: mut req,
@@ -1044,7 +1075,17 @@ pub(crate) async fn create_in_tx_with_go_intent(
     let next_fire_at = parsed
         .next_after(now, tz)
         .ok_or(ScheduleError::Invalid("invalid_cron"))?;
-    if let Some(context) = agent {
+    let choice = native::select(
+        conn,
+        registry,
+        owner_id,
+        &req.target,
+        &go_intent,
+        agent.is_some(),
+    )
+    .await?;
+    if let Some((context, request)) = agent {
+        native::verify_proposal(conn, owner_id, request, &choice).await?;
         let draft = agent::ScheduleDraft {
             name: req.name.clone(),
             enabled,
@@ -1062,26 +1103,29 @@ pub(crate) async fn create_in_tx_with_go_intent(
                 .unwrap_or_else(|| DEFAULT_TITLE_TEMPLATE.to_owned()),
         };
         agent::check_new(conn, &draft, now, context).await?;
-        validate_agent_go_intent(&mut *conn, owner_id, &req.target, &go_intent).await?;
+        if choice.is_none() {
+            validate_agent_go_intent(&mut *conn, owner_id, &req.target, &go_intent).await?;
+        }
     }
     let memory_domain = domain_of_target(&mut *conn, owner_id, &req.target).await?;
-    let (agent_origin, agent_harness, agent_mode, agent_machine) = match agent {
-        Some(context) => (
-            true,
-            Some(context.harness.to_owned()),
-            Some(context.mode.to_owned()),
-            Some(context.machine_id),
-        ),
-        None => (false, None, None, None),
-    };
+    let (agent_origin, agent_harness, agent_mode, agent_machine) =
+        match agent.map(|(context, _)| context) {
+            Some(context) => (
+                true,
+                Some(context.harness.to_owned()),
+                Some(context.mode.to_owned()),
+                Some(context.machine_id),
+            ),
+            None => (false, None, None, None),
+        };
     let (go_intent_col, go_account_col) = go_intent.columns();
     let id = Uuid::now_v7();
     let row: ScheduleRow = sqlx::query_as(
         "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,precheck,
             precheck_timeout_seconds,catch_up_minutes,overlap,title_template,next_fire_at,enabled,
             memory_domain,agent_origin,agent_origin_harness,agent_origin_mode,agent_origin_machine_id,
-            go_intent,go_account)
-         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
+            go_intent,go_account,go_native_choice)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22)
          returning *",
     )
     .bind(id)
@@ -1109,6 +1153,7 @@ pub(crate) async fn create_in_tx_with_go_intent(
     .bind(agent_machine)
     .bind(go_intent_col)
     .bind(go_account_col)
+    .bind(choice)
     .fetch_one(&mut *conn)
     .await?;
     let schedule = row.into_schedule()?;
@@ -1263,6 +1308,15 @@ pub async fn update_with_go_intent(
     owner_id: Uuid,
     request: ScheduleUpdateRequest<'_>,
 ) -> Result<Schedule, ScheduleError> {
+    update_with_registry(pool, owner_id, request, None).await
+}
+
+pub(crate) async fn update_with_registry(
+    pool: &PgPool,
+    owner_id: Uuid,
+    request: ScheduleUpdateRequest<'_>,
+    registry: Option<Registry>,
+) -> Result<Schedule, ScheduleError> {
     let ScheduleUpdateRequest {
         key,
         id,
@@ -1301,6 +1355,7 @@ pub async fn update_with_go_intent(
                         correlation_id,
                     },
                     None,
+                    registry.as_ref(),
                 )
                 .await
             })
@@ -1327,7 +1382,8 @@ pub(crate) async fn update_in_tx_with_go_intent(
     conn: &mut PgConnection,
     owner_id: Uuid,
     write: UpdateScheduleWrite,
-    agent: Option<&agent::AgentScheduleContext<'_>>,
+    agent: Option<(&agent::AgentScheduleContext<'_>, Uuid)>,
+    registry: Option<&Registry>,
 ) -> Result<Schedule, ScheduleError> {
     let UpdateScheduleWrite {
         id,
@@ -1428,11 +1484,10 @@ pub(crate) async fn update_in_tx_with_go_intent(
             .next_after(now, tz)
             .ok_or(ScheduleError::Invalid("invalid_cron"))?;
     }
-    if let Some(context) = agent {
+    if let Some((context, _)) = agent {
         let before = agent::ScheduleDraft::from_schedule(&current);
         let after = agent::ScheduleDraft::from_schedule(&schedule);
         agent::check_edit(conn, &before, &after, now, context).await?;
-        validate_agent_go_intent(&mut *conn, owner_id, &schedule.target, &effective_intent).await?;
     }
     let memory_domain = domain_of_target(&mut *conn, owner_id, &schedule.target).await?;
     // Происхождение полномочия не переписывается косметической правкой: однажды
@@ -1447,7 +1502,7 @@ pub(crate) async fn update_in_tx_with_go_intent(
             existing_origin.mode,
             existing_origin.machine_id,
         )
-    } else if let Some(context) = agent {
+    } else if let Some((context, _)) = agent {
         (
             true,
             Some(context.harness.to_owned()),
@@ -1457,6 +1512,36 @@ pub(crate) async fn update_in_tx_with_go_intent(
     } else {
         (false, None, None, None)
     };
+    let saved = native::saved(conn, owner_id, id).await?;
+    let choice = if go_intent.is_some() {
+        let selected = native::select(
+            conn,
+            registry,
+            owner_id,
+            &schedule.target,
+            &effective_intent,
+            agent_origin,
+        )
+        .await?;
+        if let ScheduleGoIntent::Explicit(account) = &effective_intent
+            && current.go_account.as_ref() == Some(account)
+            && ((saved.is_some() && selected.is_none()) || (agent.is_some() && saved != selected))
+        {
+            return Err(ScheduleError::Invalid("native_go_choice_changed"));
+        }
+        selected
+    } else {
+        if saved.is_some() && !matches!(schedule.target, ScheduleTarget::NewSession { .. }) {
+            return Err(ScheduleError::Invalid("native_go_choice_changed"));
+        }
+        saved
+    };
+    if let Some((_, request)) = agent {
+        native::verify_proposal(conn, owner_id, request, &choice).await?;
+        if choice.is_none() {
+            validate_agent_go_intent(conn, owner_id, &schedule.target, &effective_intent).await?;
+        }
+    }
     let (intent_col, account_col) = effective_intent.columns();
     let go_intent_col = intent_col.map(str::to_owned);
     let go_account_col = account_col.map(str::to_owned);
@@ -1469,7 +1554,7 @@ pub(crate) async fn update_in_tx_with_go_intent(
             precheck_timeout_seconds=$8,catch_up_minutes=$9,overlap=$10,title_template=$11,
             next_fire_at=$12,updated_at=clock_timestamp(),revision=$13,enabled=$14,
             memory_domain=$15,agent_origin=$16,agent_origin_harness=$17,agent_origin_mode=$18,
-            agent_origin_machine_id=$19,go_intent=$20,go_account=$21 where id=$1",
+            agent_origin_machine_id=$19,go_intent=$20,go_account=$21,go_native_choice=$22 where id=$1",
     )
     .bind(id)
     .bind(&schedule.name)
@@ -1492,6 +1577,7 @@ pub(crate) async fn update_in_tx_with_go_intent(
     .bind(agent_machine)
     .bind(go_intent_col)
     .bind(go_account_col)
+    .bind(choice)
     .execute(&mut *conn)
     .await?;
     changed(conn, &schedule, "schedule_changed", correlation_id).await?;

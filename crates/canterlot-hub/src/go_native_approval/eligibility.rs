@@ -66,12 +66,39 @@ pub async fn check_new_operation_in_tx(
     proposed: &GoNativeExecutionBinding,
     limits: &LimitsConfig,
 ) -> Result<NewOperationDecision, ApprovalError> {
+    check_new_turn_in_tx(
+        tx,
+        registry,
+        control,
+        proposed,
+        limits,
+        DEFAULT_EXPECTED_MINUTES,
+    )
+    .await
+}
+
+pub(super) async fn check_new_turn_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    proposed: &GoNativeExecutionBinding,
+    limits: &LimitsConfig,
+    expected_minutes: i64,
+) -> Result<NewOperationDecision, ApprovalError> {
     let Some(proof) = prove_execution_in_tx(tx, registry, control, proposed, limits).await? else {
         return Ok(NewOperationDecision::Denied(
             NewOperationDenial::ProofUnavailable,
         ));
     };
-    check_proved_operation_in_tx(tx, control, proposed, proof, PaidProjection::NewTurn).await
+    check_proved_operation_in_tx(
+        tx,
+        control,
+        proposed,
+        proof,
+        PaidProjection::NewTurn,
+        expected_minutes,
+    )
+    .await
 }
 
 pub(super) enum PaidProjection {
@@ -86,6 +113,7 @@ pub(super) async fn check_proved_operation_in_tx(
     proposed: &GoNativeExecutionBinding,
     proof: ExecutionProof,
     projection: PaidProjection,
+    expected_minutes: i64,
 ) -> Result<NewOperationDecision, ApprovalError> {
     use NewOperationDecision::Denied;
     use NewOperationDenial as Denial;
@@ -145,7 +173,7 @@ pub(super) async fn check_proved_operation_in_tx(
                 used_percent,
                 window.resets_at,
                 thresholds_by_window[index],
-                DEFAULT_EXPECTED_MINUTES,
+                expected_minutes,
                 now,
             ),
         })

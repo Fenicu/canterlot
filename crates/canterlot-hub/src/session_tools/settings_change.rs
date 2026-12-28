@@ -294,6 +294,29 @@ async fn open_proposal(
             &change.after,
         )
         .await?;
+        let value: crate::schedules::agent::ScheduleValue =
+            serde_json::from_value(change.after.clone())
+                .map_err(|_| invalid("invalid schedule"))?;
+        let intent = value.create_go_intent().map_err(schedule_tool_error)?;
+        if let Some(choice) = crate::go_native_approval::schedule::select(
+            &mut tx,
+            Some(&context.registry),
+            caller.owner_id,
+            &value.target,
+            &intent,
+            true,
+        )
+        .await
+        .map_err(schedule_tool_error)?
+        {
+            sqlx::query(
+                "update go_request_permission_pins set go_native_choice=$2 where request_id=$1",
+            )
+            .bind(id)
+            .bind(choice)
+            .execute(&mut *tx)
+            .await?;
+        }
     }
     let event = events::append(
         &mut tx,
@@ -912,7 +935,7 @@ pub async fn propose_setting(
                     caller.owner_id,
                     &value.target,
                     &effective,
-                    true,
+                    &context.registry,
                 )
                 .await
                 .map_err(schedule_tool_error)?;
@@ -939,7 +962,7 @@ pub async fn propose_setting(
                     caller.owner_id,
                     &value.target,
                     &effective,
-                    true,
+                    &context.registry,
                 )
                 .await
                 .map_err(schedule_tool_error)?;
@@ -1429,6 +1452,7 @@ async fn apply_owner_setting(
             cloud_configured,
             id,
             &change,
+            request,
             correlation,
             config,
             registry,

@@ -12,6 +12,7 @@ use crate::{
     conversations::{self, CrunchSetting, NewConversation, SubmitMessage, submit_message_in_tx},
     delivery::ContentBlock,
     events::{self, NewEvent, Scope},
+    go_native_approval::schedule as native,
     http::AppState,
     limit_settings, limits,
     model::HoldReason,
@@ -391,6 +392,9 @@ async fn earlier_blocking(
                          -- могла уйти каскадом вместе с родителем.
                          then exists(select 1 from routine_reports rr
                                       where rr.run_id = r.id and rr.state = 'pending')
+                         when exists(select 1 from go_native_delegate_tasks t
+                               where t.conversation_id=r.session_id and t.state='pending'
+                                 and t.deadline>clock_timestamp()) then true
                          else (i.state in ('queued','dispatched','on_machine','transmitting','acceptance_unconfirmed')
                                or d.activity_state in ('working','waiting_for_user','stalled'))
                          end))",
@@ -565,9 +569,22 @@ async fn admit_inner(
     )> = None;
     let executor = match (&plan, existing_conversation) {
         (AdmitPlan::NamedNew, _) => {
-            let preview = go::preview_new(&mut tx, &runtime, schedule, &intent, agent_origin)
+            let native = Box::pin(native::plan(&mut tx, &runtime, schedule, &intent, agent_origin, run.id))
                 .await
                 .map_err(go_error_skip)?;
+            let preview = if let Some(plan) = native {
+                go::NamedNewPreview {
+                    harness: plan.choice.harness,
+                    model: plan.choice.model,
+                    effort: plan.choice.effort,
+                    preset: "clean".into(),
+                    mode: plan.choice.mode,
+                }
+            } else {
+                go::preview_new(&mut tx, &runtime, schedule, &intent, agent_origin)
+                    .await
+                    .map_err(go_error_skip)?
+            };
             ResolvedExecutor {
                 harness: preview.harness,
                 model: preview.model,
@@ -1343,13 +1360,18 @@ async fn dispatch(
     };
     // Владение строкой (A): чужая приёмка или восстановление уже забрали
     // запуск — второй сессии не создаём, ничего не перезаписываем.
-    let owned: Option<(String, Option<Uuid>)> =
-        sqlx::query_as("select state,attempt_id from schedule_runs where id=$1")
-            .bind(run.id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
-            .map_err(fail)?;
+    let owned: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "select state,attempt_id from schedule_runs where id=$1
+            and schedule_id=$2 and owner_id=$3 and claimed_revision=$4",
+    )
+    .bind(run.id)
+    .bind(schedule.id)
+    .bind(schedule.owner_id)
+    .bind(run.claimed_revision)
+    .fetch_optional(&mut *tx)
+    .await
+    .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
+    .map_err(fail)?;
     let Some((state, attempt)) = owned else {
         let _ = tx.rollback().await;
         return Err(fail(Skip::new(
@@ -1504,7 +1526,7 @@ async fn dispatch(
     };
     match go_path {
         GoDispatch::New => {
-            return dispatch_named_new(NamedNewDispatch {
+            return Box::pin(dispatch_named_new(NamedNewDispatch {
                 scheduler,
                 tx,
                 schedule: &current,
@@ -1513,7 +1535,7 @@ async fn dispatch(
                 intent: go_intent,
                 agent_origin,
                 run_anyway,
-            })
+            }))
             .await;
         }
         GoDispatch::Existing(conversation_id) => {
@@ -1858,7 +1880,7 @@ async fn dispatch(
         final_detail,
         session_id,
         input_id,
-        wake,
+        wake: Some(wake),
         now,
         delay,
     })
@@ -1874,7 +1896,7 @@ struct StartedRun<'a> {
     final_detail: Value,
     session_id: Uuid,
     input_id: Uuid,
-    wake: Uuid,
+    wake: Option<Uuid>,
     now: DateTime<Utc>,
     delay: i64,
 }
@@ -1958,7 +1980,9 @@ async fn finish_started(started: StartedRun<'_>) -> AdmitResult {
         .await
         .map_err(|_| Skip::new(RunState::Failed, "database_unavailable"))
         .map_err(fail)?;
-    scheduler.dispatcher().trigger(wake);
+    if let Some(wake) = wake {
+        scheduler.dispatcher().trigger(wake);
+    }
     Ok(AdmitOk)
 }
 
@@ -2005,6 +2029,76 @@ async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
     let mode = permission_mode
         .clone()
         .unwrap_or_else(|| crate::conversations::DEFAULT_PERMISSION_MODE.to_owned());
+    if let Some(plan) = Box::pin(native::plan(
+        &mut tx,
+        &runtime,
+        schedule,
+        &intent,
+        agent_origin,
+        run.id,
+    ))
+    .await
+    .map_err(go_error_skip)
+    .map_err(fail)?
+    {
+        use crate::go_native_approval::lifecycle::owner_input::Context;
+        let choice = &plan.choice;
+        let ScheduleTarget::NewSession { machine_id, .. } = &schedule.target else {
+            unreachable!()
+        };
+        super::agent::check_fire(&mut tx, schedule, *machine_id, &choice.harness, Some(&mode))
+            .await
+            .map_err(|reason| fail(Skip::new(RunState::SkippedChanged, &reason)))?;
+        let ticket = Box::pin(plan.reserve(&mut tx, &runtime, schedule, run))
+            .await
+            .map_err(go_error_skip)
+            .map_err(fail)?;
+        let session_id = ticket.conversation();
+        let launch = ticket.delegate_launch();
+        launch
+            .stage(&mut tx, &schedule.prompt, 0)
+            .await
+            .map_err(|_| fail(Skip::new(RunState::Failed, "schedule_task_unavailable")))?;
+        let mut detail = json!({
+            "provider":canterlot_proto::harness::provider_of(&choice.harness).unwrap_or(""),
+            "go":{"account":choice.account,"harness":choice.harness,"model":choice.model,
+                  "pricing":choice.price.as_str(),"intent":"explicit"},
+        });
+        if run_anyway {
+            detail["reason"] = json!("run_anyway");
+        }
+        let context = Context {
+            pool: scheduler.pool().clone(),
+            registry: runtime.registry.clone(),
+            limits: std::sync::Arc::new(runtime.limits.clone()),
+            release: runtime.registry.schedule_release,
+            restore: launch.control.scope().restore,
+            shutdown: tokio_util::sync::CancellationToken::new(),
+        };
+        let notices = crate::bus::EventBus::local().subscribe();
+        let now = Utc::now();
+        // В журнале заранее закрепляем идентификатор ввода. Сам ввод появится
+        // только после свидетельств запуска в обоих журналах исходной связи.
+        finish_started(StartedRun {
+            scheduler,
+            tx,
+            schedule,
+            run,
+            from,
+            final_detail: detail,
+            session_id,
+            input_id: Uuid::now_v7(),
+            wake: None,
+            now,
+            delay: delay_ms(run.scheduled_at, now),
+        })
+        .await?;
+        let enqueued = !context.registry.is_shutting_down() && ticket.enqueue().is_ok();
+        tokio::spawn(async move {
+            launch.submit(&context, notices, enqueued).await;
+        });
+        return Ok(AdmitOk);
+    }
     let placed = match go::place_new(
         &mut tx,
         go::NewPlacement {
@@ -2063,7 +2157,7 @@ async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
         final_detail,
         session_id,
         input_id,
-        wake: session_id,
+        wake: Some(session_id),
         now,
         delay,
     })
@@ -2220,7 +2314,7 @@ async fn dispatch_named_existing(dispatch: NamedExistingDispatch<'_>) -> AdmitRe
         final_detail,
         session_id: conversation_id,
         input_id: submitted.input_id,
-        wake: conversation_id,
+        wake: Some(conversation_id),
         now,
         delay,
     })

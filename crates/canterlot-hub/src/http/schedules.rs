@@ -153,7 +153,7 @@ async fn create(
     .await
     .map_err(map)?;
     Ok(Json(
-        schedules::create_with_go_intent(
+        schedules::create_with_registry(
             &state.pool,
             owner.owner_id,
             &key,
@@ -161,6 +161,10 @@ async fn create(
             go_intent,
             chrono::Utc::now(),
             correlation,
+            state
+                .release
+                .go_native_execution()
+                .then(|| state.registry.clone()),
         )
         .await
         .map_err(map)?,
@@ -232,7 +236,7 @@ async fn update(
         .map_err(map)?;
     }
     Ok(Json(
-        schedules::update_with_go_intent(
+        schedules::update_with_registry(
             &state.pool,
             owner.owner_id,
             ScheduleUpdateRequest {
@@ -243,6 +247,10 @@ async fn update(
                 now: chrono::Utc::now(),
                 correlation_id: correlation,
             },
+            state
+                .release
+                .go_native_execution()
+                .then(|| state.registry.clone()),
         )
         .await
         .map_err(map)?,

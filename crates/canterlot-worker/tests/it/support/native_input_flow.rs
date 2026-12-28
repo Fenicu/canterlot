@@ -2103,6 +2103,8 @@ async fn free_http_input(est: Established<'_>) {
 
 #[path = "native_input_delegate.rs"]
 pub(super) mod delegate;
+#[path = "native_input_schedule.rs"]
+pub(super) mod schedule;
 
 #[path = "native_input_observation.rs"]
 mod observation;
@@ -2120,6 +2122,7 @@ pub enum InputPath {
     HttpInput,
     HttpFreeInput,
     Delegate { free: bool },
+    Schedule { free: bool },
     HttpPrevent,
     HttpLose,
 }
@@ -2157,6 +2160,7 @@ pub async fn exercise_native_input(
             | InputPath::HttpSettleWithControlBackpressure
             | InputPath::HttpInput => StartPath::Http,
             InputPath::Delegate { free } => StartPath::Delegate { free },
+            InputPath::Schedule { free } => StartPath::Schedule { free },
             InputPath::HttpFreeInput => StartPath::HttpFree,
             InputPath::HttpPrevent | InputPath::HttpLose => StartPath::HttpReconcile,
             InputPath::Prevent | InputPath::Lose => StartPath::Reconcile,
@@ -2184,6 +2188,11 @@ async fn exercise_input_path(est: Established<'_>, path: InputPath) {
     let faults = est.hub.faults.clone();
     let start = est.start.clone();
     let connection = est.connection;
+    if matches!(path, InputPath::Schedule { .. }) {
+        Box::pin(schedule::settle(est)).await;
+        assert_single_start(&faults, &start, connection);
+        return;
+    }
     if matches!(path, InputPath::Delegate { .. }) {
         Box::pin(delegate::settle(est)).await;
         assert_single_start(&faults, &start, connection);

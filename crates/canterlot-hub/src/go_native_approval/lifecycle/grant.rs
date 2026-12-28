@@ -294,7 +294,7 @@ async fn verify_grant_identity_in_tx(
         && row.running_command_id.is_none()
         && row.authority_actor.as_deref() == Some(actor)
         && row.authority_initiator == Some(initiator)
-        && row.authority_origin.as_deref() == Some("direct")
+        && row.authority_origin.as_deref() == Some(authority.origin())
         && row.authority_selection.as_deref() == Some("explicit")
         && row.authority_grant_id == grant;
     if !exact_row {

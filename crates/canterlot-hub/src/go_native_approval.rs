@@ -31,6 +31,7 @@ pub(crate) mod journal;
 pub(crate) mod lifecycle;
 mod proof;
 pub(crate) mod reservation;
+pub(crate) mod schedule;
 pub(crate) mod start;
 pub use proof::{ExecutionControl, ExecutionMeasurement, ExecutionProof, prove_execution_in_tx};
 

@@ -10,6 +10,8 @@ mod turns;
 
 #[path = "delegate.rs"]
 mod delegate;
+#[path = "schedule.rs"]
+mod schedule;
 
 const TEXT: &str = "Synthetic owner input";
 

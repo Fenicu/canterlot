@@ -1061,6 +1061,7 @@ async fn cosmetic_edit_does_not_launder_agent_origin_to_owner() -> TestResult {
             correlation_id: Uuid::now_v7(),
         },
         None,
+        None,
     )
     .await?;
     let origin: (bool, Option<String>, Option<String>, Option<Uuid>) = sqlx::query_as(

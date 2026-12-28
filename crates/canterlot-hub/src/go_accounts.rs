@@ -638,12 +638,13 @@ pub(crate) async fn load_choice_admission_in_tx(
     Ok((thresholds, turn_cost))
 }
 
-async fn active_parallel_turns_in_tx(
+pub(crate) async fn active_parallel_turns_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     harness: &str,
     model: &str,
     account: &str,
+    exclude: Option<Uuid>,
 ) -> Result<u64, sqlx::Error> {
     let count: i64 = sqlx::query_scalar(
         "select count(*) from quota_turn_assignments a
@@ -652,13 +653,14 @@ async fn active_parallel_turns_in_tx(
           where a.owner_id=$1 and a.subscription='opencode' and a.account=$2
             and a.harness=$3
             and a.state in ('assigned','active','uncertain')
-            and coalesce(b.model, c.model)=$4
+            and coalesce(b.model, c.model)=$4 and a.conversation_id is distinct from $5
             and (b.command_id is null or (b.harness=$3 and b.account=$2))",
     )
     .bind(owner_id)
     .bind(account)
     .bind(harness)
     .bind(model)
+    .bind(exclude)
     .fetch_one(&mut *conn)
     .await?;
     Ok(u64::try_from(count).unwrap_or(0))
@@ -666,7 +668,7 @@ async fn active_parallel_turns_in_tx(
 
 pub(crate) type ScheduleWindow = Option<(f64, DateTime<Utc>, Option<DateTime<Utc>>)>;
 
-fn schedule_window_reading(
+pub(crate) fn schedule_window_reading(
     window: &crate::go_usage::WindowSnapshot,
     observed_at: DateTime<Utc>,
 ) -> (f64, DateTime<Utc>, Option<DateTime<Utc>>) {
@@ -1041,6 +1043,7 @@ async fn build_named_selections_in_tx(
                 &candidate.harness,
                 &model,
                 account,
+                None,
             )
             .await?;
             let (schedule_five, schedule_weekly) = schedule_window_facts(

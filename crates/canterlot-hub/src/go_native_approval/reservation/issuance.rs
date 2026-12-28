@@ -121,11 +121,14 @@ pub async fn check_reserved_eligibility_in_tx(
     .bind(scope.owner)
     .fetch_all(&mut **tx)
     .await?;
-    if locked.len() != 1 + usize::from(op.running.is_some())
-        || !revalidate_proved_authority_in_tx(tx, key, &op, command_id, &proof).await?
-    {
+    if locked.len() != 1 + usize::from(op.running.is_some()) {
         return Ok(None);
     }
+    let Some(expected_minutes) =
+        revalidate_proved_authority_in_tx(tx, key, &op, command_id, &proof).await?
+    else {
+        return Ok(None);
+    };
 
     let exact: bool = sqlx::query_scalar(
         "select exists(
@@ -202,6 +205,7 @@ pub async fn check_reserved_eligibility_in_tx(
         op.binding,
         proof,
         PaidProjection::CurrentWorkload,
+        expected_minutes,
     )
     .await?;
     let proof = match decision {

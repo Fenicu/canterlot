@@ -122,11 +122,16 @@ async fn change_in_tx(
     Ok(revision.map(|revision| DelegationState { revision, grant_id }))
 }
 
-/// Полномочия прямого явного действия. Идентификаторы берутся из
+/// Полномочия явного действия. Идентификаторы берутся из
 /// аутентифицированного запроса владельца или контекста чата отправителя MCP.
 /// Доступ отправителя к цели проверяет вызывающий до этого вызова.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OperationAuthority {
+    Schedule {
+        owner: Uuid,
+        run: Uuid,
+        grant_id: Option<Uuid>,
+    },
     DirectOwner {
         owner: Uuid,
     },
@@ -138,15 +143,63 @@ pub enum OperationAuthority {
 }
 
 impl OperationAuthority {
-    pub(super) async fn valid_in_tx(
+    pub(super) fn origin(self) -> &'static str {
+        match self {
+            Self::Schedule { .. } => "schedule",
+            _ => "direct",
+        }
+    }
+
+    /// Вместе с полномочиями проверяем горизонт прогноза. У расписания он
+    /// закреплён за одобренной задачей и одинаков до резерва и при выдаче.
+    pub(super) async fn authorized_minutes_in_tx(
         self,
         tx: &mut Transaction<'_, Postgres>,
         owner: Uuid,
         approval_id: Uuid,
         kind: &str,
-    ) -> Result<bool, sqlx::Error> {
-        match self {
-            Self::DirectOwner { owner: actor } => Ok(actor == owner),
+        key: super::reservation::OperationKey<'_>,
+        input: Option<Uuid>,
+    ) -> Result<Option<i64>, sqlx::Error> {
+        use crate::session_tools::routing::DEFAULT_EXPECTED_MINUTES;
+        let allowed = match self {
+            Self::Schedule {
+                owner: actor,
+                run,
+                grant_id,
+            } => {
+                if actor != owner
+                    || run.is_nil()
+                    || !matches!(kind, "go_native_start" | "go_native_input")
+                {
+                    return Ok(None);
+                }
+                return sqlx::query_scalar(
+                    "select (s.go_native_choice->>'expected_minutes')::bigint from schedule_runs r
+                       join schedules s on s.id=r.schedule_id and s.owner_id=r.owner_id
+                       join go_native_owner_approvals a on a.owner_id=s.owner_id and a.request_id=$3
+                       where r.id=$1 and r.owner_id=$2 and r.claimed_revision=s.revision
+                         and (s.enabled or r.manual) and s.go_intent='explicit'
+                         and s.go_native_choice->>'approval'=a.request_id::text and a.state='active'
+                         and s.agent_origin=($4::uuid is not null)
+                         and s.go_native_choice->>'grant' is not distinct from ($4::uuid)::text
+                         and ($4 is null or a.delegation_grant_id=$4)
+                         and (($5='go_native_start' and r.id=$6 and
+                                 (r.state in ('claimed','prechecking') or (r.state='started' and r.session_id=$7)))
+                            or ($5='go_native_input' and r.state='started' and r.session_id=$7 and r.input_id=$8))",
+                )
+                .bind(run)
+                .bind(owner)
+                .bind(approval_id)
+                .bind(grant_id)
+                .bind(kind)
+                .bind(key.operation_id)
+                .bind(key.conversation)
+                .bind(input)
+                .fetch_optional(&mut **tx)
+                .await;
+            }
+            Self::DirectOwner { owner: actor } => actor == owner,
             Self::DirectDelegate {
                 owner: actor,
                 sender,
@@ -157,7 +210,7 @@ impl OperationAuthority {
                     || grant_id.is_nil()
                     || kind == "go_native_compact"
                 {
-                    return Ok(false);
+                    return Ok(None);
                 }
                 sqlx::query_scalar(
                     "select exists(select 1 from go_native_owner_approvals
@@ -167,13 +220,23 @@ impl OperationAuthority {
                 .bind(owner)
                 .bind(grant_id)
                 .fetch_one(&mut **tx)
-                .await
+                .await?
             }
-        }
+        };
+        Ok(allowed.then_some(DEFAULT_EXPECTED_MINUTES))
     }
 
     pub(super) fn columns(self) -> (&'static str, Uuid, Option<Uuid>) {
         match self {
+            Self::Schedule { run, grant_id, .. } => (
+                if grant_id.is_some() {
+                    "delegate"
+                } else {
+                    "owner"
+                },
+                run,
+                grant_id,
+            ),
             Self::DirectOwner { owner } => ("owner", owner, None),
             Self::DirectDelegate {
                 sender, grant_id, ..
@@ -193,9 +256,19 @@ pub(super) struct StoredAuthority {
 
 impl StoredAuthority {
     pub(super) fn for_owner(&self, owner: Uuid) -> Option<OperationAuthority> {
-        if self.authority_origin.as_deref() != Some("direct")
-            || self.authority_selection.as_deref() != Some("explicit")
-        {
+        if self.authority_selection.as_deref() != Some("explicit") {
+            return None;
+        }
+        if self.authority_origin.as_deref() == Some("schedule") {
+            let authority = OperationAuthority::Schedule {
+                owner,
+                run: self.authority_initiator?,
+                grant_id: self.authority_grant_id,
+            };
+            return (self.authority_actor.as_deref() == Some(authority.columns().0))
+                .then_some(authority);
+        }
+        if self.authority_origin.as_deref() != Some("direct") {
             return None;
         }
         match (

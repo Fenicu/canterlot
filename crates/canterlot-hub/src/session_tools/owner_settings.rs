@@ -699,6 +699,7 @@ pub async fn apply(
     cloud_configured: bool,
     id: SettingId,
     change: &SettingChange,
+    request: Uuid,
     correlation: Uuid,
     session_tools: &SessionToolsConfig,
     registry: Option<&crate::session::Registry>,
@@ -709,6 +710,7 @@ pub async fn apply(
             owner,
             conversation_id,
             change,
+            request,
             correlation,
             session_tools,
             registry,
@@ -948,11 +950,13 @@ fn schedule_refusal(error: schedules::ScheduleError) -> String {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn apply_schedule(
     conn: &mut PgConnection,
     owner: Uuid,
     conversation_id: Uuid,
     change: &SettingChange,
+    request: Uuid,
     correlation: Uuid,
     session_tools: &SessionToolsConfig,
     registry: Option<&crate::session::Registry>,
@@ -1009,7 +1013,8 @@ async fn apply_schedule(
                     now,
                     correlation_id: correlation,
                 },
-                Some(&context),
+                Some((&context, request)),
+                registry,
             )
             .await
             {
@@ -1030,7 +1035,8 @@ async fn apply_schedule(
                     now,
                     correlation_id: correlation,
                 },
-                Some(&context),
+                Some((&context, request)),
+                registry,
             )
             .await
             {

@@ -641,6 +641,7 @@ pub enum StartPath {
     HttpFree,
     HttpFreeSnapshot,
     Delegate { free: bool },
+    Schedule { free: bool },
     HttpReconcile,
 }
 
@@ -1351,9 +1352,14 @@ async fn establish_start_fixture<'a>(
             | StartPath::HttpReconcile
     );
     let delegating = matches!(path, StartPath::Delegate { .. });
+    let scheduled = matches!(path, StartPath::Schedule { .. });
+    let staged = delegating || scheduled;
     let free = matches!(
         path,
-        StartPath::HttpFree | StartPath::HttpFreeSnapshot | StartPath::Delegate { free: true }
+        StartPath::HttpFree
+            | StartPath::HttpFreeSnapshot
+            | StartPath::Delegate { free: true }
+            | StartPath::Schedule { free: true }
     );
     let pricing = if free {
         // Явная цена стенда для той же модели, которую объявляет дочерний процесс.
@@ -1375,7 +1381,7 @@ async fn establish_start_fixture<'a>(
         pool.clone(),
         TestHubOptions {
             test_go_native_execution: true,
-            http: (via_http || delegating).then(testkit::test_http_config),
+            http: (via_http || staged).then(testkit::test_http_config),
             // Пауза между запусками от одного родителя скрыла бы проверку отзыва.
             session_tools: if delegating {
                 canterlot_hub::config::SessionToolsConfig {
@@ -1499,7 +1505,7 @@ async fn establish_start_fixture<'a>(
         control: connection_id,
         restore,
     };
-    let request_id = if delegating {
+    let request_id = if staged {
         activate_pair(&pool, owner, machine_id, &candidate.usage_source).await;
         delegate::confirm(&hub, &pool, &pin).await
     } else {
@@ -1548,7 +1554,7 @@ async fn establish_start_fixture<'a>(
         } as i32,
     };
     assert!(valid_binding(&binding));
-    if !delegating {
+    if !staged {
         activate_pair(&pool, owner, machine_id, &binding.usage_source).await;
     }
     if !free {
@@ -1645,6 +1651,8 @@ async fn establish_start_fixture<'a>(
                 operation,
                 StartDelivery::Enqueued,
             )
+        } else if scheduled {
+            Box::pin(flow::schedule::fire(&hub, &pool, &request, &binding)).await
         } else if via_http {
             timeout(
                 WAIT,
@@ -1717,6 +1725,8 @@ async fn establish_start_fixture<'a>(
                     .iter()
                     .any(|c| c == canterlot_hub::session::CAPABILITY_SESSION_TOOLS_V1)
             );
+        }
+        if staged {
             assert!(
                 !start
                     .encode_to_vec()
@@ -1873,14 +1883,14 @@ async fn establish_start_fixture<'a>(
         let records = journal.read_from(1, usize::MAX).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].payload, start.encode_to_vec());
-        let delivery = delegating.then(|| hub.faults.pause_next(Point::BeforePrivateDeliveryYield));
+        let delivery = staged.then(|| hub.faults.pause_next(Point::BeforePrivateDeliveryYield));
         stored.release();
 
         // Не принимаем запуск после потери канала даже при успешной
         // последующей доставке журналов с теми же идентификаторами.
         until("original Start history or connection loss", async || {
             let history = facts(&pool, command_id).await;
-            if delegating && start_evidence(&history).is_none() {
+            if staged && start_evidence(&history).is_none() {
                 let state: String = sqlx::query_scalar("select state from executions where id=$1")
                     .bind(execution)
                     .fetch_one(&pool)
@@ -2128,7 +2138,7 @@ async fn establish_start_fixture<'a>(
     .fetch_one(&pool)
     .await
     .unwrap();
-    if delegating {
+    if staged {
         assert_eq!(counts, (1, 1, 1, 1));
     } else {
         assert_eq!(counts, (1, 1, 0, 0));

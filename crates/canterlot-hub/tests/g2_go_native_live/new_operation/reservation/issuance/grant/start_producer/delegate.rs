@@ -66,6 +66,16 @@ async fn setup(
 }
 
 async fn agent(f: &Fixture, execution: Uuid, call: Uuid, args: &Value) -> pb::AgentCallResponse {
+    agent_call(f, execution, call, "sessions.spawn", args).await
+}
+
+pub(super) async fn agent_call(
+    f: &Fixture,
+    execution: Uuid,
+    call: Uuid,
+    tool: &str,
+    args: &Value,
+) -> pb::AgentCallResponse {
     let channel = Endpoint::from_shared(format!("https://{}", f.hub.addr))
         .unwrap()
         .tls_config(
@@ -81,7 +91,7 @@ async fn agent(f: &Fixture, execution: Uuid, call: Uuid, args: &Value) -> pb::Ag
         call_id: call.to_string(),
         execution_id: execution.to_string(),
         generation: 1,
-        tool: "sessions.spawn".into(),
+        tool: tool.into(),
         arguments_json: args.to_string(),
     });
     let mut token: tonic::metadata::MetadataValue<_> =
@@ -515,7 +525,12 @@ async fn native_delegate_starts(
     }
 }
 
-async fn finish_input(native: &mut OwnerInput, command: &str, cj_seq: u64, after_sj: u64) {
+pub(super) async fn finish_input(
+    native: &mut OwnerInput,
+    command: &str,
+    cj_seq: u64,
+    after_sj: u64,
+) {
     let f = &mut native.worker.f;
     let mut stored = batch(
         f.peer.journal.parse().unwrap(),
