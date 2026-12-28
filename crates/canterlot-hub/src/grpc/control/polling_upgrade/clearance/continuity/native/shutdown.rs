@@ -81,6 +81,11 @@ async fn both_readers_and_inputs_recover_after_occupied_restart(pool: PgPool) ->
 async fn owner_upgrade_and_input(pool: PgPool, restart: bool) -> Result {
     old_schema().run(&pool).await?;
     seed(&pool, false).await?;
+    let runner = if restart {
+        Some(add_runner(&pool, "jobs").await?)
+    } else {
+        None
+    };
     db::MIGRATOR.run(&pool).await?;
     let (hub, scheduler, owner, _dir) = setup_with_release(&pool, ReleaseGates::RELEASE).await;
     let at: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
@@ -135,7 +140,7 @@ async fn owner_upgrade_and_input(pool: PgPool, restart: bool) -> Result {
     let machines = view["legacy_polling"]["machines"]
         .as_array()
         .expect("owner needs a supported retirement path for both historical machines");
-    assert_eq!(machines.len(), 2);
+    assert_eq!(machines.len(), 2 + usize::from(runner.is_some()));
     let unchanged: bool = sqlx::query_scalar(
         "select not exists(select from go_legacy_shutdown)
         and not exists(select from go_legacy_retirement)",
@@ -220,6 +225,11 @@ async fn owner_upgrade_and_input(pool: PgPool, restart: bool) -> Result {
         first.request_id
     );
     assert!(old.commands.is_empty());
+    if let Some(id) = runner {
+        replay(&owner, &decision(&owner, id, "begin").await).await;
+        scan(&hub, &scheduler, &mut link, &[]).await?;
+        replay(&owner, &decision(&owner, id, "confirm_extinction").await).await;
+    }
     scan(&hub, &scheduler, &mut link, &PAIRS).await?;
     let ready = inventory(&owner).await;
     choices(&ready, false);
@@ -727,4 +737,94 @@ async fn interrupted_reader_needs_an_exact_current_owner_inspection(pool: PgPool
     assert_eq!(status(&owner, LEGACY).await, "interrupted");
     assert_eq!(put(&owner, &confirm).await, 409);
     Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn offline_managed_runner_needs_owner_inspection_but_not_a_permanent_connection(
+    pool: PgPool,
+) -> Result {
+    old_schema().run(&pool).await?;
+    seed(&pool, false).await?;
+    let runner = add_runner(&pool, "static-jobs").await?;
+    let cloud = add_runner(&pool, "cloud-jobs").await?;
+    sqlx::query("update cloud_budget set cloud_machine_id=$1")
+        .bind(cloud)
+        .execute(&pool)
+        .await?;
+    db::MIGRATOR.run(&pool).await?;
+    let (hub, _, owner, _dir) = setup_with_release(&pool, ReleaseGates::RELEASE).await;
+    assert_eq!(status(&owner, SOURCE).await, "offline");
+    assert_eq!(status(&owner, cloud).await, "runner_cloud_begin");
+    let window = Uuid::now_v7();
+    sqlx::query("insert into cloud_windows(id,name,state,trigger,host_key_public,profiles,
+        price_hourly_kopecks,reservation_kopecks,month,hard_cap_minutes,created_at,folder_id,preemptible)
+        values($1,'canterlot-runner-'||$1::uuid::text,'create_intent','owner','test','[{}]',
+        1,1,'2026-01',15,clock_timestamp(),'synthetic',false)")
+        .bind(window).execute(&pool).await?;
+    assert_eq!(status(&owner, cloud).await, "cloud_busy");
+    sqlx::query("update cloud_windows set state='ended',final_cost_kopecks=0 where id=$1")
+        .bind(window)
+        .execute(&pool)
+        .await?;
+    assert_eq!(status(&owner, runner).await, "runner_begin");
+    let begin = decision(&owner, runner, "begin").await;
+    replay(&owner, &begin).await;
+    let stale = decision(&owner, runner, "confirm_extinction").await;
+    sqlx::query(
+        "update go_legacy_drain set exposure_generation=gen_random_uuid() where machine_id=$1",
+    )
+    .bind(runner)
+    .execute(&pool)
+    .await?;
+    assert_eq!(put(&owner, &stale).await, 409);
+    for id in [runner, cloud] {
+        replay(&owner, &decision(&owner, id, "begin").await).await;
+        replay(&owner, &decision(&owner, id, "confirm_extinction").await).await;
+        assert_eq!(status(&owner, id).await, "confirmed");
+        let journal = sqlx::query_scalar("select cj_journal_id from machines where id=$1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await?;
+        let digest = id.as_bytes().repeat(2);
+        sqlx::query("insert into machine_credentials(machine_id,token_sha256) values($1,$2)")
+            .bind(id)
+            .bind(&digest)
+            .execute(&pool)
+            .await?;
+        let denied = hub
+            .admit_control(id, Uuid::now_v7(), journal, digest, false, false)
+            .await?
+            .err()
+            .unwrap();
+        assert_eq!(denied.reason, pb::RejectReason::ProtocolIncompatible as i32);
+        for _ in 0..2 {
+            let link = open_link(&hub, id, Uuid::now_v7(), None, true).await?;
+            hub.registry.set_legacy_go_account(&link.lease, "").await;
+            assert_eq!(status(&owner, id).await, "awaiting_ack");
+            drain_machine(&hub, &link, "", Uuid::now_v7()).await?;
+            assert_eq!(status(&owner, id).await, "confirmed");
+            drop(link);
+            assert_eq!(status(&owner, id).await, "confirmed");
+        }
+    }
+    sqlx::query("update go_runner_inspections set postmaster_start=postmaster_start-interval '1 second' where machine_id=$1")
+        .bind(cloud).execute(&pool).await?;
+    assert_eq!(status(&owner, cloud).await, "runner_cloud_begin");
+    sqlx::query("insert into go_legacy_drain(owner_id,machine_id,account,untracked) values ($1,$2,'owner',true)")
+        .bind(OWNER).bind(runner).execute(&pool).await?;
+    assert_eq!(status(&owner, runner).await, "offline");
+    assert_eq!(status(&owner, SOURCE).await, "offline");
+    Ok(())
+}
+
+async fn add_runner(pool: &PgPool, name: &str) -> Result<Uuid> {
+    let runner = Uuid::now_v7();
+    sqlx::query("update machines set is_carrier=true where id=$1")
+        .bind(SOURCE)
+        .execute(pool)
+        .await?;
+    sqlx::query("insert into machines(id,owner_id,name,cj_journal_id,reported_at,pending_enrollment,role,parent_machine_id,root_dir)
+        values($1,$2,$4,gen_random_uuid(),clock_timestamp(),false,'runner',$3,'/srv/jobs')")
+        .bind(runner).bind(OWNER).bind(SOURCE).bind(name).execute(pool).await?;
+    Ok(runner)
 }

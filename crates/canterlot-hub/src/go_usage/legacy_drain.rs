@@ -308,6 +308,8 @@ pub(crate) async fn cutover_in_tx(
         poll_route: Option<Json<LegacyPollRoute>>,
         drained_incarnation: Option<Uuid>,
         machine_shutdown: bool,
+        runner_verified: bool,
+        runner_ack: Option<Uuid>,
         shutdown_incarnation: Option<Uuid>,
         shutdown_account: Option<String>,
     }
@@ -316,6 +318,9 @@ pub(crate) async fn cutover_in_tx(
                 proof.poll_route, drain_ack.drained_incarnation,
                 exists(select from go_legacy_shutdown_scope where machine_id=unresolved.machine_id)
                     as machine_shutdown,
+                runner.verified_at is not null as runner_verified,
+                case when s.acknowledged_at is not null and s.request_account=''
+                     and s.worker_fence is not null then s.request_incarnation end as runner_ack,
                 case when c.verified and c.acknowledged and c.check_account=s.request_account
                      then s.request_incarnation end as shutdown_incarnation,
                 s.request_account as shutdown_account
@@ -327,6 +332,7 @@ pub(crate) async fn cutover_in_tx(
              where owner_id=$1 and (obligations ? $2 or obligations ? '')
          ) unresolved
          left join go_legacy_shutdown s on s.machine_id=unresolved.machine_id and s.owner_id=$1
+         left join go_current_runner_inspection runner on runner.machine_id=s.machine_id
          left join ", shutdown::latest_check!("$4"), "c on c.verified
          left join lateral go_legacy_current_check($1,unresolved.machine_id,$4) proof
            on s.machine_id is null and proof.verified_at is not null
@@ -342,6 +348,10 @@ pub(crate) async fn cutover_in_tx(
     .fetch_all(conn)
     .await?;
     Ok(outstanding.into_iter().all(|row| {
+        if row.runner_verified {
+            return registry
+                .is_some_and(|r| shutdown::runner_ready(r, row.machine_id, row.runner_ack));
+        }
         let (Some(registry), Some(_)) = (registry, row.challenge) else {
             return false;
         };

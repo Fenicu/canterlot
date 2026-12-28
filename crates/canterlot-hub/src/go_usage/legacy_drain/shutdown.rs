@@ -46,6 +46,20 @@ pub(crate) fn route(registry: &Registry, machine: Uuid) -> Result<Route, &'stati
     })
 }
 
+// Для проверенного раннера отсутствие соединения допустимо. Живой
+// воркер обязан подтвердить запрет на этом соединении без адреса опроса.
+pub(crate) fn runner_ready(registry: &Registry, machine: Uuid, ack: Option<Uuid>) -> bool {
+    match route(registry, machine) {
+        Err("offline") => true,
+        Ok(live) => {
+            live.account.is_empty()
+                && live.interrupted_account.is_none()
+                && Some(live.incarnation) == ack
+        }
+        _ => false,
+    }
+}
+
 // Даже если конфигурация уже сменилась, прерванное чтение должно попасть
 // в проверку владельца. Не меняем поколение повторно при переподключении.
 pub(crate) async fn record_interruption(
@@ -256,6 +270,8 @@ pub(crate) async fn acknowledge(
         "update go_legacy_shutdown
          set acknowledged_at=clock_timestamp(),request_id=null,worker_fence=$7,
              shutdown_id=case when worker_fence is not null and worker_fence<>$7
+                              and not ($5='' and exists(select from go_current_runner_inspection
+                                  where machine_id=$2 and verified_at is not null))
                               then gen_random_uuid() else shutdown_id end
          where owner_id=$1 and machine_id=$2 and request_id=$3 and request_incarnation=$4
            and request_account=$5 and request_challenge is not distinct from $6

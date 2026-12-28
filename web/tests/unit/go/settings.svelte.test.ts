@@ -1107,3 +1107,22 @@ describe('решение по подготовленному профилю Go',
     expect(switchInput(card(target, 'go-primary'), 'Разрешён делегатам').disabled).toBe(false);
   });
 });
+
+it('requires explicit inspection of destroyed cloud instances without starting a new one', async () => {
+  api.getGoAccounts.mockResolvedValueOnce({ data: {
+    ...settingsView(),
+    legacy_polling: {
+      admission_closed: true, admission_machines: ['job-runner'],
+      machines: [{
+        machine_id: M2, name: 'job-runner', accounts: [], unknown_addresses: true,
+        status: 'runner_cloud_check', closed: true, preview: null, challenge: 'inspection',
+        expires_at: '2026-12-17T10:00:00Z',
+      }],
+    },
+  } });
+  const target = await mountSettings();
+  const area = target.querySelector<HTMLElement>('[data-go-shutdown]')!;
+  expect(area.textContent).toContain('все прежние серверы удалены');
+  expect(area.querySelector<HTMLInputElement>('input[type=checkbox]')?.checked).toBe(false);
+  expect(api.putGoLegacyDecision).not.toHaveBeenCalled();
+});

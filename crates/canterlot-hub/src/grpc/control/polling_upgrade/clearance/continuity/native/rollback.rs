@@ -221,7 +221,10 @@ struct Previous {
 
 async fn upgrade_and_check(pool: &PgPool, before: &Value) -> Result {
     db::MIGRATOR.run(pool).await?;
-    assert_eq!(&snapshot(pool, 244).await?, before);
+    assert_eq!(
+        &snapshot(pool, db::MIGRATOR.iter().last().unwrap().version).await?,
+        before
+    );
     assert!(ReleaseGates::RELEASE.go_native_execution());
     Ok(())
 }

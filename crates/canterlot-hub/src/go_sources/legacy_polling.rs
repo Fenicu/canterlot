@@ -60,6 +60,13 @@ struct State {
     check_account: Option<String>,
     expires_at: Option<DateTime<Utc>>,
     acknowledged: Option<bool>,
+    runner_scope: Option<serde_json::Value>,
+    cloud: Option<bool>,
+    inspectable: Option<bool>,
+    runner_challenge: Option<Uuid>,
+    runner_verified: bool,
+    runner_expiry: Option<DateTime<Utc>>,
+    runner_ack: Option<Uuid>,
 }
 
 pub(crate) async fn inventory(
@@ -80,9 +87,15 @@ pub(crate) async fn inventory(
                 go_legacy_exposure_generations($1,n.machine_id) as generations,
                 exists(select from go_legacy_shutdown_scope where machine_id=n.machine_id) as closed,
                 go_legacy_exposure_generations($1,n.machine_id) ?& array(select jsonb_object_keys(s.obligations)) as covered,
-                s.shutdown_id,s.request_incarnation,s.request_account,c.*
+                s.shutdown_id,s.request_incarnation,s.request_account,c.*,
+                j.scope as runner_scope,j.cloud,j.inspectable,r.challenge as runner_challenge,
+                r.verified_at is not null as runner_verified,r.expires_at as runner_expiry,
+                case when s.acknowledged_at is not null and s.request_account=''
+                     and s.worker_fence is not null then s.request_incarnation end as runner_ack
          from needed n left join machines m on m.id=n.machine_id and m.owner_id=$1
          left join go_legacy_shutdown s on s.machine_id=n.machine_id and s.owner_id=$1
+         left join go_managed_runner_scope j on j.machine_id=n.machine_id and j.owner_id=$1
+         left join go_current_runner_inspection r on r.machine_id=n.machine_id and r.owner_id=$1 and r.installation_id=$3 and r.restore_generation=$4
          left join ",
         shutdown::latest_check!("$2"),
         "c on c.installation_id=$3 and c.restore_generation=$4
@@ -117,15 +130,66 @@ pub(crate) async fn inventory(
         let mut preview = None;
         let mut challenge = None;
         let mut expires_at = None;
-        let status = match shutdown::route(registry, machine) {
+        let route = shutdown::route(registry, machine);
+        let status = match &route {
             _ if state.name.is_none() => "deleted",
+            _ if state.runner_scope.is_some()
+                && state.covered
+                && (!state.closed || state.shutdown_id.is_some()) =>
+            {
+                let ready = shutdown::runner_ready(registry, machine, state.runner_ack);
+                let cloud = state.cloud == Some(true);
+                if state.runner_verified {
+                    if ready { "confirmed" } else { "awaiting_ack" }
+                } else if state.inspectable != Some(true) {
+                    "cloud_busy"
+                } else if state.runner_expiry.is_some_and(|until| until > now) {
+                    if ready {
+                        challenge = state.runner_challenge;
+                        expires_at = state.runner_expiry.map(|at| at.to_rfc3339());
+                        if cloud {
+                            "runner_cloud_check"
+                        } else {
+                            "runner_check"
+                        }
+                    } else {
+                        "awaiting_ack"
+                    }
+                } else if matches!(route, Err("offline"))
+                    || route
+                        .as_ref()
+                        .is_ok_and(|r| r.account.is_empty() && r.interrupted_account.is_none())
+                {
+                    preview = Some(preview_hash(&serde_json::json!([
+                        "runner_shutdown",
+                        instance,
+                        owner,
+                        installation.installation_id,
+                        installation.restore_generation,
+                        machine,
+                        state.runner_scope,
+                        state.generations,
+                        state.shutdown_id,
+                        state.runner_challenge,
+                        fence,
+                        admission
+                    ])));
+                    if cloud {
+                        "runner_cloud_begin"
+                    } else {
+                        "runner_begin"
+                    }
+                } else {
+                    "uncertain"
+                }
+            }
             _ if !state.covered
                 || state.journal.is_none()
                 || (state.closed && state.shutdown_id.is_none()) =>
             {
                 "uncertain"
             }
-            Err(reason) => reason,
+            Err(reason) => *reason,
             Ok(route) => {
                 if !route.account.is_empty() {
                     accounts.insert(route.account.clone());
@@ -214,6 +278,11 @@ pub(crate) async fn decide(
     if matches!(body.action, GoLegacyAction::Begin) {
         shutdown::lock_intake(conn, machine, true).await?;
     }
+    // Создание окна тоже берёт бюджет до строки машины.
+    sqlx::query("select singleton from cloud_budget where cloud_machine_id=$1 for update")
+        .bind(machine)
+        .fetch_optional(&mut *conn)
+        .await?;
     sqlx::query("select id from machines where owner_id=$1 and id=$2 for no key update")
         .bind(owner)
         .bind(machine)
@@ -227,7 +296,8 @@ pub(crate) async fn decide(
         .into_iter()
         .find(|m| m.machine_id == machine)
         .ok_or_else(stale)?;
-    let live = shutdown::route(registry, machine).map_err(GoSourcesError::Conflict)?;
+    let runner = current.status.starts_with("runner_");
+    let route = shutdown::route(registry, machine);
     match body.action {
         GoLegacyAction::Begin => {
             if current.preview.as_ref() != Some(&body.revision) {
@@ -237,8 +307,27 @@ pub(crate) async fn decide(
             sqlx::query("insert into go_legacy_shutdown(owner_id,machine_id,obligations)
                 values($1,$2,go_legacy_exposure_generations($1,$2))
                 on conflict(machine_id) do update set obligations=go_legacy_shutdown.obligations || excluded.obligations,
-                request_id=null,acknowledged_at=null")
-                .bind(owner).bind(machine).execute(&mut *conn).await?;
+                request_id=case when $3 then go_legacy_shutdown.request_id end,
+                acknowledged_at=case when $3 then go_legacy_shutdown.acknowledged_at end")
+                .bind(owner).bind(machine).bind(runner).execute(&mut *conn).await?;
+            if runner {
+                let saved = sqlx::query(
+                    "insert into go_runner_inspections(owner_id,machine_id,shutdown_id,fence,
+                        installation_id,restore_generation,database_oid,scope,obligations)
+                     select s.owner_id,s.machine_id,s.shutdown_id,f.fence,$3,$4,
+                        (select oid from pg_database where datname=current_database()),m.scope,s.obligations
+                     from go_legacy_shutdown s join go_managed_runner_scope m using(owner_id,machine_id)
+                     join go_legacy_admission_closed f using(owner_id)
+                     where s.owner_id=$1 and s.machine_id=$2 and m.inspectable")
+                    .bind(owner).bind(machine).bind(installation.installation_id)
+                    .bind(installation.restore_generation).execute(&mut *conn).await?;
+                return if saved.rows_affected() == 1 {
+                    Ok(())
+                } else {
+                    Err(stale())
+                };
+            }
+            let live = route.clone().map_err(GoSourcesError::Conflict)?;
             let result=sqlx::query(
                 "insert into go_legacy_retirement(challenge,owner_id,machine_id,installation_id,
                     restore_generation,hub_instance,database_oid,postmaster_start,journal_id,
@@ -262,6 +351,23 @@ pub(crate) async fn decide(
             if challenge.to_string() != body.revision {
                 return Err(stale());
             }
+            if runner {
+                let saved = sqlx::query(
+                    "update go_runner_inspections r set verified_at=clock_timestamp()
+                     from go_current_runner_inspection c
+                     where c.challenge=$1 and c.owner_id=$2 and c.machine_id=$3
+                       and c.challenge=r.challenge and c.expires_at>clock_timestamp()
+                       and c.verified_at is null and c.installation_id=$4 and c.restore_generation=$5")
+                    .bind(challenge).bind(owner).bind(machine).bind(installation.installation_id)
+                    .bind(installation.restore_generation).execute(&mut *conn).await?;
+                return if saved.rows_affected() == 1 && shutdown::route(registry, machine) == route
+                {
+                    Ok(())
+                } else {
+                    Err(stale())
+                };
+            }
+            let live = route.clone().map_err(GoSourcesError::Conflict)?;
             let result=sqlx::query(
                 "update go_legacy_retirement r set verified_at=clock_timestamp(),
                     verifier_evidence_id=gen_random_uuid(),worker_fence=s.worker_fence
@@ -277,6 +383,7 @@ pub(crate) async fn decide(
             }
         }
     }
+    let live = route.map_err(GoSourcesError::Conflict)?;
     crate::limits::emit_pair_invalidated(conn, owner, &live.account, Uuid::now_v7()).await?;
     if shutdown::route(registry, machine).as_ref() != Ok(&live) {
         return Err(stale());

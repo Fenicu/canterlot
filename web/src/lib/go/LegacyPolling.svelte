@@ -13,6 +13,7 @@
   let pending = $state<string | null>(null);
   let checked = $state<string | null>(null);
   const notices: Record<string, string> = {
+    cloud_busy: 'Дождитесь завершения облачного окна и удаления сервера.',
     offline: 'Нет связи. Подключите обновлённый воркер и перечитайте данные.',
     deleted: 'Машина удалена. Пока нельзя проверить её прежний опрос, переход закрыт.',
     unsupported: 'Обновите воркер. Эта версия не умеет сохранять запрет.',
@@ -39,8 +40,18 @@
   </p>
   <p>Все машины · {polling.admission_machines.join(', ')}</p>
   {#each polling.machines as machine (machine.machine_id)}
+    {@const runner = machine.status.startsWith("runner_")}
+    {@const cloud = machine.status.startsWith("runner_cloud_")}
     <article>
       <h4>{machine.name ?? 'Удалённая машина'}</h4>
+      {#if runner}
+        <p>Раннер без OpenCode. После проверки его можно оставлять выключенным.</p>
+        {#if cloud}
+          <p class="warning">Убедитесь у провайдера, что все прежние серверы удалены, копий не осталось и старый доступ отозван. Запускать новое окно не нужно.</p>
+        {:else}
+          <p>Проверьте все установки воркера и автозапуск на раннере. Оставьте только конфигурацию для заданий без OpenCode.</p>
+        {/if}
+      {/if}
       <p>{machine.closed ? 'Старый опрос закрыт на хабе' : 'Старый опрос не отключён'}</p>
       {#if machine.accounts.length}<p>Входы · {machine.accounts.join(', ')}</p>{/if}
       {#if machine.unknown_addresses}<p>Возможны неучтённые адреса.</p>{/if}
@@ -51,7 +62,7 @@
       {#if !blocked && machine.preview}
         {@const preview = machine.preview}
         {#if pending === preview}
-          <p class="warning">Отключение на машине {machine.name} необратимо. Начинайте только если сможете лично проверить завершение старых опросчиков и их потомков и исключить повторный запуск. Дождитесь ответа воркера.</p>
+          <p class="warning">Отключение на машине {machine.name} необратимо. Начинайте только если сможете лично проверить завершение старых опросчиков и их потомков и исключить повторный запуск.{#if !runner} Дождитесь ответа воркера.{/if}</p>
           <Button full variant="primary" onclick={() => send(machine.machine_id, 'begin', preview)}>
             {machine.closed ? 'Запросить проверку' : 'Отключить старый опрос'}
           </Button>
