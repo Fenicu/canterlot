@@ -17,7 +17,7 @@ impl Chat {
         self.native.start.command_id.parse().unwrap()
     }
 
-    async fn cj_record(&mut self, seq: u64, body: Body, head: u64) {
+    pub(super) async fn cj_record(&mut self, seq: u64, body: Body, head: u64) {
         let peer = &mut self.native.worker.f.peer;
         let records = single_record(peer.journal.parse().unwrap(), seq, body);
         peer.tx

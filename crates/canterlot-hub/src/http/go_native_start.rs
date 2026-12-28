@@ -15,6 +15,7 @@ use super::{
     extract::ApiJson,
 };
 use crate::{
+    executions::StartedExecution,
     go_native_approval::{
         ApprovalError,
         reservation::ReservationError,
@@ -36,8 +37,8 @@ struct NativeStartReceipt {
 }
 
 #[derive(Serialize, Deserialize)]
-struct CommittedStart {
-    receipt: NativeStartReceipt,
+struct CommittedStart<T> {
+    receipt: T,
     // Повтор читает только квитанцию. Билет существует лишь в процессе,
     // получившем подтверждение первого commit.
     #[serde(skip)]
@@ -128,6 +129,71 @@ async fn commit_and_enqueue(
         tracing::debug!(%error, conversation_id = %created.receipt.conversation_id, "native Go Start handoff unavailable");
     }
     Ok(created.receipt)
+}
+
+pub(super) async fn resume(
+    state: AppState,
+    owner: Uuid,
+    conversation: Uuid,
+    key: String,
+    continue_queue: bool,
+    correlation: Uuid,
+) -> Result<StartedExecution, ApiError> {
+    if !state.release.go_native_execution() {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
+    // Потеря HTTP-ответа не прерывает единственную выдачу после commit.
+    let task = async move {
+        let pool = state.pool.clone();
+        let shutdown = state.shutdown.clone();
+        let committed = idempotency::run_with_transaction(
+            &pool,
+            owner,
+            &key,
+            "resume_go_native",
+            &(conversation, continue_queue),
+            Some(conversation),
+            move |tx| {
+                Box::pin(async move {
+                    check_writable(&state)?;
+                    let ticket = start::reserve_resume_in_tx(
+                        tx,
+                        &state.registry,
+                        owner,
+                        state.installation.restore_generation,
+                        conversation,
+                        continue_queue,
+                        &state.limits,
+                    )
+                    .await
+                    .map_err(map_error)?
+                    .ok_or_else(|| ApiError::new(ErrorCode::GoAccountsConflict))?;
+                    check_writable(&state)?;
+                    let started = ticket.execution();
+                    Ok::<_, ApiError>(CommittedStart {
+                        receipt: StartedExecution {
+                            execution_id: started.execution_id,
+                            generation: started.generation,
+                            command_id: started.command_id,
+                        },
+                        ticket: Some(ticket),
+                    })
+                })
+            },
+        )
+        .await?
+        .value;
+        if !shutdown.is_cancelled()
+            && let Some(ticket) = committed.ticket
+            && let Err(error) = ticket.enqueue()
+        {
+            tracing::debug!(%error, conversation_id = %conversation, "native Go resume handoff unavailable");
+        }
+        Ok(committed.receipt)
+    };
+    tokio::spawn(with_correlation(correlation, task))
+        .await
+        .map_err(|error| sqlx::Error::Protocol(format!("native Go resume task failed: {error}")))?
 }
 
 fn check_writable(state: &AppState) -> Result<(), ApiError> {

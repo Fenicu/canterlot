@@ -801,3 +801,6 @@ async fn owner_input_http_free_cancel_before_issue_releases_assignment_once() {
     assert_eq!(chat.native.counts().await, (1, 1, 1, 0, 1));
     assert_eq!(workload(&chat.native.worker.f).await.unobserved_paid(), 0);
 }
+
+#[path = "resume.rs"]
+mod resume;

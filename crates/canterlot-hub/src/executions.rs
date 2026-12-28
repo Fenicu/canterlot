@@ -505,15 +505,19 @@ pub(crate) async fn prepare_go_native_start_in_tx(
     conversation_id: Uuid,
     correlation_id: Uuid,
     parent: Option<Uuid>,
+    resume: Option<&str>,
 ) -> Result<(StartedExecution, StartExecution), ExecutionError> {
     let (started, body) = start_in_tx_with_native_impl(
         conn,
         owner_id,
         conversation_id,
         correlation_id,
+        resume,
         None,
-        None,
-        StartMode::PrepareGoNative { parent },
+        StartMode::PrepareGoNative {
+            parent,
+            resume: resume.is_some(),
+        },
     )
     .await?;
     let body = body.ok_or_else(|| sqlx::Error::Protocol("missing prepared Go Start".into()))?;
@@ -525,7 +529,7 @@ enum StartMode {
     Ordinary,
     AfterLogin,
     Managed,
-    PrepareGoNative { parent: Option<Uuid> },
+    PrepareGoNative { parent: Option<Uuid>, resume: bool },
 }
 
 async fn start_in_tx_with_native_impl(
@@ -695,6 +699,13 @@ async fn start_in_tx_with_native_impl(
     // У Stop и обычного запуска та же очередь. После остановки нативный
     // чат всё ещё закреплён за подготовленным профилем, продолжение отдельно.
     if !first_start
+        && !matches!(
+            mode,
+            StartMode::PrepareGoNative {
+                parent: None,
+                resume: true
+            }
+        )
         && sqlx::query_scalar(
             "select exists(select 1 from executions e
                 where e.conversation_id=$1 and go_native_execution_pinned(e.id))",
@@ -801,11 +812,13 @@ async fn start_in_tx_with_native_impl(
     let spawn_depth = row.try_get::<i32, _>("spawn_depth")?;
     let mut prepared = if let StartMode::PrepareGoNative {
         parent: expected_parent,
+        resume,
     } = mode
     {
-        if !first_start
+        if first_start == resume
             || resolved.mode != "clean"
-            || native.is_some()
+            || native.is_some() != resume
+            || (resume && (parent.is_some() || native.as_deref() == Some("")))
             || fork_recipe.is_some()
             || fork.is_some()
             || worktree.is_some()
@@ -816,6 +829,7 @@ async fn start_in_tx_with_native_impl(
         }
         Some(StartExecution {
             conversation_id: conversation_id.to_string(),
+            native_conversation_id: native.clone().unwrap_or_default(),
             harness: row.try_get("harness")?,
             workdir: row.try_get("workdir")?,
             model: model.clone(),

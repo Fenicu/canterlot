@@ -36,6 +36,9 @@ use crate::{
     session::{NativeCommandEnqueueError, NativeCommandScope, Registry},
 };
 
+mod resume;
+pub(crate) use resume::reserve_resume_in_tx;
+
 pub(crate) const CREATE_OPERATION: &str = "create_go_native";
 
 /// Ручной выбор из обзора владельца. Метка относится к подписке.
@@ -107,7 +110,6 @@ pub struct NativeStartTicket {
     registry: Registry,
     handoff: Handoff,
     frame: Command,
-    #[cfg(feature = "testkit")]
     started: executions::StartedExecution,
 }
 
@@ -116,7 +118,6 @@ impl NativeStartTicket {
         self.handoff.conversation
     }
 
-    #[cfg(feature = "testkit")]
     pub fn execution(&self) -> &executions::StartedExecution {
         &self.started
     }
@@ -272,6 +273,7 @@ struct DelegateOrigin {
 
 enum StartOrigin<'a> {
     Owner(Option<&'a str>),
+    Resume(&'a resume::Previous),
     Delegate(DelegateOrigin),
 }
 
@@ -381,18 +383,19 @@ async fn reserve_start_in_tx(
         return Ok(None);
     };
     let mut manual_reading = None;
-    if let StartOrigin::Owner(Some(revision)) = &origin {
+    if matches!(origin, StartOrigin::Owner(Some(_)) | StartOrigin::Resume(_)) {
         let pricing = match proof.measurement {
             ExecutionMeasurement::Free => GoPricing::Free,
             ExecutionMeasurement::Paid(_) => GoPricing::Paid,
         };
-        if *revision
-            != choices::revision(
-                proof.approval.request_id,
-                proof.activation_epoch,
-                pricing,
-                request.model,
-            )
+        if let StartOrigin::Owner(Some(revision)) = &origin
+            && *revision
+                != choices::revision(
+                    proof.approval.request_id,
+                    proof.activation_epoch,
+                    pricing,
+                    request.model,
+                )
         {
             return Ok(None);
         }
@@ -407,8 +410,12 @@ async fn reserve_start_in_tx(
             manual_reading = Some(Box::new(reading));
         }
     }
+    let previous = match &origin {
+        StartOrigin::Resume(previous) => Some(*previous),
+        _ => None,
+    };
     let (actor, parent, title, crunch) = match origin {
-        StartOrigin::Owner(_) => (
+        StartOrigin::Owner(_) | StartOrigin::Resume(_) => (
             OperationAuthority::DirectOwner { owner },
             None,
             None,
@@ -421,44 +428,60 @@ async fn reserve_start_in_tx(
             origin.crunch,
         ),
     };
-    let conversation = conversations::create_named_in_tx(
-        tx,
-        NewConversation {
-            owner_id: owner,
-            machine_id: machine,
-            harness: binding.harness.clone(),
-            workdir: request.workdir.to_owned(),
-            model: binding.model.clone(),
-            effort: request.effort.to_owned(),
-            permission_mode: Some(request.permission_mode.to_owned()),
-            instruction_profile: Some("clean".to_owned()),
-            title,
-            color: None,
-            group_ids: Vec::new(),
-            crunch,
-            start: false,
-            resume_native_id: None,
-            parent,
-            worktree_source: None,
-            branch_from: None,
-            canonical_workdir: false,
-        },
-        limits.clone(),
-        request.operation_id,
-        registry,
-        None,
-        matches!(actor, OperationAuthority::DirectOwner { .. }),
-    )
-    .await?
-    .conversation_id;
+    let conversation = if let Some(previous) = previous {
+        if !previous
+            .prepare(tx, &binding, control, request.operation_id)
+            .await?
+        {
+            return Ok(None);
+        }
+        previous.conversation
+    } else {
+        conversations::create_named_in_tx(
+            tx,
+            NewConversation {
+                owner_id: owner,
+                machine_id: machine,
+                harness: binding.harness.clone(),
+                workdir: request.workdir.to_owned(),
+                model: binding.model.clone(),
+                effort: request.effort.to_owned(),
+                permission_mode: Some(request.permission_mode.to_owned()),
+                instruction_profile: Some("clean".to_owned()),
+                title,
+                color: None,
+                group_ids: Vec::new(),
+                crunch,
+                start: false,
+                resume_native_id: None,
+                parent,
+                worktree_source: None,
+                branch_from: None,
+                canonical_workdir: false,
+            },
+            limits.clone(),
+            request.operation_id,
+            registry,
+            None,
+            matches!(actor, OperationAuthority::DirectOwner { .. }),
+        )
+        .await?
+        .conversation_id
+    };
     let (started, mut start) = executions::prepare_go_native_start_in_tx(
         tx,
         owner,
         conversation,
         request.operation_id,
         parent.map(|parent| parent.id),
+        previous.map(|previous| previous.native.as_str()),
     )
     .await?;
+    if let Some(previous) = previous
+        && !previous.matches(&started, &start)
+    {
+        return Ok(None);
+    }
     if parent.is_some() {
         use crate::session::{
             CAPABILITY_MCP_SERVERS_V1, CAPABILITY_REMOTE_SPAWN_V1, CAPABILITY_SESSION_TOOLS_V1,
@@ -486,7 +509,7 @@ async fn reserve_start_in_tx(
     let frame = Command {
         command_id: started.command_id.to_string(),
         execution_id: started.execution_id.to_string(),
-        execution_generation: 1,
+        execution_generation: started.generation as u64,
         dispatch_attempt: 1,
         kind: Some(Kind::GoNativeStart(GoNativeStart {
             binding: Some(binding),
@@ -499,7 +522,7 @@ async fn reserve_start_in_tx(
         command: &frame,
     };
     let issuance = Uuid::now_v7();
-    if started.generation != 1
+    if (previous.is_none() && started.generation != 1)
         || !reserve_in_tx(tx, registry, control, key, actor, limits)
             .await?
             .is_some_and(|reserved| reserved.assignment.is_none())
@@ -509,7 +532,7 @@ async fn reserve_start_in_tx(
     {
         return Ok(None);
     }
-    if matches!(actor, OperationAuthority::DirectOwner { .. }) {
+    if previous.is_none() && matches!(actor, OperationAuthority::DirectOwner { .. }) {
         conversations::emit_created_in_tx(tx, owner, conversation, request.operation_id).await?;
     }
     Ok(Some(NativeStartTicket {
@@ -524,7 +547,6 @@ async fn reserve_start_in_tx(
             authority: actor,
         },
         frame,
-        #[cfg(feature = "testkit")]
         started,
     }))
 }
@@ -686,7 +708,13 @@ async fn authorize_in_transaction(
     ) else {
         return Ok(None);
     };
-    if !valid_command(command) || command.dispatch_attempt != 1 || command.execution_generation != 1
+    let Ok(generation) = i64::try_from(command.execution_generation) else {
+        return Ok(None);
+    };
+    if !valid_command(command)
+        || command.dispatch_attempt != 1
+        || (generation == 1) != start.native_conversation_id.is_empty()
+        || (generation > 1 && !matches!(handoff.authority, OperationAuthority::DirectOwner { .. }))
     {
         return Ok(None);
     }
@@ -702,7 +730,7 @@ async fn authorize_in_transaction(
     if prove_execution_in_tx(&mut tx, registry, handoff.control, binding, limits)
         .await?
         .is_none()
-        || !lock_start_target(&mut tx, handoff, execution, start).await?
+        || !lock_start_target(&mut tx, handoff, execution, generation, start).await?
     {
         return Ok(None);
     }
@@ -797,24 +825,12 @@ async fn authorize_in_transaction(
     Ok(Some(deadline))
 }
 
-async fn lock_start_target(
+async fn lock_start_settings(
     tx: &mut Transaction<'_, Postgres>,
-    handoff: &Handoff,
-    execution: Uuid,
+    scope: NativeCommandScope,
+    conversation: Uuid,
     start: &StartExecution,
 ) -> Result<bool, sqlx::Error> {
-    let scope = handoff.scope();
-    let conversation = handoff.conversation;
-    let open: Option<bool> = sqlx::query_scalar(
-        "select not closed and pause_reasons='[]'::jsonb from queue_state
-          where conversation_id=$1 for update",
-    )
-    .bind(conversation)
-    .fetch_optional(&mut **tx)
-    .await?;
-    if open != Some(true) {
-        return Ok(false);
-    }
     let roots: Option<serde_json::Value> = sqlx::query_scalar(
         "select m.allowed_roots from conversations c
             join machines m on m.id=c.machine_id
@@ -835,7 +851,29 @@ async fn lock_start_target(
     .bind(&start.workdir)
     .fetch_optional(&mut **tx)
     .await?;
-    if !roots.is_some_and(|roots| conversations::workdir_allowed(&start.workdir, &roots)) {
+    Ok(roots.is_some_and(|roots| conversations::workdir_allowed(&start.workdir, &roots)))
+}
+
+async fn lock_start_target(
+    tx: &mut Transaction<'_, Postgres>,
+    handoff: &Handoff,
+    execution: Uuid,
+    generation: i64,
+    start: &StartExecution,
+) -> Result<bool, sqlx::Error> {
+    let scope = handoff.scope();
+    let conversation = handoff.conversation;
+    let open: Option<bool> = sqlx::query_scalar(
+        "select not closed and pause_reasons='[]'::jsonb from queue_state
+          where conversation_id=$1 for update",
+    )
+    .bind(conversation)
+    .fetch_optional(&mut **tx)
+    .await?;
+    if open != Some(true) {
+        return Ok(false);
+    }
+    if !lock_start_settings(tx, scope, conversation, start).await? {
         return Ok(false);
     }
     if start.isolate_mcp {
@@ -854,13 +892,15 @@ async fn lock_start_target(
         }
     }
     let created: Option<Uuid> = sqlx::query_scalar(
-        "select id from executions where id=$1 and conversation_id=$2 and generation=1
-            and state='created' and outcome is null and native_conversation_id is null
+        "select id from executions where id=$1 and conversation_id=$2 and generation=$3
+            and state='created' and outcome is null and native_conversation_id is not distinct from nullif($4,'')
             and not owner_stop_requested and not hibernate_requested
           for no key update",
     )
     .bind(execution)
     .bind(conversation)
+    .bind(generation)
+    .bind(&start.native_conversation_id)
     .fetch_optional(&mut **tx)
     .await?;
     if created.is_none() {
@@ -874,12 +914,23 @@ async fn lock_start_target(
         "select not go_native_execution_conflicts($1)
             and not exists(select 1 from commands where execution_id=$1 and kind='stop_execution')
             and not exists(select 1 from journal_cursors where execution_id=$1)
-            and not exists(select 1 from executions where conversation_id=$2 and generation<>1)
-            and not exists(select 1 from inputs where conversation_id=$2)",
+            and not exists(select 1 from executions where conversation_id=$2 and generation>$3)
+            and ($3>1 or not exists(select 1 from inputs where conversation_id=$2))",
     )
     .bind(execution)
     .bind(conversation)
+    .bind(generation)
     .fetch_one(&mut **tx)
     .await?;
-    Ok(clean && !crate::rewinds::model_work_blocked(tx, execution).await?)
+    Ok(clean
+        && !crate::rewinds::model_work_blocked(tx, execution).await?
+        && (generation == 1
+            || resume::settled(
+                tx,
+                conversation,
+                generation - 1,
+                &start.native_conversation_id,
+                false,
+            )
+            .await?))
 }

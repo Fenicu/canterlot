@@ -1778,15 +1778,7 @@ async fn reflect_paid(est: &Established<'_>) {
     );
 }
 
-async fn reconnect_and_stop(
-    mut est: Established<'_>,
-    input: &SubmittedInput,
-    settled: &SettledSnapshot,
-) {
-    let draft = &input.draft;
-    let input_command_id = &input.input_command_id;
-    let start_command_id: Uuid = est.start.command_id.parse().unwrap();
-    let persisted = &input.persisted;
+async fn reconnect_after_input(est: &mut Established<'_>) -> Uuid {
     est.hub.faults.fail_control(tonic::Code::Unavailable);
     until(
         "worker control reconnected after native input finish",
@@ -1810,7 +1802,20 @@ async fn reconnect_and_stop(
     .await;
     assert_ne!(reconnected, est.connection);
     wait_live(&mut est.state, "reconnected worker live after input finish").await;
-    heartbeat(&est, reconnected).await;
+    heartbeat(est, reconnected).await;
+    reconnected
+}
+
+async fn reconnect_and_stop(
+    mut est: Established<'_>,
+    input: &SubmittedInput,
+    settled: &SettledSnapshot,
+) {
+    let draft = &input.draft;
+    let input_command_id = &input.input_command_id;
+    let start_command_id: Uuid = est.start.command_id.parse().unwrap();
+    let persisted = &input.persisted;
+    reconnect_after_input(&mut est).await;
     assert_eq!((est.prompts)(), settled.prompts);
     assert_eq!((est.launches)(), settled.launches);
     assert_eq!(est.guard.members(), settled.supervisors);
@@ -2003,6 +2008,9 @@ async fn wait_stopped(est: &Established<'_>) {
     .await;
 }
 
+#[path = "native_input_resume.rs"]
+mod resume;
+
 #[path = "native_input_compact.rs"]
 mod compact;
 
@@ -2101,6 +2109,7 @@ mod observation;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InputPath {
+    HttpResume { free: bool },
     HttpCompact { free: bool },
     Settle,
     OriginalSettle,
@@ -2131,12 +2140,16 @@ pub async fn exercise_native_input(
     pin: GoNativeExecutionBinding,
     spec: &StartSpec,
     prompts: impl Fn() -> Vec<String>,
-    launches: impl Fn() -> usize,
+    (launches, prepare_resume): (impl Fn() -> usize, impl FnOnce(&str)),
 ) -> Option<Uuid> {
     let est = establish_start_fixture(
         match path {
-            InputPath::HttpCompact { free: true } => StartPath::HttpFree,
-            InputPath::HttpCompact { free: false } => StartPath::Http,
+            InputPath::HttpResume { free: true } | InputPath::HttpCompact { free: true } => {
+                StartPath::HttpFree
+            }
+            InputPath::HttpResume { free: false } | InputPath::HttpCompact { free: false } => {
+                StartPath::Http
+            }
             InputPath::Settle => StartPath::Replay,
             InputPath::OriginalSettle => StartPath::Original,
             InputPath::HttpSettle
@@ -2155,6 +2168,10 @@ pub async fn exercise_native_input(
         &launches,
     )
     .await;
+    if let InputPath::HttpResume { free } = path {
+        Box::pin(resume::exercise(est, free, prepare_resume)).await;
+        return None;
+    }
     if let InputPath::HttpCompact { free } = path {
         return Some(Box::pin(compact::exercise(est, free)).await);
     }

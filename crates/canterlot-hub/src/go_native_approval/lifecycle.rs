@@ -1144,7 +1144,7 @@ async fn prepare_gates_in_tx(
     Ok(Some((IssueGate::New { input_id, attempt }, decision)))
 }
 
-async fn fixed_start_settings_in_tx(
+pub(super) async fn fixed_start_settings_in_tx(
     conn: &mut PgConnection,
     conversation: Uuid,
     start: &canterlot_proto::worker::v1::StartExecution,
@@ -1586,7 +1586,7 @@ async fn native_launch_journal_in_tx(
 
 /// Закрытие не меняет принадлежность SJ исходному запуску. Для новых
 /// фактов по-прежнему нужен открытый журнал.
-async fn historical_launch_journal_in_tx(
+pub(super) async fn historical_launch_journal_in_tx(
     conn: &mut PgConnection,
     machine_id: Uuid,
     execution_id: Uuid,

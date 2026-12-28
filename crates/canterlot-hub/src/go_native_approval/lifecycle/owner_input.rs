@@ -218,7 +218,7 @@ async fn accept(
     };
     let original = body.start.as_ref().ok_or(REFUSED)?;
     if original.permission_mode.is_empty()
-        || !original.native_conversation_id.is_empty()
+        || (launch.execution_generation == 1) != original.native_conversation_id.is_empty()
         || !original
             .instructions
             .as_ref()

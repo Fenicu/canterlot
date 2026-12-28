@@ -603,6 +603,28 @@ async fn g2_622_opencode_http_start_and_http_input_settle_once() {
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn g2_661_opencode_owner_http_resume_paid_continues_exact_history() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpResume { free: false },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_661_opencode_owner_http_resume_free_continues_exact_history() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpResume { free: true },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn g2_652_opencode_owner_http_manual_compact_paid_settles_once() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(
@@ -745,17 +767,25 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
                 .map(|row| row["body"]["text"].as_str().unwrap().to_owned())
                 .collect()
         },
-        || {
-            observations(&log)
-                .iter()
-                .filter(|row| {
-                    row["op"] == "serve"
-                        && row["paths"]["TMPDIR"]
-                            .as_str()
-                            .is_some_and(|path| path.starts_with("data/executions/"))
-                })
-                .count()
-        },
+        (
+            || {
+                observations(&log)
+                    .iter()
+                    .filter(|row| {
+                        row["op"] == "serve"
+                            && row["paths"]["TMPDIR"]
+                                .as_str()
+                                .is_some_and(|path| path.starts_with("data/executions/"))
+                    })
+                    .count()
+            },
+            |id| {
+                assert_eq!(id, bench.fake.session());
+                bench
+                    .fake
+                    .rewrite(native_script_with_version(resume_script_for(id), "2.6.7"));
+            },
+        ),
     )
     .await;
     let rows = observations(&log);
@@ -768,8 +798,14 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
                     .is_some_and(|path| path.starts_with("data/executions/"))
         })
         .collect();
-    assert_eq!(execution.len(), 1);
-    assert_receiver(execution[0]);
+    let resumed = matches!(path, crate::native_input::InputPath::HttpResume { .. });
+    assert_eq!(execution.len(), if resumed { 2 } else { 1 });
+    for child in &execution {
+        assert_receiver(child);
+    }
+    if resumed {
+        assert_ne!(execution[0]["pid"], execution[1]["pid"]);
+    }
     let requests = bench.fake.requests();
     if let Some(command) = compact {
         let sent: Vec<_> = requests
@@ -806,12 +842,16 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
         local.assert_no_key_opens();
         return;
     }
-    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts.len(), if resumed { 2 } else { 1 });
     assert_eq!(
         path_of(prompts[0]),
         format!("/api/session/{}/prompt", bench.fake.session())
     );
     assert_eq!(prompts[0]["authorized"], true);
+    if resumed {
+        assert_eq!(path_of(prompts[1]), path_of(prompts[0]));
+        assert_eq!(prompts[1]["authorized"], true);
+    }
     if matches!(path, crate::native_input::InputPath::Delegate { .. }) {
         let text = prompts[0]["body"]["text"].as_str().unwrap();
         assert_eq!(

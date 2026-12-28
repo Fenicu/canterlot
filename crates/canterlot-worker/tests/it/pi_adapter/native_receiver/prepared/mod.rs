@@ -728,6 +728,28 @@ async fn g2_622_pi_http_start_and_http_input_settle_once() {
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn g2_661_pi_owner_http_resume_paid_continues_exact_history() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpResume { free: false },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn g2_661_pi_owner_http_resume_free_continues_exact_history() {
+    let pool = canterlot_hub::testkit::db().await;
+    persisted_input(
+        pool,
+        crate::native_input::InputPath::HttpResume { free: true },
+    )
+    .await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn g2_652_pi_owner_http_manual_compact_paid_settles_once() {
     let pool = canterlot_hub::testkit::db().await;
     persisted_input(
@@ -840,12 +862,15 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
                 .map(|row| row["message"].as_str().unwrap().to_owned())
                 .collect()
         },
-        || {
-            observations(&log)
-                .iter()
-                .filter(|row| row["op"] == "exec" && row["login"] == "ready-pi")
-                .count()
-        },
+        (
+            || {
+                observations(&log)
+                    .iter()
+                    .filter(|row| row["op"] == "exec" && row["login"] == "ready-pi")
+                    .count()
+            },
+            |_| {},
+        ),
     )
     .await;
     let rows = observations(&log);
@@ -853,8 +878,16 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
         .iter()
         .filter(|row| row["op"] == "exec" && row["login"] == "ready-pi")
         .collect();
-    assert_eq!(execution.len(), 1);
-    assert_receiver(execution[0]);
+    let resumed = matches!(path, crate::native_input::InputPath::HttpResume { .. });
+    assert_eq!(execution.len(), if resumed { 2 } else { 1 });
+    for child in &execution {
+        assert_receiver(child);
+    }
+    if resumed {
+        assert_ne!(execution[0]["pid"], execution[1]["pid"]);
+        assert_eq!(execution[0]["resume"], false);
+        assert_eq!(execution[1]["resume"], true);
+    }
     let frames = bench.log_frames();
     if let Some(id) = compact {
         let sent: Vec<_> = frames
@@ -877,7 +910,7 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
         local.assert_no_key_opens();
         return;
     }
-    assert_eq!(prompts.len(), 1);
+    assert_eq!(prompts.len(), if resumed { 2 } else { 1 });
     if matches!(path, crate::native_input::InputPath::Delegate { .. }) {
         let text = prompts[0]["message"].as_str().unwrap();
         assert_eq!(

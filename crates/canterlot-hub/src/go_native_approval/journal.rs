@@ -322,6 +322,7 @@ pub(crate) async fn observe_start(
            join journal_cursors j on j.execution_id=e.id and j.machine_id=r.machine_id
           where r.start_anchor and r.execution_id=$3 and r.execution_generation=$4
             and r.machine_id=$5 and r.authority_actor is not null and e.state=$6
+            and ($1<>'running' or e.generation=1 or e.native_conversation_id=nullif($10,''))
             and j.journal_id=$7 and j.kind='sj' and not j.closed and not j.discarded
             and not exists(select 1 from journal_cursors other
                             where other.execution_id=e.id and other.journal_id<>j.journal_id)
@@ -339,6 +340,10 @@ pub(crate) async fn observe_start(
     .bind(journal)
     .bind(previous)
     .bind(intents)
+    .bind(match body {
+        Body::ExecutionState(f) => f.native_conversation_id.as_str(),
+        _ => "",
+    })
     .fetch_optional(&mut *conn)
     .await?;
     if let Some(conversation) = conversation.filter(|_| fact == "running") {
@@ -378,6 +383,9 @@ pub async fn established_in_tx(
         .as_ref()
         .filter(|_| valid_command(key.command))
     else {
+        return Ok(false);
+    };
+    let Some(launch) = start.start.as_ref() else {
         return Ok(false);
     };
     let (Ok(command), Ok(execution)) = (
@@ -429,6 +437,15 @@ pub async fn established_in_tx(
     if current.is_none() {
         return Ok(false);
     }
+    // Запрошенная история не доказывает, что CLI открыл именно её.
+    // Сверяем ответ SJ и закреплённые настройки при каждом допуске ввода.
+    if key.command.execution_generation > 1
+        && (launch.native_conversation_id.is_empty()
+            || !super::lifecycle::fixed_start_settings_in_tx(tx,key.conversation,launch).await?
+            || !sqlx::query_scalar::<_,bool>(
+                "select exists(select 1 from executions where id=$1 and native_conversation_id=$2 and not owner_stop_requested)")
+                .bind(execution).bind(&launch.native_conversation_id).fetch_one(&mut **tx).await?)
+    { return Ok(false); }
     sqlx::query("select go_native_lock_execution_mode($1)")
         .bind(execution)
         .execute(&mut **tx)

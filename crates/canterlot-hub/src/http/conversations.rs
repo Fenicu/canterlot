@@ -185,6 +185,19 @@ async fn resume(
     Correlation(c): Correlation,
     ApiJson(body): ApiJson<ResumeBody>,
 ) -> Result<(StatusCode, Json<crate::executions::StartedExecution>), ApiError> {
+    if let Some(owned) =
+        crate::go_native_approval::lifecycle::native_owner_access(&s.pool, o.owner_id, id).await?
+    {
+        if !owned {
+            return deleted_or(&s, o.owner_id, id, Err(ApiError::new(ErrorCode::NotFound))).await;
+        }
+        require_instructions_capability(&s, o.owner_id, id).await?;
+        let result =
+            super::go_native_start::resume(s.clone(), o.owner_id, id, key, body.continue_queue, c)
+                .await;
+        let started = deleted_or(&s, o.owner_id, id, result).await?;
+        return Ok((StatusCode::CREATED, Json(started)));
+    }
     let named = crate::go_owner::is_named(&s.pool, id).await?;
     if named && !s.release.go_execution() {
         return Err(ApiError::new(ErrorCode::CapabilityMissing));
