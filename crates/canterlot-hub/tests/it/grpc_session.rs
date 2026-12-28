@@ -2389,7 +2389,7 @@ async fn readiness_delivery_orders_raw_copies_stop_renewal_and_cancellation() {
     };
     let enabled = ReleaseGates::tests_with_go_native_execution();
     assert!(matches!(
-        start(ReleaseGates::default(), &original),
+        start(ReleaseGates::tests_without_go_native_execution(), &original),
         Err(ReleaseDisabled)
     ));
     let mut wrong = original.clone();

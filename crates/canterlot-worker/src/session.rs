@@ -120,8 +120,7 @@ use canterlot_proto::go_native_execution::{
 };
 use canterlot_proto::go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1;
 
-/// Воркер принимает нативные команды Go; отдельная возможность, по умолчанию
-/// выключенная и не выводимая из прежних возможностей Go.
+/// Воркер предлагает нативные команды Go только после проверки локальной привязки и V4.
 pub const CAPABILITY_GO_NATIVE_EXECUTION_V1: &str =
     canterlot_proto::go_native_execution::CAPABILITY_GO_NATIVE_EXECUTION_V1;
 

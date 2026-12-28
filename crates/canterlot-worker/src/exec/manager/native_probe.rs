@@ -632,7 +632,7 @@ impl Actor {
                 && self
                     .shared
                     .input_reconciliation_gates(true)
-                    .go_native_execution()
+                    .go_native_input_reconcile()
                 && self.shared.hub_go_native_execution.load(Ordering::SeqCst)
                 && self.last_seq > 0
                 && self.acked_seq <= self.last_seq

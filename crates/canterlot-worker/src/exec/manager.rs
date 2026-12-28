@@ -12808,6 +12808,11 @@ usage_source = "reader-open"
         let execution = Uuid::now_v7();
         let id = |slot: u8| format!("00000000-0000-0000-0000-{slot:012x}");
         for (index, (release, hub, expected)) in [
+            (
+                ReleaseGates::tests_without_go_native_execution(),
+                false,
+                "capability_missing",
+            ),
             (ReleaseGates::RELEASE, false, "capability_missing"),
             (
                 ReleaseGates::tests_with_go_native_execution(),

@@ -326,7 +326,7 @@ pub(super) async fn exercise(
     let input = || client.send(Method::POST, &inputs, Some("next"), Some(body.clone()));
     assert!(input().await.status.is_client_error());
     let mut off = est.hub.app().clone();
-    off.release = ReleaseGates::RELEASE;
+    off.release = ReleaseGates::tests_without_go_native_execution();
     let off = TestClient::in_process(canterlot_hub::http::router(off)).as_owner();
     assert!(
         off.send(

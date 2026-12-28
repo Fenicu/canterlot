@@ -835,7 +835,7 @@ async fn native_readiness_retires_offers_on_compaction_recovery_and_exit() {
 async fn native_readiness_does_not_upgrade_an_old_attachment() {
     let mut f = readiness_fixture().await;
     let release = f.supervisor.release;
-    f.supervisor.release = ReleaseGates::RELEASE;
+    f.supervisor.release = ReleaseGates::tests_without_go_native_execution();
     let old = f.attach_next().await;
     assert!(!old.ipc_capabilities.iter().any(|cap| {
         cap == canterlot_proto::go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1
@@ -1218,7 +1218,7 @@ async fn g2_330_native_start_rejects_worktree_and_release_closed() {
     worktree.start.as_mut().unwrap().source_workdir = "/srv/example".into();
     let before = f.supervisor.sj.next_seq();
     f.send(Down::GoNativeStart(worktree)).await;
-    f.supervisor.release = ReleaseGates::RELEASE;
+    f.supervisor.release = ReleaseGates::tests_without_go_native_execution();
     f.send(Down::GoNativeStart(frame)).await;
     assert!(!f.supervisor.start_attempted);
     assert_eq!(f.supervisor.sj.next_seq(), before);

@@ -42,8 +42,16 @@ fn ready() -> Ready {
     }
 }
 
+#[cfg(feature = "test-seams")]
 #[test]
-fn release_off_and_old_peers_cannot_enable_reconciliation() {
+fn direct_poll_and_native_execution_do_not_opt_into_reconciliation() {
+    let both = ReleaseGates::tests_with_native_and_direct_poll();
+    assert!(both.go_native_execution() && both.go_direct_poll());
+    assert!(!negotiation(&capabilities()).supported(both));
+}
+
+#[test]
+fn release_and_old_peers_cannot_enable_reconciliation() {
     assert_eq!(RECONCILE, "go_native_input_reconcile_v1");
     assert!(!IPC_CAPABILITIES.contains(&RECONCILE));
     assert!(!negotiation(&capabilities()).supported(ReleaseGates::RELEASE));

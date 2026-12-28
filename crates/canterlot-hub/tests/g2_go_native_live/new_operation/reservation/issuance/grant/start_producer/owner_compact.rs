@@ -370,7 +370,9 @@ async fn owner_compact_http_opencode_free_without_paid_sample() {
 #[tokio::test]
 async fn owner_compact_http_release_off_and_unauthenticated() {
     let mut chat = Chat::create(testkit::db().await, "pi", false, true).await;
-    let disabled = chat.client(ReleaseGates::RELEASE).as_owner();
+    let disabled = chat
+        .client(ReleaseGates::tests_without_go_native_execution())
+        .as_owner();
     let denied = chat.compact(&disabled, "compact").await;
     assert_eq!(denied.status.as_u16(), 409);
     assert_eq!(

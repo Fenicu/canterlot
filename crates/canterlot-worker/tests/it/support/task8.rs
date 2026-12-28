@@ -104,7 +104,8 @@ async fn worker_without_exec_capability_echo_rejects_start() {
             "go_declarations_v1",
             "go_usage_poll_v1",
             "go_legacy_suppression_v1",
-            "go_legacy_suppression_ack_v1"
+            "go_legacy_suppression_ack_v1",
+            "go_legacy_shutdown_v1"
         ]
     );
     hub.send(ControlDown {

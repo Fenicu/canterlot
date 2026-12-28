@@ -133,8 +133,7 @@ pub const CAPABILITY_GO_LEGACY_SUPPRESSION_V1: &str = "go_legacy_suppression_v1"
 /// Именованные команды Go (`GoStart`/`GoInput`/`GoSteer`) на соединении.
 /// Старый воркер без неё никогда не получает именованный вид или его обычную подмену.
 pub const CAPABILITY_GO_EXECUTION_V1: &str = "go_execution_v1";
-/// Нативные команды Go на соединении; отдельная возможность, по умолчанию
-/// выключенная и не выводимая из прежних возможностей Go.
+/// Поддержка нативных команд Go согласуется отдельно от прежних возможностей Go.
 pub const CAPABILITY_GO_NATIVE_EXECUTION_V1: &str =
     canterlot_proto::go_native_execution::CAPABILITY_GO_NATIVE_EXECUTION_V1;
 
@@ -5867,11 +5866,20 @@ mod tests {
             }));
             assert!(go_native_execution::valid_command(command));
             assert_eq!(
-                registry.try_enqueue_native_command(scope, b"fixture", frame.clone()),
+                registry.try_enqueue_native_command_with_gates(
+                    ReleaseGates::tests_without_go_native_execution(),
+                    scope,
+                    b"fixture",
+                    frame.clone()
+                ),
                 Err(NativeCommandEnqueueError::ReleaseDisabled)
             );
             assert_eq!(commands.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
+            assert_eq!(
+                registry.try_enqueue_native_command(scope, b"fixture", frame.clone()),
+                Err(NativeCommandEnqueueError::InvalidFrame)
+            );
             let result = enqueue_native_for_test(&registry, scope, frame.clone());
             let queued = commands.try_recv();
             let unexpected_input = queued.as_ref().is_ok_and(|value| *value == frame);
@@ -5879,7 +5887,7 @@ mod tests {
 
             let compact = fixture.frame();
             assert_eq!(
-                enqueue_native_for_test(&registry, scope, compact.clone()),
+                registry.try_enqueue_native_command(scope, b"fixture", compact.clone()),
                 Ok(())
             );
             assert_eq!(commands.try_recv(), Ok(compact));
@@ -6105,7 +6113,12 @@ mod tests {
         let frame = fixture.frame();
 
         assert_eq!(
-            registry.try_enqueue_native_command(scope, b"fixture", frame.clone()),
+            registry.try_enqueue_native_command_with_gates(
+                ReleaseGates::tests_without_go_native_execution(),
+                scope,
+                b"fixture",
+                frame.clone()
+            ),
             Err(ReleaseDisabled)
         );
         let other = Uuid::from_u128(100);

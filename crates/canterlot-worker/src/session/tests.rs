@@ -3685,7 +3685,8 @@ pub(crate) mod native_go_protocol_tests {
     async fn ready_stays_closed_without_release_or_local_admission() {
         let (hub, _store) = support::ProtocolHub::start(Default::default()).await;
         for (release, local) in [
-            (ReleaseGates::RELEASE, true),
+            (ReleaseGates::tests_without_go_native_execution(), true),
+            (ReleaseGates::RELEASE, false),
             (ReleaseGates::tests_with_go_execution(), true),
             (ReleaseGates::tests_with_native_input_and_catalog(), false),
         ] {
@@ -3853,6 +3854,15 @@ pub(crate) mod native_go_protocol_tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn g2_314_verified_local_profile_reaches_v4_admission() {
+        verified_profile(ReleaseGates::tests_with_go_native_execution()).await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn release_verified_profile_offers_native_but_rejects_wrong_restore() {
+        verified_profile(ReleaseGates::RELEASE).await;
+    }
+
+    async fn verified_profile(gates: ReleaseGates) {
         let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
             generation: Uuid::parse_str(&id(0x14)).unwrap(),
             capabilities: vec![CAP.into(), CAPABILITY_DATA_INCARNATION_V1.into()],
@@ -3860,14 +3870,15 @@ pub(crate) mod native_go_protocol_tests {
         })
         .await;
         let _profile = configure_native(&mut hub.config);
-        let worker = Worker::new(hub.config.clone(), store)
-            .with_release_gates(ReleaseGates::tests_with_go_native_execution());
+        let worker = Worker::new(hub.config.clone(), store).with_release_gates(gates);
         let mut state = worker.state();
         let (stop, shutdown) = watch::channel(false);
         let join = tokio::spawn(worker.run(shutdown));
         wait_live(&mut state).await;
         let hello = next_hello(&mut hub).await;
         assert!(hello.optional_capabilities.iter().any(|cap| cap == CAP));
+        assert!(hello.optional_capabilities.iter().any(|cap| cap == READY));
+        assert!(!hello.optional_capabilities.iter().any(|cap| cap == AUDIT));
         assert!(hello.data_incarnation.is_none());
         let data_hello = next_data_hello(&mut hub).await;
         assert_eq!(data_hello.connection_id, hello.connection_id);
@@ -3988,7 +3999,7 @@ pub(crate) mod native_go_protocol_tests {
     mod native_probe_relay;
 
     #[tokio::test(flavor = "current_thread")]
-    async fn released_worker_hides_native_and_old_caps_do_not_enable_it() {
+    async fn released_worker_without_profiles_hides_native_and_old_caps_do_not_enable_it() {
         let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
             capabilities: vec![
                 "go_execution_v1".into(),
@@ -4008,7 +4019,7 @@ pub(crate) mod native_go_protocol_tests {
         let hello = next_hello(&mut hub).await;
         assert!(
             !hello.optional_capabilities.iter().any(|cap| cap == CAP),
-            "released worker must not advertise {CAP}"
+            "worker without profiles must not advertise {CAP}"
         );
         assert!(next_data_hello(&mut hub).await.data_incarnation.is_none());
         use canterlot_proto::{

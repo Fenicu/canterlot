@@ -4,6 +4,51 @@ use super::*;
 mod delivery;
 mod restart;
 
+async fn denied_before_approval(pool: &PgPool, owner: &TestClient) -> Result {
+    for (label, harness) in [("main", "opencode"), ("secondary", "pi")] {
+        let response = owner
+            .send(
+                Method::POST,
+                "/api/v1/conversations/go-native",
+                Some(&Uuid::now_v7().to_string()),
+                Some(json!({
+                    "machine_id":SOURCE,"label":label,"revision":"Z".repeat(43),
+                    "harness":harness,"model":MODEL,"effort":"low",
+                    "workdir":"/tmp/synthetic","permission_mode":"bypass"
+                })),
+            )
+            .await;
+        assert_eq!(response.status.as_u16(), 409);
+        assert_eq!(
+            response.json::<Value>()["error"]["code"],
+            "go_accounts_conflict"
+        );
+    }
+    let untouched: bool = sqlx::query_scalar(
+        "select not exists(select from go_native_owner_approvals)
+        and not exists(select from go_native_reservations)
+        and not exists(select from quota_turn_assignments)
+        and not exists(select from conversations)",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert!(untouched);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn release_without_profiles_keeps_named_and_legacy_accounts_out_of_native_setup(
+    pool: PgPool,
+) -> Result {
+    db::MIGRATOR.run(&pool).await?;
+    seed(&pool, true).await?;
+    let (_hub, _, owner, _dir) = setup_with_release(&pool, ReleaseGates::default()).await;
+    let view = inventory(&owner).await;
+    assert_eq!(view["native_pairs"], json!([]));
+    assert_eq!(view["native_choices"], json!([]));
+    denied_before_approval(&pool, &owner).await
+}
+
 async fn register_http(owner: &TestClient, account: &str) {
     let response = owner
         .send(
@@ -37,9 +82,7 @@ async fn owner_upgrade_and_input(pool: PgPool, restart: bool) -> Result {
     old_schema().run(&pool).await?;
     seed(&pool, false).await?;
     db::MIGRATOR.run(&pool).await?;
-    let (hub, scheduler, owner, _dir) =
-        setup_with_release(&pool, ReleaseGates::tests_with_native_and_direct_poll()).await;
-    let hub = hub.with_test_go_native_execution(true);
+    let (hub, scheduler, owner, _dir) = setup_with_release(&pool, ReleaseGates::RELEASE).await;
     let at: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&pool)
         .await?;
@@ -52,6 +95,20 @@ async fn owner_upgrade_and_input(pool: PgPool, restart: bool) -> Result {
     let mut link = source(&hub, true).await?;
     let mut old = connect(&hub, LEGACY, Some("owner"), true).await?;
     scan(&hub, &scheduler, &mut link, &ACCOUNTS).await?;
+    // Имена профилей совпадают с источниками. Даже после пробного опроса
+    // и согласования протокола ни одного решения владельца ещё нет.
+    let trial = inventory(&owner).await;
+    assert_eq!(trial["native_start_available"], true);
+    choices(&trial, false);
+    assert_eq!(trial["native_pairs"].as_array().unwrap().len(), 2);
+    assert!(
+        trial["native_pairs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|pair| pair["approved"] == false && pair["live_revision"].is_null())
+    );
+    denied_before_approval(&pool, &owner).await?;
     for label in PAIRS {
         register_http(&owner, label).await;
     }
@@ -165,10 +222,14 @@ async fn owner_upgrade_and_input(pool: PgPool, restart: bool) -> Result {
     assert!(old.commands.is_empty());
     scan(&hub, &scheduler, &mut link, &PAIRS).await?;
     let ready = inventory(&owner).await;
+    choices(&ready, false);
+    denied_before_approval(&pool, &owner).await?;
     let pairs = ready["native_pairs"].as_array().unwrap();
     assert_eq!(pairs.len(), 2);
     for pair in pairs {
         assert!(pair["live_revision"].is_string());
+        assert_eq!(pair["approved"], false);
+        assert_eq!(pair["delegates_allowed"], false);
         assert_eq!(pair["owner_auto_allowed"], false);
         assert_eq!(pair["delegate_auto_allowed"], false);
         let res = owner
@@ -272,7 +333,14 @@ async fn owner_upgrade_and_input(pool: PgPool, restart: bool) -> Result {
         publish_source(&hub, &link, report).await?;
         assert_eq!(approvals().await?, pins);
     }
-    choices(&inventory(&owner).await, true);
+    let measured = inventory(&owner).await;
+    choices(&measured, true);
+    for pair in measured["native_pairs"].as_array().unwrap() {
+        assert_eq!(pair["approved"], true);
+        assert_eq!(pair["delegates_allowed"], false);
+        assert_eq!(pair["owner_auto_allowed"], false);
+        assert_eq!(pair["delegate_auto_allowed"], false);
+    }
     paid(&pool, &hub, &link, true).await?;
     let audit:(i64,i64,i64,i64)=sqlx::query_as("select
         (select count(*) from go_legacy_retirement where verified_at is not null and poll_route is null),
@@ -286,8 +354,7 @@ async fn owner_upgrade_and_input(pool: PgPool, restart: bool) -> Result {
         let copy = restore(&pool, &archive).await?;
         paid(&copy, &hub, &link, false).await?;
     }
-    let (restart, _, _, _restart_dir) =
-        setup_with_release(&pool, ReleaseGates::tests_with_native_and_direct_poll()).await;
+    let (restart, _, _, _restart_dir) = setup_with_release(&pool, ReleaseGates::RELEASE).await;
     let valid: bool =
         sqlx::query_scalar("select exists(select from go_legacy_shutdown_check($1,$2,$3))")
             .bind(OWNER)

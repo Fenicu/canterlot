@@ -319,12 +319,12 @@ fn readiness_delivery_preserves_inner_binding_file_and_size_validation() {
 }
 
 #[test]
-fn readiness_release_off_with_all_support() {
+fn release_supports_readiness_on_negotiated_links() {
     let both = [
         CAPABILITY_GO_NATIVE_EXECUTION_V1.into(),
         CAPABILITY_GO_NATIVE_INPUT_READY_V1.into(),
     ];
-    assert!(!input_readiness_capability(
+    assert!(input_readiness_capability(
         ReleaseGates::RELEASE,
         true,
         true,
@@ -342,6 +342,13 @@ fn readiness_requires_both_capabilities_on_each_current_channel() {
         CAPABILITY_GO_NATIVE_EXECUTION_V1.into(),
         CAPABILITY_GO_NATIVE_INPUT_READY_V1.into(),
     ];
+    assert!(!input_readiness_capability(
+        ReleaseGates::tests_without_go_native_execution(),
+        true,
+        true,
+        &both,
+        &both
+    ));
     assert!(input_readiness_capability(gate, true, true, &both, &both));
     assert!(!input_readiness_capability(gate, false, true, &both, &both));
     assert!(!input_readiness_capability(gate, true, false, &both, &both));

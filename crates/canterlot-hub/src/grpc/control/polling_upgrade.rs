@@ -590,12 +590,12 @@ async fn boundary(pool: &PgPool) -> Result<serde_json::Value> {
 
 async fn exercise(pool: &PgPool, main_scope: bool, fresh: bool) -> Result {
     let gates = ReleaseGates::RELEASE;
-    assert!(gates.go_direct_poll() && !gates.go_native_execution());
+    assert!(gates.go_direct_poll() && gates.go_native_execution());
     db::MIGRATOR.run(pool).await?;
     let version: i64 = sqlx::query_scalar("select max(version) from _sqlx_migrations")
         .fetch_one(pool)
         .await?;
-    println!("schema={version} fresh={fresh} converted_main={main_scope} native=false");
+    println!("schema={version} fresh={fresh} converted_main={main_scope} native_supported=true");
     assert!(db::schema_newer_than(pool, &old_schema()).await?.is_some());
     let installation: Installation =
         sqlx::query_as("select installation_id,restore_generation,owner_id from installation")
@@ -673,6 +673,15 @@ async fn exercise(pool: &PgPool, main_scope: bool, fresh: bool) -> Result {
     assert_eq!(scheduler.startup_invalidate(restarted).await?, 0);
     println!("same-version restart");
     round(&hub, &scheduler, restarted, main_scope, true, 3).await?;
+    let inactive: bool = sqlx::query_scalar(
+        "select not exists(select from go_native_owner_approvals)
+        and not exists(select from go_native_pair_generations)
+        and not exists(select from go_native_reservations)
+        and not exists(select from go_legacy_shutdown)",
+    )
+    .fetch_one(pool)
+    .await?;
+    assert!(inactive);
     Ok(())
 }
 

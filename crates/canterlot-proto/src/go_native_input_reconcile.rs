@@ -41,7 +41,8 @@ pub struct Negotiation<'a> {
 impl Negotiation<'_> {
     pub fn supported(self, release: ReleaseGates) -> bool {
         let offered = |name: &str| self.offered.iter().any(|item| item == name);
-        self.attach == Some(true)
+        release.go_native_input_reconcile()
+            && self.attach == Some(true)
             && input_readiness_capability(
                 release,
                 offered(CAPABILITY_GO_NATIVE_EXECUTION_V1),
@@ -190,7 +191,8 @@ impl SupervisorOffer<'_> {
         observed: Option<&ipc::GoNativeInputDelivery>,
     ) -> Option<IpcMatch> {
         let key = key(self.ready, self.sj_journal_id, observation_id)?;
-        if !release.go_native_execution()
+        if !release.go_native_input_reconcile()
+            || !release.go_native_execution()
             || self.attach != Some(true)
             || ![
                 CAPABILITY_GO_NATIVE_EXECUTION_V1,

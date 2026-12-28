@@ -1310,7 +1310,11 @@ async fn reserve_owner_start(
             .unwrap()
     };
     let enabled = ReleaseGates::tests_with_go_native_execution();
-    assert!(reserve(ReleaseGates::RELEASE, request).await.is_none());
+    assert!(
+        reserve(ReleaseGates::tests_without_go_native_execution(), request)
+            .await
+            .is_none()
+    );
     let unapproved = testkit::NativeStartRequest {
         approval_request_id: Uuid::now_v7(),
         ..*request

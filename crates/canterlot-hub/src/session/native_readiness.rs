@@ -1960,8 +1960,11 @@ mod tests {
         let mut f = Fixture::new().await;
         let scope = f.target.scope;
         assert!(matches!(
-            f.registry
-                .start_test_readiness_probe(ReleaseGates::RELEASE, f.target, CREDENTIAL),
+            f.registry.start_test_readiness_probe(
+                ReleaseGates::tests_without_go_native_execution(),
+                f.target,
+                CREDENTIAL
+            ),
             Err(ReleaseDisabled)
         ));
         assert!(matches!(

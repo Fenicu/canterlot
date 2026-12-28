@@ -438,7 +438,7 @@ async fn explicit_schedule_cosmetic_patch_keeps_choice_without_native_registry()
     let schedule = save(f, "pi", MODEL).await;
     let before = schedule_row(f, schedule.id).await;
     let mut app = f.hub.app().clone();
-    app.release = ReleaseGates::default();
+    app.release = ReleaseGates::tests_without_go_native_execution();
     let client = TestClient::in_process(router(app)).as_owner();
     let mut target = json!(schedule.target);
     target["permission_mode"] = Value::Null;
@@ -1368,7 +1368,7 @@ async fn native_auto_schedule_preview_checks_scope_and_never_reserves() {
     let before = schedule_row(f, schedule.id).await;
     let body = preview_body(&schedule);
     let anonymous = owner.clone().without_header("Cookie");
-    let disabled = http::client(f, ReleaseGates::RELEASE).as_owner();
+    let disabled = http::client(f, ReleaseGates::tests_without_go_native_execution()).as_owner();
     for (client, status) in [(&anonymous, 401), (&disabled, 422)] {
         assert_eq!(
             client

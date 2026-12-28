@@ -1767,7 +1767,7 @@ async fn persisted_grant_probe_wrong_operation_credential_and_release_refused() 
         n.control(),
         right,
         &n.credential(),
-        ReleaseGates::RELEASE,
+        ReleaseGates::tests_without_go_native_execution(),
         &LimitsConfig::default(),
     )
     .await

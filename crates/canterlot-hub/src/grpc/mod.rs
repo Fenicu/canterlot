@@ -262,9 +262,10 @@ pub struct HubGrpc {
     /// Явное включение возможности именованного опроса Go; `serve` передаёт
     /// планировщик выпускного рубильника, голый конструктор оставляет `None`.
     pub(crate) go_usage_poll: Option<crate::go_usage::GoUsageSchedulerConfig>,
-    /// Нативная возможность Go: по умолчанию выключена и не открывается
-    /// выпускным кодом этого среза.
+    /// Возможность протокола не даёт разрешения на запуск конкретной пары.
     pub(crate) go_native_execution: bool,
+    #[cfg(feature = "testkit")]
+    test_input_reconciliation: bool,
     shutdown: CancellationToken,
 }
 
@@ -750,6 +751,8 @@ impl HubGrpc {
             #[cfg(feature = "fault-injection")]
             faults: Default::default(),
             go_usage_poll: None,
+            #[cfg(feature = "testkit")]
+            test_input_reconciliation: false,
             go_native_execution: canterlot_proto::release::ReleaseGates::RELEASE
                 .go_native_execution(),
             shutdown: CancellationToken::new(),
@@ -771,6 +774,10 @@ impl HubGrpc {
     #[doc(hidden)]
     pub fn with_test_go_native_execution(mut self, enabled: bool) -> Self {
         self.go_native_execution = enabled;
+        #[cfg(feature = "testkit")]
+        {
+            self.test_input_reconciliation = enabled;
+        }
         self
     }
 
@@ -1073,7 +1080,8 @@ impl HubGrpc {
             #[cfg(feature = "testkit")]
             {
                 use canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1 as PROOF;
-                if hello.stream_kind == StreamKind::Control as i32
+                if self.test_input_reconciliation
+                    && hello.stream_kind == StreamKind::Control as i32
                     && hello.optional_capabilities.iter().any(|cap| cap == PROOF)
                 {
                     capabilities.push(PROOF.to_owned());
@@ -1470,6 +1478,11 @@ mod tests {
         }
         let full = [NATIVE, DATA, READY, PROOF];
         assert!(
+            accepted_control_offer(&enabled, &full)
+                .iter()
+                .any(|s| s == PROOF)
+        );
+        assert!(
             !accepted_control_offer(&grpc(false), &full)
                 .iter()
                 .any(|s| s == PROOF)
@@ -1483,6 +1496,17 @@ mod tests {
                 .iter()
                 .any(|s| s == PROOF)
         );
+    }
+
+    #[tokio::test]
+    async fn release_negotiates_native_readiness_without_input_reconciliation() {
+        use canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1 as PROOF;
+        let hub = release_grpc();
+        let accepted = accepted_control_offer(&hub, &[NATIVE, DATA, READY, PROOF]);
+        for required in [NATIVE, DATA, READY] {
+            assert!(accepted.iter().any(|cap| cap == required), "{required}");
+        }
+        assert!(!accepted.iter().any(|cap| cap == PROOF));
     }
 
     #[tokio::test]
@@ -1537,11 +1561,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hub_native_capability_is_default_off_and_not_implied_by_prior_go_caps() {
+    async fn hub_native_capability_requires_both_gates_and_is_not_implied_by_prior_go_caps() {
         assert!(KNOWN_OPTIONAL_CAPABILITIES.contains(&CAPABILITY_GO_NATIVE_EXECUTION_V1));
-        let default = release_grpc();
+        let disabled = grpc(false);
         assert!(
-            !default
+            !disabled
                 .accepted_capabilities(&offer(&[
                     CAPABILITY_GO_NATIVE_EXECUTION_V1,
                     CAPABILITY_DATA_INCARNATION_V1,
@@ -1550,7 +1574,7 @@ mod tests {
                 .iter()
                 .any(|capability| [NATIVE, DATA, READY].contains(&capability.as_str()))
         );
-        let old = grpc(true).accepted_capabilities(&offer(&[
+        let old = release_grpc().accepted_capabilities(&offer(&[
             CAPABILITY_GO_EXECUTION_V1,
             CAPABILITY_GO_NATIVE_CATALOG_V1,
             "compact_v1",
@@ -1565,7 +1589,7 @@ mod tests {
             CAPABILITY_DATA_INCARNATION_V1,
         ] {
             let accepted =
-                grpc(true).accepted_capabilities(&offer(&[incomplete, CAPABILITY_EXEC_V1]));
+                release_grpc().accepted_capabilities(&offer(&[incomplete, CAPABILITY_EXEC_V1]));
             assert_eq!(accepted, [CAPABILITY_EXEC_V1]);
         }
         let accepted = grpc(true).accepted_capabilities(&offer(&[

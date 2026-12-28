@@ -543,7 +543,9 @@ async fn owner_input_http_cancelled_before_receipt_allows_fresh_retry() {
 async fn owner_input_http_release_off_does_not_fall_through() {
     let mut native = OwnerInput::start(testkit::db().await, "pi").await;
     native.establish().await;
-    let release = native.client(ReleaseGates::RELEASE).as_owner();
+    let release = native
+        .client(ReleaseGates::tests_without_go_native_execution())
+        .as_owner();
     let result = release
         .send(
             Method::POST,

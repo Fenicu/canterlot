@@ -50,9 +50,11 @@ async fn fixture(pool: PgPool, modern: bool) -> Fixture {
 
 fn client(f: &Fixture, enabled: bool) -> TestClient {
     let mut state = f.hub.app().clone();
-    if enabled {
-        state.release = ReleaseGates::tests_with_native_input_and_catalog();
-    }
+    state.release = if enabled {
+        ReleaseGates::tests_with_native_input_and_catalog()
+    } else {
+        ReleaseGates::tests_without_go_native_execution()
+    };
     TestClient::in_process(router(state))
 }
 
@@ -77,7 +79,7 @@ fn main_choice(rows: &[Value]) -> &Value {
 }
 
 #[tokio::test]
-async fn owner_only_and_absent_in_release_even_with_live_approval() {
+async fn owner_only_and_hidden_when_disabled_even_with_live_approval() {
     let pool = testkit::db().await;
     let f = fixture(pool, true).await;
     f.approve(MAIN.0).await;

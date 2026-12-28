@@ -143,7 +143,7 @@ async fn creates_exactly_once(pool: PgPool, harness: &str, pricing: pb::GoPricin
         ready(pool, harness).await
     };
     let f = &mut g.f;
-    let owner = client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
+    let owner = client(f, ReleaseGates::RELEASE).as_owner();
     let target = if pricing == pb::GoPricing::Free {
         FREE_MODEL
     } else {
@@ -160,7 +160,7 @@ async fn creates_exactly_once(pool: PgPool, harness: &str, pricing: pb::GoPricin
         assert_eq!(free["status"], "known_free");
         assert!(free["revision"].is_string());
         let body = start_body(f, free);
-        let disabled = client(f, ReleaseGates::RELEASE).as_owner();
+        let disabled = client(f, ReleaseGates::tests_without_go_native_execution()).as_owner();
         assert_eq!(
             post(&disabled, "free-guard", &body).await.status.as_u16(),
             409
@@ -228,7 +228,7 @@ async fn creates_exactly_once(pool: PgPool, harness: &str, pricing: pb::GoPricin
     let replay = post(&owner, "native-once", &body).await;
     assert_eq!(replay.status.as_u16(), 201);
     assert_eq!(replay.body, first.body);
-    let disabled = client(f, ReleaseGates::RELEASE).as_owner();
+    let disabled = client(f, ReleaseGates::tests_without_go_native_execution()).as_owner();
     let replay_without_release = post(&disabled, "native-once", &body).await;
     assert_eq!(replay_without_release.status.as_u16(), 201);
     assert_eq!(replay_without_release.json::<Value>(), created);
@@ -504,7 +504,7 @@ async fn native_http_refusals_leave_no_work() {
     let enabled = client(f, ReleaseGates::tests_with_go_native_execution());
     let owner = enabled.clone().as_owner();
     let body = selected(f, &owner, "opencode").await;
-    let disabled = client(f, ReleaseGates::RELEASE).as_owner();
+    let disabled = client(f, ReleaseGates::tests_without_go_native_execution()).as_owner();
     assert_eq!(post(&disabled, "guard", &body).await.status.as_u16(), 409);
     let anonymous = enabled.as_owner().without_header("Cookie");
     assert_eq!(post(&anonymous, "guard", &body).await.status.as_u16(), 401);

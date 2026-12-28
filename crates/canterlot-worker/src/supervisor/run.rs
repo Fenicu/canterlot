@@ -12151,10 +12151,14 @@ mod tests {
     }
 
     #[test]
-    fn native_ipc_capability_is_default_off_and_needs_the_supervisor_offer() {
+    fn native_ipc_capability_is_independent_of_named_execution() {
+        for release in [ReleaseGates::RELEASE, ReleaseGates::default()] {
+            let caps = attached_ipc_capabilities(release);
+            assert!(caps.iter().any(|cap| cap == IPC_CAP_GO_NATIVE_EXECUTION_V1));
+            assert!(caps.iter().any(|cap| cap == IPC_CAP_GO_EXECUTION_V1));
+        }
         for release in [
-            ReleaseGates::RELEASE,
-            ReleaseGates::default(),
+            ReleaseGates::tests_without_go_native_execution(),
             ReleaseGates::tests_with_go_off(),
             ReleaseGates::tests_with_go_execution(),
             ReleaseGates::tests_with_go_declarations(),
@@ -12218,7 +12222,7 @@ mod tests {
                 .any(|capability| capability == IPC_CAP_GO_NATIVE_EXECUTION_V1)
         );
         supervisor.on_control(Control::Closed(0)).await.unwrap();
-        supervisor.release = ReleaseGates::RELEASE;
+        supervisor.release = ReleaseGates::tests_without_go_native_execution();
         let (tx, mut rx) = mpsc::channel(16);
         supervisor.conns.insert(
             1,

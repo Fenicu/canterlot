@@ -246,8 +246,9 @@ async fn paired_manual_control_without_auto_consent() {
 #[tokio::test]
 async fn native_auto_requires_separate_consent_and_strict_request() {
     let pool = testkit::db().await;
-    let (g, owner) = paired(pool).await;
+    let (g, _) = paired(pool).await;
     let f = &g.f;
+    let owner = client(f, ReleaseGates::RELEASE).as_owner();
     sample(f, MAIN.1, [7; 3], false).await;
     let request = request_auto(f, Some("opencode"));
     let refusal = auto(&owner, "denied", &request).await;
@@ -279,7 +280,7 @@ async fn native_auto_requires_separate_consent_and_strict_request() {
     let current = pair(&owner, MAIN.1).await;
     assert_eq!(current["delegate_auto_allowed"], true);
     assert_eq!(current["owner_auto_allowed"], false);
-    let closed = client(f, ReleaseGates::RELEASE).as_owner();
+    let closed = client(f, ReleaseGates::tests_without_go_native_execution()).as_owner();
     assert_eq!(auto(&closed, "closed", &request).await.status.as_u16(), 409);
     assert_eq!(change(&closed, &current, "grant_owner_auto").await, 409);
     assert_eq!(
@@ -652,8 +653,9 @@ async fn native_auto_respects_route_order_effort_level_and_whitelist() {
 #[tokio::test]
 async fn native_auto_delegate_needs_both_original_grants() {
     let pool = testkit::db().await;
-    let (g, owner) = paired(pool).await;
+    let (g, _) = paired(pool).await;
     let f = &g.f;
+    let owner = client(f, ReleaseGates::RELEASE).as_owner();
     sample(f, MAIN.1, [7; 3], false).await;
     let select = async || {
         testkit::native_auto_delegate_grants(

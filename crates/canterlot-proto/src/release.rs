@@ -13,8 +13,8 @@ pub const GO_DECLARATIONS_RELEASED: bool = true;
 pub const GO_EXECUTION_RELEASED: bool = true;
 /// Согласование прямого опроса и подавление старого канала Go включены в выпуске.
 pub const GO_USAGE_POLL_RELEASED: bool = true;
-/// Нативные команды Go выключены в выпуске: сначала только контракт и проверка.
-pub const GO_NATIVE_EXECUTION_RELEASED: bool = false;
+/// Выпуск поддерживает нативные команды Go. Запуск требует подтверждённой пары.
+pub const GO_NATIVE_EXECUTION_RELEASED: bool = true;
 
 /// Набор рубильников, с которым работает выпускной код.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -24,16 +24,18 @@ pub struct ReleaseGates {
     go_execution: bool,
     go_usage_poll: bool,
     go_native_execution: bool,
+    go_native_input_reconcile: bool,
 }
 
 impl ReleaseGates {
-    /// Выпускная сборка: каталог навыков проекта выключен, возможности Go включены.
+    /// Выпуск поддерживает профили Go. Сверка ввода и каталог навыков проекта закрыты.
     pub const RELEASE: Self = Self {
         project_skills_catalog: PROJECT_SKILLS_CATALOG_RELEASED,
         go_declarations: GO_DECLARATIONS_RELEASED,
         go_execution: GO_EXECUTION_RELEASED,
         go_usage_poll: GO_USAGE_POLL_RELEASED,
         go_native_execution: GO_NATIVE_EXECUTION_RELEASED,
+        go_native_input_reconcile: false,
     };
 
     pub const fn project_skills_catalog(self) -> bool {
@@ -62,6 +64,12 @@ impl ReleaseGates {
         self.go_native_execution
     }
 
+    /// Сверка после потери квитанции доступна только на стенде.
+    /// Обычный ввод с проверкой готовности её не разрешает.
+    pub const fn go_native_input_reconcile(self) -> bool {
+        self.go_native_input_reconcile
+    }
+
     /// Совместный хаб-рубильник прямого опроса именованных пар: объявления и
     /// опрос должны быть открыты вместе, частичная настройка не открывает.
     pub const fn go_direct_poll(self) -> bool {
@@ -77,6 +85,7 @@ impl ReleaseGates {
             go_execution: false,
             go_usage_poll: false,
             go_native_execution: false,
+            go_native_input_reconcile: false,
         }
     }
 
@@ -89,6 +98,7 @@ impl ReleaseGates {
             go_execution: false,
             go_usage_poll: false,
             go_native_execution: false,
+            go_native_input_reconcile: false,
         }
     }
 
@@ -101,6 +111,7 @@ impl ReleaseGates {
             go_execution: false,
             go_usage_poll: false,
             go_native_execution: false,
+            go_native_input_reconcile: false,
         }
     }
 
@@ -113,6 +124,7 @@ impl ReleaseGates {
             go_execution: true,
             go_usage_poll: false,
             go_native_execution: false,
+            go_native_input_reconcile: false,
         }
     }
 
@@ -125,6 +137,7 @@ impl ReleaseGates {
             go_execution: false,
             go_usage_poll: true,
             go_native_execution: false,
+            go_native_input_reconcile: false,
         }
     }
 
@@ -137,6 +150,7 @@ impl ReleaseGates {
             go_execution: false,
             go_usage_poll: true,
             go_native_execution: false,
+            go_native_input_reconcile: false,
         }
     }
 
@@ -149,6 +163,15 @@ impl ReleaseGates {
         }
     }
 
+    /// Предыдущий набор возможностей Go без нативного запуска.
+    #[cfg(feature = "test-seams")]
+    pub const fn tests_without_go_native_execution() -> Self {
+        Self {
+            go_native_execution: false,
+            ..Self::RELEASE
+        }
+    }
+
     /// Проверка полного перехода через HTTP с прямым опросом и нативным вводом.
     #[cfg(feature = "test-seams")]
     pub const fn tests_with_native_and_direct_poll() -> Self {
@@ -158,8 +181,8 @@ impl ReleaseGates {
         }
     }
 
-    /// Тестовый шов только нативной возможности для отрицательных проверок:
-    /// прежние рубильники Go остаются закрытыми.
+    /// Стенд нативного запуска и сверки ввода после отдельного согласования.
+    /// Прежние рубильники Go остаются закрытыми.
     #[cfg(feature = "test-seams")]
     pub const fn tests_with_go_native_execution() -> Self {
         Self {
@@ -168,6 +191,7 @@ impl ReleaseGates {
             go_execution: false,
             go_usage_poll: false,
             go_native_execution: true,
+            go_native_input_reconcile: true,
         }
     }
 }
@@ -184,17 +208,19 @@ mod tests {
 
     #[test]
     fn release_enables_go_and_leaves_project_skills_catalog_off() {
+        assert_eq!(ReleaseGates::RELEASE, ReleaseGates::default());
+        assert!(!ReleaseGates::RELEASE.go_native_input_reconcile());
         assert!(!ReleaseGates::RELEASE.project_skills_catalog());
         assert!(ReleaseGates::RELEASE.go_declarations());
         assert!(ReleaseGates::RELEASE.go_execution());
         assert!(ReleaseGates::RELEASE.go_usage_poll());
-        assert!(!ReleaseGates::RELEASE.go_native_execution());
+        assert!(ReleaseGates::RELEASE.go_native_execution());
         assert!(ReleaseGates::RELEASE.go_direct_poll());
         assert!(!ReleaseGates::default().project_skills_catalog());
         assert!(ReleaseGates::default().go_declarations());
         assert!(ReleaseGates::default().go_execution());
         assert!(ReleaseGates::default().go_usage_poll());
-        assert!(!ReleaseGates::default().go_native_execution());
+        assert!(ReleaseGates::default().go_native_execution());
         assert!(ReleaseGates::default().go_direct_poll());
     }
 
@@ -270,10 +296,11 @@ mod tests {
 
     #[cfg(feature = "test-seams")]
     #[test]
-    fn native_execution_release_gate_is_independent_and_default_off() {
+    fn native_execution_release_gate_is_independent_of_previous_go_capabilities() {
+        let previous = ReleaseGates::tests_without_go_native_execution();
+        assert!(previous.go_direct_poll() && previous.go_execution());
         for gates in [
-            ReleaseGates::RELEASE,
-            ReleaseGates::default(),
+            previous,
             ReleaseGates::tests_with_go_off(),
             ReleaseGates::tests_with_go_declarations(),
             ReleaseGates::tests_with_go_execution(),

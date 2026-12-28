@@ -317,7 +317,7 @@ async fn native_supervisor_negotiation(case: NativeSpawnCase) {
                 &path,
                 format!(
                     "#!/bin/sh
-exec env -u CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION '{}' \"$@\"
+exec env -u CANTERLOT_TEST_SEAMS_GO_NATIVE_EXECUTION CANTERLOT_TEST_SEAMS_GO_EXECUTION=1 '{}' \"$@\"
 ",
                     executable.display(),
                 ),

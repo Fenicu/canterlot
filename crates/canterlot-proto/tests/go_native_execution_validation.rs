@@ -801,8 +801,8 @@ fn native_debug_redacts_binding_text_paths_instructions_and_commands() {
 }
 
 #[test]
-fn native_capability_requires_both_current_links_and_is_default_off() {
-    assert!(!ReleaseGates::RELEASE.go_native_execution());
+fn released_native_capability_requires_both_current_links() {
+    assert!(ReleaseGates::RELEASE.go_native_execution());
     assert!(IPC_CAPABILITIES.contains(&IPC_CAP_GO_NATIVE_EXECUTION_V1));
     assert_eq!(
         CAPABILITY_GO_NATIVE_EXECUTION_V1,
@@ -813,17 +813,13 @@ fn native_capability_requires_both_current_links_and_is_default_off() {
     assert!(hub_accepts_offer(true, true));
 
     let native = vec![CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned()];
-    assert!(!hub_worker_capability(ReleaseGates::RELEASE, true, &native));
-    assert!(!worker_supervisor_capability(
-        ReleaseGates::RELEASE,
-        &native
-    ));
-    assert!(!execution_capability(
-        ReleaseGates::RELEASE,
-        true,
-        &native,
-        &native
-    ));
+    let release = ReleaseGates::RELEASE;
+    assert!(hub_worker_capability(release, true, &native));
+    assert!(worker_supervisor_capability(release, &native));
+    assert!(execution_capability(release, true, &native, &native));
+    assert!(!execution_capability(release, false, &native, &native));
+    assert!(!execution_capability(release, true, &[], &native));
+    assert!(!execution_capability(release, true, &native, &[]));
 }
 
 #[cfg(feature = "test-seams")]
@@ -851,6 +847,10 @@ fn enabled_native_capability_requires_both_current_links() {
         "steer_v1".to_owned(),
         CAPABILITY_GO_NATIVE_EXECUTION_V1.to_owned(),
     ];
+    let previous = ReleaseGates::tests_without_go_native_execution();
+    assert!(!hub_worker_capability(previous, true, &native));
+    assert!(!worker_supervisor_capability(previous, &native));
+    assert!(!execution_capability(previous, true, &native, &native));
     let native_only = ReleaseGates::tests_with_go_native_execution();
 
     assert!(!hub_worker_capability(native_only, true, &old));

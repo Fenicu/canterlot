@@ -191,11 +191,17 @@ async fn g2_596_negotiated_attachment_marks_only_ready() {
 
 #[tokio::test]
 async fn g2_596_legacy_and_release_keep_stop() {
-    for flag in [None, Some(false), Some(true)] {
+    for (flag, gates) in [
+        (None, ReleaseGates::tests_with_go_native_execution()),
+        (Some(false), ReleaseGates::tests_with_go_native_execution()),
+        (
+            Some(true),
+            ReleaseGates::tests_without_go_native_execution(),
+        ),
+        (Some(true), ReleaseGates::RELEASE),
+    ] {
         let mut f = fixture().await;
-        if flag == Some(true) {
-            f.supervisor.release = ReleaseGates::RELEASE;
-        }
+        f.supervisor.release = gates;
         let mut peer = Peer::new(&mut f, flag).await;
         assert!(
             !peer
@@ -204,7 +210,7 @@ async fn g2_596_legacy_and_release_keep_stop() {
                 .iter()
                 .any(|c| c == RECONCILE)
         );
-        if flag != Some(true) {
+        if gates.go_native_execution() {
             let (delivery, got) = peer.offer(&mut f).await;
             assert_eq!(got, None);
             let req = request(&delivery, &peer.attached);

@@ -245,7 +245,7 @@ async fn start_producer_disabled_and_unapproved_leave_no_work() {
         testkit::reserve_native_start(
             &f.pool,
             &f.hub.registry,
-            ReleaseGates::RELEASE,
+            ReleaseGates::tests_without_go_native_execution(),
             &approved,
             &LimitsConfig::default()
         )
