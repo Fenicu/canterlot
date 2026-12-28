@@ -4,6 +4,7 @@
 pub mod auth;
 pub mod auth_cli;
 pub mod catalog;
+mod database;
 pub mod events;
 pub mod failure;
 pub mod go_catalog;
@@ -291,7 +292,8 @@ pub async fn discover_with_cache(
     discover_within_with_cache(cfg, data_dir, cache, go_in_memory, DISCOVER_LIMIT).await
 }
 
-/// Отмена по сроку безопасна: брошенный процесс снимают EOF stdin и SIGTERM при `Drop`.
+/// При отмене сервер получает EOF и SIGTERM. Запись об использовании базы
+/// сохраняется, пока не подтверждён выход ребёнка.
 pub async fn discover_within(
     cfg: &OpenCodeConfig,
     data_dir: &Path,
@@ -323,6 +325,11 @@ async fn discover_inner(
     let env = prepared_env(cfg, &layout, layout.tmp())
         .await
         .map_err(DiscoverError::DataRoot)?;
+    let _admission = database::Startup::new(&layout.data_home(), database::Access::Ordinary)
+        .map_err(|_| {
+            tracing::debug!(kind = database::BUSY, "OpenCode database busy");
+            DiscoverError::Catalog
+        })?;
     let version = version::check_with_cache(
         &cfg.executable,
         &env,
@@ -1390,6 +1397,7 @@ impl OpenCodeAdapter {
         let native = self.native_go.as_ref().ok_or(native_go::UNAVAILABLE)?;
         let root = native.root_path()?.to_path_buf();
         native_go::prepare_env(
+            native.layout.clone(),
             self.cfg.clone(),
             root,
             native.parent_env(),
@@ -1442,12 +1450,43 @@ impl OpenCodeAdapter {
         })
     }
 
-    async fn native_start_preflight(&mut self, spec: &StartSpec) -> Result<(), AdapterError> {
+    fn database_access(&self) -> Result<Option<database::Access>, &'static str> {
+        if let Some(native) = &self.native_go {
+            if !native.layout.worker() {
+                return Ok(None);
+            }
+            let pin = native.binding();
+            return database::Access::native(&pin.native_profile_id, &pin.native_revision)
+                .map(Some)
+                .map_err(|_| database::BUSY);
+        }
+        Ok(self
+            .go_profile
+            .is_none()
+            .then_some(database::Access::Ordinary))
+    }
+
+    async fn native_start_preflight(
+        &mut self,
+        spec: &StartSpec,
+    ) -> Result<Option<database::Startup>, AdapterError> {
         let lease = self
             .native_acquire()
             .await
             .map_err(AdapterError::StartFailed)?;
         let root = lease.profile().root.clone();
+        let layout = lease.profile().layout.clone();
+        let startup = if layout.worker() {
+            let profile = lease.profile();
+            let access = database::Access::native(&profile.native_profile_id, &profile.revision)
+                .map_err(|_| AdapterError::StartFailed(database::BUSY))?;
+            Some(
+                database::Startup::new(&root.join("data"), access)
+                    .map_err(|_| AdapterError::StartFailed(database::BUSY))?,
+            )
+        } else {
+            None
+        };
         // Разделяемый замок не держится через длинный запуск (`--version`, `wait_mcp`):
         // каждая последующая мутация берёт свой короткий допуск непосредственно перед HTTP.
         drop(lease);
@@ -1479,15 +1518,16 @@ impl OpenCodeAdapter {
         }
         match existing_baseline {
             None => {
-                let snapshot = native_go::snapshot_login(root.clone())
+                let snapshot = native_go::snapshot_login(root.clone(), layout.clone())
                     .await
                     .map_err(AdapterError::StartFailed)?;
                 if let Some(native) = self.native_go.as_mut() {
+                    native.layout = layout;
                     native.set_start_context(root, snapshot);
                 }
             }
             Some(baseline) if baseline.connection_witness().is_some() => {
-                native_go::verify_login(root, baseline)
+                native_go::verify_login(root, layout, baseline)
                     .await
                     .map_err(AdapterError::StartFailed)?;
             }
@@ -1495,7 +1535,7 @@ impl OpenCodeAdapter {
                 return Err(AdapterError::StartFailed(native_go::LOGIN_INVALID));
             }
         }
-        Ok(())
+        Ok(startup)
     }
 
     /// Единая двухфазная граница нативной мутации: быстрая локальная проверка ->
@@ -2001,14 +2041,27 @@ impl OpenCodeAdapter {
         } else {
             None
         };
+        let access = self.database_access().map_err(AdapterError::StartFailed)?;
+        if matches!(access, Some(database::Access::Native(..))) {
+            self.native_acquire()
+                .await
+                .map_err(AdapterError::StartFailed)?;
+        }
         let mut proc =
-            match ServerProcess::spawn(&self.cfg.executable, &spec.workdir, env, group).await {
+            match ServerProcess::spawn_as(&self.cfg.executable, &spec.workdir, env, group, access)
+                .await
+            {
                 Ok(proc) => proc,
                 Err(error) => {
                     // Ошибка Tokio после создания ребёнка оставляет prepared guard:
                     // снимать его без доказанного отсутствия процесса нельзя.
                     drop(pending_guard);
                     return Err(AdapterError::StartFailed(match error {
+                        process::LaunchError::Spawn(error)
+                            if error.kind() == std::io::ErrorKind::WouldBlock =>
+                        {
+                            database::BUSY
+                        }
                         process::LaunchError::Spawn(_) => "cli_launch_failed",
                         _ => "server_not_ready",
                     }));
@@ -2752,9 +2805,11 @@ impl OpenCodeAdapter {
             self.build_go_config(binding, &spec.model)
                 .map_err(AdapterError::StartFailed)?;
         }
-        if self.native_go.is_some() {
-            self.native_start_preflight(spec).await?;
-        }
+        let _native_start = if self.native_go.is_some() {
+            self.native_start_preflight(spec).await?
+        } else {
+            None
+        };
         let mut env = if self.native_go.is_some() {
             self.native_environment()
                 .await
@@ -2781,11 +2836,21 @@ impl OpenCodeAdapter {
         } else {
             self.cli_version_cache.as_deref()
         };
-        let version = version::check_with_cache(
+        let access = self.database_access().map_err(AdapterError::StartFailed)?;
+        let _ordinary_start = if access == Some(database::Access::Ordinary) {
+            Some(
+                database::Startup::new(&self.layout().data_home(), database::Access::Ordinary)
+                    .map_err(|_| AdapterError::StartFailed(database::BUSY))?,
+            )
+        } else {
+            None
+        };
+        let version = version::check_as(
             &self.cfg.executable,
             &env,
             self.cli_version_probe,
             version_cache,
+            access,
         )
         .await
         .map_err(version_failure)?;
@@ -2985,6 +3050,15 @@ impl OpenCodeAdapter {
             let session = self.session.clone();
             self.native_precheck_only(Some(&session)).await?;
         }
+        let _restart =
+            if let Some(access @ database::Access::Native(..)) = self.database_access()? {
+                Some(
+                    database::Startup::new(&self.layout().data_home(), access)
+                        .map_err(|_| database::BUSY)?,
+                )
+            } else {
+                None
+            };
         // Новый каталог и конфигурация готовятся до остановки старого процесса.
         let (env, password) = self
             .launch_env(target_instructions, false, target_model)

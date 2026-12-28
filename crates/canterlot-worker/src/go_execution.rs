@@ -16,8 +16,8 @@ use crate::{
     go_profiles::{GoProfileError, GoProfiles},
     machine::go_native::{
         ExecutionProfileLeaseError, NativeProfile, NativeProfileExecutionLease,
-        acquire_profile_execution_lease, check_root_policy, common_root_anchor,
-        lexical_root_conflicts, read_persisted_native_identity,
+        acquire_profile_execution_lease, layout_anchor, layout_conflicts,
+        read_persisted_native_identity, resolved_profiles,
     },
 };
 
@@ -296,35 +296,25 @@ fn verified_native_identity(
         .go_profiles
         .get(name)
         .ok_or(LocalNativeBindingError::ConfigMismatch)?;
-    let root = configured
-        .root_path()
-        .ok_or(LocalNativeBindingError::ConfigMismatch)?;
     let harness = configured
         .harness()
         .ok_or(LocalNativeBindingError::ConfigMismatch)?;
-    let roots: Vec<(String, PathBuf)> = config
-        .go_profiles
-        .iter()
-        .filter_map(|(name, cfg)| {
-            cfg.harness()?;
-            Some((name.clone(), cfg.root_path()?.to_path_buf()))
-        })
-        .collect();
-    if lexical_root_conflicts(&roots).contains(name) {
+    let resolved = resolved_profiles(config);
+    let (root, layout) = resolved
+        .get(name)
+        .ok_or(LocalNativeBindingError::ConfigMismatch)?;
+    if resolved.len() != config.go_profiles.len() || layout_conflicts(&resolved).contains(name) {
         return Err(LocalNativeBindingError::RootInvalid);
     }
-    let all_roots: Vec<PathBuf> = roots.into_iter().map(|(_, root)| root).collect();
-    let anchor = common_root_anchor(&all_roots).ok_or(LocalNativeBindingError::RootInvalid)?;
+    let anchor = layout_anchor(&resolved).ok_or(LocalNativeBindingError::RootInvalid)?;
     let identity = read_persisted_native_identity(&config.data_dir, name)
         .map_err(|_| LocalNativeBindingError::IdentityUnavailable)?;
-    if identity.profile_name != name || identity.harness != harness || identity.root != root {
+    if identity.profile_name != name || identity.harness != harness || identity.root != *root {
         return Err(LocalNativeBindingError::IdentityMismatch);
     }
-    let policy = check_root_policy(harness, root, &anchor, Some(identity.root_identity));
-    if !policy.valid || policy.binding != Some(identity.root_identity) {
-        return Err(LocalNativeBindingError::RootInvalid);
-    }
-    Ok(NativeProfile {
+    let profile = NativeProfile {
+        layout: layout.clone(),
+        pin: identity.pin,
         profile_name: name.to_owned(),
         harness: harness.to_owned(),
         root: identity.root,
@@ -333,7 +323,11 @@ fn verified_native_identity(
         native_profile_id: identity.native_profile_id,
         root_identity: Some(identity.root_identity),
         usable: true,
-    })
+    };
+    if !layout.check_worker(config, root) || !profile.checked(&anchor) {
+        return Err(LocalNativeBindingError::RootInvalid);
+    }
+    Ok(profile)
 }
 
 pub(crate) fn has_verified_native_identity(config: &WorkerConfig) -> bool {

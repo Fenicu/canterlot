@@ -35,9 +35,7 @@ use crate::{
         LocalNativeBindingError, LocalNativeExecutionProfile,
         acquire_local_native_execution_profile,
     },
-    machine::go_native::{
-        LoginEvidence, PrimaryDatabaseIdentity, evidence_with_database, observe_primary_database,
-    },
+    machine::go_native::{Layout, LoginEvidence, PrimaryDatabaseIdentity},
 };
 
 pub(super) const LOGIN_MISSING: &str = "native_go_login_missing";
@@ -217,6 +215,7 @@ pub(super) struct NativeGoProfile {
     config: Arc<WorkerConfig>,
     binding: GoNativeExecutionBinding,
     inherited_env: Option<Vec<(OsString, OsString)>>,
+    pub(super) layout: Layout,
     root: Option<PathBuf>,
     baseline: Option<NativeLoginBaseline>,
     invalidated: Option<&'static str>,
@@ -232,6 +231,7 @@ impl NativeGoProfile {
             config,
             binding,
             inherited_env,
+            layout: Layout::Home,
             root: None,
             baseline: None,
             invalidated: None,
@@ -387,8 +387,12 @@ fn observe_stamp_sync(root: &Path) -> Result<Option<Vec<u8>>, &'static str> {
     Ok(Some(bytes))
 }
 
-fn legacy_auth_present(root: &Path) -> Result<bool, &'static str> {
-    let auth = root.join(".local/share/opencode/auth.json");
+fn legacy_auth_present(root: &Path, layout: &Layout) -> Result<bool, &'static str> {
+    let auth = root.join(if layout.worker() {
+        "data/opencode/auth.json"
+    } else {
+        ".local/share/opencode/auth.json"
+    });
     match fs::symlink_metadata(&auth) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Ok(meta) => {
@@ -407,8 +411,14 @@ fn legacy_auth_present(root: &Path) -> Result<bool, &'static str> {
     }
 }
 
-fn primary_database_identity(root: &Path) -> Result<PrimaryDatabaseIdentity, &'static str> {
-    match observe_primary_database("opencode", root).map_err(|_| LOGIN_INVALID)? {
+fn primary_database_identity(
+    root: &Path,
+    layout: &Layout,
+) -> Result<PrimaryDatabaseIdentity, &'static str> {
+    match layout
+        .database("opencode", root)
+        .map_err(|_| LOGIN_INVALID)?
+    {
         Some(identity) => Ok(identity),
         None => Err(LOGIN_INVALID),
     }
@@ -421,9 +431,9 @@ struct LoginObservation {
     evidence: LoginEvidence,
 }
 
-fn observe_login_sync(root: &Path) -> Result<LoginObservation, &'static str> {
-    let legacy_auth = legacy_auth_present(root)?;
-    let database = primary_database_identity(root)?;
+fn observe_login_sync(root: &Path, layout: &Layout) -> Result<LoginObservation, &'static str> {
+    let legacy_auth = legacy_auth_present(root, layout)?;
+    let database = primary_database_identity(root, layout)?;
     let state = NativeLoginState {
         legacy_auth,
         database,
@@ -434,7 +444,7 @@ fn observe_login_sync(root: &Path) -> Result<LoginObservation, &'static str> {
     let stamp = observe_stamp_sync(root)?;
     // Стабильная часть сохраняет все небазовые метаданные для сверки запуска;
     // полная примета добавляет только наличие и dev/ino основной базы SQLite.
-    let (stable, evidence) = evidence_with_database("opencode", root, Some(database));
+    let (stable, evidence) = layout.evidence("opencode", root, Some(database));
     Ok(LoginObservation {
         state,
         stamp,
@@ -443,8 +453,8 @@ fn observe_login_sync(root: &Path) -> Result<LoginObservation, &'static str> {
     })
 }
 
-fn inspect_login_sync(root: &Path) -> Result<NativeLoginBaseline, &'static str> {
-    let observed = observe_login_sync(root)?;
+fn inspect_login_sync(root: &Path, layout: &Layout) -> Result<NativeLoginBaseline, &'static str> {
+    let observed = observe_login_sync(root, layout)?;
     Ok(NativeLoginBaseline {
         state: observed.state,
         stamp: observed.stamp,
@@ -455,14 +465,21 @@ fn inspect_login_sync(root: &Path) -> Result<NativeLoginBaseline, &'static str> 
 }
 
 /// Снять начальный снимок входа из подготовленного корня, не читая вход и базу.
-pub(super) async fn snapshot_login(root: PathBuf) -> Result<NativeLoginBaseline, &'static str> {
-    tokio::task::spawn_blocking(move || inspect_login_sync(&root))
+pub(super) async fn snapshot_login(
+    root: PathBuf,
+    layout: Layout,
+) -> Result<NativeLoginBaseline, &'static str> {
+    tokio::task::spawn_blocking(move || inspect_login_sync(&root, &layout))
         .await
         .map_err(|_| LOGIN_MISSING)?
 }
 
-fn verify_login_sync(root: &Path, baseline: &NativeLoginBaseline) -> Result<(), &'static str> {
-    let current = inspect_login_sync(root)?;
+fn verify_login_sync(
+    root: &Path,
+    layout: &Layout,
+    baseline: &NativeLoginBaseline,
+) -> Result<(), &'static str> {
+    let current = inspect_login_sync(root, layout)?;
     if !baseline.same_login(&current) {
         return Err(LOGIN_CHANGED);
     }
@@ -472,9 +489,10 @@ fn verify_login_sync(root: &Path, baseline: &NativeLoginBaseline) -> Result<(), 
 /// Повторно сверить вход, его метаданные и типизированную примету базы с исходным снимком.
 pub(super) async fn verify_login(
     root: PathBuf,
+    layout: Layout,
     baseline: NativeLoginBaseline,
 ) -> Result<(), &'static str> {
-    tokio::task::spawn_blocking(move || verify_login_sync(&root, &baseline))
+    tokio::task::spawn_blocking(move || verify_login_sync(&root, &layout, &baseline))
         .await
         .map_err(|_| LOGIN_CHANGED)?
 }
@@ -488,7 +506,8 @@ fn check_local_with_lease_sync(
     if lease.profile().root != ctx.root {
         return Err(NativeRefusal::sticky("local_native_identity_mismatch"));
     }
-    let current = inspect_login_sync(&ctx.root).map_err(NativeRefusal::sticky)?;
+    let current =
+        inspect_login_sync(&ctx.root, &lease.profile().layout).map_err(NativeRefusal::sticky)?;
     if !ctx.baseline.confirm_compatible(&current) {
         return Err(NativeRefusal::sticky(LOGIN_CHANGED));
     }
@@ -563,6 +582,14 @@ pub(super) async fn finalize_mutation_permit(
 ) -> Result<(NativeMutationPermit, NativeLoginBaseline), NativeRefusal> {
     tokio::task::spawn_blocking(move || {
         let (lease, current) = check_local_with_lease_sync(&ctx, Some(&precheck_observed))?;
+        if !crate::machine::go_native::worker_connection_matches(
+            &ctx.config.data_dir,
+            lease.profile(),
+            &verified.connection_witness,
+            None,
+        ) {
+            return Err(NativeRefusal::sticky(CONNECTIONS_CHANGED));
+        }
         let confirmed = current.with_witness(verified.connection_witness);
         Ok((NativeMutationPermit { _lease: lease }, confirmed))
     })
@@ -606,7 +633,8 @@ fn fresh_tmp_dir(exec_dir: &Path) -> Result<PathBuf, &'static str> {
     Err(LAYOUT_FAILED)
 }
 
-fn native_env(
+pub(super) fn native_env(
+    layout: &Layout,
     parent: &[(OsString, OsString)],
     root: &Path,
     tmp: &Path,
@@ -625,24 +653,28 @@ fn native_env(
             env.push((name.clone(), value.clone()));
         }
     }
+    let (config, data, state, cache) = if let Layout::Worker { config, .. } = layout {
+        let data = DataLayout::for_profile(root.to_owned());
+        (
+            config.parent().expect("absolute config").to_owned(),
+            data.data_home(),
+            data.state_home(),
+            data.cache_home(),
+        )
+    } else {
+        (
+            root.join(".config"),
+            root.join(".local/share"),
+            root.join(".local/state"),
+            root.join(".cache"),
+        )
+    };
     env.extend([
         ("HOME".into(), root.as_os_str().to_owned()),
-        (
-            "XDG_CONFIG_HOME".into(),
-            root.join(".config").into_os_string(),
-        ),
-        (
-            "XDG_DATA_HOME".into(),
-            root.join(".local/share").into_os_string(),
-        ),
-        (
-            "XDG_STATE_HOME".into(),
-            root.join(".local/state").into_os_string(),
-        ),
-        (
-            "XDG_CACHE_HOME".into(),
-            root.join(".cache").into_os_string(),
-        ),
+        ("XDG_CONFIG_HOME".into(), config.into_os_string()),
+        ("XDG_DATA_HOME".into(), data.into_os_string()),
+        ("XDG_STATE_HOME".into(), state.into_os_string()),
+        ("XDG_CACHE_HOME".into(), cache.into_os_string()),
         ("TMPDIR".into(), tmp.as_os_str().to_owned()),
         ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
         ("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into()),
@@ -651,6 +683,7 @@ fn native_env(
 }
 
 fn prepare_env_sync(
+    mode: &Layout,
     cfg: &OpenCodeConfig,
     root: &Path,
     parent: &[(OsString, OsString)],
@@ -662,17 +695,18 @@ fn prepare_env_sync(
         LayoutError::Io(_) => "data_root_failed",
     })?;
     let tmp = fresh_tmp_dir(exec_dir)?;
-    Ok(native_env(parent, root, &tmp))
+    Ok(native_env(mode, parent, root, &tmp))
 }
 
 /// Подготовить чистое окружение профиля с отдельным временным каталогом.
 pub(super) async fn prepare_env(
+    mode: Layout,
     cfg: OpenCodeConfig,
     root: PathBuf,
     parent: Vec<(OsString, OsString)>,
     exec_dir: PathBuf,
 ) -> Result<Vec<(OsString, OsString)>, &'static str> {
-    tokio::task::spawn_blocking(move || prepare_env_sync(&cfg, &root, &parent, &exec_dir))
+    tokio::task::spawn_blocking(move || prepare_env_sync(&mode, &cfg, &root, &parent, &exec_dir))
         .await
         .map_err(|_| LAYOUT_FAILED)?
 }

@@ -715,6 +715,9 @@ pub fn load(path: &Path) -> Result<WorkerConfig, ConfigError> {
 pub struct NativeGoProfileConfig {
     #[serde(default)]
     pub opencode_home: Option<PathBuf>,
+    /// Использовать уже подготовленные данные обычного OpenCode воркера.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub opencode_worker_data: bool,
     #[serde(default)]
     pub pi_home: Option<PathBuf>,
     pub revision: String,
@@ -723,9 +726,13 @@ pub struct NativeGoProfileConfig {
 
 impl NativeGoProfileConfig {
     pub fn harness(&self) -> Option<&'static str> {
-        match (&self.opencode_home, &self.pi_home) {
-            (Some(_), None) => Some("opencode"),
-            (None, Some(_)) => Some("pi"),
+        match (
+            &self.opencode_home,
+            &self.pi_home,
+            self.opencode_worker_data,
+        ) {
+            (Some(_), None, false) | (None, None, true) => Some("opencode"),
+            (None, Some(_), false) => Some("pi"),
             _ => None,
         }
     }
@@ -748,7 +755,7 @@ impl fmt::Debug for NativeGoProfileConfig {
     }
 }
 
-fn valid_go_root(root: &Path) -> bool {
+pub(crate) fn valid_go_root(root: &Path) -> bool {
     if !root.is_absolute() || root.file_name().is_none() {
         return false;
     }
@@ -767,30 +774,25 @@ fn validate_go_profiles(config: &WorkerConfig) -> Result<(), ()> {
         return Ok(());
     }
     let mut usage_sources = BTreeSet::new();
-    let mut roots: Vec<&Path> = Vec::new();
+    let mut worker_data = false;
     for (name, profile) in &config.go_profiles {
         if !canterlot_proto::limits::valid_account(name)
             || !canterlot_proto::limits::valid_account(&profile.usage_source)
             || !crate::go_profiles::canonical_uuid(&profile.revision)
+            || !usage_sources.insert(profile.usage_source.as_str())
+            || profile.harness().is_none()
+            || (profile.opencode_worker_data && worker_data)
+            || profile.root_path().is_some_and(|root| !valid_go_root(root))
         {
             return Err(());
         }
-        let Some(root) = profile.root_path() else {
-            return Err(());
-        };
-        if !valid_go_root(root) {
-            return Err(());
-        }
-        if roots
-            .iter()
-            .any(|other| *other == root || root.starts_with(other) || other.starts_with(root))
-        {
-            return Err(());
-        }
-        if !usage_sources.insert(profile.usage_source.as_str()) {
-            return Err(());
-        }
-        roots.push(root);
+        worker_data |= profile.opencode_worker_data;
+    }
+    let resolved = crate::machine::go_native::resolved_profiles(config);
+    if resolved.len() != config.go_profiles.len()
+        || !crate::machine::go_native::layout_conflicts(&resolved).is_empty()
+    {
+        return Err(());
     }
     Ok(())
 }

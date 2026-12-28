@@ -539,6 +539,7 @@ fn configure_native(config: &mut crate::config::WorkerConfig) -> tempfile::TempD
     config.go_profiles.insert(
         "demo-native".into(),
         NativeGoProfileConfig {
+            opencode_worker_data: false,
             opencode_home: Some(profile_root),
             pi_home: None,
             revision: id(8),

@@ -274,6 +274,10 @@ impl Rig {
     }
 
     pub async fn start(&self, configured: bool) -> Worker {
+        self.start_layout(configured, false).await
+    }
+
+    pub async fn start_layout(&self, configured: bool, worker_data: bool) -> Worker {
         canterlot_worker::tls::install_crypto_provider();
         let (hub, store) = ProtocolHub::start(Behavior {
             capabilities: [
@@ -324,6 +328,41 @@ usage_source = "secondary"
             String::new()
         };
 
+        let (profiles, home, xdg, extra) = if worker_data {
+            let root = pi.join(".local/state/worker/opencode");
+            let config = pi.join(".config/opencode");
+            for dir in [
+                root.join("data/opencode"),
+                root.join("cache"),
+                root.join("state"),
+                root.join("tmp"),
+                config.clone(),
+                pi.join(".pi/agent"),
+            ] {
+                fs::create_dir_all(&dir).unwrap();
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            }
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
+            fs::write(root.join("data/opencode/fixture-login"), "ready-main").unwrap();
+            fs::write(root.join("data/opencode/opencode.db"), "fixture").unwrap();
+            let profiles = profiles.replace(
+                &format!("opencode_home = \"{}\"", main.display()),
+                "opencode_worker_data = true",
+            );
+            (
+                profiles,
+                pi.clone(),
+                pi.join(".config"),
+                format!("data_root = \"{}\"", root.display()),
+            )
+        } else {
+            (
+                profiles,
+                p.join("unrelated"),
+                p.join("unrelated/config"),
+                String::new(),
+            )
+        };
         let config_path = p.join("worker.toml");
         fs::write(
             &config_path,
@@ -349,7 +388,8 @@ codexbar_path = "{root}/bin/codexbar"
 [opencode]
 account = "legacy"
 executable = "{root}/bin/opencode"
-owner_config = "{root}/unrelated/config/opencode"
+owner_config = "{xdg}/opencode"
+{extra}
 
 [pi]
 executable = "{root}/bin/pi"
@@ -363,6 +403,7 @@ executable = "{root}/bin/claude"
 
 {profiles}
 "#,
+                xdg = xdg.display(),
                 hub = fleet.hub_url,
                 ca = fleet.ca_cert.display(),
                 token = fleet.token_file.display(),
@@ -381,8 +422,8 @@ executable = "{root}/bin/claude"
             .arg(config_path)
             .env_clear()
             .env("PATH", p.join("bin"))
-            .env("HOME", p.join("unrelated"))
-            .env("XDG_CONFIG_HOME", p.join("unrelated/config"))
+            .env("HOME", home)
+            .env("XDG_CONFIG_HOME", xdg)
             .env("XDG_DATA_HOME", p.join("unrelated/data"))
             .env("XDG_STATE_HOME", p.join("unrelated/state"))
             .env("XDG_CACHE_HOME", p.join("unrelated/cache"))

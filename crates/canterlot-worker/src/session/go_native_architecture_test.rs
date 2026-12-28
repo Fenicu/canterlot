@@ -218,6 +218,7 @@ async fn held_idle_check_timeout_withdraws_only_its_ready_across_reconnect_and_d
     config.go_profiles.insert(
         "pi-native".into(),
         NativeGoProfileConfig {
+            opencode_worker_data: false,
             opencode_home: None,
             pi_home: Some(pi_root.clone()),
             revision: "00000000-0000-0000-0000-000000000022".into(),
@@ -677,6 +678,7 @@ async fn retained_live_baseline_change_on_refresh_revokes_pi_before_new_ready() 
     config.go_profiles.insert(
         "pi-native".into(),
         NativeGoProfileConfig {
+            opencode_worker_data: false,
             opencode_home: None,
             pi_home: Some(root.clone()),
             revision: "00000000-0000-0000-0000-000000000022".into(),

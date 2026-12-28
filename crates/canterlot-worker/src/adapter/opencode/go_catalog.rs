@@ -340,6 +340,7 @@ async fn fetch_until_quiet(
     http: &Http,
     deadline: TokioInstant,
     session: &mut Option<String>,
+    allow_session: bool,
 ) -> Result<Vec<GoLaunchModel>, OpenCodeCatalogError> {
     let mut last: Option<Vec<GoLaunchModel>> = None;
     let mut changed_at = TokioInstant::now();
@@ -360,7 +361,7 @@ async fn fetch_until_quiet(
         } else {
             last = None;
             changed_at = TokioInstant::now();
-            if session.is_none() {
+            if allow_session && session.is_none() {
                 let remaining = deadline.saturating_duration_since(TokioInstant::now());
                 if remaining.is_zero() {
                     return Err(OpenCodeCatalogError::Uncertain);
@@ -387,7 +388,7 @@ async fn fetch_go_models(
     deadline: TokioInstant,
 ) -> Result<Vec<GoLaunchModel>, OpenCodeCatalogError> {
     let mut session: Option<String> = None;
-    let result = fetch_until_quiet(http, deadline, &mut session).await;
+    let result = fetch_until_quiet(http, deadline, &mut session, true).await;
     if let Some(id) = session.take() {
         let _ = http
             .delete(&format!("/api/session/{id}"), &[], REQUEST_WAIT)
@@ -581,42 +582,6 @@ fn cancel_requested(cancel: &mut watch::Receiver<bool>) -> bool {
     cancel.has_changed().is_err()
 }
 
-fn native_opencode_env(
-    parent: &[(OsString, OsString)],
-    root: &Path,
-    tmp: &Path,
-) -> Vec<(OsString, OsString)> {
-    let mut env = Vec::new();
-    for (name, value) in parent {
-        if value.is_empty() {
-            continue;
-        }
-        let key = name.to_string_lossy();
-        if matches!(
-            key.as_ref(),
-            "PATH" | "USER" | "LOGNAME" | "LANG" | "LANGUAGE" | "TERM" | "TZ" | "CARGO_BUILD_JOBS"
-        ) || key.starts_with("LC_")
-        {
-            env.push((name.clone(), value.clone()));
-        }
-    }
-    let config_home = root.join(".config");
-    let data_home = root.join(".local/share");
-    let state_home = root.join(".local/state");
-    let cache_home = root.join(".cache");
-    env.extend([
-        ("HOME".into(), root.as_os_str().to_owned()),
-        ("XDG_CONFIG_HOME".into(), config_home.into_os_string()),
-        ("XDG_DATA_HOME".into(), data_home.into_os_string()),
-        ("XDG_STATE_HOME".into(), state_home.into_os_string()),
-        ("XDG_CACHE_HOME".into(), cache_home.into_os_string()),
-        ("TMPDIR".into(), tmp.as_os_str().to_owned()),
-        ("OPENCODE_DISABLE_AUTOUPDATE".into(), "1".into()),
-        ("OPENCODE_DISABLE_PROJECT_CONFIG".into(), "1".into()),
-    ]);
-    env
-}
-
 fn prepare_native_dirs(work_dir: &Path) -> Result<(PathBuf, PathBuf), OpenCodeCatalogError> {
     let cwd = work_dir.join("cwd");
     let tmp = work_dir.join("tmp");
@@ -638,9 +603,13 @@ struct DatabaseObservation {
     ino: u64,
 }
 
+#[cfg(test)]
 fn observe_database_sync(root: &Path) -> Result<DatabaseObservation, OpenCodeCatalogError> {
-    let path = root.join(".local/share/opencode").join("opencode.db");
-    match fs::symlink_metadata(&path) {
+    observe_database_path(&root.join(".local/share/opencode/opencode.db"))
+}
+
+fn observe_database_path(path: &Path) -> Result<DatabaseObservation, OpenCodeCatalogError> {
+    match fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
                 return Err(OpenCodeCatalogError::Stale);
@@ -677,7 +646,7 @@ async fn observe_database(root: PathBuf) -> Result<DatabaseObservation, OpenCode
         if let Some(hook) = hook {
             hook();
         }
-        observe_database_sync(&root)
+        observe_database_path(&root)
     })
     .await
     .map_err(|_| OpenCodeCatalogError::Uncertain)?
@@ -703,7 +672,7 @@ pub(crate) struct PreparedOpenCodeCatalog {
 /// одном и том же процессе профиля; примета подключений остаётся внутренней.
 pub(crate) async fn probe_prepared_models(
     cfg: &OpenCodeConfig,
-    root: &Path,
+    profile: &crate::machine::go_native::NativeProfile,
     work_dir: &Path,
     mut cancel: watch::Receiver<bool>,
 ) -> Result<PreparedOpenCodeCatalog, OpenCodeCatalogError> {
@@ -718,16 +687,49 @@ pub(crate) async fn probe_prepared_models(
         return Err(OpenCodeCatalogError::Uncertain);
     }
     let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
-    let mut env = native_opencode_env(&parent, root, &tmp);
+    let root = &profile.root;
+    let mut env = super::native_go::native_env(&profile.layout, &parent, root, &tmp);
+    let (access, _startup) = if profile.layout.worker() {
+        let access = super::database::Access::native(&profile.native_profile_id, &profile.revision)
+            .map_err(|_| OpenCodeCatalogError::Stale)?;
+        let startup = super::database::Startup::new(&root.join("data"), access).map_err(|_| {
+            tracing::debug!(kind = super::database::BUSY, "OpenCode database busy");
+            OpenCodeCatalogError::Stale
+        })?;
+        let version = tokio::select! {
+            result = version::check_as(&cfg.executable,&env,DEFAULT_PROBE_DEADLINE,None,Some(access)) =>
+                result.map_err(|_| OpenCodeCatalogError::Uncertain)?,
+            _ = wait_cancel(&mut cancel) => return Err(OpenCodeCatalogError::Uncertain),
+        };
+        // Те же ограничения на фоновые плагины и автосжатие, что у чата
+        // этого закрепления. Проба никогда не выбирает и не изменяет сессию.
+        let layer = mcp::probe_config_content(LayerPolicy::for_version(&version))
+            .ok_or(OpenCodeCatalogError::Uncertain)?;
+        let mut content: Value =
+            serde_json::from_str(&layer).map_err(|_| OpenCodeCatalogError::Uncertain)?;
+        content["compaction"] = json!({"auto":false});
+        env.push(("OPENCODE_CONFIG_CONTENT".into(), content.to_string().into()));
+        (Some(access), Some(startup))
+    } else {
+        (None, None)
+    };
     let password = format!("opencode-native-{}", Uuid::now_v7());
     env.push(("OPENCODE_PASSWORD".into(), password.clone().into()));
-    let root_path = root.to_path_buf();
+    let root_path = root.join(if profile.layout.worker() {
+        "data/opencode/opencode.db"
+    } else {
+        ".local/share/opencode/opencode.db"
+    });
     let before_database = observe_database(root_path.clone()).await?;
     if cancel_requested(&mut cancel) {
         return Err(OpenCodeCatalogError::Uncertain);
     }
-    let mut proc = match ServerProcess::spawn_probe_once(&cfg.executable, &cwd, &env) {
+    let mut proc = match ServerProcess::spawn_probe_once(access, &cfg.executable, &cwd, &env) {
         Ok(proc) => proc,
+        Err(LaunchError::Spawn(error)) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            tracing::debug!(kind = super::database::BUSY, "OpenCode database busy");
+            return Err(OpenCodeCatalogError::Stale);
+        }
         Err(LaunchError::Spawn(error)) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(OpenCodeCatalogError::Missing);
         }
@@ -756,7 +758,12 @@ pub(crate) async fn probe_prepared_models(
             }
             let connection_witness = auth::connection_witness(&integration)
                 .ok_or(OpenCodeCatalogError::Uncertain)?;
-            let models = fetch_go_models(&http, TokioInstant::now() + MODEL_DEADLINE).await?;
+            let deadline = TokioInstant::now() + MODEL_DEADLINE;
+            let models = if profile.layout.worker() {
+                fetch_until_quiet(&http, deadline, &mut None, false).await?
+            } else {
+                fetch_go_models(&http, deadline).await?
+            };
             if models.is_empty() {
                 return Err(OpenCodeCatalogError::Uncertain);
             }
@@ -777,12 +784,19 @@ pub(crate) async fn probe_prepared_models(
         Some(observe_database(post_root).await)
     };
     let teardown = async {
-        if timeout(STOP_GRACE, proc.wait()).await.is_err() {
-            proc.signal(rustix::process::Signal::KILL);
-            let _ = timeout(KILL_WAIT, proc.wait()).await;
-        }
+        let status = match timeout(STOP_GRACE, proc.wait()).await {
+            Ok(status) => status,
+            Err(_) => {
+                proc.signal(rustix::process::Signal::KILL);
+                timeout(KILL_WAIT, proc.wait()).await.ok().flatten()
+            }
+        };
+        proc.exit_verified(status)
     };
-    let (post_result, ()) = tokio::join!(post, teardown);
+    let (post_result, gone) = tokio::join!(post, teardown);
+    if !gone {
+        return Err(OpenCodeCatalogError::Uncertain);
+    }
     if let Some(observed) = post_result {
         match observed {
             Ok(observed) if observed == before_database => {}
@@ -824,11 +838,15 @@ pub(crate) async fn probe_prepared_models(
         }
         Err(error) => return Err(error),
     };
-    let witness = format!(
-        "{}:{}",
-        connection_witness,
-        database_witness_suffix(final_database)
-    );
+    let witness = if profile.layout.worker() {
+        connection_witness
+    } else {
+        format!(
+            "{}:{}",
+            connection_witness,
+            database_witness_suffix(final_database)
+        )
+    };
     let database = if final_database.present {
         PrimaryDatabaseIdentity::Present {
             dev: final_database.dev,
@@ -1066,7 +1084,19 @@ mod tests {
             hooks: NativeProbeTestHooks,
         ) -> Result<PreparedOpenCodeCatalog, OpenCodeCatalogError> {
             let probe = async {
-                let probe = probe_prepared_models(&self.cfg, &self.root, &self.work, receiver);
+                let profile = crate::machine::go_native::NativeProfile {
+                    root: self.root.clone(),
+                    harness: "opencode".into(),
+                    profile_name: "main".into(),
+                    revision: Uuid::new_v4().to_string(),
+                    usage_source: "main".into(),
+                    native_profile_id: Uuid::new_v4().to_string(),
+                    root_identity: None,
+                    usable: true,
+                    layout: Default::default(),
+                    pin: None,
+                };
+                let probe = probe_prepared_models(&self.cfg, &profile, &self.work, receiver);
                 match hooks.spawn_attempt {
                     Some(hook) => PROBE_SPAWN_ATTEMPT_HOOK.scope(hook, probe).await,
                     None => probe.await,

@@ -1,3 +1,4 @@
+use super::database::{self, Access};
 use std::ffi::OsString;
 use std::path::Path;
 use std::process::Stdio;
@@ -99,8 +100,18 @@ pub async fn check_with_cache(
     first: Duration,
     cache: Option<&Path>,
 ) -> Result<CliVersion, VersionError> {
+    check_as(executable, env, first, cache, Some(Access::Ordinary)).await
+}
+
+pub(super) async fn check_as(
+    executable: &Path,
+    env: &[(OsString, OsString)],
+    first: Duration,
+    cache: Option<&Path>,
+    access: Option<Access>,
+) -> Result<CliVersion, VersionError> {
     cached_check(executable, first, cache, &POLICY, |limit| {
-        check_within(executable, env, limit)
+        probe(executable, env, limit, access)
     })
     .await
 }
@@ -112,6 +123,15 @@ pub async fn check_within(
     env: &[(OsString, OsString)],
     limit: Duration,
 ) -> Result<CliVersion, VersionError> {
+    probe(executable, env, limit, Some(Access::Ordinary)).await
+}
+
+async fn probe(
+    executable: &Path,
+    env: &[(OsString, OsString)],
+    limit: Duration,
+    access: Option<Access>,
+) -> Result<CliVersion, VersionError> {
     let mut child = match spawn_with_retry_io(|| {
         let mut cmd = Command::new(executable);
         cmd.env_clear()
@@ -122,7 +142,7 @@ pub async fn check_within(
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .process_group(0);
-        async move { cmd.spawn() }
+        async move { database::spawn(env, access, || cmd.spawn(), tokio::process::Child::id) }
     })
     .await
     {

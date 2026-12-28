@@ -3550,6 +3550,7 @@ pub(crate) mod native_go_protocol_tests {
         config.go_profiles.insert(
             "open-launch".into(),
             NativeGoProfileConfig {
+                opencode_worker_data: false,
                 opencode_home: Some(profile_root),
                 pi_home: None,
                 revision: id(0x21),

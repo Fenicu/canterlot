@@ -1302,12 +1302,14 @@ impl PiAdapter {
                 .map_err(AdapterError::StartFailed)?
         };
         let (cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+        let isolated_home = pin.layout == crate::machine::go_native::Layout::PiAgent;
         let probe_result = go_catalog::probe_prepared_models_with_env(
             &self.cfg,
             &root,
             &probe_work,
             cancel_rx,
             Some(parent_env.clone()),
+            isolated_home,
         )
         .await;
         drop(cancel_tx);
@@ -1497,8 +1499,12 @@ impl PiAdapter {
             args.push(OsString::from("--session"));
             args.push(native.clone().into());
         }
-        let exec_env =
-            native_go::native_exec_env(&parent_env, &root, &layout.agent_dir, &layout.tmp);
+        let exec_env = native_go::native_exec_env(
+            &parent_env,
+            if isolated_home { &layout.tmp } else { &root },
+            &layout.agent_dir,
+            &layout.tmp,
+        );
         if let Err(code) = gate.revalidate().await {
             self.cleanup_native_start().await;
             return Err(AdapterError::StartFailed(code));

@@ -54,6 +54,8 @@ login = (
     json.loads(auth_text).get(provider, {}).get("key", "") if auth_text and cli == "node"
     else read(home / "fixture-login").strip()
 )
+if cli == "opencode" and env["XDG_DATA_HOME"]:
+    login = read(Path(env["XDG_DATA_HOME"]) / "opencode/fixture-login").strip() or login
 managed = any("fixture-usage-marker-" in value for value in (
     auth_text, config_text, os.environ.get("OPENCODE_CONFIG_CONTENT", ""),
 ))

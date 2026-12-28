@@ -640,6 +640,12 @@ async fn attempt(
             return LoginState::terminal("failed", "server_error");
         }
     };
+    let Ok(_admission) =
+        super::database::Startup::new(&layout.data_home(), super::database::Access::Ordinary)
+    else {
+        tracing::info!(kind = super::database::BUSY, "OpenCode database busy");
+        return LoginState::terminal("failed", "server_error");
+    };
     let cli_version = match crate::adapter::cli_version::remembered(&cfg.executable) {
         Some(version) => version,
         None => match version::check(&cfg.executable, &env).await {

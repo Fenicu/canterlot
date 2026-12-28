@@ -268,6 +268,7 @@ fn identity_merge_stages_then_fences_atomic_commit() {
         ));
     });
     let input = ProfileIdentityInput {
+        layout: &Layout::Home,
         data_dir: &data,
         profile_name: "main",
         harness: "opencode",

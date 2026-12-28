@@ -65,6 +65,7 @@ data_dir = "{}"
             config.go_profiles.insert(
                 name.to_owned(),
                 NativeGoProfileConfig {
+                    opencode_worker_data: false,
                     opencode_home: opencode.then(|| root.clone()),
                     pi_home: (!opencode).then_some(root),
                     revision: Uuid::new_v4().to_string(),

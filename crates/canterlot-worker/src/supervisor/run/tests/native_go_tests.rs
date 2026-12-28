@@ -65,6 +65,7 @@ impl Fixture {
                 "prepared-test".into(),
                 NativeGoProfileConfig {
                     pi_home: (harness == "pi").then(|| home.clone()),
+                    opencode_worker_data: false,
                     opencode_home: (harness == "opencode").then_some(home),
                     revision: Uuid::now_v7().to_string(),
                     usage_source: source.account.clone(),

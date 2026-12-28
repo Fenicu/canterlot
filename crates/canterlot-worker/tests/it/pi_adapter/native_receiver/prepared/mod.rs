@@ -9,6 +9,7 @@ mod local;
 mod reattach;
 mod regressions;
 mod session_replay;
+mod worker_data;
 use local::Local;
 
 const TARGET: usize = 1;

@@ -11,6 +11,7 @@ mod mutation_matrix;
 mod readiness;
 mod regressions;
 mod spawned;
+mod worker_data;
 use local::Local;
 
 const TARGET: usize = 0;

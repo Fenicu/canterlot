@@ -19,7 +19,7 @@ use canterlot_proto::{
 use canterlot_worker::session::CAPABILITY_GO_EXECUTION_V1;
 use prost::Message as _;
 use rig::{REVISIONS, Rig, Worker};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 const CAPABILITY_NATIVE_CATALOG: &str = "go_native_catalog_v1";
 
@@ -313,4 +313,62 @@ async fn empty_opencode_connections_leave_pi_catalog_available() {
 #[tokio::test]
 async fn missing_pi_login_leaves_opencode_catalog_available() {
     negotiated_case("ready-main", false).await;
+}
+
+#[tokio::test]
+async fn worker_data_and_default_pi_catalog_use_independent_receivers() {
+    let rig = Rig::new("ready-main", true);
+    let mut worker = rig.start_layout(true, true).await;
+    let hello = worker.hello().await;
+    worker.accept(&hello, true).await;
+    let report = worker
+        .report(|report| {
+            report.go_native_catalog.as_ref().is_some_and(|catalog| {
+                catalog.entries.len() == 2
+                    && catalog
+                        .entries
+                        .iter()
+                        .all(|row| row.catalog_state == GoCatalogState::Ready as i32)
+            })
+        })
+        .await;
+    worker.stop().await;
+    let home = rig.native_root("pi");
+    // Поле 9 отчёта всегда содержит HOME ОС. Остальные поля, в том числе
+    // оба каталога, не должны раскрыть его или пути конкретных ресурсов.
+    let mut report = report;
+    assert_eq!(std::mem::take(&mut report.home_dir), home.to_str().unwrap());
+    assert_v1_sources(&report, &worker, &rig);
+    assert_no_key_opens(&worker);
+    let calls = rig.read_calls();
+    let root = home.join(".local/state/worker/opencode");
+    let oc = calls
+        .iter()
+        .find(|row| {
+            opencode(row, "/api/integration/opencode", 1) && row["env"]["HOME"] == json!(root)
+        })
+        .unwrap();
+    let pi = calls
+        .iter()
+        .find(|row| pi_complete(row) && row["login"] == "ready-pi")
+        .unwrap();
+    assert_eq!(oc["login"], "ready-main");
+    assert_eq!(oc["env"]["XDG_DATA_HOME"], json!(root.join("data")));
+    assert_eq!(oc["env"]["XDG_CONFIG_HOME"], json!(home.join(".config")));
+    assert_eq!(pi["env"]["HOME"], pi["env"]["TMPDIR"]);
+    assert_ne!(pi["env"]["HOME"], json!(home));
+    for name in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "XDG_STATE_HOME",
+        "XDG_CACHE_HOME",
+    ] {
+        assert_ne!(pi["env"][name], oc["env"][name]);
+    }
+    for row in [oc, pi] {
+        assert_eq!(row["credentials"], json!([]));
+        assert_eq!(row["managed"], false);
+        assert_eq!(row["inherited"], false);
+    }
 }

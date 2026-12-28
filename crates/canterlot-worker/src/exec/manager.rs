@@ -11312,6 +11312,7 @@ mod tests {
                             go_profiles: std::collections::BTreeMap::from([(
                                 binding.profile_name.clone(),
                                 crate::config::NativeGoProfileConfig {
+                                    opencode_worker_data: false,
                                     opencode_home: Some(workdir.clone()),
                                     pi_home: None,
                                     revision: binding.native_revision.clone(),

@@ -39,9 +39,8 @@ use crate::{
     machine::{
         go_discovery::CatalogEvidence,
         go_native::{
-            self, METADATA_WATCH_INTERVAL, NativeProfile, PI_PROBE_DIR, RootPolicy, WORK_DIR,
-            acquire_profile_lease, common_root_anchor, initial_catalog, lexical_root_conflicts,
-            set_entry_evidence, stable_login_evidence,
+            self, Layout, METADATA_WATCH_INTERVAL, NativeProfile, PI_PROBE_DIR, RootPolicy,
+            WORK_DIR, acquire_catalog_lease, initial_catalog, set_entry_evidence,
         },
     },
     session::catalog::Catalogs,
@@ -297,9 +296,7 @@ impl NativeCatalogProber for RealNativeCatalogProber {
                 if !go_native::profile_root_valid(&pre_profile) {
                     return Err(NativeProbeOutcome::evidence(CatalogEvidence::Stale));
                 }
-                let Some(lease) =
-                    acquire_profile_lease(&pre_config.data_dir, &pre_profile.native_profile_id)
-                else {
+                let Some(lease) = acquire_catalog_lease(&pre_config.data_dir, &pre_profile) else {
                     return Err(NativeProbeOutcome::evidence(CatalogEvidence::Uncertain));
                 };
                 let work = match PrivateProbeWork::create(
@@ -324,20 +321,21 @@ impl NativeCatalogProber for RealNativeCatalogProber {
             let outcome = match profile.harness.as_str() {
                 "opencode" => match &config.opencode {
                     Some(cfg) => opencode_outcome(
-                        opencode_catalog::probe_prepared_models(
-                            cfg,
-                            &profile.root,
-                            &work.path,
-                            cancel,
-                        )
-                        .await,
+                        opencode_catalog::probe_prepared_models(cfg, &profile, &work.path, cancel)
+                            .await,
                     ),
                     None => NativeProbeOutcome::evidence(CatalogEvidence::Missing),
                 },
                 "pi" => match &config.pi {
                     Some(cfg) => NativeProbeOutcome::evidence(pi_evidence(
-                        pi_catalog::probe_prepared_models(cfg, &profile.root, &work.path, cancel)
-                            .await,
+                        pi_catalog::probe_prepared_models(
+                            cfg,
+                            &profile.root,
+                            &work.path,
+                            cancel,
+                            profile.layout == Layout::PiAgent,
+                        )
+                        .await,
                     )),
                     None => NativeProbeOutcome::evidence(CatalogEvidence::Missing),
                 },
@@ -470,6 +468,7 @@ fn cancel_requested(cancel: &mut watch::Receiver<bool>) -> bool {
 }
 
 struct ProfileSpec {
+    layout: Layout,
     name: String,
     harness: String,
     root: PathBuf,
@@ -821,7 +820,7 @@ fn publish_rows(
 
 enum CoordinatorEvent {
     Resolved {
-        profile: NativeProfile,
+        profile: Box<NativeProfile>,
         policy_valid: bool,
         binding: Option<(u64, u64)>,
     },
@@ -876,7 +875,7 @@ async fn probe_cycle(
     let pre_root = profile.root.clone();
     let pre_harness = profile.harness.clone();
     let pre_anchor = anchor.clone();
-    let expected = profile.root_identity;
+    let pre = profile.clone();
     let prep = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         if let Some(hook) = pre_runtime.root_observation_hook.clone() {
@@ -884,15 +883,18 @@ async fn probe_cycle(
         }
         #[cfg(not(test))]
         let _ = (&pre_runtime, &pre_name);
-        let policy: RootPolicy =
-            go_native::check_root_policy(&pre_harness, &pre_root, &pre_anchor, expected);
-        if !policy.valid {
+        if !pre.checked(&pre_anchor) {
             return ProbePrep::Invalid;
         }
-        let Some(fd) = arm_root_watch(&pre_root) else {
+        let watch_root = if pre.layout == Layout::PiAgent {
+            pre_root.join(".pi/agent")
+        } else {
+            pre_root.clone()
+        };
+        let Some(fd) = arm_root_watch(&watch_root) else {
             return ProbePrep::Invalid;
         };
-        let before_stable = stable_login_evidence(&pre_harness, &pre_root);
+        let (before_stable, _) = pre.layout.evidence(&pre_harness, &pre_root, None);
         ProbePrep::Ready {
             watch: fd,
             before_stable,
@@ -935,21 +937,20 @@ async fn probe_cycle(
     } else {
         None
     };
+    let post_profile = profile.clone();
     let post = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         if let Some(hook) = post_runtime.root_observation_hook.clone() {
             hook(&post_name, &post_root, RootObservationKind::Post);
         }
-        let policy =
-            go_native::check_root_policy(&post_harness, &post_root, &post_anchor, expected);
-        if !policy.valid {
+        if !post_profile.checked(&post_anchor) {
             return None;
         }
-        Some(go_native::evidence_with_database(
-            &post_harness,
-            &post_root,
-            database,
-        ))
+        Some(
+            post_profile
+                .layout
+                .evidence(&post_harness, &post_root, database),
+        )
     })
     .await
     .ok()
@@ -973,6 +974,27 @@ async fn probe_cycle(
         watch: Some(watch),
         idle_baseline: Some(after_idle),
     })
+}
+
+async fn accept_worker_connection(shared: &Shared, profile: &NativeProfile, witness: &str) -> bool {
+    let lock = shared.runtime.store_lock.clone().lock_owned().await;
+    let profile = profile.clone();
+    let data = shared.config.data_dir.clone();
+    let alive = shared.alive.clone();
+    let catalogs = shared.catalogs.clone();
+    let epoch = shared.epoch;
+    let observed = witness.to_owned();
+    tokio::task::spawn_blocking(move || {
+        let _lock = lock;
+        let fence = EpochCommitFence {
+            alive: &alive,
+            catalogs: &catalogs,
+            epoch,
+        };
+        go_native::worker_connection_matches(&data, &profile, &observed, Some(&fence))
+    })
+    .await
+    .unwrap_or(false)
 }
 
 async fn run_probe_loop(
@@ -1072,7 +1094,16 @@ async fn run_probe_loop(
                 .as_ref()
                 .zip(cycle.idle_baseline.as_ref())
                 .is_some_and(|(previous, current)| previous != current);
-            let stable = cycle.stable && !baseline_changed;
+            let mut stable = cycle.stable && !baseline_changed;
+            if stable
+                && profile.layout.worker()
+                && matches!(cycle.evidence, CatalogEvidence::Ready(_))
+            {
+                stable = match cycle.witness.as_deref() {
+                    Some(witness) => accept_worker_connection(&shared, &profile, witness).await,
+                    None => false,
+                };
+            }
             let retry_soon = cycle.retry_soon || baseline_changed;
             let ready = matches!(&cycle.evidence, CatalogEvidence::Ready(_)) && stable;
             let witness_changed = ready
@@ -1119,7 +1150,7 @@ async fn run_probe_loop(
             let harness = profile.harness.clone();
             let root = profile.root.clone();
             let anchor = anchor.clone();
-            let expected = profile.root_identity;
+            let idle_profile = profile.clone();
             let check = run_root_blocking(
                 &shared,
                 &profile.profile_name,
@@ -1127,18 +1158,13 @@ async fn run_probe_loop(
                 RootObservationKind::Idle,
                 Some(decision.clone()),
                 move || {
-                    let policy = go_native::check_root_policy(&harness, &root, &anchor, expected);
-                    if !policy.valid {
+                    if !idle_profile.checked(&anchor) {
                         return IdleCheck { evidence: None };
                     }
-                    let database = match harness.as_str() {
-                        "opencode" => match go_native::observe_primary_database(&harness, &root) {
-                            Ok(database) => database,
-                            Err(_) => return IdleCheck { evidence: None },
-                        },
-                        _ => None,
+                    let Ok(database) = idle_profile.layout.database(&harness, &root) else {
+                        return IdleCheck { evidence: None };
                     };
-                    let (_, idle) = go_native::evidence_with_database(&harness, &root, database);
+                    let (_, idle) = idle_profile.layout.evidence(&harness, &root, database);
                     IdleCheck {
                         evidence: Some(idle),
                     }
@@ -1225,6 +1251,8 @@ async fn run_profile_identity(
     } else {
         let harness = spec.harness.clone();
         let root = spec.root.clone();
+        let layout = spec.layout.clone();
+        let config = shared.config.clone();
         let anchor_for_check = anchor.clone();
         let result = run_root_blocking(
             &shared,
@@ -1232,7 +1260,14 @@ async fn run_profile_identity(
             &spec.root,
             RootObservationKind::Validate,
             None,
-            move || go_native::check_root_policy(&harness, &root, &anchor_for_check, None),
+            move || {
+                let mut policy = layout.policy(&harness, &root, &anchor_for_check, None);
+                policy.valid &= layout.check_worker(&config, &root);
+                if !policy.valid && layout != Layout::Home {
+                    policy.binding = None;
+                }
+                policy
+            },
         )
         .await;
         match result {
@@ -1265,6 +1300,7 @@ async fn run_profile_identity(
             epoch,
         };
         let input = go_native::ProfileIdentityInput {
+            layout: &spec.layout,
             data_dir: &data_dir,
             profile_name: &name,
             harness: &harness,
@@ -1287,11 +1323,11 @@ async fn run_profile_identity(
             return;
         }
     };
-    profile.usable = policy.valid && binding.is_some() && !lexical_conflict;
+    profile.usable &= policy.valid && binding.is_some() && !lexical_conflict;
     let policy_valid = profile.usable;
     let _ = events
         .send(CoordinatorEvent::Resolved {
-            profile: profile.clone(),
+            profile: Box::new(profile.clone()),
             policy_valid,
             binding,
         })
@@ -1303,15 +1339,17 @@ async fn run_profile_identity(
 }
 
 async fn run_observer_coordinator(shared: Arc<Shared>, mut cancel: watch::Receiver<bool>) {
+    let resolved = go_native::resolved_profiles(&shared.config);
     let mut specs = Vec::new();
     for (name, cfg) in &shared.config.go_profiles {
         let Some(harness) = cfg.harness() else {
             continue;
         };
-        let Some(root) = cfg.root_path() else {
+        let Some((root, layout)) = resolved.get(name) else {
             continue;
         };
         specs.push(ProfileSpec {
+            layout: layout.clone(),
             name: name.clone(),
             harness: harness.to_owned(),
             root: root.to_path_buf(),
@@ -1339,13 +1377,8 @@ async fn run_observer_coordinator(shared: Arc<Shared>, mut cancel: watch::Receiv
         );
         return;
     }
-    let root_pairs: Vec<(String, PathBuf)> = specs
-        .iter()
-        .map(|spec| (spec.name.clone(), spec.root.clone()))
-        .collect();
-    let lexical_conflicts = lexical_root_conflicts(&root_pairs);
-    let roots: Vec<PathBuf> = specs.iter().map(|spec| spec.root.clone()).collect();
-    let Some(anchor) = common_root_anchor(&roots) else {
+    let lexical_conflicts = go_native::layout_conflicts(&resolved);
+    let Some(anchor) = go_native::layout_anchor(&resolved) else {
         shared.catalogs.publish_native_catalog(
             &shared.config,
             shared.epoch,
@@ -1393,6 +1426,7 @@ async fn run_observer_coordinator(shared: Arc<Shared>, mut cancel: watch::Receiv
                 }
                 match event {
                     CoordinatorEvent::Resolved { profile, policy_valid, binding } => {
+                        let profile = *profile;
                         let _ = shared.with_live(|| {
                             let name = profile.profile_name.clone();
                             let mut changed = false;
@@ -1633,6 +1667,58 @@ usage_source = "main"
     }
 
     #[tokio::test]
+    async fn worker_data_catalog_during_native_input() {
+        crate::tls::install_crypto_provider();
+        let base = tempfile::tempdir().unwrap();
+        let data = base.path().join("worker");
+        let root = data.join("opencode");
+        let db = root.join("data/opencode");
+        let owner = base.path().join("config/opencode");
+        let exe = base.path().join("bin/opencode");
+        for dir in [&data, &root, &db, &owner, exe.parent().unwrap()] {
+            private_dir(dir);
+        }
+        fs::write(db.join("opencode.db"), "synthetic").unwrap();
+        fs::write(db.join("fixture-login"), "ready-main").unwrap();
+        fs::write(base.path().join("store-path"), "").unwrap();
+        fs::write(base.path().join("calls.jsonl"), "").unwrap();
+        fs::write(&exe, include_bytes!("../../tests/go_native_catalog/cli.py")).unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+        let mut config = config_for(&data, &root);
+        config.opencode = Some(crate::config::OpenCodeConfig {
+            executable: exe,
+            ..Default::default()
+        });
+        // Задаём проверенные каталоги напрямую, не меняя HOME процесса тестов.
+        let mut profile = go_native::reconcile_profiles(&config).remove(0);
+        profile.layout = Layout::Worker {
+            config: owner.clone(),
+            owner,
+        };
+        profile.pin =
+            go_native::LayoutPin::observe(&profile.layout, &profile.revision, "opencode", &root);
+        assert!(go_native::profile_root_valid(&profile));
+        let (_tx, cancel) = watch::channel(false);
+        let probe =
+            || RealNativeCatalogProber.probe(profile.clone(), config.clone(), cancel.clone());
+        assert!(
+            matches!(probe().await.evidence, CatalogEvidence::Ready(_)),
+            "idle control"
+        );
+        let _input =
+            go_native::acquire_profile_execution_lease(&data, &profile.native_profile_id).unwrap();
+        assert!(
+            matches!(probe().await.evidence, CatalogEvidence::Ready(_)),
+            "catalog collided with compatible native input"
+        );
+        assert!(
+            !fs::read_to_string(base.path().join("calls.jsonl"))
+                .unwrap()
+                .contains("unexpected-http")
+        );
+    }
+
+    #[tokio::test]
     async fn publish_rows_marks_only_unresolved_configured_profiles_and_empty_has_no_pending() {
         let base = tempfile::tempdir().unwrap();
         private_dir(base.path());
@@ -1646,6 +1732,7 @@ usage_source = "main"
         config.go_profiles.insert(
             "secondary".into(),
             crate::config::NativeGoProfileConfig {
+                opencode_worker_data: false,
                 opencode_home: None,
                 pi_home: Some(root2),
                 revision: uuid::Uuid::now_v7().to_string(),
@@ -2178,6 +2265,8 @@ usage_source = "main"
     fn profile_for(root: &Path) -> NativeProfile {
         let metadata = fs::metadata(root).unwrap();
         NativeProfile {
+            layout: Layout::Home,
+            pin: None,
             profile_name: "main".into(),
             harness: "opencode".into(),
             root: root.to_path_buf(),

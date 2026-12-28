@@ -37,8 +37,7 @@ use crate::{
     go_execution::{LocalNativeBindingError, acquire_local_native_execution_profile},
     machine::{
         go_native::{
-            LoginEvidence, NativeProfileLease, acquire_profile_lease, stable_login_evidence,
-            validate_nested_paths,
+            Layout, LoginEvidence, NativeProfileLease, acquire_profile_lease, validate_nested_paths,
         },
         nofollow,
     },
@@ -46,6 +45,7 @@ use crate::{
 
 /// Точные локальные закрепления, снятые на коротком участке запуска.
 pub(crate) struct NativePin {
+    pub(crate) layout: Layout,
     pub(crate) root: PathBuf,
     pub(crate) baseline: LoginEvidence,
 }
@@ -207,8 +207,13 @@ pub(crate) fn validate_native_pin(
     let profile = acquire_local_native_execution_profile(config, binding).map_err(binding_error)?;
     profile.revalidate(config).map_err(binding_error)?;
     let root = profile.profile().root.clone();
-    let baseline = stable_login_evidence("pi", &root);
-    Ok(NativePin { root, baseline })
+    let layout = profile.profile().layout.clone();
+    let baseline = layout.evidence("pi", &root, None).0;
+    Ok(NativePin {
+        layout,
+        root,
+        baseline,
+    })
 }
 
 /// Повторная сверка с текущим локальным состоянием и наблюдённым входом.
@@ -229,7 +234,7 @@ pub(crate) fn revalidate_native_pin(
     if !login_ready(root) {
         return Err("go_native_pi_login_missing");
     }
-    if stable_login_evidence("pi", root) != *baseline {
+    if profile.profile().layout.evidence("pi", root, None).0 != *baseline {
         return Err("go_native_pi_login_changed");
     }
     Ok(())
@@ -303,7 +308,7 @@ fn try_start(
     let lease = acquire_profile_lease(&config.data_dir, &binding.native_profile_id)
         .ok_or("local_native_busy")?;
     if pending_login(&pin.root)? != *expected
-        || stable_login_evidence("pi", &pin.root) != pin.baseline
+        || pin.layout.evidence("pi", &pin.root, None).0 != pin.baseline
     {
         return Err("go_native_pi_login_changed");
     }

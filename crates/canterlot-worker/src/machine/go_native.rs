@@ -36,6 +36,9 @@ use uuid::Uuid;
 
 use crate::{config::WorkerConfig, machine::go_discovery::CatalogEvidence};
 
+mod layout;
+pub(crate) use layout::{Layout, LayoutPin, layout_anchor, layout_conflicts, resolved_profiles};
+
 /// Файл устойчивых локальных личностей подготовленных профилей в данных воркера.
 pub const STORE_FILE: &str = "go-native-profiles.json";
 /// Каталог замков отдельных подготовленных профилей.
@@ -59,6 +62,8 @@ pub struct NativeProfile {
     pub native_profile_id: String,
     pub root_identity: Option<(u64, u64)>,
     pub usable: bool,
+    pub(crate) layout: Layout,
+    pub(crate) pin: Option<LayoutPin>,
 }
 
 impl fmt::Debug for NativeProfile {
@@ -228,6 +233,29 @@ fn normal_components(path: &Path) -> Option<Vec<String>> {
 
 fn harness_paths(harness: &str) -> Option<(&'static [&'static str], &'static [&'static str])> {
     match harness {
+        "worker" => Some((
+            &["data", "data/opencode", "state", "cache", "tmp"],
+            &[
+                "credentials.changed",
+                "data/opencode/auth.json",
+                "data/opencode/opencode.db",
+                "data/opencode/opencode.db-wal",
+                "data/opencode/opencode.db-shm",
+            ],
+        )),
+        "worker-config" => Some((
+            &[],
+            &[
+                "auth.json",
+                "opencode.json",
+                "opencode.jsonc",
+                "config.json",
+            ],
+        )),
+        "pi-agent" => Some((
+            &[],
+            &["auth.json", "models.json", "settings.json", "trust.json"],
+        )),
         "opencode" => Some((
             &[
                 ".config",
@@ -448,24 +476,11 @@ pub fn validate_nested_paths(harness: &str, root: &Path) -> bool {
 /// Проверка одного профиля без контекста соседей: владелец, права, отсутствие
 /// ссылок, совпадение сохранённой личности корня и политика вложенных путей.
 pub fn profile_root_valid(profile: &NativeProfile) -> bool {
-    if !profile.usable {
-        return false;
-    }
-    let Some((dev, ino)) = profile.root_identity else {
-        return false;
-    };
-    let Some(parent) = profile.root.parent() else {
-        return false;
-    };
-    check_policy_with(
-        &RealPolicyFs,
-        &profile.harness,
-        &profile.root,
-        parent,
-        Some((dev, ino)),
-        true,
-    )
-    .valid
+    let profiles = BTreeMap::from([(
+        profile.profile_name.clone(),
+        (profile.root.clone(), profile.layout.clone()),
+    )]);
+    layout_anchor(&profiles).is_some_and(|anchor| profile.checked(&anchor))
 }
 
 fn lexical_pairs_conflict(left: &Path, right: &Path) -> bool {
@@ -532,16 +547,12 @@ pub fn common_root_anchor(roots: &[PathBuf]) -> Option<PathBuf> {
 /// Имена профилей, чьи корни сейчас действительно изолированы и не совпадают
 /// и не вложены друг в друга, включая совпадение dev/ino (bind alias).
 pub fn validate_profiles(profiles: &[NativeProfile]) -> BTreeSet<String> {
-    let roots: Vec<(String, PathBuf)> = profiles
+    let resolved = profiles
         .iter()
-        .map(|profile| (profile.profile_name.clone(), profile.root.clone()))
+        .map(|p| (p.profile_name.clone(), (p.root.clone(), p.layout.clone())))
         .collect();
-    let lexical = lexical_root_conflicts(&roots);
-    let all_roots: Vec<PathBuf> = profiles
-        .iter()
-        .map(|profile| profile.root.clone())
-        .collect();
-    let Some(anchor) = common_root_anchor(&all_roots) else {
+    let lexical = layout_conflicts(&resolved);
+    let Some(anchor) = layout_anchor(&resolved) else {
         return BTreeSet::new();
     };
     let mut valid: Vec<(String, (u64, u64))> = Vec::new();
@@ -552,8 +563,7 @@ pub fn validate_profiles(profiles: &[NativeProfile]) -> BTreeSet<String> {
         let Some((dev, ino)) = profile.root_identity else {
             continue;
         };
-        let policy = check_root_policy(&profile.harness, &profile.root, &anchor, Some((dev, ino)));
-        if policy.valid && policy.binding == Some((dev, ino)) {
+        if profile.checked(&anchor) {
             valid.push((profile.profile_name.clone(), (dev, ino)));
         }
     }
@@ -575,6 +585,8 @@ pub fn validate_profiles(profiles: &[NativeProfile]) -> BTreeSet<String> {
 
 #[derive(Clone)]
 struct StoredProfile {
+    connection: Option<String>,
+    pin: Option<LayoutPin>,
     profile_name: String,
     harness: String,
     native_profile_id: String,
@@ -585,6 +597,10 @@ struct StoredProfile {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoredProfileWire {
+    #[serde(default)]
+    connection: Option<String>,
+    #[serde(default)]
+    pin: Option<LayoutPin>,
     profile_name: String,
     harness: String,
     native_profile_id: String,
@@ -601,7 +617,16 @@ impl Serialize for StoredProfile {
         S: serde::Serializer,
     {
         use serde::ser::SerializeStruct as _;
-        let mut state = serializer.serialize_struct("StoredProfile", 6)?;
+        let mut state = serializer.serialize_struct(
+            "StoredProfile",
+            6 + usize::from(self.pin.is_some()) + usize::from(self.connection.is_some()),
+        )?;
+        if let Some(connection) = &self.connection {
+            state.serialize_field("connection", connection)?;
+        }
+        if let Some(pin) = &self.pin {
+            state.serialize_field("pin", pin)?;
+        }
         state.serialize_field("profile_name", &self.profile_name)?;
         state.serialize_field("harness", &self.harness)?;
         state.serialize_field("native_profile_id", &self.native_profile_id)?;
@@ -634,6 +659,8 @@ impl<'de> Deserialize<'de> for StoredProfile {
             }
         };
         Ok(Self {
+            connection: wire.connection,
+            pin: wire.pin,
             profile_name: wire.profile_name,
             harness: wire.harness,
             native_profile_id: wire.native_profile_id,
@@ -684,6 +711,7 @@ fn load_store(data_dir: &Path) -> Result<Option<StoredStore>, IdentityStoreError
 /// Прочитанная устойчивая личность профиля без путей в диагностике: только
 /// существующая запись хранилища, без создания, исправления и ротации.
 pub(crate) struct PersistedNativeIdentity {
+    pub(crate) pin: Option<LayoutPin>,
     pub(crate) profile_name: String,
     pub(crate) harness: String,
     pub(crate) root: PathBuf,
@@ -708,6 +736,7 @@ pub(crate) fn read_persisted_native_identity(
         .ok_or(IdentityStoreError)?;
     let root_identity = record.root_identity.ok_or(IdentityStoreError)?;
     Ok(PersistedNativeIdentity {
+        pin: record.pin.clone(),
         profile_name: record.profile_name.clone(),
         harness: record.harness.clone(),
         root: record.root.clone(),
@@ -772,14 +801,30 @@ pub type IdentityStageHook =
 
 fn merge_record(
     existing: Option<&StoredProfile>,
-    profile_name: &str,
-    harness: &str,
-    root: &Path,
-    binding: Option<(u64, u64)>,
-) -> StoredProfile {
+    input: &ProfileIdentityInput<'_>,
+) -> (StoredProfile, bool) {
     let existing = existing.filter(|record| stored_profile_valid(record));
+    let ProfileIdentityInput {
+        profile_name,
+        harness,
+        root,
+        binding,
+        ..
+    } = *input;
+    let pin = binding.and_then(|_| LayoutPin::observe(input.layout, input.revision, harness, root));
+    let valid = *input.layout == Layout::Home || pin.is_some();
+    // Отказ проверки или подмена под прежней ревизией не затирают последнюю привязку.
+    if let Some(old) = existing
+        && let Some(previous) = &old.pin
+        && (!valid
+            || (previous.revision == input.revision
+                && (old.pin != pin || old.root != root || old.root_identity != binding)))
+    {
+        return (old.clone(), false);
+    }
     let same_binding = existing.is_some_and(|record| {
-        record.harness == harness
+        record.pin == pin
+            && record.harness == harness
             && record.root == root
             && match (record.root_identity, binding) {
                 (Some(known), Some(found)) => known == found,
@@ -799,13 +844,20 @@ fn merge_record(
         None if same_binding => existing.and_then(|record| record.root_identity),
         None => None,
     };
-    StoredProfile {
-        profile_name: profile_name.to_owned(),
-        harness: harness.to_owned(),
-        native_profile_id,
-        root: root.to_path_buf(),
-        root_identity,
-    }
+    (
+        StoredProfile {
+            connection: existing
+                .filter(|_| same_binding)
+                .and_then(|record| record.connection.clone()),
+            pin,
+            profile_name: profile_name.to_owned(),
+            harness: harness.to_owned(),
+            native_profile_id,
+            root: root.to_path_buf(),
+            root_identity,
+        },
+        valid,
+    )
 }
 
 fn record_changed(old: Option<&StoredProfile>, new: &StoredProfile) -> bool {
@@ -814,6 +866,8 @@ fn record_changed(old: Option<&StoredProfile>, new: &StoredProfile) -> bool {
             old.profile_name != new.profile_name
                 || old.harness != new.harness
                 || old.native_profile_id != new.native_profile_id
+                || old.connection != new.connection
+                || old.pin != new.pin
                 || old.root != new.root
                 || old.root_identity != new.root_identity
         }
@@ -821,8 +875,55 @@ fn record_changed(old: Option<&StoredProfile>, new: &StoredProfile) -> bool {
     }
 }
 
+/// Сохраняем только существующую примету публичных полей подключения,
+/// не содержимое входа. Примета первичной базы уже входит в LayoutPin.
+/// Первую запись делает только принятая проба под замком хранилища и эпохи.
+pub(crate) fn worker_connection_matches(
+    data_dir: &Path,
+    profile: &NativeProfile,
+    observed: &str,
+    fence: Option<&dyn IdentityCommitFence>,
+) -> bool {
+    if !profile.layout.worker() {
+        return true;
+    }
+    if observed.len() != 64 || !observed.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Ok(Some(mut store)) = load_store(data_dir) else {
+        return false;
+    };
+    let Some(record) = store.profiles.get_mut(&profile.profile_name) else {
+        return false;
+    };
+    if record.native_profile_id != profile.native_profile_id
+        || record.pin != profile.pin
+        || record.pin.is_none()
+    {
+        return false;
+    }
+    if let Some(known) = &record.connection {
+        return known == observed;
+    }
+    let Some(fence) = fence else {
+        return false;
+    };
+    record.connection = Some(observed.to_owned());
+    let Ok((staged, target)) = stage_profiles(data_dir, &store) else {
+        return false;
+    };
+    if matches!(fence.commit_staged(&staged, &target), Ok(true)) {
+        sync_store_parent(&target);
+        true
+    } else {
+        let _ = fs::remove_file(staged);
+        false
+    }
+}
+
 /// Наблюдённая привязка одного профиля для слияния в локальное хранилище.
 pub struct ProfileIdentityInput<'a> {
+    pub(crate) layout: &'a Layout,
     pub data_dir: &'a Path,
     pub profile_name: &'a str,
     pub harness: &'a str,
@@ -853,13 +954,7 @@ pub fn merge_profile_identity(
     let mut stored = load_store(input.data_dir)
         .map_err(|_| IdentityStoreError)?
         .unwrap_or_default();
-    let record = merge_record(
-        stored.profiles.get(input.profile_name),
-        input.profile_name,
-        input.harness,
-        input.root,
-        input.binding,
-    );
+    let (record, usable) = merge_record(stored.profiles.get(input.profile_name), input);
     let changed = record_changed(stored.profiles.get(input.profile_name), &record);
     stored.version = STORE_VERSION;
     stored
@@ -904,7 +999,9 @@ pub fn merge_profile_identity(
         usage_source: input.usage_source.to_owned(),
         native_profile_id: record.native_profile_id,
         root_identity: record.root_identity,
-        usable: input.binding.is_some(),
+        layout: input.layout.clone(),
+        pin: record.pin,
+        usable: usable && input.binding.is_some(),
     }))
 }
 
@@ -912,7 +1009,8 @@ pub fn merge_profile_identity(
 ///
 /// Личность привязана к имени секции, харнессу и реальному корню (путь и
 /// локальные `dev`/`ino`). Смена корня или харнесса, как и подмена каталога
-/// корня, даёт новую случайную личность; ревизия и вход на неё не влияют.
+/// корня, даёт новую случайную личность. Для привязки данных воркера и
+/// отдельного агента Pi дополнительно закреплены ревизия и метаданные входа.
 /// Повреждённый или недоступный для записи файл личностей не даёт выдавать
 /// временные идентификаторы: снимок остаётся пустым и все профили недоступны.
 pub fn reconcile_profiles(config: &WorkerConfig) -> Vec<NativeProfile> {
@@ -941,26 +1039,16 @@ pub fn reconcile_profiles_guarded(
             return Vec::new();
         }
     };
-    let roots: Vec<(String, PathBuf)> = config
-        .go_profiles
-        .iter()
-        .filter_map(|(name, cfg)| {
-            let harness = cfg.harness()?;
-            let root = cfg.root_path()?;
-            let _ = harness;
-            Some((name.clone(), root.to_path_buf()))
-        })
-        .collect();
-    let lexical = lexical_root_conflicts(&roots);
-    let all_roots: Vec<PathBuf> = roots.iter().map(|(_, root)| root.clone()).collect();
-    let anchor = common_root_anchor(&all_roots);
+    let resolved = resolved_profiles(config);
+    let lexical = layout_conflicts(&resolved);
+    let anchor = layout_anchor(&resolved);
     let mut next = BTreeMap::new();
     let mut profiles = Vec::new();
     for (name, cfg) in &config.go_profiles {
         let Some(harness) = cfg.harness() else {
             continue;
         };
-        let Some(root) = cfg.root_path() else {
+        let Some((root, layout)) = resolved.get(name) else {
             continue;
         };
         let (binding, policy_valid) = if lexical.contains(name) {
@@ -968,8 +1056,11 @@ pub fn reconcile_profiles_guarded(
         } else {
             match &anchor {
                 Some(anchor) => {
-                    let policy = check_root_policy(harness, root, anchor, None);
-                    (policy.binding, policy.valid)
+                    let policy = layout.policy(harness, root, anchor, None);
+                    (
+                        policy.binding,
+                        policy.valid && layout.check_worker(config, root),
+                    )
                 }
                 None => (None, false),
             }
@@ -978,7 +1069,25 @@ pub fn reconcile_profiles_guarded(
             .profiles
             .get(name)
             .filter(|record| stored_profile_valid(record));
-        let record = merge_record(existing, name, harness, root, binding);
+        let (record, usable) = merge_record(
+            existing,
+            &ProfileIdentityInput {
+                data_dir,
+                profile_name: name,
+                harness,
+                root,
+                layout,
+                revision: &cfg.revision,
+                usage_source: &cfg.usage_source,
+                binding: if policy_valid || *layout == Layout::Home {
+                    binding
+                } else {
+                    None
+                },
+                #[cfg(test)]
+                stage_hook: None,
+            },
+        );
         next.insert(name.clone(), record.clone());
         profiles.push(NativeProfile {
             profile_name: name.clone(),
@@ -988,7 +1097,9 @@ pub fn reconcile_profiles_guarded(
             usage_source: cfg.usage_source.clone(),
             native_profile_id: record.native_profile_id,
             root_identity: record.root_identity,
-            usable: policy_valid && !lexical.contains(name),
+            layout: layout.clone(),
+            pin: record.pin,
+            usable: usable && policy_valid && !lexical.contains(name),
         });
     }
     let mut changed = stored.profiles.len() != next.len();
@@ -1119,7 +1230,7 @@ pub fn invalidate_entry(catalog: &mut GoNativeCatalog, profile_name: &str) -> bo
     set_entry_evidence(catalog, profile_name, &CatalogEvidence::Stale)
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct EvidenceStat {
     path: PathBuf,
     kind: u8,
@@ -1134,7 +1245,7 @@ struct EvidenceStat {
 
 /// Заметная локальная примета входа и моделей: только метаданные фиксированных
 /// файлов и корня, без чтения содержимого и без обхода чужих каталогов.
-#[derive(Clone, Debug, PartialEq, Eq, Default)]
+#[derive(Clone, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct LoginEvidence {
     entries: Vec<EvidenceStat>,
 }
@@ -1202,6 +1313,19 @@ fn push_stat(entries: &mut Vec<EvidenceStat>, path: &Path) {
 
 fn known_evidence_paths(harness: &str) -> &'static [&'static str] {
     match harness {
+        "worker" => &[
+            "data",
+            "data/opencode",
+            "credentials.changed",
+            "data/opencode/auth.json",
+            "data/opencode/opencode.db",
+        ],
+        "worker-config" => &[
+            "auth.json",
+            "opencode.json",
+            "opencode.jsonc",
+            "config.json",
+        ],
         "opencode" => &[
             ".config",
             ".config/opencode",
@@ -1241,10 +1365,10 @@ pub fn observe_primary_database(
     harness: &str,
     root: &Path,
 ) -> Result<Option<PrimaryDatabaseIdentity>, PrimaryDatabaseError> {
-    if harness != "opencode" {
+    if !matches!(harness, "opencode" | "worker") {
         return Ok(None);
     }
-    let path = root.join(".local/share/opencode/opencode.db");
+    let path = database_path(harness, root);
     match fs::symlink_metadata(&path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_file() {
@@ -1281,14 +1405,23 @@ fn is_database_related_path(path: &Path) -> bool {
         .is_some_and(|name| matches!(name, "opencode.db" | "opencode.db-wal" | "opencode.db-shm"))
 }
 
+fn database_path(harness: &str, root: &Path) -> PathBuf {
+    if harness == "worker" {
+        root.join("data/opencode/opencode.db")
+    } else {
+        root.join(".local/share/opencode/opencode.db")
+    }
+}
+
 fn push_database_identity(
+    harness: &str,
     entries: &mut Vec<EvidenceStat>,
     root: &Path,
     identity: PrimaryDatabaseIdentity,
 ) {
     if let PrimaryDatabaseIdentity::Present { dev, ino } = identity {
         entries.push(EvidenceStat {
-            path: root.join(".local/share/opencode/opencode.db"),
+            path: database_path(harness, root),
             kind: 1,
             dev,
             ino,
@@ -1312,8 +1445,8 @@ pub fn login_evidence_with_database(
     note_evidence_read();
     let mut entries = Vec::new();
     push_stat(&mut entries, root);
-    let typed_database =
-        (harness == "opencode").then(|| database.unwrap_or(PrimaryDatabaseIdentity::Absent));
+    let typed_database = matches!(harness, "opencode" | "worker")
+        .then(|| database.unwrap_or(PrimaryDatabaseIdentity::Absent));
     for relative in known_evidence_paths(harness) {
         let path = root.join(relative);
         if typed_database.is_some() && is_database_related_path(&path) {
@@ -1322,7 +1455,7 @@ pub fn login_evidence_with_database(
         push_stat(&mut entries, &path);
     }
     if let Some(identity) = typed_database {
-        push_database_identity(&mut entries, root, identity);
+        push_database_identity(harness, &mut entries, root, identity);
     }
     LoginEvidence { entries }
 }
@@ -1488,8 +1621,19 @@ pub(crate) enum ExecutionProfileLeaseError {
 /// Разделяемый неблокирующий замок исполнения того же файла профиля. Несколько
 /// исполнений одного профиля сосуществуют, исключительный замок каталога их
 /// исключает, а соседние профили независимы. Замок освобождается при удалении.
-pub(crate) struct NativeProfileExecutionLease {
-    _file: fs::File,
+pub(crate) type NativeProfileExecutionLease = NativeProfileLease;
+
+/// Проба данных воркера только читает каталог, не создавая сессию.
+/// Совместимость с конкретной ревизией дополнительно проверяется у базы.
+pub(crate) fn acquire_catalog_lease(
+    data_dir: &Path,
+    profile: &NativeProfile,
+) -> Option<NativeProfileLease> {
+    if profile.layout.worker() {
+        acquire_profile_execution_lease(data_dir, &profile.native_profile_id).ok()
+    } else {
+        acquire_profile_lease(data_dir, &profile.native_profile_id)
+    }
 }
 
 /// Взять разделяемый неблокирующий замок исполнения профиля. Ожидания нет:
@@ -1550,6 +1694,7 @@ data_dir = "{}"
             let root_path = root.join(root_name);
             private_dir(&root_path);
             let mut profile = NativeGoProfileConfig {
+                opencode_worker_data: false,
                 opencode_home: None,
                 pi_home: None,
                 revision: Uuid::new_v4().to_string(),

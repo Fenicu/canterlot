@@ -523,7 +523,7 @@ pub(super) fn recover_rotation_guards(
     Ok(())
 }
 
-fn current_boot_id() -> Result<String, GoProfileError> {
+pub(crate) fn current_boot_id() -> Result<String, GoProfileError> {
     let raw = std::fs::read_to_string(BOOT_ID_PATH).map_err(|_| GoProfileError::StateInvalid)?;
     let value = raw.trim();
     if !canonical_uuid(value) {
@@ -759,7 +759,7 @@ fn list_guard_names(guards_fd: &OwnedFd) -> Result<Vec<String>, GoProfileError> 
     Ok(names)
 }
 
-fn guard_process_proven_dead(pid: u32, start_ticks: u64) -> bool {
+pub(crate) fn guard_process_proven_dead(pid: u32, start_ticks: u64) -> bool {
     if !valid_guard_process(pid, start_ticks) {
         return false;
     }

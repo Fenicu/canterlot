@@ -825,8 +825,9 @@ pub(crate) async fn probe_prepared_models(
     root: &Path,
     work_dir: &Path,
     cancel: watch::Receiver<bool>,
+    isolated_home: bool,
 ) -> Result<Vec<GoLaunchModel>, PiCatalogError> {
-    probe_prepared_models_with_env(cfg, root, work_dir, cancel, None).await
+    probe_prepared_models_with_env(cfg, root, work_dir, cancel, None, isolated_home).await
 }
 
 /// Проба с явным родительским окружением: синтетические переменные теста
@@ -837,6 +838,7 @@ pub(crate) async fn probe_prepared_models_with_env(
     work_dir: &Path,
     mut cancel: watch::Receiver<bool>,
     parent_env: Option<Vec<(OsString, OsString)>>,
+    isolated_home: bool,
 ) -> Result<Vec<GoLaunchModel>, PiCatalogError> {
     if cancel_requested(&mut cancel) {
         return Err(PiCatalogError::Uncertain);
@@ -902,7 +904,8 @@ pub(crate) async fn probe_prepared_models_with_env(
             "--no-approve".into(),
             "--no-context-files".into(),
         ];
-        let clean = native_pi_env(&raw_parent, root, &agent_dir, &dirs.tmp);
+        let home = if isolated_home { &dirs.tmp } else { root };
+        let clean = native_pi_env(&raw_parent, home, &agent_dir, &dirs.tmp);
         let mut command: Command = launch_command(&install, &assets, &args);
         command
             .env_clear()
@@ -1400,7 +1403,7 @@ mod tests {
         };
         let (cancel, receiver) = watch::channel(false);
         drop(cancel);
-        let result = probe_prepared_models(&cfg, &root, &work, receiver).await;
+        let result = probe_prepared_models(&cfg, &root, &work, receiver, false).await;
         assert_eq!(result, Err(PiCatalogError::Uncertain));
         assert!(
             !marker.exists(),

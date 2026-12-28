@@ -170,14 +170,26 @@ fn auth(config: Option<PathBuf>, argv: Vec<String>) -> Result<u8, AuthError> {
     check_owner(&config.data_dir, rustix::process::geteuid().as_raw())?;
     let opencode = config.opencode.as_ref().ok_or(AuthError::NotConfigured)?;
     let prepared = prepare(opencode, &config.data_dir, &argv)?;
-    let status = std::process::Command::new(&prepared.executable)
-        .arg("auth")
+    // Закрываем промежуток между выходом auth и фиксацией метки смены входа.
+    let _admission = super::database::Startup::new(
+        &DataLayout::for_worker(opencode, &config.data_dir).data_home(),
+        super::database::Access::Ordinary,
+    )
+    .map_err(AuthError::Spawn)?;
+    let mut cmd = std::process::Command::new(&prepared.executable);
+    cmd.arg("auth")
         .args(&prepared.args)
         // stdin, stdout и stderr наследуются: `login` спрашивает ответы у человека.
         .env_clear()
-        .envs(prepared.env.iter().map(|(key, value)| (key, value)))
-        .status()
-        .map_err(AuthError::Spawn)?;
+        .envs(prepared.env.iter().map(|(key, value)| (key, value)));
+    let mut child = super::database::spawn(
+        &prepared.env,
+        Some(super::database::Access::Ordinary),
+        || cmd.spawn(),
+        |child| Some(child.id()),
+    )
+    .map_err(AuthError::Spawn)?;
+    let status = child.wait().map_err(AuthError::Spawn)?;
     let code = status
         .code()
         .and_then(|code| u8::try_from(code).ok())

@@ -80,7 +80,7 @@ impl Supervisor {
             attachments: Default::default(),
             claude_code: None,
             codex: None,
-            opencode: None,
+            opencode: self.spec.opencode.clone(),
             pi: None,
             legacy_ignored: None,
             // Адаптеры не используют службу секретов воркера. Закрепляем путь

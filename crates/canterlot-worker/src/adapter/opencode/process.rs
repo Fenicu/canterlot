@@ -1,5 +1,6 @@
 //! Каталоги, окружение и процесс `opencode serve --stdio`.
 
+use super::database::{self, Access};
 use crate::{
     adapter::{reaped, spawn_with_retry_io},
     config::OpenCodeConfig,
@@ -459,11 +460,21 @@ impl ServerProcess {
         env: &[(OsString, OsString)],
         group: &dyn Containment,
     ) -> Result<Self, LaunchError> {
+        Self::spawn_as(executable, workdir, env, group, Some(Access::Ordinary)).await
+    }
+
+    pub(super) async fn spawn_as(
+        executable: &Path,
+        workdir: &Path,
+        env: &[(OsString, OsString)],
+        group: &dyn Containment,
+        access: Option<Access>,
+    ) -> Result<Self, LaunchError> {
         let child = spawn_with_retry_io(|| {
             let mut cmd = command(Some(group), executable, workdir, env);
             group.prepare_command(&mut cmd);
             async move {
-                let spawned = cmd.spawn();
+                let spawned = database::spawn(env, access, || cmd.spawn(), Child::id);
                 if let Ok(child) = &spawned
                     && let Some(pid) = child.id()
                 {
@@ -495,13 +506,14 @@ impl ServerProcess {
     /// Одна фактическая попытка запуска короткой пробы: без повторов, чтобы
     /// нативный каталог сам вернулся в обычный планировщик при занятом файле.
     fn spawn_probe_child(
+        access: Option<Access>,
         executable: &Path,
         workdir: &Path,
         env: &[(OsString, OsString)],
     ) -> std::io::Result<Child> {
         let mut cmd = command(None, executable, workdir, env);
         cmd.process_group(0);
-        let result = cmd.spawn();
+        let result = database::spawn(env, access, || cmd.spawn(), Child::id);
         #[cfg(test)]
         let _ = PROBE_SPAWN_ATTEMPT_HOOK.try_with(|hook| hook(&result));
         result
@@ -522,7 +534,7 @@ impl ServerProcess {
         env: &[(OsString, OsString)],
     ) -> Result<Self, LaunchError> {
         let child = spawn_with_retry_io(|| {
-            let result = Self::spawn_probe_child(executable, workdir, env);
+            let result = Self::spawn_probe_child(Some(Access::Ordinary), executable, workdir, env);
             async move { result }
         })
         .await
@@ -532,13 +544,14 @@ impl ServerProcess {
 
     /// Одиночная попытка для одноразовой нативной пробы каталога: занятый
     /// исполняемый файл не повторяется внутри пробы, его повторит планировщик.
-    pub(crate) fn spawn_probe_once(
+    pub(super) fn spawn_probe_once(
+        access: Option<Access>,
         executable: &Path,
         workdir: &Path,
         env: &[(OsString, OsString)],
     ) -> Result<Self, LaunchError> {
-        let child =
-            Self::spawn_probe_child(executable, workdir, env).map_err(LaunchError::Spawn)?;
+        let child = Self::spawn_probe_child(access, executable, workdir, env)
+            .map_err(LaunchError::Spawn)?;
         Self::owning_probe(child)
     }
 

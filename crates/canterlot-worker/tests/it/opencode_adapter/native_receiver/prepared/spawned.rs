@@ -782,12 +782,37 @@ async fn g2_650_opencode_explicit_native_delegate_free_delivers_once_and_respect
 
 #[cfg(feature = "fault-injection")]
 async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPath) {
-    let (bench, local, log) = fixture_with_version("2.6.7");
+    input_on_layout(pool, path, false).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn worker_data_http_resume_and_follow_up() {
+    if !worker_data::in_synthetic_home() { return; }
+    let pool = canterlot_hub::testkit::db().await;
+    input_on_layout(pool, crate::native_input::InputPath::HttpResume { purge: false, free: false }, true).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn worker_data_http_manual_compact() {
+    if !worker_data::in_synthetic_home() { return; }
+    let pool = canterlot_hub::testkit::db().await;
+    input_on_layout(pool, crate::native_input::InputPath::HttpCompact { free: false }, true).await;
+}
+
+#[cfg(feature = "fault-injection")]
+async fn input_on_layout(pool: sqlx::PgPool, path: crate::native_input::InputPath, worker_data: bool) {
+    let (bench, local, log) = if worker_data {
+        worker_data::worker_fixture_with_version("2.6.7", true)
+    } else {
+        fixture_with_version("2.6.7")
+    };
     if matches!(path, crate::native_input::InputPath::HttpCompact { .. }) {
         bench.fake.rewrite(manual_compact_script());
     }
     let mut config = (*local.config).clone();
-    config.opencode = Some(OpenCodeConfig {
+    config.opencode.get_or_insert_with(|| OpenCodeConfig {
         executable: bench.fake.exe.clone(),
         owner_config: Some(bench.fake.dir.path().join("owner-config")),
         ..Default::default()
@@ -846,7 +871,14 @@ async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPat
     let resumed = matches!(path, crate::native_input::InputPath::HttpResume { .. });
     assert_eq!(execution.len(), if resumed { 2 } else { 1 });
     for child in &execution {
-        assert_receiver(child);
+        if worker_data {
+            assert_eq!(child["login"], "ready-main");
+            assert_eq!(child["paths"]["XDG_DATA_HOME"], "custom-root/data");
+            assert_eq!(child["api_key_present"], false);
+            assert_eq!(child["managed_projection"], false);
+        } else {
+            assert_receiver(child);
+        }
     }
     if resumed {
         assert_ne!(execution[0]["pid"], execution[1]["pid"]);
