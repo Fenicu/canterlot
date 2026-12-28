@@ -1531,7 +1531,10 @@ pub(crate) async fn update_in_tx_with_go_intent(
         }
         selected
     } else {
-        if saved.is_some() && !matches!(schedule.target, ScheduleTarget::NewSession { .. }) {
+        if saved
+            .as_ref()
+            .is_some_and(|choice| !choice.matches_target(&schedule.target))
+        {
             return Err(ScheduleError::Invalid("native_go_choice_changed"));
         }
         saved

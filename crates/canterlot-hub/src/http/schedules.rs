@@ -32,6 +32,12 @@ fn map(error: schedules::ScheduleError) -> ApiError {
         schedules::ScheduleError::StaleRevision => {
             ApiError::new(ErrorCode::ScheduleRevisionConflict)
         }
+        schedules::ScheduleError::Invalid("native_go_choice_changed") => {
+            ApiError::new(ErrorCode::ScheduleInvalid).with_details(super::error::ErrorDetails {
+                field: Some("go_intent".into()),
+                ..Default::default()
+            })
+        }
         // Отказ по цели «Отчёт из сессии» называет поле: редактору есть что подсветить.
         schedules::ScheduleError::Invalid(
             reason @ ("invalid_report_target"

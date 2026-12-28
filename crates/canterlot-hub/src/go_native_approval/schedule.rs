@@ -257,6 +257,32 @@ pub(crate) async fn select(
 }
 
 impl Choice {
+    /// При правке без нового выбора сверяем только поля самой цели.
+    /// Для переименования или смены времени живой каталог не нужен.
+    pub(crate) fn matches_target(&self, target: &ScheduleTarget) -> bool {
+        let ScheduleTarget::NewSession {
+            machine_id,
+            workdir,
+            route: Some(route),
+            executor: None,
+            permission_mode,
+            preset,
+            ..
+        } = target
+        else {
+            return false;
+        };
+        let mode = permission_mode
+            .as_deref()
+            .unwrap_or(crate::conversations::DEFAULT_PERMISSION_MODE);
+        *machine_id == self.machine
+            && workdir == &self.workdir
+            && route.task_type == self.task
+            && route.level == self.level
+            && mode == self.mode
+            && matches!(preset.as_deref(), None | Some("clean"))
+    }
+
     fn request(&self, scope: Scope, run: Uuid) -> start::NativeStartRequest<'_> {
         start::NativeStartRequest {
             scope,

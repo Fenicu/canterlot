@@ -103,14 +103,14 @@ async fn fire(f: &Fixture, schedule: &Schedule) -> (ClaimedRun, ScheduleRun) {
 }
 
 async fn scheduled_turn(pool: PgPool, harness: &str, pricing: pb::GoPricing) {
-    let (mut worker, receipt, model, billing) = if pricing == pb::GoPricing::Free {
+    let (mut worker, receipt, model) = if pricing == pb::GoPricing::Free {
         let worker = http::free_fixture(pool, harness).await;
         activate(&worker.f).await;
         let receipt = worker.f.approve(MAIN.0).await;
-        (worker, receipt, http::FREE_MODEL, "free")
+        (worker, receipt, http::FREE_MODEL)
     } else {
         let (worker, receipt) = ready(pool, harness).await;
-        (worker, receipt, MODEL, "paid")
+        (worker, receipt, MODEL)
     };
     let f = &mut worker.f;
     let schedule = save(f, harness, model).await;
@@ -127,6 +127,31 @@ async fn scheduled_turn(pool: PgPool, harness: &str, pricing: pb::GoPricing) {
         "native operation control: {decision:?}"
     );
     tx.rollback().await.unwrap();
+    Box::pin(check_turn(
+        worker,
+        schedule,
+        expected,
+        "/tmp/synthetic",
+        "bypass",
+    ))
+    .await;
+}
+
+async fn check_turn(
+    mut worker: GrantFixture,
+    schedule: Schedule,
+    expected: pb::GoNativeExecutionBinding,
+    workdir: &str,
+    mode: &str,
+) {
+    let f = &mut worker.f;
+    let harness = &expected.harness;
+    let pricing = expected.pricing();
+    let billing = if pricing == pb::GoPricing::Free {
+        "free"
+    } else {
+        "paid"
+    };
     let (claim, run) = fire(f, &schedule).await;
     assert_eq!(
         run.state,
@@ -149,7 +174,8 @@ async fn scheduled_turn(pool: PgPool, harness: &str, pricing: pb::GoPricing) {
     assert_eq!(body.binding.as_ref(), Some(&expected));
     let options = body.start.as_ref().unwrap();
     assert_eq!(options.conversation_id, conversation.to_string());
-    assert_eq!(options.permission_mode, "bypass");
+    assert_eq!(options.permission_mode, mode);
+    assert_eq!(options.workdir, workdir);
     assert_eq!(options.effort, "low");
     assert!(
         !start
@@ -240,6 +266,166 @@ async fn explicit_schedule_free_pi() {
 #[tokio::test]
 async fn explicit_schedule_free_opencode() {
     scheduled_turn(testkit::db().await, "opencode", pb::GoPricing::Free).await;
+}
+
+async fn schedule_row(f: &Fixture, id: Uuid) -> Value {
+    sqlx::query_scalar("select to_jsonb(s) from schedules s where id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+async fn edit_binding(pool: PgPool, harness: &str, field: &str, value: &str, reselect: bool) {
+    let mut worker = GrantFixture::new(pool, &[CAPABILITY_INSTRUCTIONS_V1], None, |_| {}).await;
+    let f = &mut worker.f;
+    let mut report = start_report(harness);
+    report
+        .harnesses
+        .last_mut()
+        .unwrap()
+        .permission_modes
+        .push("ask".into());
+    publish(&f.hub, &f.machine, &mut f.peer, report).await;
+    activate(f).await;
+    let receipt = f.approve(MAIN.0).await;
+    reading_now(f).await;
+    let expected = active_binding(f, &receipt).await;
+    let (client, body) = configure(f, harness, MODEL).await;
+    let response = client
+        .send(
+            Method::POST,
+            "/api/v1/schedules",
+            Some("create"),
+            Some(body),
+        )
+        .await;
+    assert_eq!(response.status.as_u16(), 200);
+    let schedule: Schedule = response.json();
+    let path = format!("/api/v1/schedules/{}", schedule.id);
+    let before = schedule_row(f, schedule.id).await;
+    assert_eq!(before["go_native_choice"]["mode"], "bypass");
+    assert_eq!(before["go_native_choice"]["workdir"], "/tmp/synthetic");
+
+    let mut patch =
+        json!({"base_revision": schedule.revision, "target":schedule.target, "name":"Edited"});
+    patch["target"][field] = json!(value);
+    let response = client
+        .send(Method::PATCH, &path, Some("edit"), Some(patch.clone()))
+        .await;
+    if response.status.as_u16() == 200 {
+        let (_, run) = fire(f, &response.json()).await;
+        panic!(
+            "omitted intent accepted changed {field}, run {:?}: {}",
+            run.state, run.detail
+        );
+    }
+    assert_eq!(response.status.as_u16(), 422);
+    let error = response.json::<Value>();
+    assert_eq!(error["error"]["code"], "schedule_invalid");
+    assert_eq!(error["error"]["details"]["field"], "go_intent");
+    assert_eq!(schedule_row(f, schedule.id).await, before);
+    if !reselect {
+        return Box::pin(check_turn(
+            worker,
+            schedule,
+            expected,
+            "/tmp/synthetic",
+            "bypass",
+        ))
+        .await;
+    }
+
+    // Редактор после отказа повторяет запрос с тем же ключом и ревизией.
+    patch["go_intent"] = json!({"kind":"explicit","account":MAIN.1});
+    let response = client
+        .send(Method::PATCH, &path, Some("edit"), Some(patch.clone()))
+        .await;
+    assert_eq!(
+        response.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let edited: Schedule = response.json();
+    assert_eq!(edited.revision, schedule.revision + 1);
+    assert_eq!(json!(edited.target), patch["target"]);
+    assert_eq!(
+        client
+            .send(Method::PATCH, &path, Some("stale"), Some(patch.clone()))
+            .await
+            .status
+            .as_u16(),
+        409
+    );
+    Box::pin(check_turn(
+        worker,
+        edited,
+        expected,
+        patch["target"]["workdir"].as_str().unwrap(),
+        patch["target"]["permission_mode"].as_str().unwrap(),
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_edit_workdir_refusal_preserves_pi_turn() {
+    edit_binding(testkit::db().await, "pi", "workdir", "/tmp/other", false).await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_edit_mode_refusal_preserves_opencode_turn() {
+    edit_binding(
+        testkit::db().await,
+        "opencode",
+        "permission_mode",
+        "ask",
+        false,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_edit_workdir_reselects_opencode_turn() {
+    edit_binding(
+        testkit::db().await,
+        "opencode",
+        "workdir",
+        "/tmp/other",
+        true,
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_edit_mode_reselects_pi_turn() {
+    edit_binding(testkit::db().await, "pi", "permission_mode", "ask", true).await;
+}
+
+#[tokio::test]
+async fn explicit_schedule_cosmetic_patch_keeps_choice_without_native_registry() {
+    let (worker, _) = ready(testkit::db().await, "pi").await;
+    let f = &worker.f;
+    let schedule = save(f, "pi", MODEL).await;
+    let before = schedule_row(f, schedule.id).await;
+    let mut app = f.hub.app().clone();
+    app.release = ReleaseGates::default();
+    let client = TestClient::in_process(router(app)).as_owner();
+    let mut target = json!(schedule.target);
+    target["permission_mode"] = Value::Null;
+    target["preset"] = json!("clean");
+    let path = format!("/api/v1/schedules/{}", schedule.id);
+    let patch = json!({
+        "base_revision":schedule.revision, "name":"Renamed", "cron":"15 6 * * *", "target":target
+    });
+    let response = client
+        .send(Method::PATCH, &path, Some("rename"), Some(patch))
+        .await;
+    assert_eq!(response.status.as_u16(), 200);
+    let after = schedule_row(f, schedule.id).await;
+    assert_eq!(after["name"], "Renamed");
+    assert_eq!(after["cron"], "15 6 * * *");
+    assert_eq!(after["go_native_choice"], before["go_native_choice"]);
 }
 
 async fn refused(f: &mut Fixture, schedule: &Schedule) {

@@ -66,7 +66,7 @@ const runtime = {
               title: 'OpenCode',
               provider: 'opencode',
               models: [{ id: MODEL, title: 'DeepSeek', efforts: ['high'], free: false }],
-              permission_modes: ['ask'],
+              permission_modes: ['ask', 'bypass'],
             },
           ],
         },
@@ -275,6 +275,46 @@ describe('ScheduleEditor Go intent', () => {
     expect(Object.prototype.hasOwnProperty.call(patchBodies[0]!, 'go_intent')).toBe(false);
     expect(patchBodies[0]!.name).toBe('Новое имя');
     await vi.waitFor(() => expect(done).toHaveBeenCalledWith(SCHEDULE_ID), { timeout: 800 });
+  });
+
+  it.each([
+    ['Рабочая папка', 'workdir', '/other'],
+    ['Режим разрешений', 'permission_mode', 'bypass'],
+  ])('offers explicit reselection of the same native label after refusing %s', async (label, key, value) => {
+    accountsData = Object.assign(accountsView('none'), {
+      native_start_available: true,
+      native_choices: [{
+        machine_id: M1, harness: 'opencode', model: MODEL, effort: 'high',
+        label: 'go-a', revision: 'confirmed', status: 'measured',
+      }],
+    });
+    const target = await openEditor();
+    setValue(field(target, label), value);
+    nextPatchFailure = envelope('schedule_invalid', 'Некорректное расписание', { field: 'go_intent' });
+    saveButton(target).click();
+    await settle();
+    expect(patchBodies).toHaveLength(1);
+    expect(patchBodies[0]).not.toHaveProperty('go_intent');
+    expect(patchBodies[0]).toMatchObject({ base_revision: 3, target: { [key]: value } });
+    expect(done).not.toHaveBeenCalled();
+    const picker = target.querySelector<HTMLElement>('[data-schedule-go]')!;
+    expect(picker.querySelector('[role="alert"]')?.textContent).toContain('Выберите подписку Go заново');
+    expect(field(target, label).value).toBe(value);
+    expect(field(target, 'Подписка Go').value).toBe('explicit:go-a');
+    const confirm = [...picker.querySelectorAll('button')].find((button) =>
+      button.textContent?.includes('Снова выбрать «go-a»'),
+    );
+    expect(confirm).toBeDefined();
+    confirm!.click();
+    await settle();
+    expect(picker.querySelector('[role="alert"]')).toBeNull();
+    expect(patchBodies).toHaveLength(1);
+    saveButton(target).click();
+    await settle();
+    expect(patchBodies[1]).toEqual({
+      ...patchBodies[0], go_intent: { kind: 'explicit', account: 'go-a' },
+    });
+    expect(done).toHaveBeenCalledWith(SCHEDULE_ID);
   });
 
   it('sends null only on a deliberate clear from the Go picker', async () => {

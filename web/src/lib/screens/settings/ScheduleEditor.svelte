@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, untrack } from 'svelte';
+  import { onMount, tick, untrack } from 'svelte';
   import { createSchedule, getRoutingPolicy, getScheduleDefaults, getSchedule, patchSchedule, previewSchedule } from '#lib/api/client.js';
   import { errorText } from '#lib/api/errors.js';
   import { ApiError } from '#lib/api/http.js';
@@ -76,6 +76,8 @@
   let goChoice = $state<GoChoice>(initialGo.choice);
   let goRaw = $state<unknown>(initialGo.raw);
   let goTouched = $state(false);
+  let goRefused = $state(false);
+  let goField: HTMLDivElement | undefined = $state();
   let goView = $state<GoAccountsView | null>(null);
   let goLoading = $state(false);
   let goUnavailable = $state(false);
@@ -136,6 +138,8 @@
     });
   });
   const goProjection = $derived(projectGoViewForSchedule(goView, machineId, goCandidates, level));
+  const nativeChoice = $derived(schedule && targetKind === 'new_session' && executorMode === 'route' &&
+    goChoice.kind === 'explicit' && goProjection.nativeLabels?.includes(goChoice.account));
   const goTargetProblem = $derived.by(() => {
     const hasChoice = goChoice.kind !== 'absent' || goRaw !== undefined;
     if (!hasChoice) return '';
@@ -186,7 +190,11 @@
   const selectedHarness = $derived(harnesses.find((item) => item.id === harness));
   const models = $derived(selectedHarness?.models ?? []);
   const efforts = $derived(models.find((item) => item.id === modelId)?.efforts ?? []);
-  const permissions = $derived(selectedHarness?.permission_modes ?? []);
+  // У фиксированного маршрута нет ручного выбора агента. Режим берём у единственного кандидата.
+  const permissionHarness = $derived(nativeChoice
+    ? harnesses.find((item) => item.id === goCandidates[0]?.harness)
+    : selectedHarness);
+  const permissions = $derived(permissionHarness?.permission_modes ?? []);
   // Боковая копия — скрытый читатель родителя: ни отчёт, ни ввод ей не адресуют.
   const sessions = $derived([...runtime.list.items.values()].filter((item) => !item.archived && !item.side_of).sort((a, b) => Date.parse(b.last_activity_at ?? b.created_at) - Date.parse(a.last_activity_at ?? a.created_at)));
   const groups = $derived(runtime.list.groups);
@@ -209,7 +217,13 @@
   ]);
   const modelOptions = $derived([{ value: '', label: 'Выбрать' }, ...models.map((item) => ({ value: item.id, label: catalogModelLabel(item), free: item.free, benchmarks: item.benchmarks }))]);
   const effortOptions = $derived([{ value: '', label: 'Выбрать' }, ...efforts.map((item) => ({ value: item, label: effortLabel(item) }))]);
-  const permissionOptions = $derived(permissions.map((value) => ({ value, label: permissionLabel(value) })));
+  const permissionOptions = $derived.by(() => {
+    const options = permissions.map((value) => ({ value, label: permissionLabel(value) }));
+    if (nativeChoice && permission && !permissions.includes(permission)) {
+      return [{ value: permission, label: permissionLabel(permission), disabled: true }, ...options];
+    }
+    return options;
+  });
   const presetOptions = $derived(presets.map((item) => ({ value: item.id, label: item.title })));
   const sessionOptions = $derived([
     { value: '', label: 'Выберите сессию' },
@@ -252,6 +266,10 @@
   $effect(() => { void harness; if (modelId && !models.some((item) => item.id === modelId)) modelId = models[0]?.id ?? ''; });
   $effect(() => {
     const modes = permissions;
+    if (nativeChoice) {
+      if (!permission) permission = DEFAULT_PERMISSION_MODE;
+      return;
+    }
     if (modes.length > 0 && !modes.includes(permission)) {
       permission = modes.includes(DEFAULT_PERMISSION_MODE) ? DEFAULT_PERMISSION_MODE : (modes[0] ?? '');
     }
@@ -342,6 +360,7 @@
       goChoice = freshGo.choice;
       goRaw = freshGo.raw;
       goTouched = false;
+      goRefused = false;
       conflict = false; error = '';
       void refreshPreview();
     } catch { error = 'Не удалось обновить расписание. Повторите при восстановлении связи'; }
@@ -381,6 +400,11 @@
     } catch (err) {
       if (err instanceof ApiError && err.code === 'schedule_revision_conflict') {
         conflict = true;
+      } else if (err instanceof ApiError && err.code === 'schedule_invalid' && err.details?.field === 'go_intent' && goField) {
+        goRefused = true;
+        await tick();
+        goField?.querySelector('select')?.focus();
+        goField?.scrollIntoView?.({ block: 'center' });
       } else if (err instanceof ApiError && err.code === 'schedule_invalid' && err.details?.field === 'target') {
         targetError = err.message.trim() || errorText(err, 'Некорректная цель расписания');
       } else {
@@ -389,10 +413,11 @@
     } finally { saving = false; }
   }
 
-  function clearGoChoice(): void {
-    goChoice = { kind: 'absent' };
+  function chooseGo(next: GoChoice): void {
+    goChoice = next;
     goRaw = undefined;
     goTouched = true;
+    goRefused = false;
     targetError = '';
   }
 
@@ -459,21 +484,25 @@
         </div>
       {/if}
       {#if goEnabled && targetKind === 'new_session' && executorMode === 'route' && (goView || goLoading || goUnavailable || goChoice.kind !== 'absent' || goRaw !== undefined)}
-        <div class="go-schedule" data-schedule-go>
+        <div class="go-schedule" data-schedule-go bind:this={goField}>
           <GoSubscriptionPicker
             enabled
             view={goProjection.view}
             scope={goProjection.scope}
             nativeLabels={goProjection.nativeLabels ?? []}
             value={goChoice}
-            onchange={(next: GoChoice) => {
-              goChoice = next;
-              goRaw = undefined;
-              goTouched = true;
-            }}
+            onchange={chooseGo}
             loading={goLoading}
             unavailable={goUnavailable}
           />
+          {#if goRefused}
+            <p class="error" role="alert">Расписание не сохранено. Выберите подписку Go заново для новых условий запуска.</p>
+            {#if nativeChoice && goChoice.kind === 'explicit' && !goLoading && !goUnavailable}
+              <Button onclick={() => chooseGo(goChoice)}>Снова выбрать «{goChoice.account}»</Button>
+            {/if}
+          {:else if nativeChoice && goTouched}
+            <p class="note" role="status">Подписка выбрана. Сохраните расписание.</p>
+          {/if}
           {#if goRaw !== undefined}
             <p class="note" role="status" data-role="schedule-go-unknown">Сохранённый выбор подписки Go не распознан. Он сохранится без изменений, пока вы не выберете другой.</p>
           {/if}
@@ -481,7 +510,7 @@
       {/if}
       <Select label="Инструкции" options={presetOptions} bind:value={presetId} hint={presets.find((item) => item.id === presetId)?.description} />
       {#if permissionOptions.length > 0}
-        <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionPickerHint(permission, selectedHarness?.provider ?? 'claude', selectedHarness?.sandbox_unavailable)} />
+        <Select label="Режим разрешений" options={permissionOptions} bind:value={permission} hint={permissionPickerHint(permission, permissionHarness?.provider ?? 'claude', permissionHarness?.sandbox_unavailable)} />
       {/if}
       <Select label="Группа" options={groupOptions} bind:value={groupId} />
     {:else}
@@ -491,7 +520,7 @@
     {#if goEnabled && goTargetProblem}
       <div class="go-schedule go-incompatible" data-role="schedule-go-incompatible" role="alert">
         <p class="warning">{goTargetProblem}</p>
-        <span data-role="schedule-go-clear"><Button onclick={clearGoChoice}>Очистить выбор подписки Go</Button></span>
+        <span data-role="schedule-go-clear"><Button onclick={() => chooseGo({ kind: 'absent' })}>Очистить выбор подписки Go</Button></span>
       </div>
     {:else if goEnabled && targetKind === 'existing_session' && sessionId}
       {#if pinnedAccount}
@@ -547,6 +576,7 @@
   .warning { margin: var(--s0); color: var(--warning); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .fields { display: grid; gap: var(--s5); }
   .go-schedule { display: grid; gap: var(--s2); min-width: 0; }
+  .go-schedule :global(button) { overflow-wrap: anywhere; }
   .go-incompatible { justify-items: start; }
   .go-incompatible > * { max-width: 100%; }
   .go-incompatible :global(button) { max-width: 100%; white-space: normal; }
