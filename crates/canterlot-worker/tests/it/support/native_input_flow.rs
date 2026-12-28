@@ -2186,32 +2186,33 @@ pub async fn exercise_native_input(
     if let InputPath::HttpCompact { free } = path {
         return Some(Box::pin(compact::exercise(est, free)).await);
     }
-    exercise_input_path(est, path).await;
+    let faults = est.hub.faults.clone();
+    let start = est.start.clone();
+    let connection = est.connection;
+    // В отладочной сборке проверка передачи команды и завершение ввода
+    // требуют больших кадров стека. Не вкладываем их друг в друга.
+    if path.observes() {
+        Box::pin(observation::exercise(est, path)).await;
+    } else {
+        exercise_input_path(est, path).await;
+    }
+    if path != InputPath::Settle {
+        assert_single_start(&faults, &start, connection);
+    }
     None
 }
 
 async fn exercise_input_path(est: Established<'_>, path: InputPath) {
-    let faults = est.hub.faults.clone();
-    let start = est.start.clone();
-    let connection = est.connection;
     if matches!(path, InputPath::Schedule { .. }) {
         Box::pin(schedule::settle(est)).await;
-        assert_single_start(&faults, &start, connection);
         return;
     }
     if matches!(path, InputPath::Delegate { .. }) {
         Box::pin(delegate::settle(est)).await;
-        assert_single_start(&faults, &start, connection);
         return;
     }
     if path == InputPath::HttpFreeInput {
         Box::pin(free_http_input(est)).await;
-        assert_single_start(&faults, &start, connection);
-        return;
-    }
-    if path.observes() {
-        observation::exercise(est, path).await;
-        assert_single_start(&faults, &start, connection);
         return;
     }
     let (input, issue, storage) = if path == InputPath::HttpInput {
@@ -2248,7 +2249,4 @@ async fn exercise_input_path(est: Established<'_>, path: InputPath) {
         assert_eq!(settled.runs.len(), 1);
     }
     reconnect_and_stop(est, &input, &settled).await;
-    if path != InputPath::Settle {
-        assert_single_start(&faults, &start, connection);
-    }
 }
