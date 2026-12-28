@@ -11,7 +11,7 @@ use super::cancellation::{Boundary, KEY, cancel_request, receipts};
 const CREATE: &str = "/api/v1/conversations/go-native";
 pub(super) const FREE_MODEL: &str = "opencode-go/beam-free";
 
-fn client(f: &Fixture, release: ReleaseGates) -> TestClient {
+pub(super) fn client(f: &Fixture, release: ReleaseGates) -> TestClient {
     let mut state = f.hub.app().clone();
     state.release = release;
     TestClient::in_process(router(state))

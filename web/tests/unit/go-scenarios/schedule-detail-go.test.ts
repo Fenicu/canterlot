@@ -1,3 +1,4 @@
+import { runDetails, runGoSummary } from '#lib/screens/settings/schedules.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
 
@@ -57,6 +58,13 @@ async function settle(): Promise<void> {
 }
 
 describe('ScheduleDetail and run history Go facts', () => {
+  it('explains the saved winner and a stale approval in Russian', () => {
+    expect(runGoSummary({ go: { intent: 'native_auto', account: 'secondary', harness: 'pi',
+      reason: 'highest_headroom' } })).toContain('secondary · Pi · наибольший запас');
+    expect(runDetails({ reason: 'go_policy_denied', detail: 'native_go_choice_unavailable' }).reason)
+      .toContain('Сохранённый выбор профилей Go недоступен');
+  });
+
   it('shows auto without fabricating an account and shows the real run account only from run detail', async () => {
     const schedule = scheduleFixture({ go_intent: { kind: 'auto' }, go_account: null });
     const target = render(schedule, [

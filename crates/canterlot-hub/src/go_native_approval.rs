@@ -59,7 +59,7 @@ pub struct Scope {
 
 /// Последняя известная личность пары: нативный профиль, его ревизия и точные
 /// закрепления независимого источника опроса.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct IdentityPins {
     native_profile_id: Uuid,
     native_revision: Uuid,

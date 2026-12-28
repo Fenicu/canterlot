@@ -6,7 +6,7 @@ import {
   envelopeOf,
   screenForeign,
 } from "#lib/api/http.js";
-import type { Op } from "#lib/ops/journal.js";
+import { nativeCreate, type Op } from "#lib/ops/journal.js";
 
 /** Куда журнал кладёт операцию и каким ключом её повторяет после перезагрузки. */
 export function opRequest(
@@ -19,7 +19,9 @@ export function opRequest(
   let url: string;
   let bodyPayload: unknown = op.body ?? {};
 
-  if (op.kind === "create_go_native") {
+  if (op.kind === "create_go_native_auto") {
+    url = "/api/v1/conversations/go-native-auto";
+  } else if (op.kind === "create_go_native") {
     url = "/api/v1/conversations/go-native";
   } else if (op.kind === "create_conversation") {
     url = "/api/v1/conversations";
@@ -86,7 +88,7 @@ export async function sendOp(
   if (signal.aborted) throw new NetworkError("send_failed");
   if (!response.ok) {
     // Старый хаб не может подтвердить исход уже отправленного запуска.
-    if (op.kind === "create_go_native" &&
+    if (nativeCreate(op.kind) &&
         (response.status === 405 ||
          (response.status === 404 && envelopeOf(body)?.code !== "machine_not_found"))) {
       throw new NetworkError("native_start_endpoint_unavailable");
@@ -96,7 +98,7 @@ export async function sendOp(
   // Отправленной операция считается только по JSON-ответу хаба.
   if (body === null || typeof body !== "object")
     throw new NetworkError("invalid_response");
-  if (op.kind === "create_go_native" &&
+  if (nativeCreate(op.kind) &&
       (response.status !== 201 || !("conversation_id" in body) ||
        typeof body.conversation_id !== "string" || !body.conversation_id)) {
     throw new NetworkError("invalid_response");

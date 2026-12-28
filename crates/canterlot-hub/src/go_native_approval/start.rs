@@ -251,6 +251,7 @@ pub(crate) async fn reserve_owner_in_tx(
 }
 
 pub(crate) struct DelegateStart<'a> {
+    pub(crate) selected: Option<&'a super::auto::Selected>,
     pub(crate) scope: Scope,
     pub(crate) operation: Uuid,
     pub(crate) account: &'a str,
@@ -264,7 +265,8 @@ pub(crate) struct DelegateStart<'a> {
     pub(crate) crunch: conversations::CrunchSetting,
 }
 
-pub(super) struct DelegateOrigin {
+pub(super) struct DelegateOrigin<'a> {
+    selected: Option<&'a super::auto::Selected>,
     authority: OperationAuthority,
     parent: conversations::ParentLink,
     title: Option<String>,
@@ -273,6 +275,7 @@ pub(super) struct DelegateOrigin {
 
 pub(super) enum StartOrigin<'a> {
     Schedule {
+        selected: Option<&'a super::auto::Selected>,
         authority: OperationAuthority,
         title: String,
         group: Option<Uuid>,
@@ -282,7 +285,7 @@ pub(super) enum StartOrigin<'a> {
     Owner(Option<&'a str>),
     Auto(&'a super::auto::Selected),
     Resume(&'a resume::Previous),
-    Delegate(DelegateOrigin),
+    Delegate(DelegateOrigin<'a>),
 }
 
 pub(crate) async fn reserve_delegate_in_tx(
@@ -346,7 +349,14 @@ pub(crate) async fn reserve_delegate_in_tx(
         permission_mode: choice.mode,
         workdir: choice.workdir,
     };
+    if choice
+        .selected
+        .is_some_and(|s| s.pin.delegation != Some(grant_id))
+    {
+        return Ok(None);
+    }
     let origin = StartOrigin::Delegate(DelegateOrigin {
+        selected: choice.selected,
         authority: OperationAuthority::DirectDelegate {
             owner: scope.owner,
             sender: choice.parent.id,
@@ -419,8 +429,17 @@ pub(super) async fn reserve_start_in_tx(
         }
     }
     let selection = match &origin {
-        StartOrigin::Auto(selected) => {
-            if binding != selected.binding
+        StartOrigin::Auto(selected)
+        | StartOrigin::Schedule {
+            selected: Some(selected),
+            ..
+        }
+        | StartOrigin::Delegate(DelegateOrigin {
+            selected: Some(selected),
+            ..
+        }) => {
+            if request.effort != selected.effort
+                || binding != selected.binding
                 || proof.activation_epoch != selected.activation_epoch
                 || control != selected.control
             {
@@ -442,6 +461,7 @@ pub(super) async fn reserve_start_in_tx(
             group,
             epoch,
             price,
+            ..
         } => {
             if proof.activation_epoch != epoch
                 || binding.pricing != price.to_wire()

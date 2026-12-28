@@ -1,4 +1,4 @@
-//! Выбор подтверждённой пары для единственного кандидата расписания.
+//! Ручная пара или перечень разрешённых вариантов для нового чата по расписанию.
 //! Имя подписки без сохранённого выбора не даёт прав на нативный запуск.
 
 use serde::{Deserialize, Serialize};
@@ -7,7 +7,7 @@ use uuid::Uuid;
 
 use super::{
     ApprovalError, ExecutionControl, NewOperationDecision, Scope, approved_pair_in_tx,
-    authority::OperationAuthority, eligibility::check_new_turn_in_tx,
+    authority::OperationAuthority, auto, eligibility::check_new_turn_in_tx,
     proof::verified_activation_in_tx, start,
 };
 use crate::{
@@ -43,6 +43,25 @@ pub(crate) struct Choice {
     grant: Option<Uuid>,
 }
 
+mod approved;
+use approved::Approved;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum Saved {
+    Manual(Box<Choice>),
+    Auto(Box<Approved>),
+}
+
+impl Saved {
+    pub(crate) fn matches_target(&self, target: &ScheduleTarget) -> bool {
+        match self {
+            Self::Manual(choice) => choice.matches_target(target),
+            Self::Auto(set) => set.matches_target(target),
+        }
+    }
+}
+
 fn refused() -> ScheduleError {
     ScheduleError::Invalid("native_go_choice_unavailable")
 }
@@ -55,7 +74,7 @@ pub(crate) async fn saved(
     conn: &mut PgConnection,
     owner: Uuid,
     id: Uuid,
-) -> Result<Option<Json<Choice>>, sqlx::Error> {
+) -> Result<Option<Json<Saved>>, sqlx::Error> {
     sqlx::query_scalar("select go_native_choice from schedules where id=$1 and owner_id=$2")
         .bind(id)
         .bind(owner)
@@ -72,24 +91,43 @@ pub(crate) async fn select(
     target: &ScheduleTarget,
     intent: &ScheduleGoIntent,
     agent: bool,
-) -> Result<Option<Json<Choice>>, ScheduleError> {
-    let (
-        Some(registry),
-        ScheduleGoIntent::Explicit(account),
-        ScheduleTarget::NewSession {
-            machine_id,
-            workdir,
-            route: Some(route),
-            executor: None,
-            permission_mode,
-            preset,
-            ..
-        },
-    ) = (
+) -> Result<Option<Json<Saved>>, ScheduleError> {
+    if *intent == ScheduleGoIntent::NativeAuto {
+        let registry = registry
+            .filter(|r| r.schedule_release.go_native_execution())
+            .ok_or_else(refused)?;
+        let set = Approved::capture(conn, registry, owner, target, agent).await?;
+        return Ok(Some(Json(Saved::Auto(Box::new(set)))));
+    }
+    let (Some(registry), ScheduleGoIntent::Explicit(account)) = (
         registry.filter(|r| r.schedule_release.go_native_execution()),
         intent,
-        target,
-    )
+    ) else {
+        return Ok(None);
+    };
+    Ok(inspect(conn, registry, owner, target, account, agent, None)
+        .await?
+        .map(|(choice, _)| Json(Saved::Manual(Box::new(choice)))))
+}
+
+async fn inspect(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    owner: Uuid,
+    target: &ScheduleTarget,
+    account: &str,
+    agent: bool,
+    index: Option<usize>,
+) -> Result<Option<(Choice, super::PairBinding)>, ScheduleError> {
+    let ScheduleTarget::NewSession {
+        machine_id,
+        workdir,
+        route: Some(route),
+        executor: None,
+        permission_mode,
+        preset,
+        ..
+    } = target
     else {
         return Ok(None);
     };
@@ -98,8 +136,10 @@ pub(crate) async fn select(
     let Some(task) = policy.task_types.get(&route.task_type) else {
         return Ok(None);
     };
-    let [candidate] = task.candidates.as_slice() else {
-        return Ok(None);
+    let candidate = match (index, task.candidates.as_slice()) {
+        (None, [candidate]) => candidate,
+        (Some(index), candidates) => candidates.get(index).ok_or_else(refused)?,
+        _ => return Ok(None),
     };
     let harness = &candidate.harness;
     let model = &candidate.model;
@@ -124,7 +164,7 @@ pub(crate) async fn select(
     let mut entries = live
         .iter()
         .flat_map(|live| &live.catalog.entries)
-        .filter(|entry| entry.usage_source == *account && entry.harness == *harness);
+        .filter(|entry| entry.usage_source == account && entry.harness == *harness);
     let Some(entry) = entries.next() else {
         let known: bool = sqlx::query_scalar(
             "select exists(select 1 from go_native_owner_approvals
@@ -153,7 +193,7 @@ pub(crate) async fn select(
         || candidate
             .go_intent
             .as_ref()
-            .is_some_and(|value| value.account.as_ref() != Some(account))
+            .is_some_and(|value| value.account.as_deref() != Some(account))
         || routing::excluded_prefix(&candidate.exclude_workdirs, workdir).is_some()
         || go_declarations::load_launch_set_in_tx(
             conn,
@@ -205,7 +245,7 @@ pub(crate) async fn select(
     {
         return Err(refused());
     }
-    let (_, receipt) = approved_pair_in_tx(conn, registry, scope, &entry.profile_name)
+    let (binding, receipt) = approved_pair_in_tx(conn, registry, scope, &entry.profile_name)
         .await
         .map_err(|ApprovalError::Db(error)| error)?
         .ok_or_else(refused)?;
@@ -236,24 +276,27 @@ pub(crate) async fn select(
     } else {
         None
     };
-    Ok(Some(Json(Choice {
-        owner,
-        machine,
-        task: route.task_type.clone(),
-        expected_minutes: task.expected_minutes,
-        level: route.level.clone(),
-        harness: harness.clone(),
-        model: model.clone(),
-        effort,
-        mode: mode.into(),
-        workdir: workdir.clone(),
-        account: account.clone(),
-        profile: entry.profile_name.clone(),
-        approval: receipt.request_id,
-        epoch,
-        price,
-        grant,
-    })))
+    Ok(Some((
+        Choice {
+            owner,
+            machine,
+            task: route.task_type.clone(),
+            expected_minutes: task.expected_minutes,
+            level: route.level.clone(),
+            harness: harness.clone(),
+            model: model.clone(),
+            effort,
+            mode: mode.into(),
+            workdir: workdir.clone(),
+            account: account.to_owned(),
+            profile: entry.profile_name.clone(),
+            approval: receipt.request_id,
+            epoch,
+            price,
+            grant,
+        },
+        binding,
+    )))
 }
 
 impl Choice {
@@ -362,6 +405,7 @@ impl Choice {
 
 pub(crate) struct Plan {
     pub choice: Choice,
+    pub selected: Option<auto::Selected>,
     control: ExecutionControl,
 }
 
@@ -374,8 +418,15 @@ pub(crate) async fn plan(
     run: Uuid,
 ) -> Result<Option<Plan>, GoScheduleError> {
     let owner = schedule.owner_id;
-    let Some(Json(choice)) = saved(tx, owner, schedule.id).await? else {
-        return Ok(None);
+    let choice = match (saved(tx, owner, schedule.id).await?, intent) {
+        (Some(Json(Saved::Auto(set))), ScheduleGoIntent::NativeAuto) => {
+            return Box::pin(set.plan(tx, runtime, schedule, agent))
+                .await
+                .map(Some);
+        }
+        (Some(Json(Saved::Manual(choice))), ScheduleGoIntent::Explicit(_)) => *choice,
+        (None, ScheduleGoIntent::NativeAuto) | (Some(_), _) => return Err(unavailable()),
+        (None, _) => return Ok(None),
     };
     let Some(Json(live)) = select(
         tx,
@@ -390,7 +441,7 @@ pub(crate) async fn plan(
     else {
         return Err(unavailable());
     };
-    if live != choice {
+    if !matches!(live, Saved::Manual(value) if *value == choice) {
         return Err(unavailable());
     }
     let ctx = go::named_context(tx, runtime, choice.machine).await?;
@@ -434,7 +485,11 @@ pub(crate) async fn plan(
         return Err(unavailable());
     }
     choice.check_rules(tx, runtime.limits, None).await?;
-    Ok(Some(Plan { choice, control }))
+    Ok(Some(Plan {
+        choice,
+        control,
+        selected: None,
+    }))
 }
 
 impl Plan {
@@ -449,6 +504,7 @@ impl Plan {
             return Err(unavailable());
         };
         let origin = start::StartOrigin::Schedule {
+            selected: self.selected.as_ref(),
             authority: OperationAuthority::Schedule {
                 owner: schedule.owner_id,
                 run: run.id,
@@ -488,39 +544,54 @@ pub(super) async fn current(
     conversation: Uuid,
     grant: Option<Uuid>,
 ) -> Result<bool, sqlx::Error> {
-    let row: Option<(Uuid, Json<Choice>)> = sqlx::query_as(
-        "select s.id,s.go_native_choice from schedule_runs r
+    type Anchor = (Uuid, Json<Saved>, Option<Json<auto::Pin>>);
+    let row: Option<Anchor> = sqlx::query_as(
+        "select s.id,s.go_native_choice,a.provenance->'auto_selection' from schedule_runs r
           join schedules s on s.id=r.schedule_id and s.owner_id=r.owner_id and s.revision=r.claimed_revision
           join conversations c on c.id=r.session_id and c.owner_id=s.owner_id
           join owners o on o.id=s.owner_id
           join go_native_reservations a on a.conversation_id=c.id and a.start_anchor and a.owner_id=o.id
            and a.operation_id=r.id and a.authority_origin='schedule' and a.authority_initiator=r.id
          where r.id=$1 and r.owner_id=$2 and r.session_id=$3 and r.state='started'
-           and (s.enabled or r.manual) and s.go_intent='explicit' and s.go_native_choice is not null
+           and (s.enabled or r.manual) and s.go_intent in ('explicit','native_auto') and s.go_native_choice is not null
            and s.agent_origin=($4::uuid is not null) and a.authority_grant_id is not distinct from $4
            and c.parent_conversation_id is null and c.trashed_at is null
            and (not s.agent_origin or (s.memory_domain=c.memory_domain and s.agent_origin_harness is not null
                 and s.agent_origin_mode is not null and s.agent_origin_machine_id is not null))
          for share of s,r,o nowait")
         .bind(run).bind(owner).bind(conversation).bind(grant).fetch_optional(&mut *conn).await?;
-    let Some((id, Json(choice))) = row else {
+    let Some((id, Json(saved), pin)) = row else {
         return Ok(false);
     };
     let Some(schedule) = schedules::get(conn, owner, id).await? else {
         return Ok(false);
     };
     let intent = go::load_intent(conn, id).await?;
-    let live = select(
-        conn,
-        Some(registry),
-        owner,
-        &schedule.target,
-        &intent,
-        grant.is_some(),
-    )
-    .await;
+    let choice = match (&saved, pin, intent) {
+        (Saved::Auto(set), Some(pin), ScheduleGoIntent::NativeAuto) => {
+            let Some(choice) = set.current(conn, registry, &schedule, &pin, grant).await? else {
+                return Ok(false);
+            };
+            choice
+        }
+        (Saved::Manual(choice), None, intent @ ScheduleGoIntent::Explicit(_)) => {
+            let live = select(
+                conn,
+                Some(registry),
+                owner,
+                &schedule.target,
+                &intent,
+                grant.is_some(),
+            )
+            .await;
+            if !matches!(live,Ok(Some(Json(value))) if value==saved) {
+                return Ok(false);
+            }
+            choice
+        }
+        _ => return Ok(false),
+    };
     if choice.grant != grant
-        || !matches!(live, Ok(Some(Json(value))) if value == choice)
         || schedules::agent::check_fire(
             conn,
             &schedule,
@@ -543,9 +614,9 @@ pub(crate) async fn verify_proposal(
     conn: &mut PgConnection,
     owner: Uuid,
     request: Uuid,
-    choice: &Option<Json<Choice>>,
+    choice: &Option<Json<Saved>>,
 ) -> Result<(), ScheduleError> {
-    let pinned: Option<Json<Choice>> = sqlx::query_scalar(
+    let pinned: Option<Json<Saved>> = sqlx::query_scalar(
         "select go_native_choice from go_request_permission_pins where owner_id=$1 and request_id=$2")
         .bind(owner).bind(request).fetch_optional(conn).await?.flatten();
     if &pinned != choice {

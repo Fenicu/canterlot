@@ -1518,6 +1518,7 @@ pub async fn native_auto_delegate_grants(
         expected_minutes: 35,
         route_revisions: Some((1, 1)),
         candidates: &[auto::Candidate {
+            profile: None,
             index: 0,
             harness,
             effort: Some(effort),

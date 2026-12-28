@@ -103,6 +103,18 @@ describe('settings change view shows exact Go choices', () => {
     expect(texts).toContain('Название: Ночная проверка → Новое имя');
   });
 
+  it('distinguishes prepared profiles from managed Auto in schedule consent', () => {
+    const changed = settingsChangeView({
+      setting: 'schedule', reason: 'x', base_revision: 1,
+      before: { ...baseSchedule, go_intent: { kind: 'auto' } },
+      after: { ...baseSchedule, go_intent: { kind: 'native_auto' } },
+    }).lines;
+    expect(changed).toContainEqual({
+      mark: 'changed',
+      text: 'Подписка Go: Авто → Авто · профили Go',
+    });
+  });
+
   it('shows change from explicit to auto and deliberate clear to the old path', () => {
     const explicit = { ...baseSchedule, go_intent: { kind: 'explicit', account: 'go-b' } };
     const auto = { ...explicit, go_intent: { kind: 'auto' } };
@@ -320,4 +332,18 @@ describe('settings change view preserves duplicate candidates and task Go change
     expect(texts).toContain(`Удалён кандидат pi/${MODEL} · Подписка Go: аккаунт go-a`);
     expect(texts.some((text) => text.includes('go-b'))).toBe(false);
   });
+});
+
+it('accepts a disabled nudge on the first eligible model without bypassing other models', async () => {
+  const { nativeRoute } = await import('#lib/go/nativeAuto.js');
+  const candidate = { harness: 'pi', model: MODEL, effort: 'high', nudge: false };
+  const task = { isolated: false, candidates: [candidate] };
+  const view = { native_start_available: true, native_choices: [
+    { ...candidate, machine_id: 'm', label: 'secondary', status: 'measured', revision: 'r', owner_auto_allowed: true }
+  ] } as unknown as import('#lib/go/types.js').GoAccountsView;
+  const scope = (candidates: unknown[]) => nativeRoute(view, 'm', { ...task, candidates }, 'high', '/srv/demo');
+  expect(scope([{ ...candidate, nudge: true }])).toBeNull();
+  const first = { ...candidate, model: 'other' };
+  expect(scope([first, candidate])).toBeNull();
+  expect(scope([{ ...first, exclude_workdirs: ['/srv'] }, candidate])?.model).toBe(MODEL);
 });

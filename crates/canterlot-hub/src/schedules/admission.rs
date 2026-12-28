@@ -513,6 +513,9 @@ async fn admit_inner(
     let intent = go::load_intent(&mut tx, schedule.id)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "schedule_origin_unavailable"))?;
+    if intent == ScheduleGoIntent::NativeAuto && !scheduler.routing_enabled() {
+        return Err(go_error_skip(GoScheduleError::Policy("native_routing_disabled".into())).into());
+    }
     let agent_origin = go::is_agent_origin(&mut tx, schedule.id)
         .await
         .map_err(|_| Skip::new(RunState::Failed, "schedule_origin_unavailable"))?;
@@ -2064,6 +2067,12 @@ async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
             "go":{"account":choice.account,"harness":choice.harness,"model":choice.model,
                   "pricing":choice.price.as_str(),"intent":"explicit"},
         });
+        if let Some(selected) = &plan.selected {
+            detail["go"]["intent"] = json!("native_auto");
+            detail["go"]["reason"] = json!(selected.pin.reason);
+            detail["go"]["candidate_index"] = json!(selected.pin.candidate_index);
+            detail["go"]["effort"] = json!(selected.effort);
+        }
         if run_anyway {
             detail["reason"] = json!("run_anyway");
         }

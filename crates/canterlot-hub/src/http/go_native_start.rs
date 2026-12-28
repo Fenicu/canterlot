@@ -30,6 +30,7 @@ pub(super) fn routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(create_native_go))
         .routes(routes!(create_native_go_auto))
+        .routes(routes!(preview_native_go_auto))
 }
 
 #[derive(Serialize, Deserialize, ToSchema)]
@@ -125,6 +126,69 @@ async fn create_native_go_auto(
     Ok((StatusCode::CREATED, Json(receipt)))
 }
 
+#[derive(Serialize, ToSchema)]
+struct NativeAutoPreview {
+    label: String,
+    harness: String,
+    model: String,
+    effort: String,
+    reason: String,
+    candidate_index: usize,
+}
+
+fn auto_refusal(detail: &'static str) -> ApiError {
+    ApiError::new(ErrorCode::InvalidState).with_details(super::error::ErrorDetails {
+        reason: Some("go_policy_refused".into()),
+        detail: Some(detail.into()),
+        ..Default::default()
+    })
+}
+
+#[utoipa::path(post,path="/api/v1/conversations/go-native-auto/preview",tag="conversations",
+    request_body=NativeAutoBody,
+    responses(
+        (status=200,description="Предварительный выбор без создания сессии и резерва",body=NativeAutoPreview),
+        (status=400,description="Неподдерживаемые параметры выбора",body=super::error::ErrorEnvelope),
+        (status=401,description="Нет сеанса владельца",body=super::error::ErrorEnvelope),
+        (status=403,description="Запрос не прошёл проверку CSRF",body=super::error::ErrorEnvelope),
+        (status=404,description="Машина не найдена",body=super::error::ErrorEnvelope),
+        (status=409,description="Выбор недоступен",body=super::error::ErrorEnvelope),
+        (status=422,description="Недопустимый каталог или режим разрешений",body=super::error::ErrorEnvelope),
+        (status=503,description="Хаб недоступен",body=super::error::ErrorEnvelope)
+    ))]
+async fn preview_native_go_auto(
+    State(state): State<AppState>,
+    owner: Owner,
+    ApiJson(body): ApiJson<NativeAutoBody>,
+) -> Result<Json<NativeAutoPreview>, ApiError> {
+    if !state.release.go_native_execution() || (body.task_type.is_some() && !state.routing_enabled)
+    {
+        return Err(ApiError::new(ErrorCode::CapabilityMissing));
+    }
+    validate_auto(&body)?;
+    let mut tx = crate::db::begin(&state.pool).await?;
+    let result = auto::select_owner_in_tx(
+        &mut tx,
+        &state.registry,
+        owner.owner_id,
+        state.installation.restore_generation,
+        &body,
+        &state.limits,
+        &state.guards,
+    )
+    .await;
+    tx.rollback().await?;
+    let choice = result.map_err(map_error)?.map_err(auto_refusal)?;
+    Ok(Json(NativeAutoPreview {
+        label: choice.binding.usage_source,
+        harness: choice.binding.harness,
+        model: choice.binding.model,
+        effort: choice.effort,
+        reason: choice.pin.reason,
+        candidate_index: choice.pin.candidate_index,
+    }))
+}
+
 async fn create(
     state: AppState,
     owner: Uuid,
@@ -204,15 +268,7 @@ async fn commit_and_enqueue(
                         )
                         .await
                         .map_err(map_error)?
-                        .map_err(|detail| {
-                            ApiError::new(ErrorCode::InvalidState).with_details(
-                                super::error::ErrorDetails {
-                                    reason: Some("go_policy_refused".into()),
-                                    detail: Some(detail.into()),
-                                    ..Default::default()
-                                },
-                            )
-                        })?;
+                        .map_err(auto_refusal)?;
                         let receipt = NativeAutoReceipt {
                             conversation_id: ticket.conversation(),
                             started: false,

@@ -1,3 +1,4 @@
+use super::http::native_auto as paired;
 use super::*;
 use canterlot_hub::session::{CAPABILITY_COMPACT_V1, CAPABILITY_SESSION_TOOLS_V1};
 
@@ -200,6 +201,7 @@ async fn publish_parent_activity(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scenario {
+    FixedAuto,
     Plain,
     ActivityContends,
     OwnerFollowup,
@@ -216,7 +218,20 @@ async fn native_delegate_starts(
     let (mut worker, parent, execution, receipt, grant) = setup(pool, harness, model, true).await;
     let f = &mut worker.f;
     let call = Uuid::now_v7();
-    let args = args(harness, model);
+    let mut args = args(harness, model);
+    if scenario == Scenario::FixedAuto {
+        let owner = http::client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
+        assert_eq!(
+            paired::change(
+                &owner,
+                &paired::pair(&owner, MAIN.1).await,
+                "grant_delegate_auto"
+            )
+            .await,
+            204
+        );
+        args["go_intent"] = json!({"kind":"native_auto"});
+    }
     let queued_activity = if scenario == Scenario::ActivityContends {
         Some(hold_parent_activity_queue(f, parent).await)
     } else {
@@ -256,6 +271,10 @@ async fn native_delegate_starts(
     assert_eq!(replay, first);
     let reply: Value = serde_json::from_str(&first.result_json).unwrap();
     assert_eq!(reply["status"], "pending_start");
+    if scenario == Scenario::FixedAuto {
+        assert_eq!(reply["reason"], "fixed_harness");
+        assert_eq!(reply["label"], MAIN.1);
+    }
     let child: Uuid = serde_json::from_value(reply["session_id"].clone()).unwrap();
     let end = marker(f, child);
     let [start]: [pb::Command; 1] = starts(drain_until_marker(&mut f.peer, end).await)
@@ -1260,6 +1279,205 @@ async fn explicit_native_delegate_serializes_brief_dequeue_with_exact_parent_sto
     .await
     .unwrap();
     assert_eq!(issued, ("dispatched".into(), "assigned".into(), true));
+}
+
+#[tokio::test]
+async fn native_auto_spawn_fixed_free_pi_delivers_once() {
+    let pool = testkit::db().await;
+    native_delegate_starts(
+        pool,
+        "pi",
+        http::FREE_MODEL,
+        pb::GoPricing::Free,
+        Scenario::FixedAuto,
+    )
+    .await;
+}
+
+async fn routed_parent(pool: PgPool) -> (GrantFixture, TestClient, Uuid, Uuid) {
+    let (worker, owner, main, _) = paired::paired_with(
+        pool,
+        &[
+            CAPABILITY_INSTRUCTIONS_V1,
+            CAPABILITY_SESSION_TOOLS_V1,
+            CAPABILITY_COMPACT_V1,
+        ],
+    )
+    .await;
+    let f = &worker.f;
+    let (parent, execution) = target(f, &active_binding(f, &main).await).await;
+    sqlx::query(
+        "update conversations set permission_mode='bypass', memory_domain='personal' where id=$1",
+    )
+    .bind(parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("update executions set state='running' where id=$1")
+        .bind(execution)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    for account in [MAIN.1, PI.1] {
+        for action in ["grant", "grant_delegate_auto"] {
+            assert_eq!(
+                paired::change(&owner, &paired::pair(&owner, account).await, action).await,
+                204
+            );
+        }
+    }
+    paired::sample(f, MAIN.1, [7; 3], false).await;
+    paired::sample(f, PI.1, [18; 3], false).await;
+    (worker, owner, parent, execution)
+}
+
+fn routed_auto() -> Value {
+    json!({"route":"shared","permission_mode":"bypass","queue":false,"brief":BRIEF,
+           "go_intent":{"kind":"native_auto"}})
+}
+
+fn decision(response: pb::AgentCallResponse) -> Value {
+    assert!(
+        response.error_code.is_empty(),
+        "{} {}",
+        response.error_code,
+        response.error_message
+    );
+    serde_json::from_str(&response.result_json).unwrap()
+}
+
+#[tokio::test]
+async fn native_auto_spawn_routed_preview_is_advisory() {
+    let pool = testkit::db().await;
+    let (worker, _, _, execution) = routed_parent(pool).await;
+    let f = &worker.f;
+    let request =
+        json!({"task_type":"shared","go_intent":{"kind":"native_auto"},"permission_mode":"bypass"});
+    let choice =
+        decision(agent_call(f, execution, Uuid::now_v7(), "routing.preview", &request).await);
+    assert_eq!(choice["label"], MAIN.1);
+    assert_eq!(choice["candidate_index"], 1);
+    assert_eq!(choice["reason"], "highest_headroom");
+    assert_eq!(counts(f).await.2, 0);
+    paired::sample(f, PI.1, [1; 3], false).await;
+    let actual = decision(agent(f, execution, Uuid::now_v7(), &routed_auto()).await);
+    assert_eq!(actual["label"], PI.1);
+    assert_eq!(actual["candidate_index"], 0);
+}
+
+#[tokio::test]
+async fn native_auto_spawn_routed_pins_original_delegate_and_replay() {
+    let pool = testkit::db().await;
+    let (mut worker, owner, parent, execution) = routed_parent(pool).await;
+    let f = &mut worker.f;
+    let args = routed_auto();
+    let call = Uuid::now_v7();
+    let result = decision(agent(f, execution, call, &args).await);
+    assert_eq!(result["label"], MAIN.1);
+    assert_eq!(result["candidate_index"], 1);
+    assert_eq!(result["harness"], "opencode");
+    assert_eq!(result["reason"], "highest_headroom");
+    let child: Uuid = serde_json::from_value(result["session_id"].clone()).unwrap();
+    let end = marker(f, child);
+    let [start]: [pb::Command; 1] = starts(drain_until_marker(&mut f.peer, end).await)
+        .try_into()
+        .unwrap();
+    let Some(pb::command::Kind::GoNativeStart(body)) = &start.kind else {
+        panic!("native Start required")
+    };
+    assert_eq!(body.binding.as_ref().unwrap().usage_source, MAIN.1);
+    assert_eq!(body.start.as_ref().unwrap().effort, "low");
+    let pinned: bool = sqlx::query_scalar(
+        "select exists(select 1 from go_native_reservations r join go_native_owner_approvals a
+         on a.request_id=$3 where r.conversation_id=$1 and r.start_anchor
+         and r.authority_actor='delegate' and r.authority_initiator=$2
+         and r.authority_selection='auto' and r.authority_grant_id=a.delegation_grant_id
+         and (r.provenance #>> '{auto_selection,grant}')::uuid=a.delegate_auto_grant_id
+         and r.provenance #>> '{auto_selection,expected_minutes}'='35')",
+    )
+    .bind(child)
+    .bind(parent)
+    .bind(
+        body.binding
+            .as_ref()
+            .unwrap()
+            .approval_request_id
+            .parse::<Uuid>()
+            .unwrap(),
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(pinned);
+    assert_eq!(counts(f).await, (2, 2, 1, 1, 1, 0, 0));
+    paired::sample(f, PI.1, [1; 3], false).await;
+    assert_eq!(
+        decision(agent(f, execution, call, &args).await)["session_id"],
+        result["session_id"]
+    );
+    let mut native = OwnerInput {
+        worker,
+        conversation: child,
+        execution: start.execution_id.parse().unwrap(),
+        start_operation: call,
+        start,
+    };
+    native.establish().await;
+    let input = native.deliver().await.command.unwrap();
+    let Some(pb::command::Kind::GoNativeInput(body)) = &input.kind else {
+        panic!("native Input required")
+    };
+    assert_eq!(body.binding.as_ref().unwrap().usage_source, MAIN.1);
+    finish_input(&mut native, &input.command_id, 2, 3).await;
+    let f = &native.worker.f;
+    for label in [MAIN.1, PI.1] {
+        assert_eq!(
+            paired::change(
+                &owner,
+                &paired::pair(&owner, label).await,
+                "revoke_delegate_auto"
+            )
+            .await,
+            204
+        );
+    }
+    assert_eq!(
+        decision(agent(f, execution, call, &args).await)["label"],
+        MAIN.1
+    );
+    let denied = agent(f, execution, Uuid::now_v7(), &args).await;
+    assert!(
+        denied
+            .error_message
+            .contains("native_auto_consent_required"),
+        "{}",
+        denied.error_message
+    );
+    assert_eq!(counts(f).await, (2, 2, 1, 2, 2, 1, 0));
+    native.assert_no_input_frame().await;
+}
+
+#[tokio::test]
+async fn native_auto_spawn_refuses_unsupported_options_before_creating_a_child() {
+    let pool = testkit::db().await;
+    let (worker, _, _, execution) = routed_parent(pool).await;
+    let f = &worker.f;
+    for (field, value) in [
+        ("queue", json!(true)),
+        ("nudge", json!(true)),
+        ("isolated", json!(true)),
+        ("watchdog_minutes", json!(10)),
+        ("plan_task", json!(1)),
+        ("preset", json!("custom")),
+        ("go_intent", json!({"kind":"native_auto","account":MAIN.1})),
+        ("go_intent", json!({"kind":"native_auto","account":null})),
+    ] {
+        let mut args = routed_auto();
+        args[field] = value;
+        let denied = agent(f, execution, Uuid::now_v7(), &args).await;
+        assert_eq!(denied.error_code, "invalid_arguments", "{field}");
+    }
+    assert_eq!(counts(f).await, (1, 1, 0, 0, 0, 0, 0));
 }
 
 #[tokio::test]

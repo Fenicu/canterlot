@@ -711,6 +711,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/conversations/go-native-auto/preview": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["post__api_v1_conversations_go_native_auto_preview"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/conversations/{id}": {
         parameters: {
             query?: never;
@@ -4819,6 +4835,8 @@ export interface components {
             /** Format: uuid */
             machine_id: string;
             model: string;
+            /** @description Согласие на Авто для собственных чатов. Без этого поля доступ закрыт. */
+            owner_auto_allowed?: boolean;
             /** @description Ссылка для сверки выбора. Не даёт права запустить профиль. */
             revision?: string | null;
             status: components["schemas"]["GoNativeChoiceStatus"];
@@ -6597,6 +6615,14 @@ export interface components {
         };
         /** @enum {string} */
         NativeAutoKind: "native_auto";
+        NativeAutoPreview: {
+            candidate_index: number;
+            effort: string;
+            harness: string;
+            label: string;
+            model: string;
+            reason: string;
+        };
         NativeAutoReceipt: {
             candidate_index: number;
             /** Format: uuid */
@@ -8136,7 +8162,7 @@ export interface components {
         };
         /**
          * @description Публичное намерение именованного OpenCode Go в HTTP и MCP.
-         *     `{"kind":"explicit","account":"…"}` или `{"kind":"auto"}`; отсутствие
+         *     Ручной выбор, управляемое Авто или Авто готовых профилей. Отсутствие
          *     поля или `null` означает прежний путь, а не Авто.
          */
         ScheduleGoIntentValue: {
@@ -8146,6 +8172,9 @@ export interface components {
         } | {
             /** @enum {string} */
             kind: "auto";
+        } | {
+            /** @enum {string} */
+            kind: "native_auto";
         };
         ScheduleRun: {
             /** Format: uuid */
@@ -11541,6 +11570,120 @@ export interface operations {
                 };
             };
             /** @description Хаб недоступен для записи */
+            503: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    post__api_v1_conversations_go_native_auto_preview: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["NativeAutoBody"];
+            };
+        };
+        responses: {
+            /** @description Предварительный выбор без создания сессии и резерва */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["NativeAutoPreview"];
+                };
+            };
+            /** @description Неподдерживаемые параметры выбора */
+            400: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Нет сеанса владельца */
+            401: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Запрос не прошёл проверку CSRF */
+            403: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Машина не найдена */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Выбор недоступен */
+            409: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Недопустимый каталог или режим разрешений */
+            422: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Хаб недоступен */
             503: {
                 headers: {
                     /** @description Часы хаба: целые миллисекунды Unix */

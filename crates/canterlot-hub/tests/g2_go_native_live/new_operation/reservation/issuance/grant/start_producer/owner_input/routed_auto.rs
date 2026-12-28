@@ -54,7 +54,7 @@ impl Edit {
 }
 
 async fn selected_pair(pool: PgPool, account: &str) -> (GrantFixture, TestClient, Value) {
-    let (worker, owner) =
+    let (worker, owner, _, _) =
         paired_with(pool, &[CAPABILITY_INSTRUCTIONS_V1, CAPABILITY_COMPACT_V1]).await;
     for label in [PI.1, MAIN.1] {
         allow(&owner, label).await;

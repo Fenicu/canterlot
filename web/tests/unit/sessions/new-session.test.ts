@@ -465,7 +465,8 @@ describe("sessions/new session efforts", () => {
   });
 });
 
-it("replays a durable native create through its dedicated endpoint after reload", async () => {
+it.each(["create_go_native", "create_go_native_auto"] as const)("replays a durable %s through its dedicated endpoint after reload", async (kind) => {
+  const auto = kind === "create_go_native_auto";
   closeOpenJournals();
   await purgeAllStores();
   const db = await openDb("new-session");
@@ -477,11 +478,11 @@ it("replays a durable native create through its dedicated endpoint after reload"
   };
   const old = new OpJournal(db, vi.fn(), env);
   const body = {
-    machine_id: "m1", label: "main", revision: "sample", harness: "pi",
+    machine_id: "m1", ...(auto ? { kind: "native_auto" } : { label: "main", revision: "sample" }), harness: "pi",
     model: "synthetic", effort: "low", workdir: "/srv/demo", permission_mode: "owner",
   };
   const key = "native-pending";
-  await old.begin("create_go_native", body, { key, persist: true });
+  await old.begin(kind, body, { key, persist: true });
   old.close();
 
   const response = Promise.withResolvers<{ conversation_id: string; started: boolean }>();
@@ -496,10 +497,10 @@ it("replays a durable native create through its dedicated endpoint after reload"
     expect(replay?.key).toBe(key);
     const request = await sent.promise;
     expect(pendingCreate(reloaded.ops.values())?.key).toBe(key);
-    expect(request.url).toBe("/api/v1/conversations/go-native");
+    expect(request.url).toBe(auto ? "/api/v1/conversations/go-native-auto" : "/api/v1/conversations/go-native");
     expect(new Headers(request.init.headers).get("Idempotency-Key")).toBe(key);
     expect(JSON.parse(String(request.init.body))).toEqual(body);
-    const created = { conversation_id: "native-chat", started: false };
+    const created = { conversation_id: "native-chat", started: false, ...(auto ? { label: "main", harness: "pi", reason: "fixed_harness" } : {}) };
     response.resolve(created);
     await vi.waitFor(() => expect(replay?.state).toBe("committed"));
     expect(replay?.result).toEqual(created);

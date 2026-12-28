@@ -68,6 +68,7 @@ impl Pin {
 }
 
 pub(crate) struct Candidate<'a> {
+    pub profile: Option<&'a str>,
     pub index: usize,
     pub harness: &'a str,
     pub effort: Option<&'a str>,
@@ -163,11 +164,9 @@ pub(crate) async fn select_in_tx(
     {
         return Ok(Err("native_route_unavailable"));
     }
-    conversations::lock_owner(tx, owner).await?;
-    if !lock_machine_in_tx(tx, owner, machine).await? {
+    if !lock_policy(tx, owner, machine).await? {
         return Ok(Err("native_machine_unavailable"));
     }
-    go_usage::legacy_drain::lock_owner_in_tx(tx, owner).await?;
     // Сначала все поколения в штатном порядке, затем источники по метке.
     // Первый замер не должен устареть за время ожидания второго замка.
     let rows = load_generations_for_update(tx, owner, machine).await?;
@@ -179,8 +178,9 @@ pub(crate) async fn select_in_tx(
         .entries
         .iter()
         .filter(|e| {
-            req.candidates.iter().any(|c| c.harness == e.harness)
-                && e.models.iter().any(|m| m.model == req.model)
+            req.candidates.iter().any(|c| {
+                c.harness == e.harness && c.profile.is_none_or(|profile| profile == e.profile_name)
+            }) && e.models.iter().any(|m| m.model == req.model)
                 && rows.contains_key(&(e.harness.clone(), e.profile_name.clone()))
         })
         .collect();
@@ -220,7 +220,12 @@ pub(crate) async fn select_in_tx(
         let Some((candidate, effort)) = req
             .candidates
             .iter()
-            .filter(|c| c.harness == entry.harness && catalog.has_mode(c.mode))
+            .filter(|c| {
+                c.harness == entry.harness
+                    && c.profile
+                        .is_none_or(|profile| profile == entry.profile_name)
+                    && catalog.has_mode(c.mode)
+            })
             .find_map(|candidate| {
                 let effort = routing::resolve_named_effort(
                     req.model,
@@ -387,7 +392,67 @@ pub(crate) struct NativeAutoBody {
     pub level: Option<String>,
 }
 
-pub(crate) async fn reserve_owner_in_tx(
+/// Сравниваем только варианты первой применимой модели. Остальные модели
+/// сохраняют свои места и не служат запасным вариантом при отказе.
+pub(crate) fn route_group<'a>(
+    task: &'a routing::TaskType,
+    workdir: &str,
+    level: Option<&str>,
+    requested: Option<&str>,
+) -> Result<Vec<(usize, &'a routing::Candidate)>, &'static str> {
+    if task.isolated != Some(false) || task.preset.as_deref().is_some_and(|p| p != "clean") {
+        return Err("native_route_unsupported");
+    }
+    let mut group = Vec::new();
+    let mut model = requested;
+    for (index, c) in task.candidates.iter().enumerate() {
+        if level.is_some_and(|level| {
+            c.levels
+                .as_ref()
+                .is_some_and(|levels| !levels.iter().any(|l| l == level))
+        }) || routing::excluded_prefix(&c.exclude_workdirs, workdir).is_some()
+        {
+            continue;
+        }
+        if *model.get_or_insert(&c.model) != c.model {
+            if group.is_empty() {
+                return Err("native_route_model_order");
+            }
+            continue;
+        }
+        if c.go_intent.is_some()
+            || c.nudge
+                .as_ref()
+                .is_some_and(|value| value.as_bool() != Some(false))
+            || c.watchdog_minutes.is_some()
+            || c.preset.as_deref().is_some_and(|p| p != "clean")
+            || !matches!(c.harness.as_str(), "opencode" | "pi")
+            || !canterlot_proto::go_declarations::valid_launch_model(&c.model)
+        {
+            return Err("native_route_unsupported");
+        }
+        group.push((index, c));
+    }
+    if group.is_empty() {
+        return Err("native_route_unavailable");
+    }
+    Ok(group)
+}
+
+pub(crate) async fn lock_policy(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    machine: Uuid,
+) -> Result<bool, sqlx::Error> {
+    conversations::lock_owner(conn, owner).await?;
+    if !lock_machine_in_tx(conn, owner, machine).await? {
+        return Ok(false);
+    }
+    go_usage::legacy_drain::lock_owner_in_tx(conn, owner).await?;
+    Ok(true)
+}
+
+pub(crate) async fn select_owner_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,
     owner: Uuid,
@@ -395,7 +460,7 @@ pub(crate) async fn reserve_owner_in_tx(
     body: &NativeAutoBody,
     limits: &LimitsConfig,
     guards: &crate::config::GuardsConfig,
-) -> Result<Result<(start::NativeStartTicket, Selected), &'static str>, start::NativeStartError> {
+) -> Result<Result<Selected, &'static str>, start::NativeStartError> {
     let machine = body.machine_id;
     conversations::lock_owner(tx, owner).await?;
     conversations::session_machine(tx, owner, machine).await?;
@@ -403,6 +468,15 @@ pub(crate) async fn reserve_owner_in_tx(
         return Ok(Err("native_machine_unavailable"));
     }
     go_usage::legacy_drain::lock_owner_in_tx(tx, owner).await?;
+    let roots =
+        sqlx::query_scalar("select allowed_roots from machines where id=$1 and owner_id=$2")
+            .bind(machine)
+            .bind(owner)
+            .fetch_one(&mut **tx)
+            .await?;
+    if !conversations::workdir_allowed(&body.workdir, &roots) {
+        return Err(conversations::CreateError::WorkdirNotAllowed.into());
+    }
     let Some(control) = registry.connection_id(machine) else {
         return Ok(Err("native_machine_unavailable"));
     };
@@ -421,38 +495,21 @@ pub(crate) async fn reserve_owner_in_tx(
         let Some(task) = policy.task_types.get(task_type) else {
             return Ok(Err("native_unknown_task"));
         };
-        if task.isolated != Some(false) || task.preset.as_deref().is_some_and(|p| p != "clean") {
-            return Ok(Err("native_route_unsupported"));
-        }
+        let group = match route_group(
+            task,
+            &body.workdir,
+            body.level.as_deref(),
+            Some(&body.model),
+        ) {
+            Ok(group) => group,
+            Err(reason) => return Ok(Err(reason)),
+        };
         let (_, list_revision) = whitelist::view_with_revision(tx, owner).await?;
         route_revisions = Some((revision, list_revision));
         expected_minutes = task.expected_minutes;
-        for (index, c) in task.candidates.iter().enumerate() {
-            if body.level.as_ref().is_some_and(|level| {
-                c.levels
-                    .as_ref()
-                    .is_some_and(|levels| !levels.contains(level))
-            }) || routing::excluded_prefix(&c.exclude_workdirs, &body.workdir).is_some()
-            {
-                continue;
-            }
-            // Сравниваем только варианты первой модели. Другие модели
-            // сохраняют свои места и не служат запасным вариантом.
-            if c.model != body.model {
-                if candidates.is_empty() {
-                    return Ok(Err("native_route_model_order"));
-                }
-                continue;
-            }
-            if c.go_intent.is_some()
-                || c.nudge.is_some()
-                || c.watchdog_minutes.is_some()
-                || c.preset.as_deref().is_some_and(|p| p != "clean")
-                || !matches!(c.harness.as_str(), "opencode" | "pi")
-            {
-                return Ok(Err("native_route_unsupported"));
-            }
+        for (index, c) in group {
             candidates.push(Candidate {
+                profile: None,
                 index,
                 harness: &c.harness,
                 effort: c.effort.as_deref(),
@@ -461,6 +518,7 @@ pub(crate) async fn reserve_owner_in_tx(
         }
     } else if let Some(harness) = body.harness.as_deref() {
         candidates.push(Candidate {
+            profile: None,
             index: 0,
             harness,
             effort: body.effort.as_deref(),
@@ -495,6 +553,25 @@ pub(crate) async fn reserve_owner_in_tx(
     {
         return Ok(Err("native_machine_busy"));
     }
+    Ok(Ok(selected))
+}
+
+pub(crate) async fn reserve_owner_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    owner: Uuid,
+    restore: Uuid,
+    body: &NativeAutoBody,
+    limits: &LimitsConfig,
+    guards: &crate::config::GuardsConfig,
+) -> Result<Result<(start::NativeStartTicket, Selected), &'static str>, start::NativeStartError> {
+    let selected =
+        match select_owner_in_tx(tx, registry, owner, restore, body, limits, guards).await? {
+            Ok(selected) => selected,
+            Err(reason) => return Ok(Err(reason)),
+        };
+    let scope = selected.control.scope();
+    let mode = body.permission_mode.as_str();
     let binding = &selected.binding;
     let request = NativeStartRequest {
         scope,

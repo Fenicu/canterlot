@@ -127,6 +127,9 @@ fn normalise_route(mut arguments: Value) -> Result<Value, ToolError> {
 #[derive(Deserialize, Serialize, Clone)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct SpawnArgs {
+    // Только для аутентифицированного вызова. В старую очередь этот путь не попадает.
+    #[serde(skip)]
+    native_auto: bool,
     pub(crate) harness: Option<String>,
     #[serde(default)]
     pub(crate) route: Option<RouteArg>,
@@ -2847,7 +2850,13 @@ async fn spawn_impl(
     arguments: Value,
     native: Option<native::Runtime>,
 ) -> Result<Value, ToolError> {
-    let template: SpawnArgs = parse_arguments("session_spawn", normalise_route(arguments)?)?;
+    let mut arguments = normalise_route(arguments)?;
+    let auto = native::take_auto(&mut arguments)?;
+    if auto && !native.is_some_and(|runtime| runtime.release.go_native_execution()) {
+        return Err(ToolError::new(ToolErrorCode::CapabilityMissing));
+    }
+    let mut template: SpawnArgs = parse_arguments("session_spawn", arguments)?;
+    template.native_auto = auto;
     check_arguments(&template)?;
     let attachments_present = !template.attachment_ids.is_empty();
     'attempt: loop {
@@ -2871,6 +2880,9 @@ async fn spawn_impl(
         )
         .await?
         {
+            if auto {
+                return Err(replay_conflict());
+            }
             return Ok(answer);
         }
         // Владелец раньше строки разговора: тот же порядок у удаления и создания.
@@ -2880,6 +2892,9 @@ async fn spawn_impl(
                 Box::pin(native::prepare(&mut tx, context, caller, &args, runtime)).await?
         {
             return launch.commit(tx, context, runtime).await;
+        }
+        if auto {
+            return Err(replay_conflict());
         }
         // Строка пары запуска раньше очереди родителя: встречный путь SJ держит
         // пару и идёт в ту же очередь, поэтому ждать её под очередью нельзя.

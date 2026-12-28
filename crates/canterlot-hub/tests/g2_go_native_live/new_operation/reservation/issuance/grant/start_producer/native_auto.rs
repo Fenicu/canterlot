@@ -6,13 +6,14 @@ const AUTO: &str = "/api/v1/conversations/go-native-auto";
 const PAIR: &str = "/api/v1/go-accounts/native-pair";
 
 async fn paired(pool: PgPool) -> (GrantFixture, TestClient) {
-    paired_with(pool, &[CAPABILITY_INSTRUCTIONS_V1]).await
+    let (worker, client, _, _) = paired_with(pool, &[CAPABILITY_INSTRUCTIONS_V1]).await;
+    (worker, client)
 }
 
 pub(in super::super) async fn paired_with(
     pool: PgPool,
     caps: &[&str],
-) -> (GrantFixture, TestClient) {
+) -> (GrantFixture, TestClient, ApprovalReceipt, ApprovalReceipt) {
     let mut g = GrantFixture::new(pool, caps, None, |_| {}).await;
     let f = &mut g.f;
     let mut report = free_report("opencode");
@@ -49,9 +50,8 @@ pub(in super::super) async fn paired_with(
     .execute(&f.pool)
     .await
     .unwrap();
-    for profile in [MAIN.0, PI.0] {
-        f.approve(profile).await;
-    }
+    let main = f.approve(MAIN.0).await;
+    let pi = f.approve(PI.0).await;
     let policy: routing::Policy = serde_json::from_value(json!({
         "task_types":{"shared":{"title":"Synthetic route","isolated":false,"expected_minutes":35,
         "candidates":[{"harness":"pi","model":MODEL,"effort":"low"},
@@ -75,7 +75,7 @@ pub(in super::super) async fn paired_with(
         .unwrap();
     tx.commit().await.unwrap();
     let owner = client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
-    (g, owner)
+    (g, owner, main, pi)
 }
 
 pub(in super::super) async fn sample(f: &Fixture, account: &str, used: [u32; 3], blocked: bool) {
@@ -687,4 +687,93 @@ async fn native_auto_delegate_needs_both_original_grants() {
     assert_ne!(a, rotated);
     assert_eq!(new, kept);
     assert_eq!(pair(&owner, MAIN.1).await["owner_auto_allowed"], true);
+}
+
+#[tokio::test]
+async fn native_auto_phone_preview_is_advisory_and_never_reserves() {
+    let pool = testkit::db().await;
+    let (mut worker, owner) = paired(pool).await;
+    let f = &mut worker.f;
+    for label in [MAIN.1, PI.1] {
+        allow(&owner, label).await;
+    }
+    sample(f, MAIN.1, [7; 3], false).await;
+    sample(f, PI.1, [18; 3], false).await;
+    let request = request_auto(f, None);
+    let response = owner
+        .send(
+            Method::POST,
+            &format!("{AUTO}/preview"),
+            None,
+            Some(request.clone()),
+        )
+        .await;
+    assert_eq!(
+        response.status.as_u16(),
+        200,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let choice: Value = response.json();
+    assert_eq!(choice["label"], MAIN.1);
+    assert_eq!(choice["candidate_index"], 1);
+    assert_eq!(choice["reason"], "highest_headroom");
+    assert!(choice.get("conversation_id").is_none());
+    assert_eq!(counts(f).await, (0, 0, 0, 0, 0, 0, 0));
+    let rows = inventory(&owner).await;
+    for label in [MAIN.1, PI.1] {
+        assert!(rows.iter().any(|row| row["label"] == label
+            && row["model"] == MODEL
+            && row["owner_auto_allowed"] == true));
+    }
+    sample(f, PI.1, [1; 3], false).await;
+    chosen(f, &owner, "start-after-preview", &request, PI.1).await;
+}
+
+#[tokio::test]
+async fn native_auto_accepts_disabled_nudge_from_editor_but_never_discards_active_options() {
+    let pool = testkit::db().await;
+    let (mut worker, owner) = paired(pool).await;
+    let f = &mut worker.f;
+    allow(&owner, MAIN.1).await;
+    sample(f, MAIN.1, [7; 3], false).await;
+    for (field, value, expected) in [
+        ("nudge", json!(true), 409),
+        ("watchdog_minutes", json!(10), 409),
+        ("nudge", json!(false), 200),
+    ] {
+        let policy: routing::Policy = serde_json::from_value(json!({
+            "task_types":{"shared":{"title":"Synthetic route","isolated":false,
+                "candidates":[{"harness":"opencode","model":MODEL,"effort":"low",(field):value}]}}
+        }))
+        .unwrap();
+        let mut tx = f.pool.begin().await.unwrap();
+        routing::save_policy(&mut tx, f.scope().owner, Some(&policy), None)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        let response = owner
+            .send(
+                Method::POST,
+                "/api/v1/conversations/go-native-auto/preview",
+                None,
+                Some(request_auto(f, None)),
+            )
+            .await;
+        assert_eq!(
+            response.status.as_u16(),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+        if expected == 200 {
+            assert_eq!(response.json::<Value>()["label"], MAIN.1);
+        } else {
+            assert_eq!(
+                response.json::<Value>()["error"]["details"]["detail"],
+                "native_route_unsupported"
+            );
+        }
+    }
+    assert_eq!(counts(f).await.2, 0);
 }

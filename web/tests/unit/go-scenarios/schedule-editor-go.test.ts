@@ -46,7 +46,7 @@ let nextPatchFailure: Response | null = null;
 let nextCreateFailure: Response | null = null;
 let component: ReturnType<typeof mount> | undefined;
 let done = vi.fn();
-let routingTasks: Record<string, { title?: string; candidates: unknown[] }>;
+let routingTasks: Record<string, { title?: string; isolated?: boolean; candidates: unknown[] }>;
 let accountsData: ReturnType<typeof accountsView>;
 
 const runtime = {
@@ -411,6 +411,32 @@ describe('ScheduleEditor Go intent', () => {
     saveButton(target).click();
     await settle();
     expect(createBodies[0]?.go_intent).toEqual({ kind: 'explicit', account: 'go-only' });
+  });
+
+  it('keeps native Auto distinct on a paired schedule until deliberately selected', async () => {
+    const candidates = ['pi', 'opencode'].map((harness) => ({ harness, model: MODEL, effort: 'high' }));
+    routingTasks = { bugfix: { isolated: false, candidates } };
+    accountsData = Object.assign(accountsView('none'), {
+      native_start_available: true,
+      native_choices: candidates.map((candidate) => ({
+        ...candidate, machine_id: M1, owner_auto_allowed: true,
+        label: 'go-' + candidate.harness, revision: candidate.harness, status: 'measured'
+      }))
+    });
+    const target = await openEditor(null);
+    setValue(field(target, 'Название'), 'Проверка');
+    setValue(field(target, 'Машина'), M1);
+    setValue(field(target, 'Рабочая папка'), '/work');
+    setValue(field(target, 'Тип задачи'), 'bugfix');
+    setValue(field(target, 'Подсказка'), 'Прогони тесты');
+    await settle();
+    const select = target.querySelector<HTMLSelectElement>('[data-schedule-go] select');
+    expect(select?.value).toBe('absent');
+    expect(values(select!)).toContain('native_auto');
+    setValue(select!, 'native_auto');
+    saveButton(target).click();
+    await settle();
+    expect(createBodies[0]?.go_intent).toEqual({ kind: 'native_auto' });
   });
 
   it('creates a route schedule without go_intent by default and sends auto only when chosen', async () => {

@@ -32,12 +32,12 @@ fn map(error: schedules::ScheduleError) -> ApiError {
         schedules::ScheduleError::StaleRevision => {
             ApiError::new(ErrorCode::ScheduleRevisionConflict)
         }
-        schedules::ScheduleError::Invalid("native_go_choice_changed") => {
-            ApiError::new(ErrorCode::ScheduleInvalid).with_details(super::error::ErrorDetails {
-                field: Some("go_intent".into()),
-                ..Default::default()
-            })
-        }
+        schedules::ScheduleError::Invalid(
+            "native_go_choice_changed" | "native_go_choice_unavailable",
+        ) => ApiError::new(ErrorCode::ScheduleInvalid).with_details(super::error::ErrorDetails {
+            field: Some("go_intent".into()),
+            ..Default::default()
+        }),
         // Отказ по цели «Отчёт из сессии» называет поле: редактору есть что подсветить.
         schedules::ScheduleError::Invalid(
             reason @ ("invalid_report_target"
@@ -150,6 +150,11 @@ async fn create(
         .transpose()
         .map_err(map)?
         .unwrap_or(ScheduleGoIntent::Absent);
+    if go_intent == ScheduleGoIntent::NativeAuto && !state.routing_enabled {
+        return Err(map(schedules::ScheduleError::Invalid(
+            "go_intent_requires_route",
+        )));
+    }
     schedules::check_target(
         &mut *state.pool.acquire().await?,
         &state.registry,
@@ -231,6 +236,11 @@ async fn update(
         Some(None) => Some(ScheduleGoIntent::Absent),
         Some(Some(wire)) => Some(ScheduleGoIntent::try_from(wire).map_err(map)?),
     };
+    if go_intent == Some(ScheduleGoIntent::NativeAuto) && !state.routing_enabled {
+        return Err(map(schedules::ScheduleError::Invalid(
+            "go_intent_requires_route",
+        )));
+    }
     if let Some(target) = &patch.target {
         schedules::check_target(
             &mut *state.pool.acquire().await?,

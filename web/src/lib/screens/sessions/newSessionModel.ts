@@ -2,7 +2,7 @@ import { recentWorkdirs } from "#lib/api/client.js";
 import { DEFAULT_PERMISSION_MODE, availabilityLabel } from "#lib/format/labels.js";
 import { ApiError } from "#lib/api/http.js";
 import type { components } from "#lib/api/generated/openapi.js";
-import type { Op, OpJournal } from "#lib/ops/journal.js";
+import { nativeCreate, type Op, type OpJournal } from "#lib/ops/journal.js";
 import { withGoIntent } from "#lib/go/intent.js";
 import type { NativeSelection } from "#lib/go/native.js";
 import type { GoChoice } from "#lib/go/types.js";
@@ -127,7 +127,7 @@ export function historySize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1).replace(".", ",")} МБ`;
 }
 
-function submittedWorkdir(path: string): string {
+export function submittedWorkdir(path: string): string {
   return path.trim().replace(/(?<=.)\/+$/, "");
 }
 
@@ -163,13 +163,15 @@ export class CreateCancelled extends Error {
 export function pendingCreate(ops: Iterable<Op>): Op | null {
   for (const op of ops) {
     if (
-      (op.kind === "create_conversation" || op.kind === "create_go_native") &&
+      (op.kind === "create_conversation" || nativeCreate(op.kind)) &&
       (op.state === "saving" || op.state === "unknown")
     )
       return op;
   }
   return null;
 }
+
+type CreationResult = { conversationId: string; receipt?: components["schemas"]["NativeAutoReceipt"] };
 
 export class NewSessionModel {
   machineId = "";
@@ -189,7 +191,8 @@ export class NewSessionModel {
   resumeText: string;
   /** Намерение OpenCode Go: пустое поле — прежний путь, не Авто. */
   goChoice: GoChoice = { kind: "absent" };
-  nativeSelection: NativeSelection | "stale" | null = null;
+  autoBody: components["schemas"]["NativeAutoBody"] | null = null;
+  nativeSelection: NativeSelection | "native_auto" | "stale" | null = null;
   /** Объединённые усилия выбранной модели (каталог машины и объявления Go). */
   effortsOverride: string[] | null = null;
   recent: string[] = [];
@@ -197,7 +200,7 @@ export class NewSessionModel {
   #refusedForm = "";
   #key = "";
   #keyForm = "";
-  #inflight: Promise<{ conversationId: string }> | null = null;
+  #inflight: Promise<CreationResult> | null = null;
 
   constructor(
     private machines: MachinesStore,
@@ -224,7 +227,7 @@ export class NewSessionModel {
       this.goChoice.kind === "explicit"
         ? `explicit:${this.goChoice.account}`
         : this.goChoice.kind,
-      this.nativeSelection && [this.nativeSelection, this.crunch],
+      this.nativeSelection && [this.nativeSelection, this.crunch, this.autoBody],
     ]);
   }
 
@@ -300,10 +303,17 @@ export class NewSessionModel {
     return { ok: true };
   }
 
-  #nativeGate(selection: NativeSelection | "stale"): SendGate {
-    if (selection === "stale" || selection.machine_id !== this.machineId ||
-        selection.harness !== this.harness || selection.model !== this.model ||
-        selection.effort !== this.effort) {
+  #nativeGate(selection: NonNullable<NewSessionModel["nativeSelection"]>): SendGate {
+    const body = this.autoBody;
+    const stale = selection === "native_auto"
+      ? !body || body.machine_id !== this.machineId || body.workdir !== submittedWorkdir(this.workdir) ||
+        body.permission_mode !== this.permissionMode ||
+        (this.harness === AUTO_HARNESS
+          ? !this.taskType || body.task_type !== this.taskType || body.level !== this.level
+          : body.harness !== this.harness || body.model !== this.model || body.effort !== this.effort)
+      : selection === "stale" || selection.machine_id !== this.machineId ||
+        selection.harness !== this.harness || selection.model !== this.model || selection.effort !== this.effort;
+    if (stale) {
       return { ok: false, reason: "Выбор профиля устарел. Сбросьте его или выберите профиль заново." };
     }
     if (this.profile !== "clean") {
@@ -313,7 +323,7 @@ export class NewSessionModel {
       return { ok: false, reason: "Отключите кранч для запуска с профилем Go." };
     }
     if (this.resumeNativeId || this.branch || this.goChoice.kind !== "absent") {
-      return { ok: false, reason: "Профиль Go доступен для новой пустой сессии с ручным выбором." };
+      return { ok: false, reason: "Профиль Go доступен для новой пустой сессии." };
     }
     if (!this.permissionMode.trim()) {
       return {
@@ -338,7 +348,7 @@ export class NewSessionModel {
   }
 
   /** Повторное нажатие до исхода ждёт ту же операцию: одна сессия на одно намерение. */
-  submit(): Promise<{ conversationId: string }> {
+  submit(): Promise<CreationResult> {
     if (this.#inflight) return this.#inflight;
     const flight = this.#submit().finally(() => {
       this.#inflight = null;
@@ -347,7 +357,7 @@ export class NewSessionModel {
     return flight;
   }
 
-  async #submit(): Promise<{ conversationId: string }> {
+  async #submit(): Promise<CreationResult> {
     const gate = this.canSubmit;
     if (!gate.ok) throw new Error(gate.reason);
     // Ключ назначается до первого await: второе нажатие не может получить другой.
@@ -363,7 +373,7 @@ export class NewSessionModel {
     }
     const selection = this.nativeSelection;
     const native = selection !== null && selection !== "stale";
-    const request = native ? {
+    const request = selection === "native_auto" ? this.autoBody : native ? {
       machine_id: selection.machine_id,
       label: selection.label,
       revision: selection.revision,
@@ -395,7 +405,8 @@ export class NewSessionModel {
       },
       this.goChoice,
     );
-    const op = await this.ops.begin(native ? "create_go_native" : "create_conversation", request, {
+    const kind = selection === "native_auto" ? "create_go_native_auto" : native ? "create_go_native" : "create_conversation";
+    const op = await this.ops.begin(kind, request, {
       persist: true,
       key: this.#key,
     });
@@ -428,6 +439,9 @@ export class NewSessionModel {
     const result = op.result as { conversation_id?: string } | undefined;
     const conversationId = result?.conversation_id ?? "";
     if (!conversationId) throw new Error("empty_conversation");
+    if (selection === "native_auto") {
+      return { conversationId, receipt: op.result as components["schemas"]["NativeAutoReceipt"] };
+    }
     return { conversationId };
   }
 }

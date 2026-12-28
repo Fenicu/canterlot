@@ -10,6 +10,9 @@
     view = null,
     scope,
     nativeLabels = [],
+    nativeAuto = false,
+    nativeChosen = false,
+    onNativeAuto = undefined,
     value = $bindable({ kind: 'absent' } as GoChoice),
     onchange = undefined,
     actor = 'owner',
@@ -24,6 +27,9 @@
     view?: GoAccountsView | null;
     scope: GoConsumerScope;
     nativeLabels?: readonly string[];
+    nativeAuto?: boolean;
+    nativeChosen?: boolean;
+    onNativeAuto?: () => void;
     value?: GoChoice;
     onchange?: (choice: GoChoice) => void;
     actor?: 'owner' | 'delegate';
@@ -52,7 +58,7 @@
         ? !autoAvailable
         : false
   );
-  const visible = $derived(enabled && (labels.size > 0 || value.kind !== 'absent'));
+  const visible = $derived(enabled && (nativeChosen || nativeAuto || labels.size > 0 || value.kind !== 'absent'));
   const selectDisabled = $derived(disabled || loading || unavailable);
   const refusalText = $derived(goRefusalText(refusal));
 
@@ -61,6 +67,7 @@
     for (const account of labels) {
       list.push({ value: `explicit:${account}`, label: account });
     }
+    if (nativeAuto || nativeChosen) list.push({ value: 'native_auto', label: 'Авто · профили Go' });
     if (autoAvailable || value.kind === 'auto') list.push({ value: 'auto', label: 'Авто' });
     if (explicitAccount !== null && !labels.has(explicitAccount)) {
       list.push({ value: `explicit:${explicitAccount}`, label: explicitAccount });
@@ -73,6 +80,9 @@
   const note = $derived.by(() => {
     if (loading) return 'Загружаю подписки Go…';
     if (unavailable) return 'Данные подписок Go временно недоступны. Сохранённый выбор не изменён.';
+    if (nativeChosen) return nativeAuto
+      ? 'Хаб сохранит список подходящих профилей и выберет подписку из него при каждом запуске. Созданный чат сохранит эту подписку.'
+      : 'Сейчас нет подходящих профилей для Авто. Сохранённый выбор не изменён.';
     if (missingSaved) {
       return `Сохранённый выбор «${savedLabel}» сейчас недоступен для этой машины, модели и усилия. Он сохранён и не заменён другим.`;
     }
@@ -103,6 +113,10 @@
   );
 
   function chooseKey(key: string): void {
+    if (key === 'native_auto') {
+      if (nativeAuto) onNativeAuto?.();
+      return;
+    }
     const next = goChoiceFromValue(key);
     value = next;
     onchange?.(next);
@@ -110,14 +124,14 @@
 </script>
 
 {#if visible}
-  <div class="go-picker" data-go-picker data-go-choice={value.kind}>
+  <div class="go-picker" data-go-picker data-go-choice={nativeChosen ? 'native_auto' : value.kind}>
     <Select
       label="Подписка Go"
       {id}
       hint={note}
       options={options}
       disabled={selectDisabled}
-      value={goChoiceValue(value)}
+      value={nativeChosen ? 'native_auto' : goChoiceValue(value)}
       onchange={(event) => chooseKey(event.currentTarget.value)}
     />
     {#if refusalText}<p class="warning" data-go-refusal role="alert">{refusalText}</p>{/if}

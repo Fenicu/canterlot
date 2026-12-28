@@ -213,6 +213,17 @@ async fn handle(
                     grpc.blobs.as_deref(),
                 )
                 .await
+            } else if tool == "routing.preview"
+                && arguments["go_intent"]["kind"] == "native_auto"
+                && grpc.go_native_execution
+            {
+                Box::pin(crate::session_tools::spawn::native::preview(
+                    &context,
+                    &caller,
+                    arguments,
+                    grpc.installation.restore_generation,
+                ))
+                .await
             } else if tool == "sessions.spawn" && grpc.go_native_execution {
                 #[cfg(not(feature = "testkit"))]
                 let release = canterlot_proto::release::ReleaseGates::RELEASE;

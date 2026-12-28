@@ -89,7 +89,9 @@ pub(crate) fn actor_for(agent_origin: bool) -> Actor {
 
 pub(crate) fn account_intent(intent: &ScheduleGoIntent) -> Result<AccountIntent, GoScheduleError> {
     match intent {
-        ScheduleGoIntent::Absent => Err(GoScheduleError::InvalidIntent),
+        ScheduleGoIntent::Absent | ScheduleGoIntent::NativeAuto => {
+            Err(GoScheduleError::InvalidIntent)
+        }
         ScheduleGoIntent::Explicit(account) => Ok(AccountIntent::Explicit(account.clone())),
         ScheduleGoIntent::Auto => Ok(AccountIntent::Auto),
     }
@@ -563,6 +565,7 @@ pub(crate) async fn existing_plan(
             AccountIntent::Explicit(account.clone())
         }
         ScheduleGoIntent::Auto => AccountIntent::Auto,
+        ScheduleGoIntent::NativeAuto => return Err(GoScheduleError::InvalidIntent),
     };
     Ok(ExistingNamedPlan { choice, intent })
 }

@@ -179,10 +179,16 @@ impl OperationAuthority {
                        join schedules s on s.id=r.schedule_id and s.owner_id=r.owner_id
                        join go_native_owner_approvals a on a.owner_id=s.owner_id and a.request_id=$3
                        where r.id=$1 and r.owner_id=$2 and r.claimed_revision=s.revision
-                         and (s.enabled or r.manual) and s.go_intent='explicit'
-                         and s.go_native_choice->>'approval'=a.request_id::text and a.state='active'
+                         and (s.enabled or r.manual) and a.state='active'
                          and s.agent_origin=($4::uuid is not null)
-                         and s.go_native_choice->>'grant' is not distinct from ($4::uuid)::text
+                         and ((s.go_intent='explicit' and s.go_native_choice->>'approval'=a.request_id::text
+                               and s.go_native_choice->>'grant' is not distinct from ($4::uuid)::text)
+                           or (s.go_intent='native_auto' and exists(
+                               select 1 from jsonb_array_elements(s.go_native_choice->'choices') m
+                                where m->'choice'->>'approval'=a.request_id::text
+                                  and m->'choice'->>'grant' is not distinct from ($4::uuid)::text
+                                  and m->>'consent' = (case when s.agent_origin then a.delegate_auto_grant_id
+                                                           else a.owner_auto_grant_id end)::text)))
                          and ($4 is null or a.delegation_grant_id=$4)
                          and (($5='go_native_start' and r.id=$6 and
                                  (r.state in ('claimed','prechecking') or (r.state='started' and r.session_id=$7)))

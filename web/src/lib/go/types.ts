@@ -31,6 +31,8 @@ export type GoChoice =
   | { kind: 'explicit'; account: string }
   | { kind: 'auto' };
 
+export type ScheduleChoice = GoChoice | { kind: 'native_auto' };
+
 /** Проводная форма намерения: у Auto нет поля account даже null. */
 export type GoIntentPayload =
   | { kind: 'explicit'; account: string }

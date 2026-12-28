@@ -1,6 +1,7 @@
 <script lang="ts">
   // «Авто» новой сессии: тип задачи, уровень и выбор, который политика сделала бы сейчас.
   import { getRoutingPolicy, previewRouting } from '#lib/api/client.js';
+  import type { PolicyTask } from '#lib/go/nativeAuto.js';
   import { withGoIntent } from '#lib/go/intent.js';
   import { goRefusalText } from '#lib/go/text.js';
   import type { GoChoice } from '#lib/go/types.js';
@@ -25,6 +26,8 @@
     taskType = $bindable(''),
     level = $bindable('medium'),
     goChoice = { kind: 'absent' },
+    native = false,
+    onTask = undefined,
     ondecision = undefined
   }: {
     machineId: string;
@@ -38,6 +41,8 @@
     taskType?: string;
     level?: string;
     goChoice?: GoChoice;
+    native?: boolean;
+    onTask?: (task: PolicyTask | undefined) => void;
     ondecision?: (decision: RouteDecision | null) => void;
   } = $props();
 
@@ -88,6 +93,8 @@
     };
   }
 
+  let tasks = $state.raw<Record<string, PolicyTask>>({});
+  $effect(() => onTask?.(tasks[taskType]));
   let types = $state<{ key: string; title: string }[]>([]);
   let typesError = $state('');
   let result = $state<Result | null>(null);
@@ -98,18 +105,24 @@
   $effect(() => {
     void revision;
     // Тот же список, что отдаёт route_preview: сохранённая политика, иначе встроенная, по ключам.
+    let current = true;
+    tasks = {};
     getRoutingPolicy()
       .then((answer) => {
-        const policy = (answer.data.policy ?? answer.data.builtin) as { task_types?: Record<string, { title?: string }> } | null;
-        types = Object.entries(policy?.task_types ?? {})
+        if (!current) return;
+        const policy = (answer.data.policy ?? answer.data.builtin) as { task_types?: Record<string, PolicyTask> } | null;
+        tasks = policy?.task_types ?? {};
+        types = Object.entries(tasks)
           .map(([key, task]) => ({ key, title: task.title || key }))
           .sort((a, b) => (a.key < b.key ? -1 : 1));
         typesError = '';
         if (!types.some((item) => item.key === untrack(() => taskType))) taskType = types[0]?.key ?? '';
       })
       .catch((err) => {
+        if (!current) return;
         typesError = errorText(err, 'Не удалось загрузить типы задач');
       });
+    return () => { current = false; };
   });
 
   const choiceKey = $derived(
@@ -127,7 +140,7 @@
     );
     result = null;
     untrack(() => ondecision?.(null));
-    if (!body.machine_id || !body.task_type) return;
+    if (native || !body.machine_id || !body.task_type) return;
     // Ответ на прежний ввод, пришедший позже, не должен занять место нового.
     let current = true;
     const timer = setTimeout(async () => {
@@ -179,6 +192,7 @@
 
 <Select label="Тип задачи" options={typeOptions} bind:value={taskType} disabled={types.length === 0} error={typesError || undefined} />
 <Select label="Уровень" options={levelOptions} bind:value={level} />
+{#if !native}
 <div class="preview" data-role="auto-preview" aria-live="polite">
   {#if !machineId}
     <p class="muted">Выберите машину, чтобы увидеть исполнителя</p>
@@ -235,6 +249,7 @@
     <p class="muted">Подбираю исполнителя…</p>
   {/if}
 </div>
+{/if}
 
 <style>
   .preview { display: flex; flex-direction: column; gap: var(--s2); padding: var(--s4) var(--s6); border-radius: var(--radius-card); background: var(--raised); }

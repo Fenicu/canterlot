@@ -257,7 +257,7 @@ async fn fill_display(
 ) -> Result<(), sqlx::Error> {
     value.go_account = match value.go_intent.as_ref().and_then(Option::as_ref) {
         Some(ScheduleGoIntentValue::Explicit { account }) => Some(account.clone()),
-        Some(ScheduleGoIntentValue::Auto) | None => None,
+        Some(ScheduleGoIntentValue::Auto | ScheduleGoIntentValue::NativeAuto) | None => None,
     };
     let place = place_of(conn, owner, &value.target).await?;
     if let Some((machine, workdir)) = place {
@@ -417,6 +417,9 @@ pub async fn canonical_value(
     .map_err(|error| format!("schedule: {error}"))?;
     super::validate_target(&value.target).map_err(|error| format!("schedule: {error}"))?;
     if let Some(Some(wire)) = value.go_intent.as_ref() {
+        if matches!(wire, ScheduleGoIntentValue::NativeAuto) && value.go_account.is_some() {
+            return Err("schedule: native_auto cannot specify go_account".to_owned());
+        }
         ScheduleGoIntent::try_from(wire.clone()).map_err(|error| format!("schedule: {error}"))?;
     }
     value.timezone = Some(timezone);

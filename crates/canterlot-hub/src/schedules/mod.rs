@@ -96,13 +96,14 @@ pub enum ScheduleTarget {
 }
 
 /// Публичное намерение именованного OpenCode Go в HTTP и MCP.
-/// `{"kind":"explicit","account":"…"}` или `{"kind":"auto"}`; отсутствие
+/// Ручной выбор, управляемое Авто или Авто готовых профилей. Отсутствие
 /// поля или `null` означает прежний путь, а не Авто.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ScheduleGoIntentValue {
     Explicit { account: String },
     Auto,
+    NativeAuto,
 }
 
 impl<'de> Deserialize<'de> for ScheduleGoIntentValue {
@@ -125,6 +126,7 @@ impl<'de> Deserialize<'de> for ScheduleGoIntentValue {
                     "explicit go_intent requires account",
                 )),
             },
+            "native_auto" if wire.account.is_none() => Ok(Self::NativeAuto),
             "auto" => match wire.account {
                 None => Ok(Self::Auto),
                 Some(_) => Err(serde::de::Error::custom(
@@ -144,6 +146,7 @@ impl ScheduleGoIntentValue {
                 account: account.clone(),
             }),
             ScheduleGoIntent::Auto => Some(Self::Auto),
+            ScheduleGoIntent::NativeAuto => Some(Self::NativeAuto),
         }
     }
 }
@@ -155,6 +158,7 @@ impl TryFrom<ScheduleGoIntentValue> for ScheduleGoIntent {
         let intent = match value {
             ScheduleGoIntentValue::Explicit { account } => Self::Explicit(account),
             ScheduleGoIntentValue::Auto => Self::Auto,
+            ScheduleGoIntentValue::NativeAuto => Self::NativeAuto,
         };
         intent.validate()?;
         Ok(intent)
@@ -168,6 +172,7 @@ pub enum ScheduleGoIntent {
     Absent,
     Explicit(String),
     Auto,
+    NativeAuto,
 }
 
 impl ScheduleGoIntent {
@@ -183,6 +188,7 @@ impl ScheduleGoIntent {
                 Ok(Self::Explicit(account))
             }
             (Some("auto"), None) => Ok(Self::Auto),
+            (Some("native_auto"), None) => Ok(Self::NativeAuto),
             _ => Err(sqlx::Error::Decode("invalid schedule go intent".into())),
         }
     }
@@ -192,6 +198,7 @@ impl ScheduleGoIntent {
             Self::Absent => (None, None),
             Self::Explicit(account) => (Some("explicit"), Some(account.as_str())),
             Self::Auto => (Some("auto"), None),
+            Self::NativeAuto => (Some("native_auto"), None),
         }
     }
 
@@ -209,6 +216,7 @@ impl ScheduleGoIntent {
             Self::Absent => Value::Null,
             Self::Explicit(account) => json!({"explicit": account}),
             Self::Auto => json!("auto"),
+            Self::NativeAuto => json!("native_auto"),
         }
     }
 }
@@ -449,7 +457,9 @@ impl ScheduleRow {
         let intent = ScheduleGoIntent::from_columns(self.go_intent, self.go_account)?;
         let go_account = match &intent {
             ScheduleGoIntent::Explicit(account) => Some(account.clone()),
-            ScheduleGoIntent::Absent | ScheduleGoIntent::Auto => None,
+            ScheduleGoIntent::Absent | ScheduleGoIntent::Auto | ScheduleGoIntent::NativeAuto => {
+                None
+            }
         };
         Ok(Schedule {
             id: self.id,
@@ -901,6 +911,7 @@ pub(crate) async fn validate_agent_go_intent(
     };
     match intent {
         ScheduleGoIntent::Absent => Ok(()),
+        ScheduleGoIntent::NativeAuto => Err(ScheduleError::Invalid("native_go_choice_unavailable")),
         ScheduleGoIntent::Explicit(account) => {
             let allowed: bool = sqlx::query_scalar(
                 "select exists(
@@ -972,6 +983,11 @@ pub(crate) async fn validate_go_intent_target(
 ) -> Result<(), ScheduleError> {
     if matches!(intent, ScheduleGoIntent::Absent) {
         return Ok(());
+    }
+    if *intent == ScheduleGoIntent::NativeAuto
+        && !matches!(target, ScheduleTarget::NewSession { .. })
+    {
+        return Err(ScheduleError::Invalid("go_intent_requires_route"));
     }
     match target {
         ScheduleTarget::NewSession {
@@ -1251,7 +1267,9 @@ pub async fn summaries(
             let intent = ScheduleGoIntent::from_columns(row.go_intent, row.go_account)?;
             let account = match &intent {
                 ScheduleGoIntent::Explicit(account) => Some(account.clone()),
-                ScheduleGoIntent::Absent | ScheduleGoIntent::Auto => None,
+                ScheduleGoIntent::Absent
+                | ScheduleGoIntent::Auto
+                | ScheduleGoIntent::NativeAuto => None,
             };
             Ok(ScheduleSummary {
                 id: row.id,

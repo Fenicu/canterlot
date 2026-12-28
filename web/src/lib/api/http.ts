@@ -246,7 +246,7 @@ const CONTENT_PATCH = /^\/api\/v1\/attachments\/[^/]+\/content$/;
 const DRAFT_PUT = /^\/api\/v1\/conversations\/[^/]+\/draft$/;
 const MARK_READ = /^\/api\/v1\/conversations\/[^/]+\/read$/;
 const READ_ONLY_POST =
-  /^\/api\/v1\/(?:limits\/refresh|search|routing-policy\/preview|schedules\/preview|limit-sources\/preview|go-accounts\/conversion\/preview|machines\/[^/]+\/opencode-catalog\/preview)$/;
+  /^\/api\/v1\/(?:limits\/refresh|search|conversations\/go-native-auto\/preview|routing-policy\/preview|schedules\/preview|limit-sources\/preview|go-accounts\/conversion\/preview|machines\/[^/]+\/opencode-catalog\/preview)$/;
 // Закладка ставится и снимается по самой цели: повтор того же запроса даёт тот же итог.
 const BOOKMARK_WRITE =
   /^\/api\/v1\/conversations\/[^/]+\/bookmarks\/(?:input|block)\/[^/]+$/;

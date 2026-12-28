@@ -900,6 +900,39 @@ describe('решение по подготовленному профилю Go',
     await settle();
   }
 
+  it('keeps native Auto consents independent and refreshes a stale revocation', async () => {
+    function view(owner: boolean, delegate: boolean) {
+      const current = snapshot(true);
+      return { data: { ...current, native_pairs: current.native_pairs.map((pair) => ({
+        ...pair, owner_auto_allowed: owner, delegate_auto_allowed: delegate
+      })) } };
+    }
+    api.getGoAccounts.mockResolvedValueOnce(view(false, false))
+      .mockResolvedValueOnce(view(true, false))
+      .mockResolvedValueOnce(view(true, true))
+      .mockResolvedValueOnce(view(false, true));
+    api.putGoNativePair.mockResolvedValueOnce({ data: null }).mockResolvedValueOnce({ data: null })
+      .mockRejectedValueOnce(new ApiError(409, 'go_accounts_conflict', 'RAW', 'browser', 'after_condition', 'c'));
+    const target = await mountSettings();
+    const root = card(target, 'go-primary');
+    await click(root, 'Включить Авто для моих чатов');
+    await click(root, 'Подтвердить разрешение');
+    await click(root, 'Включить Авто для делегатов');
+    await click(root, 'Подтвердить разрешение');
+    await click(root, 'Отключить Авто для моих чатов');
+    await click(root, 'Подтвердить отзыв');
+    expect(button(root, 'Включить Авто для моих чатов')).toBeDefined();
+    expect(button(root, 'Отключить Авто для делегатов')).toBeDefined();
+    expect(button(root, 'Разрешить делегатам')).toBeDefined();
+    expect(api.putGoNativePair.mock.calls.map(([body]) => body)).toEqual([
+      { action: 'grant_owner_auto', revision: 'private-live' },
+      { action: 'grant_delegate_auto', revision: 'private-live' },
+      { action: 'revoke_owner_auto', revision: 'private-saved' },
+    ]);
+    expect(api.putGoPermissions).not.toHaveBeenCalled();
+    expect(root.textContent).not.toContain('RAW');
+  });
+
   it('previews the exact pair and reloads confirmed state before offering delegation', async () => {
     api.getGoAccounts.mockResolvedValueOnce({ data: snapshot() });
     const answer = deferred<unknown>();

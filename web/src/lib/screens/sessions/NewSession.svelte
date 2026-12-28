@@ -18,6 +18,9 @@
   import { authApi } from '#lib/auth/api.js';
   import { ApiError } from '#lib/api/http.js';
   import { catalogTitles, type RouteDecision } from '#lib/routing/decision.js';
+  import NativeAutoPreview from '#lib/go/NativeAutoPreview.svelte';
+  import { autoRefusal, autoResult } from '#lib/go/nativeAutoText.js';
+  import { autoAllowed, nativeRoute, type AutoBody, type AutoReceipt, type PolicyTask } from '#lib/go/nativeAuto.js';
   import NativeGoPicker from '#lib/go/NativeGoPicker.svelte';
   import { nativeCatalog, nativeChoicesFor, selectionMatches, type NativeSelection } from '#lib/go/native.js';
   import GoSubscriptionPicker from '#lib/go/GoSubscriptionPicker.svelte';
@@ -34,8 +37,8 @@
   import Textarea from '#lib/ui/Textarea.svelte';
   import Toggle from '#lib/ui/Toggle.svelte';
   import { onMount, untrack } from 'svelte';
-  import { unconfirmed, type Op } from '#lib/ops/journal.js';
-  import { AUTO_HARNESS, autoPermissions, CreateCancelled, defaultModelId, historySize, keptHarness, machineProblem, NewSessionModel, pendingCreate, prefillWorkdir, soleEffort, soleMachine } from './newSessionModel';
+  import { nativeCreate, unconfirmed, type Op } from '#lib/ops/journal.js';
+  import { AUTO_HARNESS, autoPermissions, CreateCancelled, defaultModelId, historySize, keptHarness, machineProblem, NewSessionModel, pendingCreate, prefillWorkdir, submittedWorkdir, soleEffort, soleMachine } from './newSessionModel';
   import { latestSession, prefillFromSession, shortenHomePath } from './newSessionPrefill';
   import WorkdirField from './WorkdirField.svelte';
   import { BUILTIN_PRESETS, sortPresets } from '../presets/presetsModel.js';
@@ -76,7 +79,10 @@
   let touched = $state(false);
   let goView = $state<GoAccountsView | null>(null);
   let goChoice = $state<GoChoice>({ kind: 'absent' });
-  let nativeSelection = $state.raw<NativeSelection | 'stale' | null>(null);
+  let nativeSelection = $state.raw<NativeSelection | 'native_auto' | 'stale' | null>(null);
+  let routeTask = $state.raw<PolicyTask>();
+  let chosenScope = $state('');
+  let createdAuto = $state.raw<AutoReceipt>();
   let goLoading = $state(false);
   let goUnavailable = $state(false);
   let goEpoch = 0;
@@ -172,11 +178,29 @@
       : null
   );
   const nativeChoices = $derived(nativeChoicesFor(nativeRows, directGoScope));
+  const route = $derived(auto && goEnabled ? nativeRoute(goView, machineId, routeTask, level, path) : null);
+  const autoBody = $derived.by((): AutoBody | null => {
+    if (!goView?.native_start_available) return null;
+    const common = { kind: 'native_auto' as const, machine_id: machineId,
+      permission_mode: permission, workdir: submittedWorkdir(path) };
+    if (auto) return route ? { ...common, model: route.model, task_type: taskType, level } : null;
+    return nativeChoices.some(autoAllowed) ? { ...common, harness, model: modelId, effort } : null;
+  });
+  const scopeKey = $derived(JSON.stringify(auto
+    ? [machineId, taskType, level, route, runtime?.list.routingRevision]
+    : [machineId, harness, modelId, effort]));
+  function chooseNative(value: NativeSelection | 'native_auto' | null) {
+    chosenScope = scopeKey;
+    nativeSelection = value;
+  }
+  const matches = $derived(nativeSelection === 'native_auto'
+    ? Boolean(autoBody && scopeKey === chosenScope)
+    : Boolean(nativeSelection && nativeSelection !== 'stale' && selectionMatches(nativeSelection, nativeChoices)));
   // При смене цели даже возврат к прежней паре требует нового явного выбора.
   // До сброса нельзя молча отправить форму через другой вход или «Авто».
   $effect(() => {
     if (!creating && !pending && nativeSelection && nativeSelection !== 'stale' &&
-        (goUnavailable || !selectionMatches(nativeSelection, nativeChoices))) {
+        (goUnavailable || !matches)) {
       nativeSelection = 'stale';
     }
   });
@@ -282,6 +306,7 @@
     model.resumeNativeId = resumeNativeId;
     model.goChoice = effectiveGoChoice;
     model.nativeSelection = nativeSelection;
+    model.autoBody = nativeSelection === 'native_auto' ? autoBody : null;
     model.effortsOverride = auto ? null : (launchModels.find((item) => item.id === modelId)?.efforts ?? null);
     if (nativeSelection) {
       if (nativeSelection !== 'stale' && goView?.native_start_available !== true) {
@@ -290,7 +315,7 @@
       if (nativeSelection !== 'stale' && goLoading) {
         return { ok: false as const, reason: 'Дождитесь обновления профилей Go' };
       }
-      if (!goUnavailable && nativeSelection !== 'stale' && selectionMatches(nativeSelection, nativeChoices)) {
+      if (!goUnavailable && matches) {
         return model.canSubmit;
       }
       return { ok: false as const, reason: 'Выбор профиля устарел. Сбросьте его или выберите профиль заново.' };
@@ -514,8 +539,11 @@
 
   const nativeReceipt = $derived(
     runtime ? [...runtime.journal.ops.values()].find((op) =>
-      op.kind === 'create_go_native' && op.state === 'committed') : undefined
+      nativeCreate(op.kind) && op.state === 'committed') : undefined
   );
+
+  const winner = $derived(nativeReceipt?.kind === 'create_go_native_auto'
+    ? nativeReceipt.result as AutoReceipt : createdAuto);
 
   async function open(conversationId: string) {
     const receipt = nativeReceipt;
@@ -537,10 +565,14 @@
     try {
       const created = await model.submit();
       // Форму закрыли, пока создание ждало связи: владелец уже в другом месте, и переносить его нельзя.
-      if (mounted) await open(created.conversationId);
+      if (mounted && created.receipt) createdAuto = created.receipt;
+      else if (mounted) await open(created.conversationId);
     } catch (err) {
       if (!(err instanceof CreateCancelled)) {
-        if (native && err instanceof ApiError && ['go_accounts_conflict', 'capability_missing'].includes(err.code)) {
+        const refusal = native && err instanceof ApiError && autoRefusal(err.details?.detail);
+        if (refusal) {
+          error = refusal;
+        } else if (native && err instanceof ApiError && ['go_accounts_conflict', 'capability_missing'].includes(err.code)) {
           nativeSelection = 'stale';
           error = 'Профиль Go недоступен. Обновите список профилей и выберите профиль заново.';
         } else {
@@ -562,7 +594,7 @@
   });
   $effect(() => {
     const op = adopted;
-    if (!op || op.state !== 'committed') return;
+    if (!op || op.kind === 'create_go_native_auto' || op.state !== 'committed') return;
     adopted = null;
     const id = (op.result as { conversation_id?: string } | undefined)?.conversation_id;
     if (id) void open(id);
@@ -581,6 +613,10 @@
     oninput={() => { touched = true; }}
     onchange={() => { touched = true; }}
   >
+    {#if winner}
+      <p class="hint winner" role="status">Чат создан. {autoResult(winner)}. Запуск ещё не подтверждён.</p>
+      <Button full variant="primary" onclick={() => open(winner!.conversation_id)}>Открыть чат</Button>
+    {:else}
     {#if collapsed}
       <div class="summary">
         <p class="summary-line" data-role="new-session-summary">{summary}</p>
@@ -641,6 +677,8 @@
           revision={runtime?.list.routingRevision}
           refresh={routeCheck}
           titles={modelTitles}
+          onTask={(task) => { routeTask = task; }}
+          native={Boolean(nativeSelection)}
           bind:taskType
           bind:level
           goChoice={goChoice}
@@ -648,6 +686,16 @@
             routeDecision = next;
           }}
         />
+        {#if route}
+          <Select
+            label="Профиль Go"
+            options={[{ value: '', label: 'Без профиля' }, { value: 'native_auto', label: 'Авто · профили Go' }]}
+            value={nativeSelection === 'native_auto' ? nativeSelection : ''}
+            disabled={goChoice.kind !== 'absent' || creating || Boolean(pending) || goLoading || goUnavailable}
+            onchange={(event) => chooseNative(event.currentTarget.value === 'native_auto' ? 'native_auto' : null)}
+          />
+          <Button variant="text" busy={goLoading} onclick={loadGoView}>Обновить профили</Button>
+        {/if}
         {#if routePickerScope && !nativeSelection}
           <div class="go-choice" data-go-choice-block>
             <GoSubscriptionPicker
@@ -675,7 +723,7 @@
             unavailable={goUnavailable}
             startAvailable={goView?.native_start_available === true}
             refresh={loadGoView}
-            choose={(value) => { nativeSelection = value; }}
+            choose={chooseNative}
           />
         {/if}
         {#if !nativeSelection && directGoScope && (goChoice.kind !== 'absent' || directOfferCount > 0)}
@@ -693,6 +741,11 @@
           </div>
         {/if}
       {/if}
+    {/if}
+    {#if nativeSelection === 'native_auto' && autoBody && matches}
+      {#key JSON.stringify([autoBody, scopeKey, goLoading, gate.ok])}
+        <NativeAutoPreview body={autoBody} harnesses={route?.harnesses ?? [harness]} disabled={!gate.ok || creating || Boolean(pending)} />
+      {/key}
     {/if}
     {#if nativeSelection && !creating && !pending}
       <Button variant="text" onclick={() => { nativeSelection = null; }}>Сбросить выбор профиля</Button>
@@ -713,7 +766,7 @@
       <Button full onclick={() => (loginOpen = true)}>Войти в OpenCode</Button>
     {/if}
     {#if model?.errors.machine}<p class="error">{model.errors.machine}</p>{/if}
-    {#if stalled}<p class="hint" role="status" data-role="create-waiting">{pending?.kind === 'create_go_native'
+    {#if stalled}<p class="hint" role="status" data-role="create-waiting">{nativeCreate(pending?.kind)
       ? 'Ждём подтверждения создания сессии Go. Приложение повторит тот же запрос, когда хаб сможет ответить.'
       : 'Нет связи с хабом. Сессия создастся, когда связь вернётся'}</p>{/if}
     {#if creating || pending || nativeReceipt}
@@ -725,6 +778,7 @@
       <div class="blocked">
         <Button variant="primary" full disabled reason={gate.reason}>Создать</Button>
       </div>
+    {/if}
     {/if}
     {#if !touch}<Button variant="text" full onclick={() => goto(resolve('sessions'))}>Отмена</Button>{/if}
   </div>
@@ -770,6 +824,7 @@
   .summary { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s2) var(--s4); }
   .summary-line { flex: 1 1 0; min-width: 0; margin: 0; color: var(--muted); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .error { margin: 0; color: var(--danger); }
+  .winner { overflow-wrap: anywhere; }
   .hint { color: var(--muted); font-size: var(--fs-sm); margin: 0; }
   .recent { display: flex; flex-direction: column; gap: var(--s1); }
   .resume { display: flex; flex-direction: column; gap: var(--s3); }

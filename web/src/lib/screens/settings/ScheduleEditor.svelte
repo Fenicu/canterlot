@@ -17,7 +17,9 @@
   import GoSubscriptionPicker from '#lib/go/GoSubscriptionPicker.svelte';
   import { getGoAccounts, goAccountsUnavailable } from '#lib/go/api.js';
   import { goControlsEnabled } from '#lib/go/release.js';
-  import type { GoAccountsView, GoChoice } from '#lib/go/types.js';
+  import { autoScope } from '#lib/go/nativeAutoText.js';
+  import { nativeRoute, type PolicyTask } from '#lib/go/nativeAuto.js';
+  import type { GoAccountsView, ScheduleChoice } from '#lib/go/types.js';
   import { projectGoViewForSchedule } from '#lib/routing/goView.js';
   import { keptHarness, machineProblem, workdirProblem } from '../sessions/newSessionModel.js';
   import { sortPresets, type PresetSummaryLike } from '../presets/presetsModel.js';
@@ -71,9 +73,9 @@
     };
   });
   const initialGo = untrack(() =>
-    schedule ? scheduleGoState(schedule) : { choice: { kind: 'absent' } as GoChoice },
+    schedule ? scheduleGoState(schedule) : { choice: { kind: 'absent' } as ScheduleChoice },
   );
-  let goChoice = $state<GoChoice>(initialGo.choice);
+  let goChoice = $state<ScheduleChoice>(initialGo.choice);
   let goRaw = $state<unknown>(initialGo.raw);
   let goTouched = $state(false);
   let goRefused = $state(false);
@@ -104,8 +106,8 @@
   let permission = $state(initial.permission);
   let groupId = $state(initial.groupId);
   let sessionId = $state(initial.sessionId);
-  type PolicyTaskView = { title?: unknown; candidates?: unknown[] };
-  let policyTasks = $state<Record<string, PolicyTaskView>>({});
+  let activeTasks = $state.raw<Record<string, PolicyTask>>({});
+  let policyTasks = $state<Record<string, PolicyTask>>({});
   const selectedSessionRow = $derived(
     sessionId ? (runtime.list.items.get(sessionId) as { go_account?: unknown } | undefined) : undefined,
   );
@@ -138,11 +140,18 @@
     });
   });
   const goProjection = $derived(projectGoViewForSchedule(goView, machineId, goCandidates, level));
-  const nativeChoice = $derived(schedule && targetKind === 'new_session' && executorMode === 'route' &&
-    goChoice.kind === 'explicit' && goProjection.nativeLabels?.includes(goChoice.account));
+  const autoRoute = $derived(nativeRoute(goView, machineId, activeTasks[taskType], level, path));
+  const nativeChosen = $derived(goChoice.kind === 'native_auto');
+  const nativeChoice = $derived(targetKind === 'new_session' && executorMode === 'route' &&
+    (nativeChosen || (schedule && goChoice.kind === 'explicit' && goProjection.nativeLabels?.includes(goChoice.account))));
   const goTargetProblem = $derived.by(() => {
     const hasChoice = goChoice.kind !== 'absent' || goRaw !== undefined;
     if (!hasChoice) return '';
+    if (nativeChosen) {
+      if (targetKind !== 'new_session' || executorMode !== 'route') return 'Авто с профилями Go доступно только для нового чата по маршруту.';
+      if (presetId && presetId !== 'clean') return 'Для Авто с профилями Go выберите «Без инструкций».';
+      if (goTouched && !autoRoute) return 'Нет подходящих профилей Go. Проверьте маршрут и разрешения.';
+    }
     if (
       targetKind === 'session_report' ||
       (targetKind === 'new_session' && executorMode !== 'route')
@@ -194,7 +203,9 @@
   const permissionHarness = $derived(nativeChoice
     ? harnesses.find((item) => item.id === goCandidates[0]?.harness)
     : selectedHarness);
-  const permissions = $derived(permissionHarness?.permission_modes ?? []);
+  const permissions = $derived(nativeChosen && autoRoute
+    ? [...new Set(harnesses.filter((item) => autoRoute?.harnesses.includes(item.id)).flatMap((item) => item.permission_modes ?? []))]
+    : permissionHarness?.permission_modes ?? []);
   // Боковая копия — скрытый читатель родителя: ни отчёт, ни ввод ей не адресуют.
   const sessions = $derived([...runtime.list.items.values()].filter((item) => !item.archived && !item.side_of).sort((a, b) => Date.parse(b.last_activity_at ?? b.created_at) - Date.parse(a.last_activity_at ?? a.created_at)));
   const groups = $derived(runtime.list.groups);
@@ -241,11 +252,12 @@
     }
     void getRoutingPolicy().then((response) => {
       const view = response.data as {
-        builtin?: { task_types?: Record<string, PolicyTaskView> };
-        policy?: { task_types?: Record<string, PolicyTaskView> } | null;
+        builtin?: { task_types?: Record<string, PolicyTask> };
+        policy?: { task_types?: Record<string, PolicyTask> } | null;
       };
       const types = { ...(view.builtin?.task_types ?? {}), ...(view.policy?.task_types ?? {}) };
       policyTasks = types;
+      activeTasks = (view.policy ?? view.builtin)?.task_types ?? {};
       taskTypes = Object.entries(types).map(([key, value]) => ({
         key,
         title: typeof value?.title === 'string' ? value.title : key,
@@ -413,7 +425,7 @@
     } finally { saving = false; }
   }
 
-  function chooseGo(next: GoChoice): void {
+  function chooseGo(next: ScheduleChoice): void {
     goChoice = next;
     goRaw = undefined;
     goTouched = true;
@@ -490,18 +502,26 @@
             view={goProjection.view}
             scope={goProjection.scope}
             nativeLabels={goProjection.nativeLabels ?? []}
-            value={goChoice}
+            nativeAuto={Boolean(autoRoute)}
+            {nativeChosen}
+            onNativeAuto={() => chooseGo({ kind: 'native_auto' })}
+            value={goChoice.kind === 'native_auto' ? { kind: 'absent' } : goChoice}
             onchange={chooseGo}
             loading={goLoading}
             unavailable={goUnavailable}
           />
+          {#if nativeChosen && autoRoute}
+            <p class="note">{autoScope(autoRoute.harnesses)} Модель {autoRoute.model}. Доступны сейчас {autoRoute.profiles.join(', ')}.</p>
+          {/if}
           {#if goRefused}
             <p class="error" role="alert">Расписание не сохранено. Выберите подписку Go заново для новых условий запуска.</p>
-            {#if nativeChoice && goChoice.kind === 'explicit' && !goLoading && !goUnavailable}
+            {#if nativeChosen && autoRoute && !goLoading && !goUnavailable}
+              <Button onclick={() => chooseGo({ kind: 'native_auto' })}>Снова выбрать Авто для профилей Go</Button>
+            {:else if nativeChoice && goChoice.kind === 'explicit' && !goLoading && !goUnavailable}
               <Button onclick={() => chooseGo(goChoice)}>Снова выбрать «{goChoice.account}»</Button>
             {/if}
           {:else if nativeChoice && goTouched}
-            <p class="note" role="status">Подписка выбрана. Сохраните расписание.</p>
+            <p class="note" role="status">{nativeChosen ? 'Выбрано Авто.' : 'Подписка выбрана.'} Сохраните расписание.</p>
           {/if}
           {#if goRaw !== undefined}
             <p class="note" role="status" data-role="schedule-go-unknown">Сохранённый выбор подписки Go не распознан. Он сохранится без изменений, пока вы не выберете другой.</p>
@@ -575,7 +595,7 @@
   .note { margin: var(--s0); color: var(--muted); font-size: var(--fs-sm); }
   .warning { margin: var(--s0); color: var(--warning); font-size: var(--fs-sm); overflow-wrap: anywhere; }
   .fields { display: grid; gap: var(--s5); }
-  .go-schedule { display: grid; gap: var(--s2); min-width: 0; }
+  .go-schedule { overflow-wrap: anywhere; display: grid; gap: var(--s2); min-width: 0; }
   .go-schedule :global(button) { overflow-wrap: anywhere; }
   .go-incompatible { justify-items: start; }
   .go-incompatible > * { max-width: 100%; }

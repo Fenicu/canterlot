@@ -327,6 +327,7 @@ fn exempt(method: &str, path: &str) -> bool {
         // Ручное обновление справочных данных: ключа нет, а частоту и квоту стережёт сам хаб.
         || (method == "POST" && path == "/api/v1/model-benchmarks/refresh")
         || (method == "POST" && path == "/api/v1/routing-policy/preview")
+        || (method == "POST" && path == "/api/v1/conversations/go-native-auto/preview")
         // Предпросмотр привязки источников лимитов и перевода Go ничего не меняет: ключ не нужен.
         || (method == "POST" && path == "/api/v1/limit-sources/preview")
         || (method == "POST" && path == "/api/v1/go-accounts/conversion/preview")

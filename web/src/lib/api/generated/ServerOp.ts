@@ -2472,6 +2472,9 @@ export interface ScheduleChanged {
       | {
           kind: "auto";
         }
+      | {
+          kind: "native_auto";
+        }
       | null;
     go_account?: string | null;
   };

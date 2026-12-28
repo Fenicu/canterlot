@@ -73,6 +73,7 @@ export function goChoiceText(value: unknown, absent = 'прежний путь')
   ) {
     return `аккаунт ${item.account}`;
   }
+  if (item.kind === 'native_auto' && Object.keys(item).length === 1) return 'Авто · профили Go';
   if (item.kind === 'auto' && !('account' in item)) return 'Авто';
   return 'сохранённый выбор не распознан';
 }

@@ -11,6 +11,7 @@ const DEEPSEEK_TITLE = 'DeepSeek V4.1 Flash';
 
 const mocks = vi.hoisted(() => ({
   previewRouting: vi.fn(),
+  policy: vi.fn(),
   getGoAccounts: vi.fn(),
   bodies: [] as Record<string, unknown>[],
   kinds: [] as string[],
@@ -39,7 +40,7 @@ vi.mock('#lib/api/client.js', () => ({
   listPresets: vi.fn(async () => ({ data: [] })),
   getRoutingPolicy: vi.fn(async () => ({
     data: {
-      policy: null,
+      policy: mocks.policy() ?? null,
       revision: 0,
       builtin: { task_types: { bugfix: { title: 'Исправление' } } }
     }
@@ -852,6 +853,57 @@ describe('manual native Go profile preview', () => {
     await choose(selectOf(target, 'Усилие'), 'high');
     return { target, mixed };
   }
+
+  it('asks the hub for a routed choice and displays the committed winner before opening', async () => {
+    const candidates = ['opencode', 'pi'].map((harness) => ({ harness, model: MODEL, effort: 'high' }));
+    mocks.policy.mockReturnValueOnce({ task_types: { bugfix: { isolated: false, candidates } } });
+    mocks.getGoAccounts.mockResolvedValue({ data: {
+      ...inventory().data, native_start_available: true, native_choices: candidates.map((candidate) => ({
+        ...row, ...candidate, label: candidate.harness, owner_auto_allowed: true
+      }))
+    } });
+    mocks.run.mockImplementationOnce(async (op) => {
+      op.state = 'committed';
+      op.result = { conversation_id: 'chosen', started: false, label: 'secondary', harness: 'pi',
+        candidate_index: 1, model: MODEL, effort: 'high', reason: 'highest_headroom' };
+    });
+    const target = await open();
+    await pick(target, 'auto');
+    expect(native(target)!.value).toBe('');
+    await choose(native(target), 'native_auto');
+    create(target).click();
+    await settle();
+    expect(mocks.kinds).toEqual(['create_go_native_auto']);
+    expect(mocks.bodies).toEqual([{
+      kind: 'native_auto', machine_id: M1, model: MODEL, task_type: 'bugfix', level: 'medium',
+      workdir: '/srv/demo', permission_mode: 'bypass'
+    }]);
+    expect(target.textContent).toContain('secondary');
+    expect(target.textContent).toContain('запас');
+    button(target, 'Открыть чат').click();
+    await settle();
+    expect(mocks.goto).toHaveBeenCalledWith('/c/chosen');
+  });
+
+  it('keeps native Auto opt-in and fixed to the selected harness', async () => {
+    const target = await ready(false, true);
+    mocks.getGoAccounts.mockResolvedValueOnce({ data: {
+      ...inventory().data, native_start_available: true, native_choices: [{ ...row, owner_auto_allowed: true }]
+    } });
+    button(target, 'Обновить профили').click();
+    await settle();
+    expect(native(target)!.value).toBe('');
+    expect([...native(target)!.options].map((o) => o.value)).toContain('native_auto');
+    await choose(native(target), 'native_auto');
+    expect(target.textContent).toContain('Только OpenCode');
+    create(target).click();
+    await settle();
+    expect(mocks.kinds).toEqual(['create_go_native_auto']);
+    expect(mocks.bodies).toEqual([{
+      kind: 'native_auto', machine_id: M1, harness: row.harness, model: MODEL, effort: 'high',
+      workdir: '/srv/demo', permission_mode: 'bypass'
+    }]);
+  });
 
   it('offers the known free model in a mixed profile and submits only the explicit native choice', async () => {
     const { target } = await mixedInventory();

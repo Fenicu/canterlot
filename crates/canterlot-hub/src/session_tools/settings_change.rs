@@ -298,6 +298,9 @@ async fn open_proposal(
             serde_json::from_value(change.after.clone())
                 .map_err(|_| invalid("invalid schedule"))?;
         let intent = value.create_go_intent().map_err(schedule_tool_error)?;
+        if intent == crate::schedules::ScheduleGoIntent::NativeAuto && !context.routing_enabled {
+            return Err(invalid("routing disabled"));
+        }
         if let Some(choice) = crate::go_native_approval::schedule::select(
             &mut tx,
             Some(&context.registry),
@@ -309,10 +312,26 @@ async fn open_proposal(
         .await
         .map_err(schedule_tool_error)?
         {
+            // Карточка «Авто → Авто» не показывает замену профилей или
+            // разрешений. Такую замену владелец подтверждает в редакторе.
+            if intent == crate::schedules::ScheduleGoIntent::NativeAuto
+                && let Some(schedule) = change.schedule_id
+                && change.before["go_intent"]["kind"] == "native_auto"
+                && crate::go_native_approval::schedule::saved(&mut tx, caller.owner_id, schedule)
+                    .await?
+                    .as_ref()
+                    != Some(&choice)
+            {
+                return Err(invalid(
+                    "schedule: native_go_choice_changed; the owner must reselect native Auto in the schedule editor",
+                ));
+            }
             sqlx::query(
-                "update go_request_permission_pins set go_native_choice=$2 where request_id=$1",
+                "insert into go_request_permission_pins(request_id,owner_id,go_native_choice)
+                 values ($1,$2,$3) on conflict(request_id) do update set go_native_choice=excluded.go_native_choice",
             )
             .bind(id)
+            .bind(caller.owner_id)
             .bind(choice)
             .execute(&mut *tx)
             .await?;

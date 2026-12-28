@@ -1,4 +1,4 @@
-//! Только ручной выбор. Замер не заменяет проверку цены, резерва, прав и выдачи.
+//! Публичные варианты выбора. Замер не заменяет проверку цены, резерва, прав и выдачи.
 use std::collections::BTreeMap;
 
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -43,6 +43,9 @@ pub struct GoNativeChoice {
     pub model: String,
     pub effort: String,
     pub status: GoNativeChoiceStatus,
+    /// Согласие на Авто для собственных чатов. Без этого поля доступ закрыт.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owner_auto_allowed: bool,
     /// Ссылка для сверки выбора. Не даёт права запустить профиль.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
@@ -245,6 +248,14 @@ pub(crate) async fn inventory_in_tx(
                 )
                 .await?
             };
+            let owner_auto_allowed = match &pair {
+                Pairing::Approved { request, .. } => {
+                    super::authority::auto_grants(conn, owner, *request)
+                        .await?
+                        .is_some_and(|grants| grants.owner_auto_grant_id.is_some())
+                }
+                Pairing::Blocked(_) => false,
+            };
             for model in &entry.models {
                 let (status, revision) = pair.choice(conn, registry, owner, &model.model).await?;
                 for effort in &model.efforts {
@@ -255,6 +266,7 @@ pub(crate) async fn inventory_in_tx(
                         model: model.model.clone(),
                         effort: effort.clone(),
                         status,
+                        owner_auto_allowed,
                         revision: revision.clone(),
                     });
                 }

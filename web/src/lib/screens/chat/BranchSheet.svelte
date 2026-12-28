@@ -15,7 +15,7 @@
     permissionLabel,
     permissionPickerHint
   } from '#lib/format/labels.js';
-  import { unconfirmed } from '#lib/ops/journal.js';
+  import { nativeCreate, unconfirmed } from '#lib/ops/journal.js';
   import { limitThresholds } from '#lib/stores/limitThresholds.svelte.js';
   import AttachmentTile from '#lib/timeline/AttachmentTile.svelte';
   import Button from '#lib/ui/Button.svelte';
@@ -255,7 +255,7 @@
       <Select label="Инструкции" options={presetOptions} bind:value={profile} hint={selectedPreset?.description} />
       {#if error}<p class="error" role="alert">{error}</p>{/if}
       {#if model?.errors.machine}<p class="error">{model.errors.machine}</p>{/if}
-      {#if stalled}<p class="hint" role="status">{pending?.kind === 'create_go_native'
+      {#if stalled}<p class="hint" role="status">{nativeCreate(pending?.kind)
         ? 'Ждём подтверждения создания сессии Go.'
         : 'Нет связи с хабом. Сессия создастся, когда связь вернётся'}</p>{/if}
       {#if creating || pending}

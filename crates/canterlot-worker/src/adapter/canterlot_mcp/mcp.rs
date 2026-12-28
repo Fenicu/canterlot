@@ -357,7 +357,7 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
             "Queue a text message for another session; it reads it as a message from an agent, not from the owner. `attachment_ids` passes on files of this session's own conversation. By default you are subscribed to its completion. A named OpenCode Go target keeps its existing profile and permissions; a one-time grant is not carried into the continuation. Do not use it to ask the owner anything (use your own question flow) and do not send the same text twice. After sending, end your turn instead of polling."
         }
         "session_spawn" => {
-            "Start a new session with a brief, optionally in an isolated git worktree of the parent's workdir; `attachment_ids` passes on files of this session's own conversation. For an OpenCode Go model pass `go_intent` ({kind: explicit, account} or {kind: auto}); omitted stays on the legacy path and is never auto. Prefer `route`: canterlot then picks the executor by the owner's policy and current limits and tells you why. Pass `harness` and `model` only when the owner named an executor or no task type fits. `route`: a task type string or `{task_type, level}`; `level` may also be given next to it, as in `route_preview`. Spawns blocked by the hourly limit, busy executors or a busy machine are queued, not refused: the start arrives as a message. The child never gets wider permissions than yours without the owner: a mode that is stronger in the child's CLI than yours (Codex `ask` runs commands without asking) answers pending_approval, and an omitted mode falls back to the widest one that is not stronger. Harnesses or models outside the owner's list answer pending_approval and the owner decides in the app. Do not use it for small steps you can do yourself, and do not call it in a loop. After spawning, end your turn: the summary arrives in your queue."
+            "Start a new session with a brief, optionally in an isolated git worktree of the parent's workdir; `attachment_ids` passes on files of this session's own conversation. For an OpenCode Go model pass `go_intent` ({kind: explicit, account}, {kind: auto} for managed accounts or {kind: native_auto} for prepared profiles); omitted stays on the legacy path and is never auto. Prefer `route`: canterlot then picks the executor by the owner's policy and current limits and tells you why. Pass `harness` and `model` only when the owner named an executor or no task type fits. `route`: a task type string or `{task_type, level}`; `level` may also be given next to it, as in `route_preview`. Native Auto needs queue=false, a clean non-isolated route or a fixed harness and model, and a text brief without nudges, watchdogs or a plan task. It compares only permitted profiles for the first matching model and never switches after creation. Other spawns blocked by the hourly limit, busy executors or a busy machine are queued, not refused: the start arrives as a message. The child never gets wider permissions than yours without the owner: a mode that is stronger in the child's CLI than yours (Codex `ask` runs commands without asking) answers pending_approval, and an omitted mode falls back to the widest one that is not stronger. Harnesses or models outside the owner's list answer pending_approval and the owner decides in the app. Do not use it for small steps you can do yourself, and do not call it in a loop. After spawning, end your turn: the summary arrives in your queue."
         }
         "session_subscribe" => {
             "Ask for a [canterlot] message when another session finishes, asks or stalls. Sending to or spawning a session already subscribes you. Do not call it for a session you just sent to or spawned."
@@ -393,7 +393,7 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
             "Turn off auto-nudge for a session you started and release any result it was holding back. The subscription stays. Idempotent: a session without a rule answers none. Do not call it in a loop; it is idempotent."
         }
         "route_preview" => {
-            "Show which executor the owner's routing policy would pick right now for a task type, with the reason for every candidate, current limits and machine headroom. Without task_type, lists the task types. With harness, model and go_intent, previews a direct Go model without a saved task type. Returns the selected Go account and per-account M, K, unobserved, price and refusal traces. Read-only; to start the session, call session_spawn with route. Do not call it in a loop or before every spawn: session_spawn with route already explains its choice."
+            "Show which executor the owner's routing policy would pick right now for a task type, with the reason for every candidate, current limits and machine headroom. Without task_type, lists the task types. With harness, model and go_intent, previews a direct Go model without a saved task type. Returns the selected Go account and per-account M, K, unobserved, price and refusal traces. For native_auto the advisory answer gives the chosen label, harness, model, effort, original candidate_index and reason or a refusal. A fixed harness stays fixed. Read-only; to start the session, call session_spawn with route. Do not call it in a loop or before every spawn: session_spawn with route already explains its choice."
         }
         "spawn_cancel" => {
             "Cancel one of your queued spawns. Idempotent; a spawn that already started answers its session id. Do not use it for a running session (session_stop does that) and do not retry a queued spawn with different arguments: cancel it instead."
@@ -435,10 +435,10 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
             "Full-text search over the history of the sessions you may see: agent answers and feed messages (the owner's, other sessions', spawn briefs and session results), newest first. Whole words match in any Russian or English form; quotes search a phrase, -word excludes, or matches either. Substrings, partial identifiers, tool output and thinking are not searched. Narrow with session_id, since/until (RFC 3339), harness or kind; page with cursor. Each hit names session_id and block_id (read the whole block with session_inspect) or input_id. Read-only. Do not use it to wait for a session or to poll; do not repeat the same query."
         }
         "canterlot_settings" => {
-            "Read the owner's setting and its revision: pass `setting` (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget or cloud_block); for `snippet` an optional `snippet_id` reads one snippet, for `schedule` an optional `schedule_id` reads one schedule, and without it you get the list plus the empty value for a new one. Without `setting` it lists the ids with a short title. The value has exactly the shape settings_propose takes as `after`; pass the revision as base_revision. For `schedule`, `go_intent` is `{\"kind\":\"explicit\",\"account\":\"…\"}` or `{\"kind\":\"auto\"}` (null is the legacy path, never automatic Auto), and `go_account` is the owner's explicit choice, not worker confirmation. Read-only."
+            "Read the owner's setting and its revision: pass `setting` (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget or cloud_block); for `snippet` an optional `snippet_id` reads one snippet, for `schedule` an optional `schedule_id` reads one schedule, and without it you get the list plus the empty value for a new one. Without `setting` it lists the ids with a short title. The value has exactly the shape settings_propose takes as `after`; pass the revision as base_revision. For `schedule`, `go_intent` is `{\"kind\":\"explicit\",\"account\":\"…\"}`, `{\"kind\":\"auto\"}` (managed) or `{\"kind\":\"native_auto\"}` (prepared profiles on a new routed session, chosen at fire time) (null is the legacy path, never automatic Auto), and `go_account` is the owner's explicit choice, not worker confirmation. Read-only."
         }
         "settings_propose" => {
-            "Propose a change to an owner setting: pass `setting`, `after` (the full new value in the shape canterlot_settings returns), a `reason` and the base_revision from canterlot_settings; for `snippet` an optional `snippet_id` edits that snippet, for `schedule` an optional `schedule_id` edits that schedule, and without it a new one is created with base_revision 0. The hub validates the value like the settings screen and refuses an identical or stale value. For `schedule`, `after.go_intent` omitted keeps the existing choice when editing and means the legacy path when creating; explicit `null` clears the choice; a new schedule never becomes Auto by omission. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
+            "Propose a change to an owner setting: pass `setting`, `after` (the full new value in the shape canterlot_settings returns), a `reason` and the base_revision from canterlot_settings; for `snippet` an optional `snippet_id` edits that snippet, for `schedule` an optional `schedule_id` edits that schedule, and without it a new one is created with base_revision 0. The hub validates the value like the settings screen and refuses an identical or stale value. For `schedule`, `after.go_intent` omitted keeps the existing choice when editing and means the legacy path when creating; explicit `null` clears the choice; a new schedule never becomes Auto by omission. With {kind: native_auto}, the approved route and exact delegated profiles are saved and the subscription is chosen at each occurrence. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
         }
         "canterlot_routing_policy" => {
             "Read the owner's current routing policy and its revision with the routing.preview-compatible built-in policy. Pass the revision as base_revision to settings_propose_routing. Read-only."
@@ -488,7 +488,7 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
 
 fn go_intent_schema() -> Value {
     json!({
-        "description": "Optional OpenCode Go subscription intent for a Go model: {kind:\"explicit\", account:\"<account>\"} or {kind:\"auto\"}. Omit or pass null for the legacy path; omitted is never auto and there is no magic account.",
+        "description": "Optional OpenCode Go subscription intent for a Go model: {kind:\"explicit\", account:\"<account>\"}, {kind:\"auto\"} (managed) or {kind:\"native_auto\"} (prepared profiles). Omit or pass null for the legacy path; omitted is never auto and there is no magic account.",
         "oneOf": [
             {
                 "type": "object",
@@ -502,6 +502,12 @@ fn go_intent_schema() -> Value {
             {
                 "type": "object",
                 "properties": {"kind": {"type": "string", "const": "auto"}},
+                "required": ["kind"],
+                "additionalProperties": false,
+            },
+            {
+                "type": "object",
+                "properties": {"kind": {"type": "string", "const": "native_auto"}},
                 "required": ["kind"],
                 "additionalProperties": false,
             },
@@ -608,6 +614,8 @@ fn session_input_schema(mcp_name: &str) -> Value {
                 "machine": {"type": "string", "description": "Machine name or id to preview for; default is your own machine. Use the same `machine` and `workdir` you will pass to session_spawn."},
                 "workdir": {"type": "string", "description": "Directory the session would work in; required with another `machine`, where exclusions and headroom are those of that machine."},
                 "go_intent": go_intent_schema(),
+                "permission_mode": {"type": "string", "description": "For native_auto, use the same permission mode as session_spawn."},
+                "effort": {"type": "string", "description": "For a fixed native_auto harness, constrain effort as in session_spawn."},
                 "harness": {"type": "string", "description": "Direct model preview: harness with model and go_intent, without task_type."},
                 "model": {"type": "string", "description": "Direct model preview: exact declared model with harness and go_intent, without task_type."},
             },
@@ -1928,6 +1936,18 @@ mod tests {
             tool("route_preview")["inputSchema"]["properties"]["task_type"],
             json!({"type": "string"})
         );
+        for name in ["session_spawn", "route_preview"] {
+            let variants = &tool(name)["inputSchema"]["properties"]["go_intent"]["oneOf"];
+            let auto = variants
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|variant| variant["properties"]["kind"]["const"] == "native_auto")
+                .unwrap();
+            assert_eq!(auto["required"], json!(["kind"]));
+            assert_eq!(auto["additionalProperties"], false);
+            assert!(auto["properties"].get("account").is_none());
+        }
         let spawn = tool("session_spawn")["inputSchema"].clone();
         let route = &spawn["properties"]["route"];
         let variants = route["oneOf"]

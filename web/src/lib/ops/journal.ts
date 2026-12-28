@@ -8,7 +8,11 @@ import {
 } from "#lib/api/http.js";
 import { reactiveOp } from "#lib/ops/op.svelte.js";
 
-export type OpKind = "input" | "scheduled" | "create_conversation" | "create_go_native" | "other";
+export type OpKind = "input" | "scheduled" | "create_conversation" | "create_go_native" | "create_go_native_auto" | "other";
+
+export function nativeCreate(kind?: OpKind) {
+  return kind === "create_go_native" || kind === "create_go_native_auto";
+}
 
 export interface Op<B = unknown> {
   key: string;
@@ -230,7 +234,7 @@ export class OpJournal {
     for (const row of rows) {
       // Квитанцию нативного создания хранит приложение, пока оно не
       // откроет исходную сессию. Повторно запрос с квитанцией не отправляем.
-      if (row?.key && row.kind === "create_go_native" && row.state === "committed") {
+      if (row?.key && nativeCreate(row.kind) && row.state === "committed") {
         (this.ops as SvelteMap<string, Op>).set(row.key, reactiveOp(row));
       } else if (row?.key && (row.state === "committed" || row.state === "refused")) {
         await this.db.delete("ops", row.key);
@@ -332,7 +336,7 @@ export class OpJournal {
         state: op.state,
         attempts: op.attempts,
         createdAt: op.createdAt,
-        result: op.kind === "create_go_native" && op.state === "committed" ? op.result : undefined,
+        result: nativeCreate(op.kind) && op.state === "committed" ? op.result : undefined,
         refusal: refusal
           ? { code: refusal.code, message: refusal.message }
           : undefined,

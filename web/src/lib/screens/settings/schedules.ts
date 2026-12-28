@@ -1,7 +1,8 @@
 // Чистые помощники экрана «Расписание»: cron, человекочитаемый текст, исходы и хвост предпроверки.
 // Никаких обращений к API и Svelte: всё доступно юнит-тестам и редактору.
 import type { components } from "#lib/api/generated/openapi.js";
-import type { GoChoice } from "#lib/go/types.js";
+import { autoRefusal, autoResult } from "../../go/nativeAutoText.js";
+import type { ScheduleChoice } from "#lib/go/types.js";
 
 export type Schedule = components["schemas"]["Schedule"];
 export type ScheduleRun = components["schemas"]["ScheduleRun"];
@@ -223,6 +224,8 @@ const RUN_REASON_CODES: Record<string, string> = {
 
 function scheduleGoDetailError(detail: string): string {
   const clean = detail.trim();
+  const refusal = autoRefusal(clean);
+  if (refusal) return refusal;
   if (/^approval (conflict|not found)\b/.test(clean)) {
     return "Разовое согласие не подходит этому запуску: запросите новый запуск";
   }
@@ -347,7 +350,7 @@ export function targetLabel(
 }
 
 /** Разбор сохранённого намерения Go у расписания: неизвестное значение не теряется. */
-export function scheduleGoState(schedule: { go_intent?: unknown }): { choice: GoChoice; raw?: unknown } {
+export function scheduleGoState(schedule: { go_intent?: unknown }): { choice: ScheduleChoice; raw?: unknown } {
   const raw = schedule.go_intent;
   if (raw === null || raw === undefined) return { choice: { kind: "absent" } };
   if (typeof raw === "object" && !Array.isArray(raw)) {
@@ -361,6 +364,7 @@ export function scheduleGoState(schedule: { go_intent?: unknown }): { choice: Go
     ) {
       return { choice: { kind: "explicit", account: item.account } };
     }
+    if (item.kind === "native_auto" && keys.length === 1) return { choice: { kind: "native_auto" } };
     if (item.kind === "auto" && !("account" in item) && keys.every((key) => key === "kind")) {
       return { choice: { kind: "auto" } };
     }
@@ -369,15 +373,16 @@ export function scheduleGoState(schedule: { go_intent?: unknown }): { choice: Go
 }
 
 /** Тело создания: пустое поле не отправляется, явный выбор и Авто — только когда выбраны. */
-export function scheduleGoCreateValue(state: { choice: GoChoice; raw?: unknown }): ScheduleGoIntentValue | null {
+export function scheduleGoCreateValue(state: { choice: ScheduleChoice; raw?: unknown }): ScheduleGoIntentValue | null {
   if (state.raw !== undefined) return null;
   if (state.choice.kind === "absent") return null;
+  if (state.choice.kind === "native_auto") return { kind: "native_auto" };
   if (state.choice.kind === "auto") return { kind: "auto" };
   return { kind: "explicit", account: state.choice.account };
 }
 
 /** Правка: null только при осознанной очистке; пропуск важнее выражается отсутствием поля в теле. */
-export function scheduleGoPatchValue(state: { choice: GoChoice; raw?: unknown }): ScheduleGoIntentValue | null {
+export function scheduleGoPatchValue(state: { choice: ScheduleChoice; raw?: unknown }): ScheduleGoIntentValue | null {
   if (state.raw !== undefined) return null;
   return scheduleGoCreateValue(state);
 }
@@ -394,6 +399,7 @@ export function scheduleGoDisplay(schedule: { go_intent?: unknown; go_account?: 
     if (item.kind === "explicit" && typeof item.account === "string" && item.account) {
       return `аккаунт ${item.account}`;
     }
+    if (item.kind === "native_auto" && Object.keys(item).length === 1) return "Авто · профили Go";
     if (item.kind === "auto" && !("account" in item)) return "Авто";
   }
   return "сохранённый выбор не распознан";
@@ -408,7 +414,9 @@ export function runGoSummary(raw: unknown): string {
   const account = typeof go.account === "string" ? go.account.trim() : "";
   if (!account) return "";
   const pricing = go.pricing === "free" ? "бесплатно" : go.pricing === "paid" ? "платно" : "";
-  return [`Подписка Go: ${account}`, pricing].filter(Boolean).join(" · ");
+  const chosen = go.intent === "native_auto" && typeof go.harness === "string" && typeof go.reason === "string"
+    ? autoResult({ label: account, harness: go.harness, reason: go.reason }) : account;
+  return [`Подписка Go: ${chosen}`, pricing].filter(Boolean).join(" · ");
 }
 
 export function scheduleGoText(schedule: { go_intent?: unknown; go_account?: unknown }): string | null {

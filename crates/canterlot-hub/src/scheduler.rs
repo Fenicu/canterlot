@@ -734,6 +734,10 @@ impl Scheduler {
     pub(crate) fn pool(&self) -> &PgPool {
         &self.pool
     }
+    pub(crate) fn routing_enabled(&self) -> bool {
+        self.routing_enabled
+    }
+
     pub(crate) fn registry(&self) -> Option<&Registry> {
         self.registry.as_ref()
     }
