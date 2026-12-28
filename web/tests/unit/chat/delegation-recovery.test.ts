@@ -1,18 +1,19 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
+import { ListStore, type ListRow } from '#lib/stores/list.svelte.js';
 import { MachinesStore } from '#lib/stores/machines.svelte.js';
 import type { ChatStore } from '#lib/stores/chat.svelte.js';
 import { BlockModel } from '#lib/stores/blocks.js';
 import { hasMirroredSubagent } from '#lib/screens/chat/delegationNodes.js';
 import type { JobView } from '#lib/jobs/model.js';
 
-const { history, jobs, delegation } = vi.hoisted(() => ({
-	history: vi.fn(), jobs: vi.fn(), delegation: vi.fn(async () => ({ data: [] }))
+const { history, jobs, delegation, children } = vi.hoisted(() => ({
+	children: vi.fn(), history: vi.fn(), jobs: vi.fn(), delegation: vi.fn(async () => ({ data: [] }))
 }));
 vi.mock('#lib/api/client.js', async (original) => ({
 	...(await original<typeof import('#lib/api/client.js')>()),
-	listJobs: jobs, conversationHistory: history, delegation
+	listConversations: children, listJobs: jobs, conversationHistory: history, delegation
 }));
 vi.mock('$app/paths', () => ({ resolve: (path: string) => path }));
 vi.mock('#lib/app/browser.js', () => ({ browserRuntime: vi.fn() }));
@@ -26,7 +27,7 @@ function child(id: string, state: string, parent_id = 'parent') {
 	};
 }
 const rows = new SvelteMap<string, ReturnType<typeof child>>();
-const runtime = { list: { items: rows }, machines: new MachinesStore({} as ConstructorParameters<typeof MachinesStore>[0]) };
+const runtime = { list: { items: rows } as { items: typeof rows } | ListStore, machines: new MachinesStore({} as ConstructorParameters<typeof MachinesStore>[0]) };
 const live = runtime.machines.jobs;
 const { default: Tree } = await import('#lib/screens/chat/DelegationTree.svelte');
 
@@ -177,4 +178,30 @@ describe('managed recovery', () => {
 		await vi.waitFor(() => expect(target.textContent).toContain('Не удалось загрузить задачи'));
 		expect(target.querySelector('[href*="?job="]')).toBeNull();
 	});
+});
+
+it('pages accepted children in the tree even when the snapshot has no room', async () => {
+	const list = new ListStore({} as ConstructorParameters<typeof ListStore>[0]);
+	list.applier.applySnapshot({
+		items: [], counts: { all: 501, pinned: 0, archived: 0, trashed: 0, groups: [] },
+		groups: [], limits: [], presets: [], truncated: true
+	}, '1');
+	runtime.list = list;
+	try {
+		jobs.mockResolvedValue({ data: { items: [] } });
+		const accepted = { ...child('accepted', 'stopped'), archived: true, accepted: true } as unknown as ListRow;
+		children.mockResolvedValueOnce({ data: { items: [accepted], next_cursor: null } });
+		const target = show(chat());
+		const more = [...target.querySelectorAll('button')].find((node) => node.textContent?.includes('Показать ещё сессии'));
+		expect(more).toBeDefined();
+		more!.click();
+		await vi.waitFor(() => expect(target.querySelector('.older-toggle')).not.toBeNull());
+		target.querySelector<HTMLButtonElement>('.older-toggle')!.click();
+		flushSync();
+		expect(children.mock.calls[0]?.[0].filter).toBe('children:parent');
+		expect(target.querySelector('[href="/c/accepted"]')).not.toBeNull();
+		expect(await list.search('', 'archived')).toEqual([]);
+	} finally {
+		runtime.list = { items: rows };
+	}
 });

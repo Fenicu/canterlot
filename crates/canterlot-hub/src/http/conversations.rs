@@ -1102,6 +1102,9 @@ pub struct BranchParams {
 #[derive(Default, Deserialize, IntoParams)]
 #[into_params(parameter_in = Query)]
 pub struct ListParams {
+    /// Короткий курсор без списка просмотренных сессий. Повторы по id убирает клиент.
+    pub compact: Option<bool>,
+    /// all, pinned, archived, trashed, `group:<uuid>` или `children:<uuid>` для прямых потомков.
     pub filter: Option<String>,
     pub q: Option<String>,
     pub cursor: Option<String>,
@@ -1362,12 +1365,16 @@ async fn list(
         "pinned" => ListFilter::Pinned,
         "archived" => ListFilter::Archived,
         "trashed" => ListFilter::Trashed,
-        other => ListFilter::Group(
-            other
-                .strip_prefix("group:")
-                .and_then(|s| s.parse().ok())
-                .ok_or_else(|| ApiError::new(ErrorCode::InvalidRequest))?,
-        ),
+        other => {
+            let invalid = || ApiError::new(ErrorCode::InvalidRequest);
+            let (kind, id) = other.split_once(':').ok_or_else(invalid)?;
+            let id = id.parse().map_err(|_| invalid())?;
+            match kind {
+                "group" => ListFilter::Group(id),
+                "children" => ListFilter::Children(id),
+                _ => return Err(invalid()),
+            }
+        }
     };
     let cursor = p
         .cursor
@@ -1391,7 +1398,7 @@ async fn list(
                     return Err(ApiError::new(ErrorCode::NotFound));
                 }
             }
-            conversations::list(
+            conversations::list_page(
                 &mut *conn,
                 &ListQuery {
                     owner_id: o.owner_id,
@@ -1400,6 +1407,7 @@ async fn list(
                     cursor,
                     limit: p.limit.unwrap_or(50),
                 },
+                p.compact.unwrap_or(false),
             )
             .await
             .map_err(query_error)

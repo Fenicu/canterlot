@@ -749,3 +749,206 @@ async fn range_and_list_snapshot_cases() {
         list_snapshot_is_bounded_and_includes_archived_and_legacy_rows,
     );
 }
+
+#[tokio::test]
+async fn visible_chats_precede_accepted_delegates_in_bounded_snapshot() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let root = f.seed.conversation_id;
+    // Старые корни и обычный потомок перемежаются принятыми делегатами.
+    // Дата у всех принятых новее, а архив и корзина ещё и закреплены.
+    sqlx::query(
+        "with added as (
+           insert into conversations(id,owner_id,machine_id,harness,workdir,title,
+             parent_conversation_id,spawn_depth,last_activity_at,archived_at,accepted_at,
+             trashed_at,pinned,pinned_at)
+           select gen_random_uuid(),$1,$2,'synthetic','/tmp/w','chat-'||n,
+             case when n%101<>0 then $3 end, (n%101<>0)::int,
+             now()-case when n%101=0 then interval '1 year' else n*interval '1 minute' end,
+             case when n%101 not in (0,1) or n=203 then now() end,
+             case when n%101 not in (0,1) then now() end,
+             case when n=102 then now() end,n in (102,203),
+             case when n in (102,203) then now() end
+           from generate_series(1,606) n returning id,last_activity_at,title)
+         insert into conversation_derived(conversation_id,last_activity_at,activity_state)
+         select id,last_activity_at,case when title='chat-1' then 'working' else 'stopped' end from added",
+    )
+    .bind(f.seed.owner_id)
+    .bind(f.seed.machine_id)
+    .bind(root)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let group = Uuid::now_v7();
+    sqlx::query("insert into conversation_groups(id,owner_id,name) values($1,$2,'Книги')")
+        .bind(group)
+        .bind(f.seed.owner_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("insert into conversation_group_members(group_id,conversation_id) values($1,$2)")
+        .bind(group)
+        .bind(root)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update conversations set pinned=true,pinned_at=now() where id=$1")
+        .bind(root)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    let page = f.get("/api/v1/conversations?filter=all").await;
+    let visible = page["items"].as_array().unwrap();
+    assert_eq!(visible.len(), 11);
+    assert_eq!(visible[0]["id"], json!(root));
+    assert_eq!(visible[1]["activity"]["state"], "working");
+    assert_eq!(visible[1]["parent_id"], json!(root));
+    assert_eq!(visible.last().unwrap()["activity"]["state"], "stopped");
+    assert_eq!(
+        page["counts"],
+        json!({"all":11,"pinned":1,"trashed":1,"archived":1,"groups":[{"id":group,"count":1}]})
+    );
+    for (filter, title) in [("archived", "chat-203"), ("trashed", "chat-102")] {
+        let tab = f
+            .get(&format!("/api/v1/conversations?filter={filter}"))
+            .await;
+        assert_eq!(tab["items"].as_array().unwrap().len(), 1);
+        assert_eq!(tab["items"][0]["title"], title);
+    }
+    let member = f
+        .get(&format!("/api/v1/conversations?filter=group:{group}"))
+        .await;
+    assert_eq!(member["items"][0]["id"], json!(root));
+    let search = f.get("/api/v1/conversations?q=chat-606").await;
+    assert_eq!(search["items"][0]["activity"]["state"], "stopped");
+    let delegate: Uuid = sqlx::query_scalar("select id from conversations where title='chat-605'")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let detail = f.get(&format!("/api/v1/conversations/{delegate}")).await;
+    assert_eq!(detail["parent_id"], json!(root));
+    assert_eq!(detail["accepted"], true);
+    let snap = f.get("/api/v1/snapshot/conversations").await;
+    let items = snap["data"]["items"].as_array().unwrap();
+    assert_eq!(items.len(), 500);
+    assert_eq!(snap["data"]["truncated"], true);
+    assert_eq!(snap["data"]["counts"], page["counts"]);
+    assert_eq!(
+        items
+            .iter()
+            .filter(|i| i["archived"] == false && i["trashed"] == false)
+            .count(),
+        visible.len()
+    );
+    assert_eq!(&items[..visible.len()], visible);
+    assert!(items.iter().any(|i| i["title"] == "chat-203"));
+    assert!(!items.iter().any(|i| i["id"] == json!(delegate)));
+}
+
+#[tokio::test]
+async fn compact_list_cursor_reaches_every_visible_row_beyond_snapshot() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool).await;
+    sqlx::query(
+        "insert into conversations(id,owner_id,machine_id,harness,workdir)
+        select gen_random_uuid(),$1,$2,'synthetic','/tmp/w' from generate_series(1,604)",
+    )
+    .bind(f.seed.owner_id)
+    .bind(f.seed.machine_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let snap = f.get("/api/v1/snapshot/conversations").await;
+    assert_eq!(snap["data"]["items"].as_array().unwrap().len(), 500);
+    assert_eq!(snap["data"]["counts"]["all"], 605);
+    let mut ids = BTreeSet::new();
+    let mut query = String::new();
+    for _ in 0..4 {
+        let page = f
+            .get(&format!(
+                "/api/v1/conversations?compact=true&limit=200{query}"
+            ))
+            .await;
+        for row in page["items"].as_array().unwrap() {
+            assert!(ids.insert(row["id"].as_str().unwrap().to_owned()));
+        }
+        let Some(cursor) = page["next_cursor"].as_str() else {
+            break;
+        };
+        assert!(cursor.len() < 1024, "cursor grew to {} bytes", cursor.len());
+        query = format!("&cursor={cursor}");
+    }
+    assert_eq!(ids.len(), 605);
+}
+
+#[tokio::test]
+async fn children_filter_keeps_accepted_delegates_reachable_outside_the_snapshot() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let parent = f.seed.conversation_id;
+    sqlx::query(
+        "insert into conversations(id,owner_id,machine_id,harness,workdir)
+        select gen_random_uuid(),$1,$2,'synthetic','/tmp/w' from generate_series(1,500)",
+    )
+    .bind(f.seed.owner_id)
+    .bind(f.seed.machine_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into conversations(id,owner_id,machine_id,harness,workdir,title,
+          parent_conversation_id,spawn_depth,archived_at,accepted_at,trashed_at)
+         select gen_random_uuid(),$1,$2,'synthetic','/tmp/w','child-'||n,$3,1,
+           now(),now(),case when n=3 then now() end from generate_series(1,3) n",
+    )
+    .bind(f.seed.owner_id)
+    .bind(f.seed.machine_id)
+    .bind(parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    // Даже совпадение ссылки на родителя не заменяет проверку владельца
+    // и не открывает боковую копию или служебный разговор.
+    let other = Uuid::now_v7();
+    sqlx::query("insert into owners(id) values($1)")
+        .bind(other)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into conversations(id,owner_id,machine_id,harness,workdir,parent_conversation_id,side_of)
+         values (gen_random_uuid(),$1,$2,'synthetic','/tmp/w',$3,$3),
+                (gen_random_uuid(),$1,$2,'cloud','/tmp/w',$3,null),
+                (gen_random_uuid(),$4,$2,'synthetic','/tmp/w',$3,null)",
+    )
+    .bind(f.seed.owner_id)
+    .bind(f.seed.machine_id)
+    .bind(parent)
+    .bind(other)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let snap = f.get("/api/v1/snapshot/conversations").await;
+    assert_eq!(snap["data"]["counts"]["all"], 501);
+    assert_eq!(snap["data"]["counts"]["trashed"], 1);
+    assert!(
+        snap["data"]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|i| i["accepted"] == false)
+    );
+    let path = format!("/api/v1/conversations?filter=children:{parent}&compact=true&limit=1");
+    let first = f.get(&path).await;
+    let cursor = first["next_cursor"].as_str().unwrap();
+    let second = f.get(&format!("{path}&cursor={cursor}")).await;
+    assert!(second["next_cursor"].is_null());
+    assert_ne!(first["items"][0]["id"], second["items"][0]["id"]);
+    for page in [first, second] {
+        assert_eq!(page["counts"], snap["data"]["counts"]);
+        assert_eq!(page["items"][0]["accepted"], true);
+        assert_eq!(page["items"][0]["parent_id"], json!(parent));
+        assert_eq!(page["items"][0]["trashed"], false);
+    }
+}

@@ -8,6 +8,7 @@
 	import { getRuntime } from '#lib/app/runtime.js';
 	import type { ChatStore } from '#lib/stores/chat.svelte.js';
 	import { browserRuntime } from '#lib/app/browser.js';
+	import { readListPage } from '#lib/screens/sessions/listPage.js';
 	import { activityLine, type Activity } from '#lib/screens/sessions/activityText.js';
 	import type { ListRow } from '#lib/stores/list.svelte.js';
 	import { groupDelegation, latestTurnStart, subagentVerb, unknownOutcome, type DelegationNode } from '#lib/stores/delegation.js';
@@ -67,6 +68,21 @@
 			row.parent_id === chat.id && !row.side_of && !row.trashed_at
 		) : []
 	);
+	const moreChildren = $derived(managed && runtime?.list.truncated && runtime.list.needsPage({ children: chat.id }));
+	let loadingChildren = $state(false);
+	let childrenFailed = $state(false);
+	async function loadChildren() {
+		if (!runtime || loadingChildren) return;
+		loadingChildren = true;
+		childrenFailed = false;
+		try {
+			await runtime.list.loadMore({ children: chat.id }, readListPage);
+		} catch {
+			childrenFailed = true;
+		} finally {
+			loadingChildren = false;
+		}
+	}
 	const sessionDone = (row: ListRow): boolean =>
 		row.activity.state === 'stopped' || row.activity.state === 'failed';
 	const shownSessions = $derived(
@@ -277,6 +293,12 @@
 				</div>
 			{/if}
 		{/if}
+	{/if}
+	{#if moreChildren}
+		{#if childrenFailed}<span class="muted" role="alert">Не удалось загрузить дочерние сессии</span>{/if}
+		<button type="button" class="tree-node" aria-busy={loadingChildren} onclick={() => void loadChildren()}>
+			{loadingChildren ? 'Загружаю…' : 'Показать ещё сессии'}
+		</button>
 	{/if}
 	{#if managed && runtime}
 		<DelegationJobs {runtime} {chat} {onnavigate} />

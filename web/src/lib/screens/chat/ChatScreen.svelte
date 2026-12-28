@@ -47,6 +47,8 @@
 	import { modelOnLostProvider, opencodeAuthMark } from '#lib/screens/machines/login.js';
 	import StepUpPrompt from '#lib/auth/StepUpPrompt.svelte';
 	import { authApi } from '#lib/auth/api.js';
+	import { managedAvailable } from './delegationNodes.js';
+	import { readListPage } from '#lib/screens/sessions/listPage.js';
 	import { childLive } from '#lib/screens/sessions/grouping.js';
 	import { sideHint as sideHintFor } from './side.js';
 	import { GO_SIDE_REFUSAL, goBindingOf } from '#lib/goBinding.js';
@@ -339,8 +341,20 @@
 	});
 	const listRow = $derived(runtime?.list.items.get(chat.id) ?? null);
 	const childSessions = $derived(
-		runtime ? [...runtime.list.items.values()].filter((row) => row.parent_id === chat.id) : []
+		runtime ? [...runtime.list.items.values()].filter((row) => row.parent_id === chat.id && !row.trashed_at && !row.side_of) : []
 	);
+	// Если снимок не вместил ни одного потомка, в шапке не будет входа в дерево.
+	// Проверяем только открытый чат. Остальные страницы владелец открывает в дереве.
+	const canHaveChildren = $derived(managedAvailable(chat));
+	$effect(() => {
+		const list = runtime?.list;
+		if (!list?.truncated || !canHaveChildren) return;
+		void list.snapshotRevision;
+		const children = chat.id;
+		untrack(() => {
+			if (!childSessions.length) void list.loadMore({ children }, readListPage).catch(() => {});
+		});
+	});
 	const childRunning = $derived(childSessions.filter(childLive).length);
 	// Задачи плана живут в списке владельца: вкладка «План» открывается в панели делегирования.
 	const hasPlan = $derived(runtime?.list.plan.has(chat.id) ?? false);

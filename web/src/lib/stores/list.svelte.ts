@@ -106,6 +106,23 @@ export interface Counts {
 
 export type ListFilter = "all" | "pinned" | "archived" | { group: string };
 
+type PageFilter = ListFilter | { children: string };
+
+function inFilter(item: ListRow, filter: PageFilter): boolean {
+  if (item.trashed_at) return false;
+  if (typeof filter === "object" && "children" in filter)
+    return item.parent_id === filter.children && !item.side_of && item.harness.id !== "cloud";
+  if (filter === "archived") return item.archived && !item.accepted;
+  if (item.archived) return false;
+  if (filter === "pinned") return item.pinned;
+  return filter === "all" || item.groups.includes(filter.group);
+}
+
+type ReadPage = (filter: string, cursor?: string) => Promise<{
+  items: ListRow[];
+  next_cursor?: string | null;
+}>;
+
 export type PresetSummary = components["schemas"]["PresetSummary"];
 
 export interface ListGroup {
@@ -176,6 +193,9 @@ export class ListStore {
   /** Ревизия политики маршрутизации по событию: редактор и подписи маршрута перечитывают её. */
   routingRevision = $state<number | null>(null);
   truncated = $state(false);
+  snapshotRevision = $state(0);
+  #pageCursors = new SvelteMap<string, string | null>();
+  #pendingPages = new SvelteSet<Map<string, HubEvent>>();
   unknownKinds = $state(0);
 
   #sub: { release(): void; resync(quiet?: boolean): void; readonly status: ScopeStatus } | null = null;
@@ -366,7 +386,14 @@ export class ListStore {
     for (const fn of this.#onDeleted) fn(id);
   }
 
+  #resetPages(): void {
+    this.snapshotRevision += 1;
+    this.#pageCursors.clear();
+    this.#pendingPages.clear();
+  }
+
   close(): void {
+    this.#resetPages();
     this.#sub?.release();
     this.#sub = null;
   }
@@ -381,19 +408,59 @@ export class ListStore {
 
   async search(q: string, filter: ListFilter = "all"): Promise<ListRow[]> {
     const needle = q.trim().toLowerCase();
-    return [...this.items.values()].filter((item) => {
-      if (needle && !item.title.toLowerCase().includes(needle)) return false;
-      // Корзина живёт отдельной вкладкой и в обычный поиск не попадает.
-      if (item.trashed_at) return false;
-      if (filter === "archived") return item.archived && !item.accepted;
-      if (filter === "pinned") return item.pinned && !item.archived;
-      if (typeof filter === "object")
-        return item.groups.includes(filter.group) && !item.archived;
-      return !item.archived;
-    });
+    return [...this.items.values()].filter((item) =>
+      inFilter(item, filter) && (!needle || item.title.toLowerCase().includes(needle)),
+    );
+  }
+
+  needsPage(filter: PageFilter): boolean {
+    if (!this.truncated) return false;
+    if (typeof filter === "object" && "children" in filter)
+      return this.#pageCursors.get(`children:${filter.children}`) !== null;
+    const total = typeof filter === "string"
+      ? this.counts[filter]
+      : this.counts.groups.find(({ id }) => id === filter.group)?.count ?? 0;
+    // Считаем и свёрнутых детей. Размер разделов зависит от раскрытия дерева.
+    return [...this.items.values()].filter((item) => inFilter(item, filter)).length < total;
+  }
+
+  async loadMore(filter: PageFilter, read: ReadPage): Promise<void> {
+    const children = typeof filter === "object" && "children" in filter;
+    const key = typeof filter === "string" ? filter
+      : children ? `children:${filter.children}` : `group:${filter.group}`;
+    const revision = this.snapshotRevision;
+    // У снимка есть граница событий, но нет курсора списка. Даже если все
+    // 500 строк уже на экране, за три страницы дойдём до первой новой.
+    for (let page = 0; page < 3 && this.needsPage(filter); page += 1) {
+      const cursor = this.#pageCursors.get(key);
+      const updates = new SvelteMap<string, HubEvent>();
+      this.#pendingPages.add(updates);
+      let result;
+      try {
+        result = await read(key, cursor ?? undefined);
+      } finally {
+        this.#pendingPages.delete(updates);
+      }
+      if (revision !== this.snapshotRevision || cursor !== this.#pageCursors.get(key)) return;
+      let added = false;
+      for (const row of result.items) {
+        // События могли уже удалить, восстановить или скрыть эту сессию.
+        if (this.deleted.has(row.id) || this.items.has(row.id) || !inFilter(row, filter)) continue;
+        this.items.set(row.id, row);
+        for (const kind of ["derived_changed", "session_jobs_changed"]) {
+          const event = updates.get(`${kind}:${row.id}`);
+          if (event) this.#apply(event);
+        }
+        added = true;
+      }
+      if (result.next_cursor || children) this.#pageCursors.set(key, result.next_cursor ?? null);
+      else this.#pageCursors.delete(key);
+      if (added || !result.next_cursor) return;
+    }
   }
 
   #applySnapshot(data: ListSnapshot): void {
+    this.#resetPages();
     // Клиент без связи узнаёт об удалении при сверке: полный снимок больше не содержит строку.
     const fresh = (data.items ?? []).map((item) => item.id);
     const vanished = data.truncated
@@ -469,14 +536,20 @@ export class ListStore {
     }
     if (kind === "session_jobs_changed" && event.kind === "session_jobs_changed") {
       const row = this.items.get(event.payload.conversation_id);
-      if (!row) return;
+      if (!row) {
+        for (const updates of this.#pendingPages) updates.set(`${kind}:${event.payload.conversation_id}`, event);
+        return;
+      }
       row.jobs = event.payload.jobs;
       this.items.set(row.id, { ...row });
       return;
     }
     if (kind === "derived_changed" && event.kind === "derived_changed") {
       const row = this.items.get(event.payload.conversation_id);
-      if (!row) return;
+      if (!row) {
+        for (const updates of this.#pendingPages) updates.set(`${kind}:${event.payload.conversation_id}`, event);
+        return;
+      }
       row.activity = event.payload.activity as ListActivity;
       row.unread_count = event.payload.unread_count;
       row.queue = event.payload.queue;

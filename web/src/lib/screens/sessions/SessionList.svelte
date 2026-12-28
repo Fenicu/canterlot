@@ -15,6 +15,7 @@
 
 <script lang="ts">
   import { listConversations, restoreConversation } from '#lib/api/client.js';
+  import { readListPage } from './listPage';
   import { errorText } from '#lib/api/errors.js';
   import { loadConfig } from '#lib/api/config.js';
   import type { Runtime } from '#lib/app/runtime.js';
@@ -27,12 +28,13 @@
   import Menu from '#lib/ui/Menu.svelte';
   import MenuItem from '#lib/ui/MenuItem.svelte';
   import { theme } from '#lib/theme.js';
-  import type { ListRow } from '#lib/stores/list.svelte.js';
+  import type { ListFilter, ListRow } from '#lib/stores/list.svelte.js';
   import { limitThresholds } from '#lib/stores/limitThresholds.svelte.js';
   import { beforeNavigate, goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
   import { onMount, untrack, type Component, type ComponentProps } from 'svelte';
+  import { SvelteMap } from 'svelte/reactivity';
   import { dismissable } from '#lib/ui/dismiss.js';
   import { collapsedSet, readCollapsed, readKidsChoice, writeCollapsed, writeKidsChoice } from './collapsed';
   import EmptyState from './EmptyState.svelte';
@@ -181,6 +183,7 @@
   $effect.pre(() => {
     const text = searchText;
     void searchAttempt;
+    void runtime?.list.snapshotRevision;
     results = null;
     searchError = '';
     if (!text) return;
@@ -202,7 +205,49 @@
   });
 
   const showTrash = $derived(tab.kind === 'trash');
-  const rows = $derived(runtime ? [...runtime.list.items.values()] : []);
+  const filter = $derived<ListFilter>(
+    tab.kind === 'group' ? { group: tab.id } : tab.kind === 'archive' ? 'archived' : tab.kind === 'pinned' ? 'pinned' : 'all'
+  );
+  const hasMore = $derived(!searchText && !showTrash && runtime?.list.truncated && runtime.list.needsPage(filter));
+  let loading = $state(false);
+  let pageError = $state('');
+  let pageRequest = 0;
+
+  $effect.pre(() => {
+    void tab;
+    void searchText;
+    void runtime?.list.snapshotRevision;
+    pageRequest += 1;
+    pageError = '';
+    loading = false;
+  });
+
+  async function loadMore() {
+    if (loading || !runtime) return;
+    const request = ++pageRequest;
+    loading = true;
+    pageError = '';
+    try {
+      await runtime.list.loadMore(filter, readListPage);
+    } catch (err) {
+      if (request === pageRequest) pageError = errorText(err, 'Не удалось загрузить сессии');
+    } finally {
+      if (request === pageRequest) loading = false;
+    }
+  }
+
+  const rows = $derived.by(() => {
+    if (!runtime) return [];
+    const items = [...runtime.list.items.values()];
+    if (!runtime.list.truncated) return items;
+    // Страницы разных вкладок могут прийти в любом порядке. У глобальных
+    // закреплений сохраняем порядок хаба, в группе действуют её закрепления.
+    const group = tab.kind === 'group';
+    return items.sort((a, b) => {
+      if (!group && (a.pinned || b.pinned)) return Number(b.pinned) - Number(a.pinned);
+      return (b.last_activity_at ?? '').localeCompare(a.last_activity_at ?? '') || a.id.localeCompare(b.id);
+    });
+  });
   const machineRecords = $derived(runtime ? [...runtime.machines.items.values()] : []);
   const groups = $derived(runtime?.list.groups ?? []);
   const tabs = $derived(runtime ? tabCounts(runtime.list.counts, groups) : []);
@@ -214,7 +259,8 @@
     if (!results || !store) return null;
     const deleted = store.list.deleted;
     return results
-      .filter((item) => !deleted.has(item.id) && !store.list.items.get(item.id)?.trashed_at)
+      .map((item) => store.list.items.get(item.id) ?? item)
+      .filter((item) => !deleted.has(item.id) && !item.trashed_at && !item.archived)
       .map((item) => ({ item, depth: 0, open: true, running: 0, waiting: 0, children: [] }));
   });
   const kids = $derived({ collapsed: collapsedSet(kidsCollapsed), expanded: collapsedSet(kidsExpanded) });
@@ -227,7 +273,7 @@
   // Ждущие владельца во «Все»: янтарный счёт полосы групп говорит о них и без раздела.
   const waitingAll = $derived(waitingRows(rows, { kind: 'all' }, now).length);
   const emptyTab = $derived.by(() => {
-    if (searchText || !ready || rows.length === 0 || sections.some((section) => section.items.length > 0)) return '';
+    if (searchText || hasMore || !ready || rows.length === 0 || sections.some((section) => section.items.length > 0)) return '';
     if (tab.kind === 'archive') return 'В архиве пока пусто';
     if (tab.kind === 'trash') return 'В корзине пусто';
     if (tab.kind === 'pinned') return 'Закреплённых сессий нет';
@@ -407,13 +453,17 @@
     try {
       const response = await listConversations({
         filter: 'trashed',
+        compact: true,
         limit: 50,
         cursor: reset ? undefined : (trashCursor ?? undefined)
       });
       if (request !== trashRequest) return;
       const page = response.data;
       const pageRows = page.items as unknown as ListRow[];
-      trashRows = reset ? pageRows : [...trashRows, ...pageRows];
+      const merged = new SvelteMap<string, ListRow>();
+      if (!reset) for (const row of trashRows) merged.set(row.id, row);
+      for (const row of pageRows) merged.set(row.id, row);
+      trashRows = [...merged.values()];
       trashCursor = page.next_cursor ?? null;
       trashMore = Boolean(page.next_cursor);
     } catch (err) {
@@ -423,13 +473,23 @@
     }
   }
 
+  const visibleTrash = $derived(trashRows
+    .map((item) => runtime?.list.items.get(item.id) ?? item)
+    .filter((item) => item.trashed_at && !runtime?.list.deleted.has(item.id)));
+
   $effect(() => {
     const store = runtime;
     if (!store || tab.kind !== 'trash' || searchText) return;
     // Живые события меняют счётчик корзины — перечитываем страницу с сервера.
-    const stamp = store.list.counts.trashed;
-    void stamp;
+    void store.list.counts.trashed;
+    void store.list.snapshotRevision;
     untrack(() => { void loadTrash(true); });
+    return () => {
+      trashRequest += 1;
+      trashRows = [];
+      trashCursor = null;
+      trashMore = false;
+    };
   });
 
   function ontrashed(id: string) {
@@ -560,7 +620,7 @@
       <p class="loading" role="status">Ищу сессии…</p>
     {:else if found && found.length === 0}
       <EmptyState kind="search" />
-    {:else if ready && rows.length === 0 && !results && (runtime?.machines.items.size ?? 0) > 0}
+    {:else if ready && !hasMore && !showTrash && rows.length === 0 && !results && (runtime?.machines.items.size ?? 0) > 0}
       <EmptyState kind="sessions" />
     {:else if !ready}
       <div class="placeholder" aria-hidden="true">
@@ -570,16 +630,16 @@
       </div>
     {:else if showTrash && !results}
       {#if trashLoadError}<p class="search-error" role="alert">{trashLoadError}</p>{/if}
-      {#if trashLoading && trashRows.length === 0}
+      {#if trashLoading && visibleTrash.length === 0}
         <p class="loading" role="status">Загружаю корзину</p>
-      {:else if trashRows.length === 0}
+      {:else if visibleTrash.length === 0}
         <EmptyState kind="tab" text="В корзине пусто" />
       {:else}
         <!-- Последняя строка корзины уходит вместе с разделом: он складывается, а не исчезает. -->
         <div data-section-slot="trash" out:rowFold>
         {#if Trash}
           <Trash
-            items={trashRows}
+            items={visibleTrash}
             {now}
             more={trashMore}
             loading={trashLoading}
@@ -614,6 +674,12 @@
         </div>
       {/each}
       {/key}
+    {/if}
+    {#if hasMore}
+      {#if pageError}<p class="search-error" role="alert">{pageError}</p>{/if}
+      <div class="more">
+        <Button full busy={loading} onclick={() => void loadMore()}>{loading ? 'Загружаю…' : 'Показать ещё'}</Button>
+      </div>
     {/if}
     {#if searchText && (results !== null || searchError)}
       <!-- Поиск по названиям остаётся здесь; текст ответов и сообщений ищет отдельный экран. -->
@@ -651,6 +717,7 @@
 </svelte:element>
 
 <style>
+  .more { margin: var(--s4) var(--gutter) var(--s8); }
   .deep-search { white-space: nowrap; display: flex; align-items: center; gap: var(--s4); box-sizing: border-box; width: calc(100% - var(--gutter) * 2); min-height: var(--target); margin: var(--s2) var(--gutter) var(--s6); padding: var(--s3) var(--s6); border: var(--s0); border-radius: var(--radius-pill); background: var(--transparent); color: var(--accent-link); font-size: var(--fs-meta); text-align: start; }
   .deep-search :global(svg) { flex: none; width: var(--icon-small); height: var(--icon-small); }
   .deep-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

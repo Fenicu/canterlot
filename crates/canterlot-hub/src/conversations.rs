@@ -453,6 +453,7 @@ pub enum ListFilter {
     All,
     Pinned,
     Group(Uuid),
+    Children(Uuid),
     Archived,
     Trashed,
 }
@@ -646,6 +647,14 @@ pub async fn counts(conn: &mut PgConnection, owner_id: Uuid) -> Result<Counts, s
     })
 }
 pub async fn list(conn: &mut PgConnection, q: &ListQuery) -> Result<ListPage, sqlx::Error> {
+    list_page(conn, q, false).await
+}
+
+pub(crate) async fn list_page(
+    conn: &mut PgConnection,
+    q: &ListQuery,
+    compact: bool,
+) -> Result<ListPage, sqlx::Error> {
     let invalid = || sqlx::Error::InvalidArgument("invalid list query".into());
     if !(1..=200).contains(&q.limit) || q.q.as_ref().is_some_and(|s| s.len() > 4096) {
         return Err(invalid());
@@ -681,6 +690,10 @@ pub async fn list(conn: &mut PgConnection, q: &ListQuery) -> Result<ListPage, sq
         }
         ListFilter::Group(id) => {
             sql.push(" and c.archived_at is null and exists(select 1 from conversation_group_members gm where gm.conversation_id=c.id and gm.group_id=").push_bind(id).push(")");
+        }
+        ListFilter::Children(parent) => {
+            // Дерево родителя включает и принятых делегатов, пока они хранятся.
+            sql.push(" and c.parent_conversation_id=").push_bind(parent);
         }
         ListFilter::Trashed => {}
     }
@@ -749,13 +762,16 @@ pub async fn list(conn: &mut PgConnection, q: &ListQuery) -> Result<ListPage, sq
     rows.truncate(q.limit as usize);
     let next_cursor = if more {
         let row = rows.last().expect("nonempty page");
-        let mut seen = q
-            .cursor
-            .as_ref()
-            .map(|c| c.seen.clone())
-            .unwrap_or_default();
-        for row in &rows {
-            seen.push(row.try_get("id")?);
+        // Телефон хранит строки по id. Без их копии в URL длина запроса не растёт
+        // с каждой страницей. Остальным клиентам по-прежнему убираем повторы здесь.
+        let mut seen = Vec::new();
+        if !compact {
+            if let Some(cursor) = &q.cursor {
+                seen.extend_from_slice(&cursor.seen);
+            }
+            for row in &rows {
+                seen.push(row.try_get("id")?);
+            }
         }
         let last_id: Uuid = row.try_get("id")?;
         let trashed_at = if q.filter == ListFilter::Trashed {
@@ -867,7 +883,12 @@ pub async fn snapshot_items(
     let mut q = sqlx::QueryBuilder::new(SELECT);
     q.push(" where c.owner_id=").push_bind(owner_id)
         .push(" and c.side_of is null and c.harness <> 'cloud'")
-        .push(" order by c.pinned desc,c.pinned_at desc nulls last,d.last_activity_at desc nulls last,c.id limit 501");
+        // Сначала вкладка «Все» в порядке REST. Скрытые строки тоже учитываем
+        // в усечении: только полный снимок позволяет судить об удалении.
+        .push(" order by case when c.trashed_at is not null then 2
+                              when c.archived_at is null then 0
+                              when c.accepted_at is null then 1 else 3 end,
+                 c.pinned desc,c.pinned_at desc nulls last,c.last_activity_at desc nulls last,c.id limit 501");
     q.build().fetch_all(conn).await?.iter().map(item).collect()
 }
 /// Голова очереди, команда которой несёт настройки или вложения: без `pilot_v1` в сеансе она не уйдёт.

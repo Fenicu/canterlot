@@ -11178,6 +11178,9 @@ export interface operations {
     get__api_v1_conversations: {
         parameters: {
             query?: {
+                /** @description Короткий курсор без списка просмотренных сессий. Повторы по id убирает клиент. */
+                compact?: boolean;
+                /** @description all, pinned, archived, trashed, `group:<uuid>` или `children:<uuid>` для прямых потомков. */
                 filter?: string;
                 q?: string;
                 cursor?: string;
