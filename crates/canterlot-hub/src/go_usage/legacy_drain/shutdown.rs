@@ -43,6 +43,10 @@ pub(crate) fn route(registry: &Registry, machine: Uuid) -> Result<Route, &'stati
 }
 
 pub(crate) async fn closed(conn: &mut PgConnection, machine: Uuid) -> Result<bool, sqlx::Error> {
+    #[cfg(any(test, feature = "testkit"))]
+    if historical_native_schema(conn).await? {
+        return Ok(false);
+    }
     sqlx::query_scalar("select exists(select from go_legacy_shutdown_scope where machine_id=$1)")
         .bind(machine)
         .fetch_one(conn)

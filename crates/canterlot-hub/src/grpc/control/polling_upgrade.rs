@@ -762,3 +762,65 @@ async fn new_registration_polls_both_named_sources_and_legacy_separately(pool: P
     seed(&pool, true).await?;
     exercise(&pool, true, true).await
 }
+
+async fn main_epoch(pool: &PgPool) -> Result<Uuid> {
+    Ok(
+        sqlx::query_scalar(
+            "select activation_epoch from quota_pair_lifecycle where account='main'",
+        )
+        .fetch_one(pool)
+        .await?,
+    )
+}
+
+#[sqlx::test(migrations = false)]
+async fn historical_issuance_checks_legacy_obligations(pool: PgPool) -> Result {
+    db::MIGRATOR.run_to(234, &pool).await?;
+    seed(&pool, true).await?;
+    let epoch = Some(main_epoch(&pool).await?);
+    let mut conn = pool.acquire().await?;
+    assert!(legacy_drain::cutover_matches_in_tx(&mut conn, OWNER, "main", true, epoch).await?);
+    sqlx::query(
+        "insert into go_legacy_drain(owner_id,machine_id,account,untracked) values($1,$2,'',true)",
+    )
+    .bind(OWNER)
+    .bind(LEGACY)
+    .execute(&mut *conn)
+    .await?;
+    assert!(!legacy_drain::cutover_matches_in_tx(&mut conn, OWNER, "main", true, epoch).await?);
+    // Номер последней миграции сам по себе не подтверждает прежнюю схему.
+    sqlx::query("update _sqlx_migrations set checksum='' where version=216")
+        .execute(&mut *conn)
+        .await?;
+    assert!(
+        legacy_drain::shutdown::closed(&mut conn, SOURCE)
+            .await
+            .is_err()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn missing_shutdown_view_on_current_schema_propagates_errors() -> Result {
+    let pool = crate::testkit::db().await;
+    seed(&pool, true).await?;
+    let epoch = Some(main_epoch(&pool).await?);
+    let mut conn = pool.acquire().await?;
+    sqlx::query("drop view go_legacy_shutdown_scope")
+        .execute(&mut *conn)
+        .await?;
+    for error in [
+        legacy_drain::shutdown::closed(&mut conn, SOURCE)
+            .await
+            .unwrap_err(),
+        legacy_drain::cutover_matches_in_tx(&mut conn, OWNER, "main", true, epoch)
+            .await
+            .unwrap_err(),
+    ] {
+        assert_eq!(
+            error.as_database_error().unwrap().code().as_deref(),
+            Some("42P01")
+        );
+    }
+    Ok(())
+}

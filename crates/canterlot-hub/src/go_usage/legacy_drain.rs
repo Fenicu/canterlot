@@ -8,6 +8,32 @@ use crate::session::{ControlLease, LegacyPollRoute, Registry};
 
 pub(crate) mod shutdown;
 
+// Семь проверок обновления создают настоящую выдачу или расписание на
+// промежуточной схеме. Сверяем весь префикс миграций на том же соединении:
+// потеря представления на текущей базе не делает её старой, а после
+// обновления даже уже открытый Control должен видеть запрет из 0244.
+#[cfg(any(test, feature = "testkit"))]
+async fn historical_native_schema(conn: &mut PgConnection) -> Result<bool, sqlx::Error> {
+    let applied: Vec<(i64, bool, Vec<u8>)> = sqlx::query_as(
+        "select version, success, checksum from _sqlx_migrations
+         where to_regclass('go_legacy_shutdown_scope') is null
+           and to_regclass('go_legacy_shutdown') is null
+         order by version",
+    )
+    .fetch_all(conn)
+    .await?;
+    let Some(&(last @ (232..=236 | 241..=242), _, _)) = applied.last() else {
+        return Ok(false);
+    };
+    Ok(applied
+        .iter()
+        .map(|(version, success, checksum)| (*version, *success, checksum.as_slice()))
+        .eq(crate::db::MIGRATOR
+            .iter()
+            .take_while(|m| m.version <= last)
+            .map(|m| (m.version, true, m.checksum.as_ref()))))
+}
+
 #[cfg(test)]
 pub(crate) mod retirement;
 
@@ -253,6 +279,25 @@ pub(crate) async fn cutover_in_tx(
     let mode_matches = mode_matches.unwrap_or(false);
     if !mode_matches || !named {
         return Ok(mode_matches);
+    }
+
+    // В этих проверках нет подтверждений вывода из эксплуатации. Сохраняем
+    // проверку прежней эпохи и общего адреса. С 0239 также исключаем квитанции,
+    // зависящие от отдельного подтверждения.
+    #[cfg(any(test, feature = "testkit"))]
+    if historical_native_schema(conn).await? {
+        return sqlx::query_scalar(
+            "select not exists (
+               select from go_legacy_drain d
+               where d.owner_id=$1 and d.account in ($2, '')
+                 and (d.untracked or d.drained_epoch is distinct from $3
+                      or to_jsonb(d)->>'drained_retirement' is not null))",
+        )
+        .bind(owner)
+        .bind(account)
+        .bind(epoch)
+        .fetch_one(conn)
+        .await;
     }
 
     #[derive(sqlx::FromRow)]
