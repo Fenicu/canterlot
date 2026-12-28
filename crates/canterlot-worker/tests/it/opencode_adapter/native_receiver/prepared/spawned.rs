@@ -781,8 +781,13 @@ async fn g2_650_opencode_explicit_native_delegate_free_delivers_once_and_respect
 }
 
 #[cfg(feature = "fault-injection")]
-async fn persisted_input(pool: sqlx::PgPool, path: crate::native_input::InputPath) {
-    input_on_layout(pool, path, false).await;
+fn persisted_input(
+    pool: sqlx::PgPool,
+    path: crate::native_input::InputPath,
+) -> impl Future<Output = ()> {
+    // В отладочной сборке лишний кадр опроса стенда переполняет стек
+    // при проверке передачи команды.
+    Box::pin(input_on_layout(pool, path, false))
 }
 
 #[cfg(feature = "fault-injection")]
