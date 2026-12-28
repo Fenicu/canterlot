@@ -1,3 +1,6 @@
+import { getGoAccounts } from "#lib/go/api.js";
+import { makeView, trialAccount } from "../go/fixtures.js";
+vi.mock("#lib/go/api.js", () => ({ getGoAccounts: vi.fn().mockResolvedValue({ data: { accounts: [] } }) }));
 import { afterEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { limitsHistory } from "#lib/api/client.js";
@@ -234,4 +237,27 @@ it("discards a removed pair's pending reply and fetches fresh history when it is
   invalidate(list, "7");
   await settle();
   expect(scoped).toHaveBeenCalledTimes(3);
+});
+
+it("keeps two trial balances separate and never adds trial charts", async () => {
+  const named = trialAccount("registered", 330, at);
+  named.lifecycle.mode = "named";
+  vi.mocked(getGoAccounts).mockResolvedValueOnce({
+    status: 200, headers: new Headers(),
+    data: makeView([trialAccount("main", 1000, at), trialAccount("secondary", 620, at), named]),
+  });
+  const { list } = await show();
+  const trial = (name: string) => target.querySelector('[data-go-trial="' + name + '"]')?.textContent;
+  expect(trial("main")).toContain("Месяц");
+  expect(trial("main")).toContain("исчерпан");
+  expect(trial("secondary")).toContain("38%");
+  expect(trial("secondary")).toContain("89%");
+  expect(trial("secondary")).toContain("100%");
+  expect(trial("registered")).toBeUndefined();
+  expect(chart("secondary")).toBeUndefined();
+  vi.mocked(getGoAccounts).mockResolvedValueOnce({ data: makeView([named]), status: 200, headers: new Headers() });
+  snapshot(list, [primary, secondary], "2");
+  await settle();
+  expect(trial("main")).toBeUndefined();
+  expect(trial("secondary")).toBeUndefined();
 });

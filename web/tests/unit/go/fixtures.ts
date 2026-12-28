@@ -156,3 +156,17 @@ export function makePreview(
     ...patch,
   };
 }
+
+export function trialAccount(name: string, monthly: number, at: string) {
+  const account = makeAccount(name);
+  const window = (used: number) => ({
+    observed_at: at, used_permille: used, status: used === 1000 ? 'rate_limited' as const : 'ok' as const,
+    resets_at: new Date(Date.parse(at) + 3600000).toISOString(),
+  });
+  return makeAccount(name, {
+    status: 'missing', evidence: 'trial',
+    lifecycle: { ...account.lifecycle, mode: 'legacy', origin: 'legacy' },
+    poll: { ...account.poll, started_at: at, age_seconds: 30 },
+    windows: { five_hour: window(0), weekly: window(110), monthly: window(monthly) },
+  });
+}

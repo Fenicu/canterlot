@@ -4,6 +4,11 @@
   import { SvelteMap, SvelteSet } from 'svelte/reactivity';
   import { browserRuntime } from '#lib/app/browser.js';
   import type { Runtime } from '#lib/app/runtime.js';
+  import { getGoAccounts } from '#lib/go/api.js';
+  import { goControlsEnabled } from '#lib/go/release.js';
+  import { goPollSummary } from '#lib/go/text.js';
+  import type { GoAccountView } from '#lib/go/types.js';
+  import GoTrialWindows from '#lib/go/GoTrialWindows.svelte';
   import { limitsHistory } from '#lib/api/client.js';
   import { ApiError } from '#lib/api/http.js';
   import { loadConfig } from '#lib/api/config.js';
@@ -45,6 +50,23 @@
   const blocks = $derived(currentBlocks(runtime?.list.limits ?? [], now, limitThresholds, machineRecords));
   const charts = $derived(alignCharts(historyCharts(series, days, zone, accounts), blocks));
   const strip = $derived(limitStrip(runtime?.list.limits ?? [], now, limitThresholds));
+  let trials = $state<GoAccountView[]>([]);
+  let refreshTrials = $state(0);
+  const minute = $derived(Math.floor(ticker.second / 60));
+  $effect(() => {
+    if (!runtime || !goControlsEnabled()) return;
+    void minute;
+    void refreshTrials;
+    const request = new AbortController();
+    void getGoAccounts({ signal: request.signal }).then(({ data }) => {
+      if (!request.signal.aborted) {
+        trials = data.accounts.filter(a => a.lifecycle.mode === 'legacy' && a.evidence === 'trial' && a.windows);
+      }
+    }).catch(() => {
+      if (!request.signal.aborted) trials = [];
+    });
+    return () => request.abort();
+  });
   const refresher = new LimitsRefresh();
   $effect(() => refresher.observe(strip.updatedAt));
   const lifetime = new AbortController();
@@ -92,6 +114,10 @@
   }
 
   function historyChanged(change: LimitsHistoryChange) {
+    if (change.kind === 'snapshot' || (change.kind === 'invalidated' && change.pair.provider === 'opencode')) {
+      trials = [];
+      refreshTrials++;
+    }
     switch (change.kind) {
       case 'invalidated':
         hidePair(seriesKey(change.pair));
@@ -164,7 +190,7 @@
       <div class="section-head">
         <h2>Сейчас</h2>
         {#if blocks.length}<span class="meta">{strip.updated || 'данных пока нет'}</span>
-          <button type="button" class="refresh" class:pending={refresher.pending} aria-label={refresher.pending ? 'Обновляю лимиты' : 'Обновить лимиты'} {...refreshState} onclick={() => refresher.run(strip.updatedAt)}><Icon name="retry" />{refresher.pending ? 'Обновляю' : 'Обновить'}</button>{/if}
+          <button type="button" class="refresh" class:pending={refresher.pending} aria-label={refresher.pending ? 'Обновляю лимиты' : 'Обновить лимиты'} {...refreshState} onclick={() => { refreshTrials++; refresher.run(strip.updatedAt); }}><Icon name="retry" />{refresher.pending ? 'Обновляю' : 'Обновить'}</button>{/if}
       </div>
       <p class="note status" role="status">{refresher.note}</p>
       {#if catalogWarnings.length && !blocks.some(block => block.provider === 'opencode' && block.catalogWarnings.length)}
@@ -175,7 +201,16 @@
         </section>
       {/if}
       <!-- Текущие лимиты приходят со снимком списка и видны, даже когда история не загрузилась. -->
-      {#if blocks.length}<CurrentLimits {blocks} />{:else if !loading}<p class="empty">Хаб ещё не прислал лимитов</p>{/if}
+      {#if blocks.length}<CurrentLimits {blocks} />{:else if !loading && !trials.length}<p class="empty">Хаб ещё не прислал лимитов</p>{/if}
+      {#each trials as account (account.account)}
+        {@const poll = goPollSummary(account, now)}
+        <article class="trial">
+          <h3>OpenCode Go · {account.account}</h3>
+          <GoTrialWindows {account} {now} />
+          <p class="note">{poll.freshnessText} · {poll.lastGood ?? poll.evidence}</p>
+        </article>
+      {/each}
+      {#if trials.length}<p class="note">Пробные замеры не участвуют в Авто и не разрешают расход.</p>{/if}
     </section>
     <section class="week" data-region="week">
       <div class="section-head"><h2>История лимитов</h2>{#if !loading && !error}<span class="meta">{fmt.dayRange(days[0], days.at(-1))} · остаток недели на конец дня</span>{/if}</div>
@@ -192,6 +227,8 @@
   </div></div>
 </main>
 <style>
+  .trial { display: grid; gap: var(--s3); padding: var(--s4); border: var(--hairline) solid var(--line); border-radius: var(--radius-card); overflow-wrap: anywhere; }
+  .trial h3 { margin: var(--s0); }
   /* Экран лимитов — сводка, а не текст: колонка шире колонки чтения, шапка расширяется вместе с ней. */
   .limits-screen { --reading-max: calc(var(--index-max) * 4 / 3); }
   .limits { container: limits / inline-size; --limits-column: calc(var(--gauge-width) * 1.75); }

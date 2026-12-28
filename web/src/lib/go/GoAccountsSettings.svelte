@@ -16,6 +16,7 @@
     putGoPermissions,
     putGoSelectionSettings
   } from '#lib/go/api.js';
+  import GoTrialWindows from './GoTrialWindows.svelte';
   import LegacyPolling from './LegacyPolling.svelte';
   import GoNativePair from './GoNativePair.svelte';
   import { goControlsEnabled } from '#lib/go/release.js';
@@ -672,11 +673,12 @@
           <article class="card account-card" data-go-account={account.account} data-status={account.status}>
             <div class="card-head">
               <h3>{account.account}</h3>
-              <span class="badge">{goStatusText(account.status)}</span>
+              <span class="badge">{account.status === 'missing' && account.evidence === 'trial' && account.windows ? 'Запуск недоступен' : goStatusText(account.status)}</span>
             </div>
             <p class="line">
               Режим: {account.lifecycle.mode === 'named' ? 'Именованная подписка' : 'Прежний вход'} · {pairs.length && account.evidence === 'none' ? 'Нет данных опроса' : poll.evidence}
             </p>
+            <GoTrialWindows {account} now={Date.now()} />
             <p class="line" data-go-freshness={poll.freshness}>
               {poll.freshnessText}{poll.lastGood ? ` · ${poll.lastGood}` : ''}
             </p>

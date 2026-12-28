@@ -10,6 +10,7 @@ import {
   MODEL,
   SCHEDULE,
   makeAccount,
+  trialAccount,
   makeBlocker,
   makeConsumer,
   makePreview,
@@ -336,6 +337,12 @@ describe('GoAccountsSettings owner management', () => {
     expect(area().textContent).toContain('Прежний опрос прерван');
     expect(area().textContent).toContain('Перезапуск');
     expect(button(area(), 'Подтвердить проверку')).toBeFalsy();
+  });
+
+  it('shows the remaining trial windows even when the launch catalog is missing', async () => {
+    api.getGoAccounts.mockResolvedValueOnce({ data: makeView([makeAccount('go-primary'), trialAccount('secondary', 620, NOW.toISOString())]), status: 200, headers: new Headers() });
+    const target = await mountSettings();
+    expect(card(target, 'secondary').textContent).toContain('38%');
   });
 
   it('loads without writes and shows accounts, blockers, pollers, evidence and warnings', async () => {
