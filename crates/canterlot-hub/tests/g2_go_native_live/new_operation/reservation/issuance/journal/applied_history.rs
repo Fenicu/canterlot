@@ -646,8 +646,33 @@ async fn cj_moving_head_screens_original_start() {
     );
 }
 
+// Один и тот же запрос читает курсоры разных журналов. Проверяем строку,
+// на которой отстающий приём ждёт завершения транзакции победителя.
+async fn blocked_cursor(
+    observer: &mut sqlx::PgConnection,
+    waiter: i32,
+    winner: i32,
+) -> Option<Uuid> {
+    sqlx::query_scalar(
+        "select c.journal_id from pg_stat_activity a
+           join pg_locks l on l.pid=a.pid and l.locktype='tuple' and l.granted
+                          and l.relation='journal_cursors'::regclass
+           join journal_cursors c on c.ctid::text=format('(%s,%s)',l.page,l.tuple)
+          where a.datname=current_database() and a.pid=$1
+            and a.wait_event_type='Lock' and a.wait_event='transactionid'
+            and pg_blocking_pids(a.pid)=array[$2]
+            and a.query='select machine_id, kind, committed_seq, last_record_digest from journal_cursors where journal_id = $1 for update'",
+    )
+    .bind(waiter)
+    .bind(winner)
+    .fetch_optional(observer)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn cj_moving_head_screens_after_concurrent_cursor_refresh() {
+    const COMMAND_QUEUE: &str = "select q.conversation_id from queue_state q join commands c on c.conversation_id = q.conversation_id where c.id = $1 for update of q";
     let c = Case::new(testkit::db().await).await;
     let ordinary = Uuid::now_v7();
     sqlx::query(
@@ -663,27 +688,68 @@ async fn cj_moving_head_screens_after_concurrent_cursor_refresh() {
     .await
     .unwrap();
     let before = c.image().await;
-    let mut held = c.h.f.pool.begin().await.unwrap();
+    let pool = &c.h.f.pool;
+    let conversation = c.h.conversation;
+    let mut observer = pool.acquire().await.unwrap();
+    let winner_pool = locks::dedicated_pool(pool, 1).await;
+    let lagging_pool = locks::dedicated_pool(pool, 1).await;
+    let winner_pid = locks::pid(&mut winner_pool.acquire().await.unwrap()).await;
+    let lagging_pid = locks::pid(&mut lagging_pool.acquire().await.unwrap()).await;
+    let mut contender = pool.acquire().await.unwrap();
+    let contender_pid = locks::pid(&mut contender).await;
+    let mut held = pool.begin().await.unwrap();
     let holder = locks::pid(&mut held).await;
     assert!(
         sqlx::query_scalar::<_, bool>(QUEUE_NOT_CLOSED)
-            .bind(c.h.conversation)
+            .bind(conversation)
             .fetch_one(&mut *held)
             .await
             .unwrap()
     );
 
+    // Перед квитанцией за той же строкой может встать проектор. Тогда
+    // прямой блокировщик приёма — другой ожидающий, а не держатель строки.
+    let competing = sqlx::query_scalar::<_, bool>(QUEUE_NOT_CLOSED)
+        .bind(conversation)
+        .fetch_one(&mut *contender);
+    tokio::pin!(competing);
+    locks::wait_for_queue(
+        &mut observer,
+        contender_pid,
+        holder,
+        conversation,
+        "contender",
+        QUEUE_NOT_CLOSED,
+        &mut competing,
+    )
+    .await
+    .expect("contender must wait for the queue");
+
     let receipt = stored(&ordinary.to_string(), 1);
-    let winner = c.upload_numbered(&c.h.f.pool, JournalKind::Cj, c.h.cj, [(2, receipt.clone())]);
+    let winner = c.upload_numbered(
+        &winner_pool,
+        JournalKind::Cj,
+        c.h.cj,
+        [(2, receipt.clone())],
+    );
     tokio::pin!(winner);
-    let winner_pid = tokio::select! {
-        biased;
-        ack = &mut winner => panic!("CJ winner bypassed the held queue (ACK {ack})"),
-        pid = wait_blocking_query(&c.h.f.pool, holder,
-            "select q.conversation_id from queue_state q join commands c%") => pid,
-    };
+    let queue = locks::wait_for_queue(
+        &mut observer,
+        winner_pid,
+        holder,
+        conversation,
+        "cj_winner",
+        COMMAND_QUEUE,
+        &mut winner,
+    )
+    .await
+    .expect("CJ winner must wait for the queue");
+    assert!(
+        !queue.blockers.contains(&holder),
+        "expected an intervening waiter: {queue:?}"
+    );
     let lagging = c.upload_numbered(
-        &c.h.f.pool,
+        &lagging_pool,
         JournalKind::Cj,
         c.h.cj,
         [
@@ -694,15 +760,36 @@ async fn cj_moving_head_screens_after_concurrent_cursor_refresh() {
     tokio::pin!(lagging);
     tokio::select! {
         biased;
+        ack = &mut winner => panic!("CJ winner bypassed the held queue (ACK {ack})"),
         ack = &mut lagging => panic!("lagging CJ ingest bypassed the held cursor (ACK {ack})"),
-        _ = wait_blocking_query(&c.h.f.pool, winner_pid,
-            "select machine_id, kind, committed_seq, last_record_digest from journal_cursors where journal_id = $1 for update%") => {},
+        cursor = observe_backend(async || blocked_cursor(&mut observer, lagging_pid, winner_pid).await) => {
+            assert_eq!(cursor, Some(c.h.cj), "lagging CJ {lagging_pid} must wait on the cursor behind {winner_pid}");
+        }
     }
+    assert_eq!(
+        blocked_cursor(&mut observer, lagging_pid, holder).await,
+        None
+    );
+    let still_waiting = locks::observe_issuance_queue(
+        &mut observer,
+        winner_pid,
+        holder,
+        conversation,
+        COMMAND_QUEUE,
+    )
+    .await
+    .unwrap();
+    assert!(
+        still_waiting.matched(),
+        "winner left the queue: {still_waiting:?}"
+    );
     held.commit().await.unwrap();
-    let acks = timeout(WAIT, async { tokio::join!(winner, lagging) })
-        .await
-        .expect("both CJ uploads must finish after releasing the queue");
-    assert_eq!(acks, (2, 2));
+    let (open, winner_ack, lagging_ack) =
+        timeout(WAIT, async { tokio::join!(competing, winner, lagging) })
+            .await
+            .expect("contender and both CJ uploads must finish after releasing the queue");
+    assert!(open.unwrap());
+    assert_eq!((winner_ack, lagging_ack), (2, 2));
     assert_eq!(
         c.h.ordinary_state(ordinary).await,
         ("stored_on_machine".into(), Some(123))
@@ -712,6 +799,11 @@ async fn cj_moving_head_screens_after_concurrent_cursor_refresh() {
     assert!(
         !c.clean().await,
         "CJ cursor refresh lost the original Start"
+    );
+    assert!(
+        c.evidence(c.h.start.command_id.parse().unwrap())
+            .await
+            .contains(&(c.h.cj, 1, "stored".into(), "disputed".into(), false))
     );
 }
 
