@@ -260,6 +260,7 @@ impl Peer {
         };
         peer.send(Up::GoLegacyAccount(GoLegacyAccount {
             account: legacy.into(),
+            ..Default::default()
         }))
         .await;
         // До прямого вызова Ingest дождаться разбора объявления тем же потоком.

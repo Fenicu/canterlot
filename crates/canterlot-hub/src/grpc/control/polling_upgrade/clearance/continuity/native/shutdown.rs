@@ -25,6 +25,15 @@ async fn register_http(owner: &TestClient, account: &str) {
 
 #[sqlx::test(migrations = false)]
 async fn owner_can_retire_legacy_polling_after_two_trial_upgrade(pool: PgPool) -> Result {
+    owner_upgrade_and_input(pool, false).await
+}
+
+#[sqlx::test(migrations = false)]
+async fn both_readers_and_inputs_recover_after_occupied_restart(pool: PgPool) -> Result {
+    owner_upgrade_and_input(pool, true).await
+}
+
+async fn owner_upgrade_and_input(pool: PgPool, restart: bool) -> Result {
     old_schema().run(&pool).await?;
     seed(&pool, false).await?;
     db::MIGRATOR.run(&pool).await?;
@@ -175,10 +184,94 @@ async fn owner_can_retire_legacy_polling_after_two_trial_upgrade(pool: PgPool) -
     paid(&pool, &hub, &link, false).await?;
     scan(&hub, &scheduler, &mut link, &[]).await?;
     age_round(&pool).await?;
+    let approvals = || {
+        sqlx::query_as::<_, (Uuid, Uuid, i64)>(
+            "select request_id,native_profile_id,pair_generation from go_native_owner_approvals
+         where state='active' order by profile_name",
+        )
+        .fetch_all(&pool)
+    };
+    let pins = approvals().await?;
+    assert_eq!(pins.len(), 2);
+    let mut restored = None;
+    if restart {
+        let catalog = hub
+            .registry
+            .native_catalog_snapshot(OWNER, SOURCE, link.id, RESTORE)
+            .unwrap()
+            .catalog;
+        let caps = hub
+            .registry
+            .legacy_control_channel(SOURCE)
+            .unwrap()
+            .capabilities;
+        drop(link);
+        let id = Uuid::now_v7();
+        let digest = vec![1u8; 32];
+        let (lease, commands) = hub.registry.register(SOURCE, id, digest.clone()).unwrap();
+        hub.registry.accept_control(&lease, &caps).unwrap();
+        let data = hub.registry.attach_data(SOURCE, id, &digest).unwrap();
+        link = Link {
+            id,
+            lease,
+            _data: data,
+            commands,
+        };
+        hub.registry
+            .set_legacy_go_account(&link.lease, "other")
+            .await;
+        let mut report = pb::MachineReport {
+            worker_version: "fixture".into(),
+            allowed_roots: vec!["/tmp/synthetic".into()],
+            harnesses: vec![pb::HarnessInfo {
+                harness: "pi".into(),
+                title: "Synthetic".into(),
+                permission_modes: vec!["bypass".into()],
+                ..Default::default()
+            }],
+            go_native_catalog: Some(catalog),
+            go_declarations: Some(declarations()),
+            ..Default::default()
+        };
+        publish_source(&hub, &link, report.clone()).await?;
+        assert_eq!(status(&owner, SOURCE).await, "awaiting_ack");
+        scan(&hub, &scheduler, &mut link, &[]).await?;
+        drain_machine(&hub, &link, "other", marker).await?;
+        assert_eq!(status(&owner, SOURCE).await, "confirmed");
+        assert!(hub.registry.legacy_poll_route(SOURCE).is_none());
+        report.harnesses.push(pb::HarnessInfo {
+            harness: "opencode".into(),
+            provider: "opencode".into(),
+            title: "Synthetic".into(),
+            account: "other".into(),
+            permission_modes: vec!["bypass".into()],
+            ..Default::default()
+        });
+        restored = Some(report);
+    }
     let now = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&pool)
         .await?;
     polls(&hub, &scheduler, &mut link, now, &PAIRS).await?;
+    if let Some(report) = restored {
+        let mut busy = report.clone();
+        let entry = &mut busy.go_native_catalog.as_mut().unwrap().entries[0];
+        assert_eq!(entry.profile_name, "main");
+        entry.catalog_state = pb::GoCatalogState::Uncertain as i32;
+        entry.models.clear();
+        publish_source(&hub, &link, busy).await?;
+        assert_eq!(approvals().await?, pins);
+        let view = inventory(&owner).await;
+        assert!(
+            !view["native_choices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|row| row["label"] == "main" && row["revision"].is_string())
+        );
+        publish_source(&hub, &link, report).await?;
+        assert_eq!(approvals().await?, pins);
+    }
     choices(&inventory(&owner).await, true);
     paid(&pool, &hub, &link, true).await?;
     let audit:(i64,i64,i64,i64)=sqlx::query_as("select
@@ -488,5 +581,83 @@ async fn lost_shutdown_record_cannot_reopen_legacy_address(pool: PgPool) -> Resu
         "losing the shutdown row reopened legacy polling"
     );
     assert_eq!(status(&owner, LEGACY).await, "uncertain");
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn fresh_shutdown_ack_without_an_ordinary_catalog(pool: PgPool) -> Result {
+    let (hub, owner, _dir) = owner_upgrade(&pool).await?;
+    let id = Uuid::now_v7();
+    let first = open_link(&hub, LEGACY, id, Some("owner"), true).await?;
+    let marker = Uuid::now_v7();
+    replay(&owner, &decision(&owner, LEGACY, "begin").await).await;
+    drain_machine(&hub, &first, "owner", marker).await?;
+    let inspected = decision(&owner, LEGACY, "confirm_extinction").await;
+    replay(&owner, &inspected).await;
+    let previous = drain_machine(&hub, &first, "owner", marker).await?;
+    assert_eq!(status(&owner, LEGACY).await, "confirmed");
+    drop(first);
+
+    let conflict = open_link(&hub, LEGACY, id, Some("other"), true).await?;
+    hub.registry
+        .set_legacy_go_account(&conflict.lease, "owner")
+        .await;
+    assert_eq!(status(&owner, LEGACY).await, "uncertain");
+    drop(conflict);
+
+    let restarted = open_link(&hub, LEGACY, id, None, true).await?;
+    assert_eq!(status(&owner, LEGACY).await, "uncertain");
+    hub.registry
+        .set_legacy_go_account(&restarted.lease, "owner")
+        .await;
+    assert!(!acknowledge_shutdown(&hub, &restarted, &previous, marker).await?);
+    assert_eq!(
+        status(&owner, LEGACY).await,
+        "awaiting_ack",
+        "configured account lost without ordinary discovery"
+    );
+    assert!(hub.registry.legacy_poll_route(LEGACY).is_none());
+    drain_machine(&hub, &restarted, "owner", marker).await?;
+    assert_eq!(status(&owner, LEGACY).await, "confirmed");
+    assert_eq!(put(&owner, &inspected).await, 409);
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn interrupted_reader_needs_an_exact_current_owner_inspection(pool: PgPool) -> Result {
+    use crate::go_usage::legacy_drain::shutdown::record_interruption;
+    let (hub, owner, _dir) = owner_upgrade(&pool).await?;
+    let link = open_link(&hub, LEGACY, Uuid::now_v7(), None, true).await?;
+    record_interruption(&pool, OWNER, &link.lease, "archive").await?;
+    hub.registry
+        .announce_legacy_go(&link.lease, "owner", Some("archive"))
+        .await;
+    assert_eq!(status(&owner, LEGACY).await, "interrupted");
+    let begin = decision(&owner, LEGACY, "begin").await;
+    replay(&owner, &begin).await;
+    let marker = Uuid::now_v7();
+    assert_eq!(status(&owner, LEGACY).await, "awaiting_ack");
+    let first = drain_machine(&hub, &link, "owner", marker).await?;
+    assert!(first.inspected_fence.is_empty());
+    assert_eq!(status(&owner, LEGACY).await, "check_interrupted");
+    let confirm = decision(&owner, LEGACY, "confirm_extinction").await;
+    replay(&owner, &confirm).await;
+    assert_eq!(status(&owner, LEGACY).await, "awaiting_ack");
+    assert!(!acknowledge_shutdown(&hub, &link, &first, marker).await?);
+    let next = drain_machine(&hub, &link, "owner", marker).await?;
+    assert_eq!(next.inspected_fence, marker.to_string());
+    assert_eq!(status(&owner, LEGACY).await, "confirmed");
+    drop(link);
+    let link = open_link(&hub, LEGACY, Uuid::now_v7(), None, true).await?;
+    record_interruption(&pool, OWNER, &link.lease, "archive").await?;
+    hub.registry
+        .announce_legacy_go(&link.lease, "owner", Some("archive"))
+        .await;
+    assert_eq!(status(&owner, LEGACY).await, "awaiting_ack");
+    assert!(!acknowledge_shutdown(&hub, &link, &next, marker).await?);
+    let changed = drain_machine(&hub, &link, "owner", Uuid::now_v7()).await?;
+    assert_eq!(changed.inspected_fence, marker.to_string());
+    assert_eq!(status(&owner, LEGACY).await, "interrupted");
+    assert_eq!(put(&owner, &confirm).await, 409);
     Ok(())
 }

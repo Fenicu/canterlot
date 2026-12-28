@@ -2112,6 +2112,7 @@ mod observation;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum InputPath {
     HttpResume { free: bool, purge: bool },
+    HttpRecovery,
     HttpCompact { free: bool },
     Settle,
     OriginalSettle,
@@ -2154,6 +2155,7 @@ pub async fn exercise_native_input(
                     StartPath::Http
                 }
             }
+            InputPath::HttpRecovery => StartPath::HttpRecovery,
             InputPath::Settle => StartPath::Replay,
             InputPath::OriginalSettle => StartPath::Original,
             InputPath::HttpSettle
@@ -2173,8 +2175,12 @@ pub async fn exercise_native_input(
         &launches,
     )
     .await;
+    if path == InputPath::HttpRecovery {
+        Box::pin(resume::exercise(est, false, false, true, prepare_resume)).await;
+        return None;
+    }
     if let InputPath::HttpResume { free, purge } = path {
-        Box::pin(resume::exercise(est, free, purge, prepare_resume)).await;
+        Box::pin(resume::exercise(est, free, purge, false, prepare_resume)).await;
         return None;
     }
     if let InputPath::HttpCompact { free } = path {

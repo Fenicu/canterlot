@@ -1208,6 +1208,8 @@ pub struct Worker {
     catalog_tasks: Vec<tokio::task::JoinHandle<()>>,
     /// Общий на каталог данных предел блокирующих сверок нативного каталога.
     native_catalog_runtime: std::sync::Arc<go_native::NativeCatalogRuntime>,
+    #[cfg(feature = "fault-injection")]
+    native_refresh: Option<Duration>,
     /// Фоновые задачи нативного каталога: старые перерабатываются без
     /// ожидания блокирующей сверки на пути нового соединения.
     native_catalog_tasks: Vec<tokio::task::JoinHandle<()>>,
@@ -1222,7 +1224,7 @@ pub struct Worker {
     /// Общий ленивый опросчик именованных профилей Go: живёт дольше одного соединения.
     go_poll_starter: std::sync::Arc<go_poll::SharedNamedGoPollStarter>,
     // Обрыв потока не доказывает, что CodexBar уже закончил опрос.
-    legacy_go_operation: Option<(bool, String, LimitsFuture)>,
+    legacy_go_operation: Option<LegacyGoOperation>,
     legacy_go_uncertain: Option<LegacyGoUncertain>,
     /// Допуск именованных команд после локального первого включения под барьером.
     named_go_authorization: Option<NamedGoAdmissionAuthorized>,
@@ -1266,10 +1268,35 @@ fn legacy_go_retired(dir: &Path) -> bool {
     !matches!(fs::symlink_metadata(dir.join(LEGACY_GO_RETIRED)), Err(e) if e.kind() == std::io::ErrorKind::NotFound)
 }
 
+fn read_legacy_shutdown(dir: &Path) -> std::io::Result<(fs::File, String)> {
+    use crate::machine::nofollow;
+    use std::{
+        io::{ErrorKind, Read},
+        os::unix::fs::MetadataExt,
+    };
+    let root = nofollow::open_dir(&fs::canonicalize(dir)?)?;
+    let mut file = nofollow::open_file(&root, LEGACY_GO_RETIRED)?;
+    let meta = file.metadata()?;
+    if !meta.is_file()
+        || meta.len() != 36
+        || meta.nlink() != 1
+        || meta.uid() != rustix::process::geteuid().as_raw()
+        || meta.mode() & 0o022 != 0
+    {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    let mut fence = String::new();
+    file.read_to_string(&mut fence)?;
+    if !Uuid::parse_str(&fence).is_ok_and(|id| !id.is_nil() && id.to_string() == fence) {
+        return Err(ErrorKind::InvalidData.into());
+    }
+    Ok((file, fence))
+}
+
 // Новая отметка получает новый UUID. Потеря файла между подключениями
 // требует повторной проверки владельцем, даже при том же журнале.
 fn persist_legacy_shutdown(dir: &Path) -> std::io::Result<String> {
-    use std::io::{Error, ErrorKind, Write};
+    use std::io::{ErrorKind, Write};
     let path = dir.join(LEGACY_GO_RETIRED);
     let fence = match fs::File::create_new(&path) {
         Ok(mut file) => {
@@ -1279,15 +1306,8 @@ fn persist_legacy_shutdown(dir: &Path) -> std::io::Result<String> {
             fence
         }
         Err(e) if e.kind() == ErrorKind::AlreadyExists => {
-            let meta = fs::symlink_metadata(&path)?;
-            if !meta.is_file() || meta.len() != 36 {
-                return Err(ErrorKind::InvalidData.into());
-            }
-            let fence = fs::read_to_string(&path)?;
-            if !Uuid::parse_str(&fence).is_ok_and(|id| !id.is_nil() && id.to_string() == fence) {
-                return Err(Error::from(ErrorKind::InvalidData));
-            }
-            fs::File::open(&path)?.sync_all()?;
+            let (file, fence) = read_legacy_shutdown(dir)?;
+            file.sync_all()?;
             fence
         }
         Err(e) => return Err(e),
@@ -1298,26 +1318,97 @@ fn persist_legacy_shutdown(dir: &Path) -> std::io::Result<String> {
 
 const LEGACY_GO_IN_FLIGHT: &str = "legacy-go-in-flight";
 
+struct LegacyGoOperation {
+    current: bool,
+    account: String,
+    stopping: watch::Sender<bool>,
+    read: LimitsFuture,
+}
+
+#[derive(Clone, Eq, PartialEq)]
 enum LegacyGoUncertain {
-    Account(String),
+    Interrupted { account: String, identity: String },
     Unknown,
 }
 
 impl LegacyGoUncertain {
     fn load(data_dir: &Path) -> Option<Self> {
-        match fs::read_to_string(data_dir.join(LEGACY_GO_IN_FLIGHT)) {
-            Ok(account) if canterlot_proto::limits::valid_account(&account) => {
-                Some(Self::Account(account))
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            _ => Some(Self::Unknown),
+        use crate::machine::nofollow;
+        use std::{io::Read, os::unix::fs::MetadataExt};
+        let Ok(dir) = fs::canonicalize(data_dir)
+            .and_then(|path| nofollow::open_dir(&path).map_err(std::io::Error::from))
+        else {
+            return Some(Self::Unknown);
+        };
+        let mut file = match nofollow::open_file(&dir, LEGACY_GO_IN_FLIGHT) {
+            Ok(file) => file,
+            Err(rustix::io::Errno::NOENT) => return None,
+            Err(_) => return Some(Self::Unknown),
+        };
+        let Ok(meta) = file.metadata() else {
+            return Some(Self::Unknown);
+        };
+        let mut account = String::new();
+        if !meta.is_file()
+            || meta.nlink() != 1
+            || meta.uid() != rustix::process::geteuid().as_raw()
+            || meta.mode() & 0o022 != 0
+            || meta.len() > canterlot_proto::limits::MAX_ACCOUNT_BYTES as u64
+            || file.read_to_string(&mut account).is_err()
+            || !canterlot_proto::limits::valid_account(&account)
+        {
+            return Some(Self::Unknown);
         }
+        let identity = format!(
+            "{}:{}:{}:{}",
+            meta.dev(),
+            meta.ino(),
+            meta.ctime(),
+            meta.ctime_nsec()
+        );
+        Some(Self::Interrupted { account, identity })
     }
 
     fn concerns(&self, account: &str) -> bool {
         match self {
-            Self::Account(exposed) => exposed == account,
+            Self::Interrupted {
+                account: exposed, ..
+            } => exposed == account,
             Self::Unknown => true,
+        }
+    }
+
+    // Квитанция о запрете не заменяет проверку владельцем. Даже повторное
+    // появление отметки того же адреса требует новой проверки.
+    fn fence(dir: &Path, expected: Option<&Self>) -> std::io::Result<String> {
+        let retired = persist_legacy_shutdown(dir)?;
+        if expected.is_none() {
+            return Ok(retired);
+        }
+        Self::receipt(dir, expected, retired)
+    }
+
+    fn intact(dir: &Path, expected: Option<&Self>, fence: &str) -> bool {
+        read_legacy_shutdown(dir)
+            .and_then(|(_, retired)| Self::receipt(dir, expected, retired))
+            .is_ok_and(|current| current == fence)
+    }
+
+    fn receipt(dir: &Path, expected: Option<&Self>, retired: String) -> std::io::Result<String> {
+        match expected {
+            None if Self::load(dir).is_none() => Ok(retired),
+            Some(Self::Interrupted { account, identity })
+                if Self::load(dir).as_ref() == expected =>
+            {
+                let namespace =
+                    Uuid::parse_str(&retired).map_err(|_| std::io::ErrorKind::InvalidData)?;
+                Ok(Uuid::new_v5(
+                    &namespace,
+                    format!("interrupted:{account}:{identity}").as_bytes(),
+                )
+                .to_string())
+            }
+            _ => Err(std::io::ErrorKind::InvalidData.into()),
         }
     }
 }
@@ -1338,9 +1429,10 @@ async fn legacy_go_poll(
     account: String,
     source: std::sync::Arc<dyn crate::machine::limits::LimitsSource>,
     kind: PollKind,
+    stopping: watch::Receiver<bool>,
 ) -> crate::machine::limits::LimitsFetch {
     // В очереди могла остаться операция с предыдущего подключения.
-    if legacy_go_retired(&data_dir) {
+    if *stopping.borrow() || legacy_go_retired(&data_dir) {
         return Default::default();
     }
     let path = data_dir.join(LEGACY_GO_IN_FLIGHT);
@@ -1364,10 +1456,14 @@ async fn legacy_go_poll(
         );
         return std::future::pending().await;
     }
-    let fetched = match kind {
-        PollKind::Idle => source.poll_report("opencode", true).await,
-        PollKind::Hub => source.poll_report("opencode", false).await,
-        PollKind::OwnerRefresh => source.poll_refresh("opencode").await,
+    let fetched = if *stopping.borrow() || legacy_go_retired(&data_dir) {
+        Default::default()
+    } else {
+        match kind {
+            PollKind::Idle => source.poll_report("opencode", true).await,
+            PollKind::Hub => source.poll_report("opencode", false).await,
+            PollKind::OwnerRefresh => source.poll_refresh("opencode").await,
+        }
     };
     let finished = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
         fs::remove_file(path)?;
@@ -1722,6 +1818,8 @@ impl Worker {
             catalog_retry_delays: None,
             catalog_tasks: Vec::new(),
             native_catalog_runtime: std::sync::Arc::new(go_native::NativeCatalogRuntime::new()),
+            #[cfg(feature = "fault-injection")]
+            native_refresh: None,
             native_catalog_tasks: Vec::new(),
             sweeper: None,
             lease: None,
@@ -1859,6 +1957,13 @@ impl Worker {
         self
     }
 
+    /// Короткий период настоящих проб для проверки смены занятости на одном соединении.
+    #[cfg(feature = "fault-injection")]
+    pub fn with_native_refresh_for_tests(mut self, interval: Duration) -> Self {
+        self.native_refresh = Some(interval);
+        self
+    }
+
     /// Паузы повторов пробы каталога; в тестах короче, чтобы не ждать минуты.
     #[cfg(feature = "fault-injection")]
     pub fn with_catalog_retry_delays(mut self, delays: Vec<Duration>) -> Self {
@@ -1955,6 +2060,23 @@ impl Worker {
 
     pub async fn run(mut self, shutdown: watch::Receiver<bool>) -> Result<(), WorkerError> {
         let result = self.run_inner(shutdown).await;
+        // Даём уже начатому чтению закончить запись. Не запускаем очередь
+        // при остановке и не считаем истечение срока доказательством выхода.
+        if let Some(operation) = self.legacy_go_operation.take() {
+            operation.stopping.send_replace(true);
+            let budget = self
+                .config
+                .execution
+                .supervisor
+                .stop_grace
+                .min(Duration::from_secs(8));
+            if timeout(budget, operation.read).await.is_err() {
+                tracing::warn!(
+                    kind = "legacy_go_interrupted",
+                    "legacy Go read interrupted during shutdown"
+                );
+            }
+        }
         let tasks = std::mem::take(&mut self.catalog_tasks);
         for task in &tasks {
             task.abort();
@@ -3513,6 +3635,8 @@ impl Worker {
                 self.config.clone(),
                 self.catalogs.clone(),
                 prober,
+                #[cfg(feature = "fault-injection")]
+                self.native_refresh,
             );
             self.native_catalog_tasks.push(task);
             native_epoch = Some(guard.epoch());
@@ -3945,7 +4069,9 @@ impl Worker {
                 .iter()
                 .any(|c| c == CAPABILITY_GO_LEGACY_SHUTDOWN_V1);
         let mut shutdown_fence = None;
-        let legacy_go_gate = if legacy_go_retired(&self.config.data_dir) {
+        let mut inspected: Option<String> = None;
+        let mut shutdown_requested = legacy_go_retired(&self.config.data_dir);
+        let legacy_go_gate = if shutdown_requested {
             self.limits_cache.clear("opencode");
             crate::machine::limits::LegacyOpencodeGate::retired()
         } else if go_suppression_enabled {
@@ -3956,17 +4082,28 @@ impl Worker {
         let mut pending_go_drain = None;
         let legacy_go_operation = &mut self.legacy_go_operation;
         let legacy_go_uncertain = self.legacy_go_uncertain.as_ref();
-        if let Some((current, _, _)) = legacy_go_operation.as_mut() {
-            *current = false;
+        if let Some(operation) = legacy_go_operation.as_mut() {
+            operation.current = false;
         }
         let legacy_opencode_account = self.config.opencode.as_ref().map(|cfg| cfg.account.clone());
         let mut legacy_go_account_outbound = legacy_opencode_account
             .clone()
             .or_else(|| shutdown_enabled.then(String::new))
-            .filter(|_| go_suppression_enabled)
+            .filter(|_| {
+                go_suppression_enabled
+                    && !matches!(legacy_go_uncertain, Some(LegacyGoUncertain::Unknown))
+            })
             .map(|account| ControlUp {
                 msg: Some(control_up::Msg::GoLegacyAccount(GoLegacyAccount {
                     account,
+                    interrupted_account: match legacy_go_uncertain {
+                        Some(LegacyGoUncertain::Interrupted { account, .. })
+                            if shutdown_enabled =>
+                        {
+                            account.clone()
+                        }
+                        _ => String::new(),
+                    },
                 })),
             });
         #[cfg(feature = "test-seams")]
@@ -4043,13 +4180,20 @@ impl Worker {
                 let source = limits_source.clone();
                 if provider == "opencode" {
                     if let Some(account) = legacy_opencode_account.clone() {
+                        let (stopping, stop) = watch::channel(false);
                         let future = legacy_go_poll(
                             self.config.data_dir.clone(),
                             account.clone(),
                             source,
                             kind,
+                            stop,
                         );
-                        *legacy_go_operation = Some((true, account, Box::pin(future)));
+                        *legacy_go_operation = Some(LegacyGoOperation {
+                            current: true,
+                            account,
+                            stopping,
+                            read: Box::pin(future),
+                        });
                     }
                 } else {
                     limits_provider = Some(provider.clone());
@@ -4552,27 +4696,28 @@ impl Worker {
             prune_catalog_outbound(&mut catalog_outbound, &|binding| {
                 manager.session_catalog_binding_current(binding)
             });
-            let running_legacy_account = legacy_go_operation
-                .as_ref()
-                .map(|(_, account, _)| account.clone());
+            let running_legacy_account = legacy_go_operation.as_ref().map(|op| op.account.clone());
             let machine_draining = pending_go_drain
                 .as_ref()
                 .is_some_and(|request: &GoLegacyDrain| request.machine_shutdown);
-            let legacy_busy = legacy_go_uncertain.is_some() || running_legacy_account.is_some();
             let legacy_blocks_account = |account: &str| {
-                if machine_draining {
-                    return legacy_busy;
-                }
                 legacy_go_uncertain.is_some_and(|uncertain| uncertain.concerns(account))
                     || running_legacy_account.as_deref() == Some(account)
             };
-            let go_drain_ready =
-                pending_go_drain
-                    .as_ref()
-                    .is_some_and(|request: &GoLegacyDrain| {
-                        !legacy_blocks_account(&request.account)
-                            && (!request.machine_shutdown || shutdown_fence.is_some())
-                    });
+            let go_drain_ready = pending_go_drain.as_ref().is_some_and(|request| {
+                if request.machine_shutdown {
+                    running_legacy_account.is_none()
+                        && shutdown_fence.as_deref().is_some_and(|fence| {
+                            LegacyGoUncertain::intact(
+                                &self.config.data_dir,
+                                legacy_go_uncertain,
+                                fence,
+                            )
+                        })
+                } else {
+                    !legacy_blocks_account(&request.account)
+                }
+            });
             let can_send = heartbeat_outbound.is_some()
                 || go_drain_ready
                 || legacy_go_account_outbound.is_some()
@@ -4666,7 +4811,13 @@ impl Worker {
                             }
                         }
                         Some(control_down::Msg::GoUsagePoll(request)) => {
-                            if legacy_blocks_account(&request.account) {
+                            let blocked = if shutdown_requested {
+                                !inspected.as_deref().is_some_and(|fence|
+                                    LegacyGoUncertain::intact(&self.config.data_dir, legacy_go_uncertain, fence))
+                            } else {
+                                legacy_blocks_account(&request.account)
+                            };
+                            if blocked {
                                 go_poll_lane.reject_legacy_conflict(request);
                             } else {
                                 go_poll_lane.submit(request);
@@ -4678,14 +4829,17 @@ impl Worker {
                                 && (if request.machine_shutdown {
                                     shutdown_enabled && legacy_opencode_account.as_deref().unwrap_or_default() == request.account
                                 } else {
-                                    !machine_draining && legacy_opencode_account.as_deref() == Some(request.account.as_str())
+                                    !shutdown_requested && legacy_opencode_account.as_deref() == Some(request.account.as_str())
                                 })
                             {
                                 legacy_go_gate.apply_status(true, true);
                                 self.limits_cache.clear("opencode");
                                 if request.machine_shutdown {
+                                    shutdown_requested = true;
+                                    inspected = None;
                                     let dir = self.config.data_dir.clone();
-                                    shutdown_fence = tokio::task::spawn_blocking(move || persist_legacy_shutdown(&dir))
+                                    let expected = legacy_go_uncertain.cloned();
+                                    shutdown_fence = tokio::task::spawn_blocking(move || LegacyGoUncertain::fence(&dir,expected.as_ref()))
                                         .await.ok().and_then(Result::ok);
                                     if shutdown_fence.is_none() {
                                         tracing::error!(kind="legacy_shutdown_failed", "cannot persist legacy polling shutdown");
@@ -5113,7 +5267,12 @@ impl Worker {
                     let selected: Option<ControlUp>;
                     if let Some(message) = heartbeat_outbound.take() {selected=Some(message);}
                     else if let Some(message)=legacy_go_account_outbound.take() {selected=Some(message);}
-                    else if go_drain_ready {selected=Some(ControlUp {
+                    else if go_drain_ready {
+                        if machine_draining {
+                            inspected = shutdown_fence.clone().filter(|fence|
+                                pending_go_drain.as_ref().is_some_and(|request| request.inspected_fence == *fence));
+                        }
+                        selected=Some(ControlUp {
                         msg: Some(control_up::Msg::GoLegacySuppressionAck(GoLegacySuppressionAck {
                             worker_fence: if machine_draining { shutdown_fence.take().unwrap_or_default() } else { String::new() },
                             request: pending_go_drain.take(),
@@ -5211,8 +5370,8 @@ impl Worker {
                         fetched = async { limits_operation.as_mut().unwrap().await },
                             if limits_operation.is_some() => (None, fetched),
                         fetched = async {
-                            let (current, _, operation) = legacy_go_operation.as_mut().unwrap();
-                            (Some(*current), operation.await)
+                            let operation = legacy_go_operation.as_mut().unwrap();
+                            (Some(operation.current), operation.read.as_mut().await)
                         }, if legacy_go_operation.is_some() => fetched,
                     }
                 }, if limits_operation.is_some() || legacy_go_operation.is_some() => {

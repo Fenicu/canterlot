@@ -293,6 +293,7 @@ impl Peer {
     pub async fn announce(&mut self, account: &str) {
         self.send(Up::GoLegacyAccount(pb::GoLegacyAccount {
             account: account.into(),
+            ..Default::default()
         }))
         .await;
         self.heartbeat("announcement processed").await;

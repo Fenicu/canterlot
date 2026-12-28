@@ -348,6 +348,12 @@ pub async fn apply_report_with_origin(
     } else {
         None
     };
+    // Для запрета на машине различаем отсутствие каталога и исключённую
+    // из области ошибочную метку. Старая выдача по-прежнему требует область.
+    let invalid_shutdown_scope = report.harnesses.iter().any(|h| {
+        (h.harness == "opencode" || h.provider == "opencode")
+            && (h.provider != "opencode" || !canterlot_proto::limits::valid_account(&h.account))
+    });
     let native_catalog_in_tx = native_catalog.clone();
     let result = crate::db::in_tx::<
         (
@@ -996,7 +1002,7 @@ pub async fn apply_report_with_origin(
     if let Some(guard) = &apply_guard {
         let _ = guard
             .registry
-            .set_report_scope(
+            .publish_report_scope(
                 machine_id,
                 guard.link,
                 Some(guard.token),
@@ -1007,6 +1013,7 @@ pub async fn apply_report_with_origin(
                     native_catalog,
                     effective_sources: result.4,
                 },
+                invalid_shutdown_scope,
             )
             .await;
     }

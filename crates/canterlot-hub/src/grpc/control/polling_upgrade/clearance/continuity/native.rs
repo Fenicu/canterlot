@@ -110,6 +110,39 @@ async fn source_connection(
             ..Default::default()
         });
     }
+    let link = Link {
+        id,
+        lease,
+        _data: data,
+        commands,
+    };
+    publish_source(hub, &link, report).await?;
+    let lease = &link.lease;
+    registry.set_legacy_go_account(lease, "other").await;
+    if initial {
+        let down = legacy_suppression_if_changed(
+            hub,
+            OWNER,
+            lease,
+            Some("other"),
+            &mut LegacySuppressionSync::default(),
+        )
+        .await?
+        .unwrap();
+        assert!(matches!(down.msg,Some(Msg::GoLegacySuppression(s)) if !s.suppressed));
+        registry.mark_legacy_go_status_allowed(lease);
+    }
+    Ok(link)
+}
+
+async fn publish_source(hub: &HubGrpc, link: &Link, report: pb::MachineReport) -> Result {
+    let registry = &hub.registry;
+    let id = link.id;
+    let lease = &link.lease;
+    let caps = registry
+        .legacy_control_channel(SOURCE)
+        .unwrap()
+        .capabilities;
     machine_info::apply_report_with_origin(
         &hub.pool,
         OWNER,
@@ -138,26 +171,7 @@ async fn source_connection(
             .await,
         session::SnapshotFinish::Sent(0)
     ));
-    registry.set_legacy_go_account(&lease, "other").await;
-    if initial {
-        let down = legacy_suppression_if_changed(
-            hub,
-            OWNER,
-            &lease,
-            Some("other"),
-            &mut LegacySuppressionSync::default(),
-        )
-        .await?
-        .unwrap();
-        assert!(matches!(down.msg,Some(Msg::GoLegacySuppression(s)) if !s.suppressed));
-        registry.mark_legacy_go_status_allowed(&lease);
-    }
-    Ok(Link {
-        id,
-        lease,
-        _data: data,
-        commands,
-    })
+    Ok(())
 }
 
 async fn inventory(owner: &TestClient) -> Value {

@@ -981,6 +981,7 @@ impl WorkerControl for HubGrpc {
                 crate::session::CAPABILITY_OPENCODE_CATALOG_V1);
             let mut opencode_sent = None;
             let mut go_suppression_account: Option<String> = None;
+            let mut interrupted_account: Option<String> = None;
             let mut go_suppression_sent = LegacySuppressionSync::default();
             let mut go_suppression_disputed = false;
             let go_suppression_scope = format!("owner:{owner_id}:conversations");
@@ -1500,15 +1501,19 @@ impl WorkerControl for HubGrpc {
                                 if !go_suppression_enabled {
                                     Err(session_log.error(Status::invalid_argument("capability_missing")))?;
                                 }
-                                if canterlot_proto::limits::valid_account(&announcement.account)
-                                    || (announcement.account.is_empty() && negotiated(&state,machine_id,connection_id,
-                                        canterlot_proto::limits::CAPABILITY_GO_LEGACY_SHUTDOWN_V1)) {
+                                let supports_shutdown = negotiated(&state, machine_id, connection_id,
+                                    canterlot_proto::limits::CAPABILITY_GO_LEGACY_SHUTDOWN_V1);
+                                let interrupted = (!announcement.interrupted_account.is_empty())
+                                    .then_some(announcement.interrupted_account);
+                                if (canterlot_proto::limits::valid_account(&announcement.account)
+                                    || (announcement.account.is_empty() && supports_shutdown))
+                                    && interrupted.as_deref().is_none_or(|a| supports_shutdown && canterlot_proto::limits::valid_account(a)) {
                                     if go_suppression_disputed {
                                         // После спора новые объявления не открывают старый путь.
                                     } else {
                                         let first = go_suppression_account.is_none();
                                         if let Some(first) = &go_suppression_account
-                                            && *first != announcement.account
+                                            && (*first != announcement.account || interrupted != interrupted_account)
                                         {
                                             go_suppression_disputed = true;
                                             state.registry.dispute_legacy_go_account(&lease).await;
@@ -1519,7 +1524,14 @@ impl WorkerControl for HubGrpc {
                                             );
                                         } else if first {
                                             go_suppression_account = Some(announcement.account.clone());
-                                            state.registry.set_legacy_go_account(&lease, &announcement.account).await;
+                                            if let Some(account) = interrupted.as_deref() {
+                                                tokio::time::timeout(std::time::Duration::from_millis(250),
+                                                    shutdown::record_interruption(&state.pool,owner_id,&lease,account))
+                                                    .await.ok().and_then(Result::ok)
+                                                    .ok_or_else(|| session_log.error(Status::unavailable("legacy_interruption_unavailable")))?;
+                                            }
+                                            interrupted_account = interrupted;
+                                            state.registry.announce_legacy_go(&lease, &announcement.account, interrupted_account.as_deref()).await;
                                         }
                                         if !go_suppression_disputed
                                             && go_suppression_account.as_deref()
@@ -1564,6 +1576,10 @@ impl WorkerControl for HubGrpc {
                                         }
                                     }
                                 } else {
+                                    if supports_shutdown {
+                                        go_suppression_disputed = true;
+                                        state.registry.dispute_legacy_go_account(&lease).await;
+                                    }
                                     tracing::warn!(
                                         kind = "go_legacy_account_invalid",
                                         machine_id = %machine_id,

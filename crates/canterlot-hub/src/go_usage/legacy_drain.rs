@@ -181,6 +181,7 @@ pub(crate) async fn request_in_tx(
     .await?;
     Ok(GoLegacyDrain {
         machine_shutdown: false,
+        inspected_fence: String::new(),
         account: account.into(),
         connection_id: connection.to_string(),
         request_id: request_id.to_string(),

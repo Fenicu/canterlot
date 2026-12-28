@@ -68,10 +68,214 @@ async fn purge_stop_events(est: &Established<'_>) {
     assert_eq!(remaining, 0);
 }
 
+async fn retirement(client: &TestClient, status: &str) -> Value {
+    let mut row = Value::Null;
+    until(status, async || {
+        let response = client
+            .send(Method::GET, "/api/v1/go-accounts", None, None)
+            .await;
+        assert_eq!(response.status.as_u16(), 200);
+        row = response.json::<Value>()["legacy_polling"]["machines"][0].clone();
+        row["status"] == status
+    })
+    .await;
+    assert!(
+        row["accounts"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("archive"))
+    );
+    row
+}
+
+async fn receipt(est: &Established<'_>) -> (Uuid, Uuid, String) {
+    sqlx::query_as(
+        "select request_incarnation,worker_fence,request_account from go_legacy_shutdown
+        where machine_id=$1 and acknowledged_at is not null and request_verified",
+    )
+    .bind(est.machine_id)
+    .fetch_one(&est.pool)
+    .await
+    .unwrap()
+}
+
+async fn ordinary_catalog(est: &Established<'_>) -> bool {
+    sqlx::query_scalar(
+        "select exists(select from machine_harnesses where machine_id=$1 and provider='opencode')",
+    )
+    .bind(est.machine_id)
+    .fetch_one(&est.pool)
+    .await
+    .unwrap()
+}
+
+// Обычный процесс входит в ту же базу после Stop. На том же Control
+// ждём обновления от готового каталога до пустого и обратно.
+async fn ordinary_occupancy(est: &Established<'_>, client: &TestClient, resume: &str) {
+    use canterlot_proto::worker::v1::GoCatalogState;
+    use canterlot_worker::adapter::opencode::process::{self, DataLayout, ServerProcess};
+    let (connection, _) = wait_live_catalog(
+        &est.hub,
+        &est.pool,
+        est.owner,
+        est.machine_id,
+        est.restore,
+        &est.binding,
+        "approved profile before ordinary use",
+    )
+    .await;
+    let count = conversation_counts(&est.pool, est.conversation).await;
+    let layout =
+        DataLayout::for_worker(est.config.opencode.as_ref().unwrap(), &est.config.data_dir);
+    let env = process::base_env(std::iter::empty(), &layout, &layout.tmp());
+    let script = est.config.data_dir.join("ordinary");
+    fs::write(
+        &script,
+        "#!/bin/sh\necho '{\"url\":\"http://127.0.0.1:1234\"}'\nread line || exit 0\n",
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+    let mut child = ServerProcess::spawn_probe(&script, &layout.tmp(), &env)
+        .await
+        .unwrap();
+    child.ready_url(WAIT).await.unwrap();
+    until(
+        "approved profile suspended while database in use",
+        async || {
+            let Some((_, catalog)) = est.hub.registry.test_readiness_scope(
+                est.owner,
+                est.machine_id,
+                connection,
+                est.restore,
+            ) else {
+                return false;
+            };
+            catalog.entries.iter().any(|entry| {
+                entry.native_profile_id == est.binding.native_profile_id
+                    && entry.native_revision == est.binding.native_revision
+                    && entry.catalog_state == GoCatalogState::Uncertain as i32
+                    && entry.models.is_empty()
+            })
+        },
+    )
+    .await;
+    let blocked = client
+        .send(
+            Method::POST,
+            resume,
+            Some("ordinary-busy"),
+            Some(json!({"continue_queue":true})),
+        )
+        .await;
+    assert!(blocked.status.is_client_error());
+    assert_eq!(
+        conversation_counts(&est.pool, est.conversation).await,
+        count
+    );
+    assert_eq!((est.launches)(), 1);
+    let active: bool = sqlx::query_scalar(
+        "select exists(select from go_native_owner_approvals
+        where request_id=$1 and pair_generation=$2 and state='active')",
+    )
+    .bind(Uuid::parse_str(&est.binding.approval_request_id).unwrap())
+    .bind(est.binding.pair_generation)
+    .fetch_one(&est.pool)
+    .await
+    .unwrap();
+    assert!(active);
+    child.close_stdin();
+    assert!(child.wait().await.unwrap().success());
+    let (restored, _) = wait_live_catalog(
+        &est.hub,
+        &est.pool,
+        est.owner,
+        est.machine_id,
+        est.restore,
+        &est.binding,
+        "same approval after ordinary use",
+    )
+    .await;
+    assert_eq!(restored, connection);
+}
+
+async fn restart(mut est: Established<'_>) -> Established<'_> {
+    let mut app = est.hub.app().clone();
+    app.release = ReleaseGates::tests_with_native_and_direct_poll();
+    let owner = TestClient::in_process(canterlot_hub::http::router(app)).as_owner();
+    for (status, action, field) in [
+        ("interrupted", "begin", "preview"),
+        ("check_interrupted", "confirm_extinction", "challenge"),
+    ] {
+        let row = retirement(&owner, status).await;
+        assert_eq!(row["machine_id"], json!(est.machine_id));
+        let response = owner
+            .send(
+                Method::PUT,
+                "/api/v1/go-accounts/legacy-polling",
+                Some(action),
+                Some(json!({"machine_id":est.machine_id,"action":action,"revision":row[field]})),
+            )
+            .await;
+        assert_eq!(
+            response.status.as_u16(),
+            204,
+            "{}",
+            String::from_utf8_lossy(&response.body)
+        );
+    }
+    retirement(&owner, "confirmed").await;
+    let (old, fence, account) = receipt(&est).await;
+    assert_eq!(account, "owner");
+    assert!(ordinary_catalog(&est).await);
+    let supervisors = est.guard.members();
+    assert_eq!(supervisors.len(), 1);
+    stop_worker(est.shutdown, est.task).await;
+    until("old control gone", async || {
+        est.hub.registry.session_info(est.machine_id).is_none()
+    })
+    .await;
+    assert_eq!(est.guard.members(), supervisors);
+
+    est.session = SessionProbe::default();
+    (est.shutdown, est.state, est.task) = spawn_registered_worker(
+        StartPath::HttpRecovery,
+        est.config.clone(),
+        est.config.data_dir.parent().unwrap(),
+        Some(est.session.clone()),
+        None,
+    );
+    wait_live(&mut est.state, "reattached worker").await;
+    let (connection, _) = wait_live_catalog(
+        &est.hub,
+        &est.pool,
+        est.owner,
+        est.machine_id,
+        est.restore,
+        &est.binding,
+        "same pin after worker restart",
+    )
+    .await;
+    assert_ne!(est.connection, connection);
+    heartbeat(&est, connection).await;
+    retirement(&owner, "confirmed").await;
+    let (new, current, address) = receipt(&est).await;
+    assert_ne!(old, new);
+    assert_eq!((current, address), (fence, account));
+    assert_eq!(
+        fs::read_to_string(est.config.data_dir.join("legacy-go-in-flight")).unwrap(),
+        "archive"
+    );
+    assert!(!ordinary_catalog(&est).await);
+    assert_eq!(est.guard.members(), supervisors);
+    assert_eq!((est.launches)(), 1);
+    est
+}
+
 pub(super) async fn exercise(
     est: Established<'_>,
     free: bool,
     purge: bool,
+    recovery: bool,
     prepare_resume: impl FnOnce(&str),
 ) {
     let (mut est, first) = first_http_turn(est).await;
@@ -82,7 +286,34 @@ pub(super) async fn exercise(
     let original = native_id(&est).await;
     assert!(!original.is_empty());
     let first_charge = assignment_row(&est.pool, first.command).await;
+    if recovery {
+        est = Box::pin(restart(est)).await;
+        // Старый запуск не получает права на ввод от нового Control.
+        let counts = conversation_counts(&est.pool, est.conversation).await;
+        let denied = client
+            .send(
+                Method::POST,
+                &inputs,
+                Some("before-stop"),
+                Some(json!({"content":[{"type":"text","text":NEXT}],"device_id":"phone"})),
+            )
+            .await;
+        assert!(denied.status.is_client_error());
+        assert_eq!(
+            conversation_counts(&est.pool, est.conversation).await,
+            counts
+        );
+        assert_eq!(assignment_row(&est.pool, first.command).await, first_charge);
+        assert_eq!((est.prompts)(), [NATIVE_INPUT_PROMPT]);
+    }
     stop(&est, &client, "stop-first").await;
+    if recovery {
+        until("ordinary catalog after Stop", async || {
+            ordinary_catalog(&est).await
+        })
+        .await;
+        Box::pin(ordinary_occupancy(&est, &client, &resume)).await;
+    }
     let terminal: (String, bool) =
         sqlx::query_as("select outcome,owner_stop_requested from executions where id=$1")
             .bind(est.execution)
@@ -149,6 +380,8 @@ pub(super) async fn exercise(
         );
         assert_eq!((est.launches)(), 1);
         current
+    } else if recovery {
+        est.hub.registry.connection_id(est.machine_id).unwrap()
     } else {
         est.connection
     };

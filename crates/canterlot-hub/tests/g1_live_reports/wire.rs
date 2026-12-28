@@ -157,6 +157,7 @@ impl Peer {
         };
         peer.send(Up::GoLegacyAccount(GoLegacyAccount {
             account: account.into(),
+            ..Default::default()
         }))
         .await;
         eprintln!(

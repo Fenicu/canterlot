@@ -210,6 +210,7 @@ impl Peer {
     pub async fn announce(&self, account: &str) {
         self.send(Up::GoLegacyAccount(pb::GoLegacyAccount {
             account: account.into(),
+            ..Default::default()
         }))
         .await;
     }

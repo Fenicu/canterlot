@@ -347,6 +347,7 @@ impl NativeCatalogProber for RealNativeCatalogProber {
             }
             let check_profile = profile.clone();
             let ready = matches!(&outcome.evidence, CatalogEvidence::Ready(_));
+            let worker_layout = profile.layout.worker();
             let root_valid = tokio::task::spawn_blocking(move || {
                 let _lease = lease;
                 let _work = work;
@@ -357,7 +358,7 @@ impl NativeCatalogProber for RealNativeCatalogProber {
             if cancel_requested(&mut cancel_after) {
                 return NativeProbeOutcome::evidence(CatalogEvidence::Uncertain);
             }
-            if ready && !root_valid {
+            if (ready || worker_layout) && !root_valid {
                 return NativeProbeOutcome::evidence(CatalogEvidence::Stale);
             }
             outcome
@@ -946,6 +947,16 @@ async fn probe_cycle(
         if !post_profile.checked(&post_anchor) {
             return None;
         }
+        // Если запуск блокировался до пробы, отсутствие результата не
+        // означает исчезновение базы. Иначе фоновая сверка отзовёт пару.
+        let database = if post_profile.layout.worker() && outcome.database.is_none() {
+            post_profile
+                .layout
+                .database(&post_harness, &post_root)
+                .ok()?
+        } else {
+            database
+        };
         Some(
             post_profile
                 .layout
@@ -1557,8 +1568,18 @@ pub(super) fn start_native_catalog(
     config: WorkerConfig,
     catalogs: Arc<Catalogs>,
     prober: Arc<dyn NativeCatalogProber>,
+    #[cfg(feature = "fault-injection")] refresh: Option<Duration>,
 ) -> (NativeCatalogGuard, tokio::task::JoinHandle<()>) {
     let schedule = ProfileSchedule::from_config(&config);
+    #[cfg(feature = "fault-injection")]
+    let schedule = match refresh {
+        Some(interval) => ProfileSchedule {
+            refresh_interval: interval,
+            retry_interval: interval,
+            ..schedule
+        },
+        None => schedule,
+    };
     start_native_catalog_mode(runtime, config, catalogs, prober, schedule)
 }
 
@@ -1668,6 +1689,15 @@ usage_source = "main"
 
     #[tokio::test]
     async fn worker_data_catalog_during_native_input() {
+        probe_occupied_worker_data(false).await;
+    }
+
+    #[tokio::test]
+    async fn worker_data_catalog_suspends_during_ordinary_use() {
+        probe_occupied_worker_data(true).await;
+    }
+
+    async fn probe_occupied_worker_data(ordinary: bool) {
         crate::tls::install_crypto_provider();
         let base = tempfile::tempdir().unwrap();
         let data = base.path().join("worker");
@@ -1705,6 +1735,43 @@ usage_source = "main"
             matches!(probe().await.evidence, CatalogEvidence::Ready(_)),
             "idle control"
         );
+        if ordinary {
+            use crate::adapter::opencode::process::ServerProcess;
+            let script = base.path().join("ordinary");
+            fs::write(
+                &script,
+                r#"#!/bin/sh
+echo '{"url":"http://127.0.0.1:1234"}'
+read line || exit 0
+"#,
+            )
+            .unwrap();
+            fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
+            let env = [("XDG_DATA_HOME".into(), root.join("data").into_os_string())];
+            let mut child = ServerProcess::spawn_probe(&script, base.path(), &env)
+                .await
+                .unwrap();
+            child.ready_url(Duration::from_secs(5)).await.unwrap();
+            let log = base.path().join("calls.jsonl");
+            let before = fs::read(&log).unwrap();
+            let blocked = probe().await.evidence;
+            child.close_stdin();
+            assert!(child.wait().await.unwrap().success());
+            assert_eq!(before, fs::read(&log).unwrap());
+            assert!(
+                matches!(blocked, CatalogEvidence::Uncertain),
+                "ordinary occupancy revoked the native pin: {blocked:?}"
+            );
+            let row = new_row(&profile, Some(&blocked)).unwrap();
+            assert!(row.models.is_empty());
+            let next = new_row(&profile, Some(&probe().await.evidence)).unwrap();
+            assert!(!next.models.is_empty());
+            assert_eq!(row.native_profile_id, next.native_profile_id);
+            assert_eq!(row.native_revision, next.native_revision);
+            fs::write(db.join(".canterlot-access-v1"), "{").unwrap();
+            assert!(matches!(probe().await.evidence, CatalogEvidence::Stale));
+            return;
+        }
         let _input =
             go_native::acquire_profile_execution_lease(&data, &profile.native_profile_id).unwrap();
         assert!(

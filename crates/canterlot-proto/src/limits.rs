@@ -324,6 +324,8 @@ pub fn valid_go_legacy_drain(request: &crate::worker::v1::GoLegacyDrain) -> bool
     (valid_account(&request.account) || (request.machine_shutdown && request.account.is_empty()))
         && valid_go_pin_uuid(&request.connection_id)
         && valid_go_pin_uuid(&request.request_id)
+        && (request.inspected_fence.is_empty()
+            || (request.machine_shutdown && valid_go_pin_uuid(&request.inspected_fence)))
 }
 
 /// Пробелы по краям убраны, текст не длиннее `MAX_PROMPT_SUGGESTION_BYTES`; пустой — `None`.

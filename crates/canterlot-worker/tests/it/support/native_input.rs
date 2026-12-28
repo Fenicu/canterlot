@@ -640,6 +640,7 @@ pub enum StartPath {
     Http,
     HttpFree,
     HttpFreeSnapshot,
+    HttpRecovery,
     Delegate { free: bool },
     Schedule { free: bool },
     HttpReconcile,
@@ -671,6 +672,13 @@ fn spawn_registered_worker(
         .with_runtime_dir(root.join("rt"))
         .with_go_catalog_source(Arc::new(UnsupportedCatalogDiscovery))
         .with_release_gates(ReleaseGates::tests_with_native_input_and_catalog());
+    if path == StartPath::HttpRecovery {
+        worker = worker
+            .with_release_gates(ReleaseGates::tests_with_native_and_direct_poll())
+            .with_catalog_retry_delays(vec![ms(350)])
+            .with_native_refresh_for_tests(Duration::from_secs(4))
+            .with_limits_source(Arc::new(canterlot_worker::machine::limits::NoLimitsSource));
+    }
     if path.reconciles() {
         worker = worker.with_input_reconciliation_for_tests();
     }
@@ -1347,6 +1355,7 @@ async fn establish_start_fixture<'a>(
     let via_http = matches!(
         path,
         StartPath::Http
+            | StartPath::HttpRecovery
             | StartPath::HttpFree
             | StartPath::HttpFreeSnapshot
             | StartPath::HttpReconcile
@@ -1381,6 +1390,15 @@ async fn establish_start_fixture<'a>(
         pool.clone(),
         TestHubOptions {
             test_go_native_execution: true,
+            // Согласуем протокол, замеры стенд подаёт сам.
+            go_usage_poll: (path == StartPath::HttpRecovery).then(|| {
+                go_usage::GoUsageSchedulerConfig {
+                    candidate_limit: 0,
+                    startup_invalidate: false,
+                    tick: Duration::from_secs(3600),
+                    ..Default::default()
+                }
+            }),
             http: (via_http || staged).then(testkit::test_http_config),
             // Пауза между запусками от одного родителя скрыла бы проверку отзыва.
             session_tools: if delegating {
@@ -1425,6 +1443,9 @@ async fn establish_start_fixture<'a>(
     pin.restore_generation = config.restore_generation.to_string();
     let restore = config.restore_generation;
 
+    if path == StartPath::HttpRecovery {
+        fs::write(config.data_dir.join("legacy-go-in-flight"), "archive").unwrap();
+    }
     let initial = SessionProbe::default();
     let inbox = StoreProbe::default();
     let (registration_shutdown, mut registration_state, registration_task) =

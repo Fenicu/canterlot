@@ -243,6 +243,8 @@ struct SessionEntry {
     report_scopes: Option<Vec<(String, String)>>,
     /// Объявленный на этом соединении прежний адрес OpenCode Go.
     legacy_go_account: Option<String>,
+    interrupted_account: Option<String>,
+    invalid_shutdown_scope: bool,
     legacy_poll_route: Option<LegacyPollRoute>,
     /// Противоречивое повторное объявление закрывает спорный старый OpenCode
     /// на этом соединении.
@@ -514,6 +516,8 @@ pub(crate) struct LegacyControlChannel {
     pub incarnation: Uuid,
     pub capabilities: Vec<String>,
     pub announced_account: Option<String>,
+    pub invalid_shutdown_scope: bool,
+    pub interrupted_account: Option<String>,
     pub suppressed: bool,
     pub disputed: bool,
     pub report_scopes: Option<Vec<(String, String)>>,
@@ -1151,9 +1155,7 @@ impl Registry {
                 .any(|capability| capability == CAPABILITY_GO_DECLARATIONS_V1)
     }
 
-    /// Запоминает подтверждённую текущим отчётом область ровно на этом соединении.
-    /// Смена отчёта заменяет набор целиком; чужое соединение его не переписывает.
-    /// Публикация нативного каталога входит в то же обновление и не живёт отдельно.
+    #[cfg(any(test, feature = "testkit"))]
     pub(crate) async fn set_report_scope(
         &self,
         machine_id: Uuid,
@@ -1161,6 +1163,29 @@ impl Registry {
         apply_token: Option<u64>,
         scopes: Vec<(String, String)>,
         publication: ReportScopePublication,
+    ) -> Option<u64> {
+        self.publish_report_scope(
+            machine_id,
+            connection,
+            apply_token,
+            scopes,
+            publication,
+            false,
+        )
+        .await
+    }
+
+    /// Запоминает подтверждённую текущим отчётом область ровно на этом соединении.
+    /// Смена отчёта заменяет набор целиком; чужое соединение его не переписывает.
+    /// Публикация нативного каталога входит в то же обновление и не живёт отдельно.
+    pub(crate) async fn publish_report_scope(
+        &self,
+        machine_id: Uuid,
+        connection: impl Into<ConnectionMatch>,
+        apply_token: Option<u64>,
+        scopes: Vec<(String, String)>,
+        publication: ReportScopePublication,
+        invalid_shutdown_scope: bool,
     ) -> Option<u64> {
         let connection = connection.into();
         let _gate = self.lock_authority(machine_id, connection).await?;
@@ -1204,6 +1229,7 @@ impl Registry {
                         first_generation: generation,
                     })
             });
+        entry.invalid_shutdown_scope = invalid_shutdown_scope;
         entry.report_scopes = Some(scopes);
         entry.report_sync_pending = true;
         entry.report_dirty_pairs.clear();
@@ -1943,8 +1969,18 @@ impl Registry {
         Some(Self::connection_scope(entry, entry.capabilities.clone()))
     }
 
-    /// Запоминает объявленный прежний адрес ровно на текущем соединении.
+    #[cfg(test)]
     pub(crate) async fn set_legacy_go_account(&self, lease: &ControlLease, account: &str) {
+        self.announce_legacy_go(lease, account, None).await;
+    }
+
+    /// Обе метки принадлежат одному объявлению и не переживают смену Control.
+    pub(crate) async fn announce_legacy_go(
+        &self,
+        lease: &ControlLease,
+        account: &str,
+        interrupted: Option<&str>,
+    ) {
         let _gate = self.authority_gate(lease.machine_id).lock_owned().await;
         let mut entries = self.entries.lock().expect("session registry lock");
         if let Some(entry) = entries.get_mut(&lease.machine_id).filter(|entry| {
@@ -1953,6 +1989,10 @@ impl Registry {
                 && !entry.cancel.is_cancelled()
         }) {
             entry.legacy_go_account = Some(account.to_owned());
+            entry.interrupted_account = interrupted.map(str::to_owned);
+            if interrupted.is_some() {
+                entry.legacy_go_suppressed = true;
+            }
             entry.legacy_go_snapshot_synced_generation = None;
             entry.legacy_go_snapshot_queued_generation = None;
         }
@@ -2000,6 +2040,8 @@ impl Registry {
             connection_id: entry.info.connection_id,
             incarnation: entry.key,
             capabilities: entry.capabilities.clone(),
+            invalid_shutdown_scope: entry.invalid_shutdown_scope,
+            interrupted_account: entry.interrupted_account.clone(),
             announced_account: entry.legacy_go_account.clone(),
             suppressed: entry.legacy_go_suppressed,
             disputed: entry.legacy_go_disputed,
@@ -3815,6 +3857,8 @@ impl Registry {
             clock_samples: VecDeque::new(),
             report_scopes: None,
             legacy_go_account: None,
+            interrupted_account: None,
+            invalid_shutdown_scope: false,
             legacy_poll_route: None,
             legacy_go_disputed: false,
             legacy_go_suppressed: false,

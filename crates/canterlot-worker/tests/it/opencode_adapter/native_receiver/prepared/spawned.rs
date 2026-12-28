@@ -800,6 +800,14 @@ async fn worker_data_http_resume_and_follow_up() {
 
 #[cfg(feature = "fault-injection")]
 #[tokio::test]
+async fn worker_data_http_restart_with_live_supervisor() {
+    if !worker_data::in_synthetic_home() { return; }
+    let pool = canterlot_hub::testkit::db().await;
+    input_on_layout(pool, crate::native_input::InputPath::HttpRecovery, true).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
 async fn worker_data_http_manual_compact() {
     if !worker_data::in_synthetic_home() { return; }
     let pool = canterlot_hub::testkit::db().await;
@@ -873,7 +881,7 @@ async fn input_on_layout(pool: sqlx::PgPool, path: crate::native_input::InputPat
                     .is_some_and(|path| path.starts_with("data/executions/"))
         })
         .collect();
-    let resumed = matches!(path, crate::native_input::InputPath::HttpResume { .. });
+    let resumed = matches!(path, crate::native_input::InputPath::HttpResume { .. } | crate::native_input::InputPath::HttpRecovery);
     assert_eq!(execution.len(), if resumed { 2 } else { 1 });
     for child in &execution {
         if worker_data {

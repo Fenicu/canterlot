@@ -127,6 +127,25 @@ impl<'a> Locked<'a> {
         Ok(())
     }
 
+    // Подтверждённая занятость отличается от запрета по неизвестной причине.
+    // Проверяем всех держателей под тем же замком, что и резерв запуска.
+    fn ordinary_occupancy(&self) -> bool {
+        let records = &self.state.records;
+        let mut ids = std::collections::HashSet::new();
+        !records.is_empty()
+            && records.len() < 4096
+            && records.iter().all(|record| {
+                record.access == Access::Ordinary
+                    && !record.id.is_nil()
+                    && ids.insert(record.id)
+                    && record.process.is_some_and(|(pid, ticks)| {
+                        ticks != 0
+                            && crate::containment::stat(pid)
+                                .is_ok_and(|info| !info.zombie && info.member.start_ticks == ticks)
+                    })
+            })
+    }
+
     fn reserve(&mut self, access: Access, process: Option<(u32, u64)>) -> io::Result<Uuid> {
         if self.state.records.len() >= 4096
             || self
@@ -191,9 +210,31 @@ pub(super) struct Startup {
 
 impl Startup {
     pub(super) fn new(data: &Path, access: Access) -> io::Result<Self> {
+        Self::try_reserve(data, access)?.ok_or_else(busy)
+    }
+
+    // Только каталогу нужен отдельный исход для обычного занятия базы.
+    // Резерв охватывает и --version (включая попадание в кеш), и serve.
+    pub(super) fn try_reserve(data: &Path, access: Access) -> io::Result<Option<Self>> {
         let dir = directory(data, access)?;
-        let id = Locked::open(&dir)?.reserve(access, Some(member(std::process::id())?))?;
-        Ok(Self { dir, id })
+        let mut locked = Locked::open(&dir)?;
+        if matches!(access, Access::Native(..)) && locked.ordinary_occupancy() {
+            return Ok(None);
+        }
+        let id = locked.reserve(access, Some(member(std::process::id())?))?;
+        drop(locked);
+        Ok(Some(Self { dir, id }))
+    }
+
+    pub(super) fn intact(&self, access: Access) -> bool {
+        Locked::open(&self.dir).is_ok_and(|locked| {
+            locked.state.records.iter().any(|r| r.id == self.id)
+                && locked
+                    .state
+                    .records
+                    .iter()
+                    .all(|r| r.access == access && r.process.is_some())
+        })
     }
 }
 
@@ -286,6 +327,37 @@ mod tests {
         let _first = ordinary().unwrap();
         let _second = ordinary().unwrap();
         assert!(Startup::new(&data, native).is_err());
+    }
+
+    #[test]
+    fn only_a_proven_ordinary_holder_suspends_catalog_approval() {
+        let root = tempfile::tempdir().unwrap();
+        let data = root.path();
+        let ordinary = Startup::new(data, Access::Ordinary).unwrap();
+        let db = data.join("opencode/opencode.db");
+        fs::write(&db, "fixture").unwrap();
+        let access = Access::Native(Uuid::new_v4(), Uuid::new_v4());
+        let probe = || Startup::try_reserve(data, access);
+        assert!(probe().unwrap().is_none());
+        let change = |process| {
+            let mut lock = Locked::open(&ordinary.dir).unwrap();
+            lock.state.records[0].process = process;
+            lock.save().unwrap();
+        };
+        change(Some((std::process::id(), 0)));
+        assert!(probe().is_err());
+        change(None);
+        assert!(probe().is_err());
+        drop(ordinary);
+        let startup = probe().unwrap().unwrap();
+        assert!(startup.intact(access));
+        assert!(
+            Startup::try_reserve(data, Access::Native(Uuid::new_v4(), Uuid::new_v4())).is_err()
+        );
+        drop(startup);
+        let _ordinary = Startup::new(data, Access::Ordinary).unwrap();
+        fs::hard_link(&db, data.join("alias")).unwrap();
+        assert!(probe().is_err());
     }
 
     #[test]

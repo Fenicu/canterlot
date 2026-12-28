@@ -9,6 +9,7 @@ use canterlot_proto::limits::CAPABILITY_GO_LEGACY_SHUTDOWN_V1;
 pub(crate) struct Route {
     pub incarnation: Uuid,
     pub account: String,
+    pub interrupted_account: Option<String>,
 }
 
 pub(crate) fn route(registry: &Registry, machine: Uuid) -> Result<Route, &'static str> {
@@ -23,23 +24,54 @@ pub(crate) fn route(registry: &Registry, machine: Uuid) -> Result<Route, &'stati
     if channel.availability != Availability::Available
         || channel.report_sync_pending
         || channel.report_apply_pending
+        || channel.invalid_shutdown_scope
         || channel.disputed
     {
         return Err("uncertain");
     }
     let account = channel.announced_account.ok_or("uncertain")?;
     let scopes = channel.report_scopes.ok_or("uncertain")?;
-    let mut known = scopes
-        .iter()
-        .filter(|(p, _)| p == "opencode")
-        .map(|(_, a)| a);
-    if known.next() != (!account.is_empty()).then_some(&account) || known.next().is_some() {
+    // Объявление задаёт адрес только для запрета. Обычная проба может
+    // не открыть занятую базу. Любое противоречие в свежем отчёте запрещает
+    // квитанцию, а отсутствие каталога не создаёт права на старый опрос.
+    if (!account.is_empty() && !canterlot_proto::limits::valid_account(&account))
+        || scopes.iter().any(|(p, a)| p == "opencode" && a != &account)
+    {
         return Err("uncertain");
     }
     Ok(Route {
         incarnation: channel.incarnation,
+        interrupted_account: channel.interrupted_account,
         account,
     })
+}
+
+// Даже если конфигурация уже сменилась, прерванное чтение должно попасть
+// в проверку владельца. Не меняем поколение повторно при переподключении.
+pub(crate) async fn record_interruption(
+    pool: &sqlx::PgPool,
+    owner: Uuid,
+    lease: &ControlLease,
+    account: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = crate::db::begin(pool).await?;
+    sqlx::query("select id from machines where owner_id=$1 and id=$2 for no key update")
+        .bind(owner)
+        .bind(lease.machine_id)
+        .fetch_one(&mut *tx)
+        .await?;
+    lock_owner_in_tx(&mut tx, owner).await?;
+    if lease.is_current() {
+        let known: bool = sqlx::query_scalar(
+            "select exists(select from go_legacy_drain where owner_id=$1 and machine_id=$2 and account=$3
+                and exposed and untracked)
+              or exists(select from go_legacy_shutdown_scope where owner_id=$1 and machine_id=$2 and obligations ? $3)"
+        ).bind(owner).bind(lease.machine_id).bind(account).fetch_one(&mut *tx).await?;
+        if !known {
+            record_exposure_in_tx(&mut tx, owner, lease.machine_id, account, true).await?;
+        }
+    }
+    tx.commit().await
 }
 
 pub(crate) async fn closed(conn: &mut PgConnection, machine: Uuid) -> Result<bool, sqlx::Error> {
@@ -76,6 +108,7 @@ pub(crate) async fn lock_intake(
 pub(crate) struct Target {
     challenge: Option<Uuid>,
     verified: bool,
+    inspected_fence: Option<Uuid>,
 }
 
 // Для запроса, квитанции, экрана и допуска выбираем одну и ту же последнюю
@@ -109,7 +142,9 @@ async fn current_target(
     live: &Route,
 ) -> Result<Target, sqlx::Error> {
     Ok(sqlx::query_as(concat!(
-        "select c.challenge,c.verified from go_legacy_shutdown s cross join ",
+        "select c.challenge,c.verified,
+                case when c.verified then s.worker_fence end as inspected_fence
+           from go_legacy_shutdown s cross join ",
         latest_check!("$3"),
         " c where s.owner_id=$1 and s.machine_id=$2 and c.check_account=$4
           and (c.verified or c.check_incarnation=$5)
@@ -127,6 +162,7 @@ async fn current_target(
     .unwrap_or(Target {
         challenge: None,
         verified: false,
+        inspected_fence: None,
     }))
 }
 
@@ -179,6 +215,10 @@ pub(crate) async fn request(
             connection_id: lease.report_link().connection_id.to_string(),
             request_id: id.to_string(),
             machine_shutdown: true,
+            inspected_fence: target
+                .inspected_fence
+                .map(|id| id.to_string())
+                .unwrap_or_default(),
         },
         target,
     )))

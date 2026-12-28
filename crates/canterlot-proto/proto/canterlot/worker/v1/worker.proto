@@ -191,6 +191,9 @@ message ControlUp {
 // При go_legacy_shutdown_v1 пустая строка явно означает отсутствие адреса.
 message GoLegacyAccount {
   string account = 1;
+  // Только с go_legacy_shutdown_v1. Адрес незавершённого прежнего чтения.
+  // Не меняет настроенный адрес и не означает, что старые процессы вышли.
+  string interrupted_account = 2;
 }
 
 // Исход обработки именованной команды Go на воркере. Приватные данные и
@@ -2145,11 +2148,16 @@ message GoLegacyDrain {
   string request_id = 3;
   // Только с go_legacy_shutdown_v1. Навсегда закрыть все старые адреса машины.
   bool machine_shutdown = 4;
+  // Только при machine_shutdown, после точной проверки владельцем.
+  // Пустая строка не даёт права считать прерванное чтение проверенным.
+  string inspected_fence = 5;
 }
 
 message GoLegacySuppressionAck {
   GoLegacyDrain request = 1;
-  // UUID долговечной отметки воркера, только при machine_shutdown.
+  // При machine_shutdown подтверждены запрет и отсутствие текущего чтения.
+  // UUID учитывает также оставшуюся отметку прерванного чтения. Квитанция
+  // не удостоверяет завершение прежних процессов и их потомков.
   string worker_fence = 2;
 }
 

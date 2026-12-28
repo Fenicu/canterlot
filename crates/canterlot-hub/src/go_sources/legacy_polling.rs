@@ -130,6 +130,8 @@ pub(crate) async fn inventory(
                 if !route.account.is_empty() {
                     accounts.insert(route.account.clone());
                 }
+                let interrupted = route.interrupted_account.is_some();
+                accounts.extend(route.interrupted_account.iter().cloned());
                 let ack = state.acknowledged == Some(true)
                     && state.request_incarnation == Some(route.incarnation)
                     && state.request_account.as_ref() == Some(&route.account);
@@ -144,7 +146,11 @@ pub(crate) async fn inventory(
                     if ack {
                         challenge = state.challenge;
                         expires_at = state.expires_at.map(|at| at.to_rfc3339());
-                        "check_processes"
+                        if interrupted {
+                            "check_interrupted"
+                        } else {
+                            "check_processes"
+                        }
                     } else {
                         "awaiting_ack"
                     }
@@ -160,12 +166,15 @@ pub(crate) async fn inventory(
                         state.generations,
                         route.incarnation,
                         route.account,
+                        route.interrupted_account,
                         state.shutdown_id,
                         state.challenge,
                         fence,
                         admission
                     ])));
-                    if state.shutdown_id.is_some() {
+                    if interrupted {
+                        "interrupted"
+                    } else if state.shutdown_id.is_some() {
                         "recheck"
                     } else {
                         "available"

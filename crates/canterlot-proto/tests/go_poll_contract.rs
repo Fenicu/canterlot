@@ -925,6 +925,7 @@ fn legacy_suppression_status_roundtrips_without_becoming_legacy_limits() {
 fn legacy_account_announcement_roundtrips_and_is_ignored_by_old_up_reader() {
     let announcement = GoLegacyAccount {
         account: "account-a".into(),
+        ..Default::default()
     };
     let bytes = WireControlUpLegacyAccount {
         go_legacy_account: Some(WireGoLegacyAccount {
@@ -965,5 +966,28 @@ fn legacy_suppression_status_validates_exact_single_account() {
             }),
             "invalid targeted suppression status must fail closed"
         );
+    }
+}
+
+#[test]
+fn an_inspection_only_applies_to_machine_shutdown() {
+    use canterlot_proto::{limits::valid_go_legacy_drain, worker::v1::GoLegacyDrain};
+    let mut request = GoLegacyDrain {
+        account: ACCOUNT.into(),
+        connection_id: CONNECTION_ID.into(),
+        request_id: PROFILE_ID.into(),
+        machine_shutdown: false,
+        inspected_fence: BINDING_REVISION.into(),
+    };
+    assert!(!valid_go_legacy_drain(&request));
+    request.machine_shutdown = true;
+    assert!(valid_go_legacy_drain(&request));
+    assert_eq!(
+        GoLegacyDrain::decode(request.encode_to_vec().as_slice()).unwrap(),
+        request
+    );
+    for invalid in [NIL_UUID, "other"] {
+        request.inspected_fence = invalid.into();
+        assert!(!valid_go_legacy_drain(&request));
     }
 }

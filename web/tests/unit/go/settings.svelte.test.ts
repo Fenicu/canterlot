@@ -307,6 +307,37 @@ describe('GoAccountsSettings owner management', () => {
     });
   });
 
+  it('warns about the interrupted legacy reader before shutdown and confirmation', async () => {
+    const view = (closed: boolean) => ({
+      data: {
+        ...settingsView(),
+        legacy_polling: {
+          admission_closed: closed,
+          admission_machines: ['workstation'],
+          machines: [{
+            machine_id: M1, name: 'workstation', accounts: ['owner', 'archive'],
+            unknown_addresses: false, closed, status: closed ? 'check_interrupted' : 'interrupted',
+            preview: closed ? null : 'scope', challenge: closed ? 'check' : null,
+            expires_at: '2026-12-17T10:00:00Z',
+          }],
+        },
+      },
+    });
+    api.getGoAccounts.mockResolvedValueOnce(view(false)).mockResolvedValue(view(true));
+    const target = await mountSettings();
+    const area = () => target.querySelector<HTMLElement>('[data-go-shutdown]')!;
+    button(area(), 'Начать переход')!.click();
+    await settle();
+    expect(area().textContent).toContain('Прежний опрос прерван');
+    expect(area().textContent).toContain('потомков');
+    expect(api.putGoLegacyDecision).not.toHaveBeenCalled();
+    button(area(), 'Отключить старый опрос')!.click();
+    await settle();
+    expect(area().textContent).toContain('Прежний опрос прерван');
+    expect(area().textContent).toContain('Перезапуск');
+    expect(button(area(), 'Подтвердить проверку')).toBeFalsy();
+  });
+
   it('loads without writes and shows accounts, blockers, pollers, evidence and warnings', async () => {
     const target = await mountSettings();
     expect(api.getGoAccounts).toHaveBeenCalledOnce();

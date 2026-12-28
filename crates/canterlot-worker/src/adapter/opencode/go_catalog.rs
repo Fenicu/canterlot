@@ -689,16 +689,22 @@ pub(crate) async fn probe_prepared_models(
     let parent: Vec<(OsString, OsString)> = std::env::vars_os().collect();
     let root = &profile.root;
     let mut env = super::native_go::native_env(&profile.layout, &parent, root, &tmp);
-    let (access, _startup) = if profile.layout.worker() {
+    let (access, startup) = if profile.layout.worker() {
         let access = super::database::Access::native(&profile.native_profile_id, &profile.revision)
             .map_err(|_| OpenCodeCatalogError::Stale)?;
-        let startup = super::database::Startup::new(&root.join("data"), access).map_err(|_| {
+        let Some(startup) = super::database::Startup::try_reserve(&root.join("data"), access)
+            .map_err(|_| OpenCodeCatalogError::Stale)?
+        else {
             tracing::debug!(kind = super::database::BUSY, "OpenCode database busy");
-            OpenCodeCatalogError::Stale
-        })?;
+            return Err(OpenCodeCatalogError::Uncertain);
+        };
         let version = tokio::select! {
             result = version::check_as(&cfg.executable,&env,DEFAULT_PROBE_DEADLINE,None,Some(access)) =>
-                result.map_err(|_| OpenCodeCatalogError::Uncertain)?,
+                result.map_err(|_| if startup.intact(access) {
+                    OpenCodeCatalogError::Uncertain
+                } else {
+                    OpenCodeCatalogError::Stale
+                })?,
             _ = wait_cancel(&mut cancel) => return Err(OpenCodeCatalogError::Uncertain),
         };
         // Те же ограничения на фоновые плагины и автосжатие, что у чата
@@ -723,6 +729,12 @@ pub(crate) async fn probe_prepared_models(
     let before_database = observe_database(root_path.clone()).await?;
     if cancel_requested(&mut cancel) {
         return Err(OpenCodeCatalogError::Uncertain);
+    }
+    // После резерва несовместимый процесс уже не мог штатно занять базу.
+    if let (Some(guard), Some(access)) = (&startup, access)
+        && !guard.intact(access)
+    {
+        return Err(OpenCodeCatalogError::Stale);
     }
     let mut proc = match ServerProcess::spawn_probe_once(access, &cfg.executable, &cwd, &env) {
         Ok(proc) => proc,

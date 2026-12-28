@@ -172,6 +172,7 @@ async fn announce_legacy_account(worker: &Worker, account: &str) {
     worker
         .send(control_up::Msg::GoLegacyAccount(GoLegacyAccount {
             account: account.into(),
+            ..Default::default()
         }))
         .await;
 }
