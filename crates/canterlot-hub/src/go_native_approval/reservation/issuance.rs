@@ -87,6 +87,43 @@ pub async fn check_reserved_eligibility_in_tx(
     key: OperationKey<'_>,
     limits: &LimitsConfig,
 ) -> Result<Option<ReservedEligibility>, ApprovalError> {
+    check_in_tx(tx, registry, control, key, limits, Purpose::Delivery).await
+}
+
+/// Только после подтверждения Start обоими журналами. Эта проверка
+/// не выдаёт разрешения на повторную отправку исходной команды.
+pub(in crate::go_native_approval) async fn check_established_start_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    limits: &LimitsConfig,
+) -> Result<bool, ApprovalError> {
+    let eligibility = check_in_tx(
+        tx,
+        registry,
+        control,
+        key,
+        limits,
+        Purpose::EstablishedStart,
+    )
+    .await?;
+    Ok(eligibility.is_some())
+}
+
+enum Purpose {
+    Delivery,
+    EstablishedStart,
+}
+
+async fn check_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    registry: &Registry,
+    control: ExecutionControl,
+    key: OperationKey<'_>,
+    limits: &LimitsConfig,
+    purpose: Purpose,
+) -> Result<Option<ReservedEligibility>, ApprovalError> {
     let command = key.command;
     let Some(op) = Operation::parse(command).filter(|_| valid_command(command)) else {
         return Ok(None);
@@ -199,9 +236,12 @@ pub async fn check_reserved_eligibility_in_tx(
             return Ok(None);
         }
     }
+    // Исходные разрешения уже сверены в revalidate_proved_authority_in_tx.
+    // Ревизии маршрута нужны лишь до первой выдачи, лимит действует и дальше.
     if let Some(pin) = &selection
         && (!auto::available(tx, scope.owner, op.binding, Some(key.conversation)).await?
-            || (op.kind == "go_native_start"
+            || (matches!(purpose, Purpose::Delivery)
+                && op.kind == "go_native_start"
                 && generation == 1
                 && !pin
                     .valid(tx, scope.owner, proof.approval.request_id, true)

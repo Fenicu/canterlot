@@ -374,7 +374,7 @@ pub async fn established_in_tx(
     key: super::reservation::OperationKey<'_>,
     limits: &crate::config::LimitsConfig,
 ) -> Result<bool, super::ApprovalError> {
-    use super::reservation::issuance::check_reserved_eligibility_in_tx;
+    use super::reservation::issuance::check_established_start_in_tx;
     let Some(Kind::GoNativeStart(start)) = &key.command.kind else {
         return Ok(false);
     };
@@ -509,9 +509,7 @@ pub async fn established_in_tx(
     // источник расхода и воплощение текущего управляющего соединения.
     Ok(confirmed
         && start_undisputed(tx, command).await?
-        && check_reserved_eligibility_in_tx(tx, registry, control, key, limits)
-            .await?
-            .is_some())
+        && check_established_start_in_tx(tx, registry, control, key, limits).await?)
 }
 
 fn publication_key(journal: Uuid) -> String {

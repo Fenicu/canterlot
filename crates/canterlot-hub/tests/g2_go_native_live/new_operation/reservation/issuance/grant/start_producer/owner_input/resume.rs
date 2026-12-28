@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "routed_auto.rs"]
+mod routed_auto;
+
 const SESSION: &str = "ses_owner_history";
 
 async fn resume(chat: &Chat, owner: &TestClient, key: &str) -> TestResponse {

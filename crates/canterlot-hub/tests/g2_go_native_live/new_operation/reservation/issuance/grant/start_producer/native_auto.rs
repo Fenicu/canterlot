@@ -6,7 +6,14 @@ const AUTO: &str = "/api/v1/conversations/go-native-auto";
 const PAIR: &str = "/api/v1/go-accounts/native-pair";
 
 async fn paired(pool: PgPool) -> (GrantFixture, TestClient) {
-    let mut g = GrantFixture::new(pool, &[CAPABILITY_INSTRUCTIONS_V1], None, |_| {}).await;
+    paired_with(pool, &[CAPABILITY_INSTRUCTIONS_V1]).await
+}
+
+pub(in super::super) async fn paired_with(
+    pool: PgPool,
+    caps: &[&str],
+) -> (GrantFixture, TestClient) {
+    let mut g = GrantFixture::new(pool, caps, None, |_| {}).await;
     let f = &mut g.f;
     let mut report = free_report("opencode");
     report
@@ -71,7 +78,7 @@ async fn paired(pool: PgPool) -> (GrantFixture, TestClient) {
     (g, owner)
 }
 
-async fn sample(f: &Fixture, account: &str, used: [u32; 3], blocked: bool) {
+pub(in super::super) async fn sample(f: &Fixture, account: &str, used: [u32; 3], blocked: bool) {
     let now = f.now().await;
     let poll = f.begin_at(account, now, now + TimeDelta::minutes(1)).await;
     let mut reply = success(&poll, now);
@@ -88,7 +95,7 @@ async fn sample(f: &Fixture, account: &str, used: [u32; 3], blocked: bool) {
     ));
 }
 
-async fn pair(owner: &TestClient, account: &str) -> Value {
+pub(in super::super) async fn pair(owner: &TestClient, account: &str) -> Value {
     let view: Value = owner
         .send(Method::GET, "/api/v1/go-accounts", None, None)
         .await
@@ -102,7 +109,7 @@ async fn pair(owner: &TestClient, account: &str) -> Value {
         .clone()
 }
 
-async fn change(owner: &TestClient, row: &Value, action: &str) -> u16 {
+pub(in super::super) async fn change(owner: &TestClient, row: &Value, action: &str) -> u16 {
     let revision = if action.starts_with("grant") {
         "live_revision"
     } else {
@@ -122,7 +129,7 @@ async fn change(owner: &TestClient, row: &Value, action: &str) -> u16 {
         .as_u16()
 }
 
-async fn allow(owner: &TestClient, account: &str) {
+pub(in super::super) async fn allow(owner: &TestClient, account: &str) {
     assert_eq!(
         change(owner, &pair(owner, account).await, "grant_owner_auto").await,
         204,
@@ -130,7 +137,7 @@ async fn allow(owner: &TestClient, account: &str) {
     );
 }
 
-fn request_auto(f: &Fixture, harness: Option<&str>) -> Value {
+pub(in super::super) fn request_auto(f: &Fixture, harness: Option<&str>) -> Value {
     let mut body = json!({"kind":"native_auto","machine_id":f.scope().machine,"model":MODEL,
         "effort":"low","workdir":"/tmp/synthetic","permission_mode":"bypass"});
     if let Some(harness) = harness {
@@ -141,7 +148,7 @@ fn request_auto(f: &Fixture, harness: Option<&str>) -> Value {
     body
 }
 
-async fn auto(owner: &TestClient, key: &str, body: &Value) -> TestResponse {
+pub(in super::super) async fn auto(owner: &TestClient, key: &str, body: &Value) -> TestResponse {
     owner
         .send(Method::POST, AUTO, Some(key), Some(body.clone()))
         .await
