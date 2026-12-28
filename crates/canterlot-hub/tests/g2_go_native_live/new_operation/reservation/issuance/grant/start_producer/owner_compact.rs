@@ -932,3 +932,185 @@ async fn native_auto_paid_compact_uses_original_selection() {
     );
     http::native_auto::assert_pin(&pool, conversation, 2).await;
 }
+
+#[cfg(feature = "fault-injection")]
+mod contention {
+    use super::*;
+    use canterlot_hub::fault_injection::Point;
+
+    const SHARED: &str = "select pg_advisory_xact_lock_shared(hashtextextended('canterlot:attributes:'||$1::text,0))";
+
+    async fn through_first_timeout(pool: &PgPool, owner: Uuid, holder: i32) {
+        wait_blocking_query(pool, holder, "select pg_advisory_xact_lock(%").await;
+        // Второй читатель совместим с первым, но встаёт за ожидающей
+        // исключительной блокировкой. Его пропустят после её таймаута.
+        timeout(WAIT, sqlx::query(SHARED).bind(owner).execute(pool))
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    async fn contend_at_settlement<T>(
+        pool: &PgPool,
+        owner: Uuid,
+        action: impl std::future::Future<Output = T>,
+    ) -> T {
+        // И назначение, и проверка перед отправкой сначала берут advisory-замок
+        // владельца, затем строку owners. Встаём за ними до освобождения строки,
+        // чтобы таймаут пришёлся именно на отмену после доказанного отказа.
+        let mut row = pool.begin().await.unwrap();
+        let row_pid: i32 =
+            sqlx::query_scalar("select pg_backend_pid() from owners where id=$1 for update")
+                .bind(owner)
+                .fetch_one(&mut *row)
+                .await
+                .unwrap();
+        let mut blocker = pool.begin().await.unwrap();
+        let holder = locks::pid(&mut blocker).await;
+        let (result, ()) = tokio::join!(action, async {
+            let writer = wait_blocking_query(
+                pool,
+                row_pid,
+                "select id from owners where id=$1 for no key update",
+            )
+            .await;
+            let (locked, ()) = tokio::join!(
+                sqlx::query(SHARED).bind(owner).execute(&mut *blocker),
+                async {
+                    assert_eq!(wait_blocking_query(pool, writer, SHARED).await, holder);
+                    row.commit().await.unwrap();
+                }
+            );
+            locked.unwrap();
+            through_first_timeout(pool, owner, holder).await;
+            blocker.commit().await.unwrap();
+        });
+        result
+    }
+
+    async fn chat(pool: PgPool) -> (Chat, TestClient) {
+        let chat = Chat::create(pool, "opencode", false, true).await;
+        sqlx::query("update queue_state set pause_reasons=$2 where conversation_id=$1")
+            .bind(chat.conversation)
+            .bind(serde_json::json!([{"reason": "session_stuck"}]))
+            .execute(&chat.worker.f.pool)
+            .await
+            .unwrap();
+        let owner = chat
+            .client(ReleaseGates::tests_with_go_native_execution())
+            .as_owner();
+        (chat, owner)
+    }
+
+    async fn check_released(mut chat: Chat, owner: TestClient, posted: TestResponse) {
+        let id = requested(&posted);
+        assert_eq!(
+            chat.accounting(id).await,
+            ("paid".into(), "cancelled".into(), None)
+        );
+        assert_eq!(workload(&chat.worker.f).await.active_paid, 0);
+        assert_eq!(
+            chat.pauses().await,
+            serde_json::json!([{"reason":"session_stuck","compaction":"failed"}])
+        );
+        assert_eq!(chat.compact(&owner, "compact").await.body, posted.body);
+        reading_now(&chat.worker.f).await;
+        let next = chat.compact(&owner, "next-compact").await;
+        assert_eq!(next.status.as_u16(), 200, "{:?}", next.body);
+        let fresh = requested(&next);
+        assert_ne!(fresh, id);
+        let [sent]: [pb::Command; 1] = chat.drain_commands().await.try_into().unwrap();
+        assert_eq!(sent.command_id, fresh.to_string());
+        assert_eq!(
+            chat.accounting(fresh).await,
+            ("paid".into(), "assigned".into(), None)
+        );
+    }
+
+    #[tokio::test]
+    async fn owner_compact_paid_dequeue_refusal_survives_owner_lock() {
+        let (mut chat, owner) = chat(testkit::db().await).await;
+        let faults = &chat.worker.f.hub.faults;
+        let dequeue = faults.pause_next(Point::BeforeCommandSend);
+        let refused = faults.pause_next(Point::AfterNativeCompactRefusal);
+        let posted = chat.compact(&owner, "compact").await;
+        assert_eq!(posted.status.as_u16(), 200);
+        let resume = timeout(WAIT, dequeue).await.unwrap().unwrap();
+        Change::Depleted.apply(&mut chat).await;
+        let pool = chat.worker.f.pool.clone();
+        let owner_id = chat.worker.f.scope().owner;
+        contend_at_settlement(&pool, owner_id, async {
+            resume.send(()).unwrap();
+            // Посторонняя команда проходит по Control даже при занятом владельце.
+            assert!(chat.drain_commands().await.is_empty());
+        })
+        .await;
+        timeout(WAIT, refused)
+            .await
+            .unwrap()
+            .unwrap()
+            .send(())
+            .unwrap();
+        check_released(chat, owner, posted).await;
+    }
+
+    #[tokio::test]
+    async fn owner_compact_paid_authorization_timeout_keeps_reservation() {
+        let (mut chat, owner) = chat(testkit::db().await).await;
+        let faults = &chat.worker.f.hub.faults;
+        let dequeue = faults.pause_next(Point::BeforeCommandSend);
+        let refused = faults.pause_next(Point::AfterNativeCompactRefusal);
+        let posted = chat.compact(&owner, "compact").await;
+        assert_eq!(posted.status.as_u16(), 200);
+        let resume = timeout(WAIT, dequeue).await.unwrap().unwrap();
+        // Здесь занят уже первый замок. Таймаут самой проверки не доказывает отказ.
+        let f = &chat.worker.f;
+        let mut blocker = f.pool.begin().await.unwrap();
+        let holder = locks::pid(&mut blocker).await;
+        sqlx::query(SHARED)
+            .bind(f.scope().owner)
+            .execute(&mut *blocker)
+            .await
+            .unwrap();
+        resume.send(()).unwrap();
+        through_first_timeout(&f.pool, f.scope().owner, holder).await;
+        blocker.commit().await.unwrap();
+        assert!(chat.drain_commands().await.is_empty());
+        timeout(WAIT, refused)
+            .await
+            .unwrap()
+            .unwrap()
+            .send(())
+            .unwrap();
+        assert_eq!(
+            chat.accounting(requested(&posted)).await,
+            ("paid".into(), "assigned".into(), None)
+        );
+        assert_eq!(workload(&chat.worker.f).await.active_paid, 1);
+    }
+
+    #[tokio::test]
+    async fn owner_compact_paid_enqueue_refusal_survives_owner_lock() {
+        let (mut chat, owner) = chat(testkit::db().await).await;
+        let f = &chat.worker.f;
+        let paused = f.hub.faults.pause_next(Point::BeforeCommandSend);
+        marker(f, chat.conversation);
+        let resume = timeout(WAIT, paused).await.unwrap().unwrap();
+        let sender = f.hub.registry.command_sender(f.machine.machine_id).unwrap();
+        let mut end = Uuid::nil();
+        for _ in 0..sender.max_capacity() {
+            end = marker(f, chat.conversation);
+        }
+        assert_eq!(sender.capacity(), 0);
+
+        let posted =
+            contend_at_settlement(&f.pool, f.scope().owner, chat.compact(&owner, "compact")).await;
+        assert_eq!(posted.status.as_u16(), 200);
+        resume.send(()).unwrap();
+        let frames = drain_until_marker(&mut chat.worker.f.peer, end).await;
+        assert!(!frames.iter().any(|frame| matches!(&frame.msg,
+            Some(pb::control_down::Msg::Command(command))
+                if command.command_id == requested(&posted).to_string())));
+        check_released(chat, owner, posted).await;
+    }
+}

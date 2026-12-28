@@ -13,8 +13,23 @@ use crate::{blocks::ExecutionRef, quota_turns};
 /// читателя после отказа до yield. Отсутствие квитанции само по себе этого
 /// не доказывает.
 pub(crate) async fn settle_refusal(pool: &PgPool, handoff: Handoff, command: &Command) {
-    let error = match tokio::time::timeout(COMPACT_TIMEOUT, settle(pool, &handoff, command)).await {
+    // После отката из-за конкуренции сохраняем билет и заново проверяем
+    // все свидетельства в новой транзакции. Срок общий для всех попыток.
+    let settlement = async {
+        let mut retries = 0;
+        loop {
+            match settle(pool, &handoff, command).await {
+                Err(ControlError::Db(error)) if retries < 2 && contention(&error) => {
+                    retries += 1;
+                    tokio::time::sleep(crate::db::retry_delay(handoff.correlation, retries)).await;
+                }
+                result => break result,
+            }
+        }
+    };
+    let error = match tokio::time::timeout(COMPACT_TIMEOUT, settlement).await {
         Ok(Ok(())) => return,
+        Ok(Err(ControlError::Db(error))) => crate::dberr::describe(&error).to_string(),
         Ok(Err(error)) => error.to_string(),
         Err(error) => error.to_string(),
     };
@@ -24,6 +39,11 @@ pub(crate) async fn settle_refusal(pool: &PgPool, handoff: Handoff, command: &Co
         %error,
         "native compact refusal settlement failed"
     );
+}
+
+fn contention(error: &sqlx::Error) -> bool {
+    crate::db::is_transient(error)
+        || matches!(error, sqlx::Error::Database(db) if db.code().as_deref() == Some("55P03"))
 }
 
 async fn settle(pool: &PgPool, handoff: &Handoff, command: &Command) -> Result<(), ControlError> {

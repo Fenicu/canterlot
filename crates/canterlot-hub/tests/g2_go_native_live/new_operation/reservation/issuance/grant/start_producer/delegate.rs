@@ -1059,6 +1059,8 @@ async fn explicit_native_delegate_cancels_exact_unissued_brief_after_readiness_r
     .unwrap();
     assert!(history.0.to_string().contains(BRIEF));
     assert_eq!((history.1, history.2, history.3), (true, 1, "free".into()));
+    let refused = submit_followup(&native, "after-unissued-brief").await;
+    assert_eq!(refused.status.as_u16(), 409);
     let compact = native
         .client(ReleaseGates::tests_with_go_native_execution())
         .as_owner()
@@ -1258,4 +1260,85 @@ async fn explicit_native_delegate_serializes_brief_dequeue_with_exact_parent_sto
     .await
     .unwrap();
     assert_eq!(issued, ("dispatched".into(), "assigned".into(), true));
+}
+
+#[tokio::test]
+async fn explicit_native_delegate_accepts_owner_followup_after_late_brief() {
+    let (worker, _, parent, _, _) = setup(testkit::db().await, "opencode", MODEL, true).await;
+    let call = Uuid::now_v7();
+    let mut native = start_child(worker, parent, call).await;
+    native.establish().await;
+    let original = native.deliver().await.command.unwrap();
+    let child = native.conversation;
+    let f = &native.worker.f;
+
+    // Истекает только срок наблюдения за уже выданным брифом. Разрешение
+    // и исполнение не меняются, состояние удержания выставляет сам хаб.
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(31)).await;
+    tokio::time::resume();
+    let command: Uuid = observe_backend(async || {
+        sqlx::query_scalar(
+            "select i.command_id from go_native_delegate_tasks t join inputs i on i.id=t.input_id
+             join go_native_transfer_intents x on x.command_id=i.command_id
+             where t.conversation_id=$1 and t.state='held' and i.state='dispatched'",
+        )
+        .bind(child)
+        .fetch_optional(&f.pool)
+        .await
+        .unwrap()
+    })
+    .await
+    .expect("issued brief held after observation expired");
+    assert_eq!(command.to_string(), original.command_id);
+    let args = args("opencode", MODEL);
+    let replay = agent(f, parent, call, &args).await;
+    let held: Value = serde_json::from_str(&replay.result_json).unwrap();
+    assert_eq!(held["status"], "held");
+    assert_eq!(held["session_id"], json!(child));
+    let refused = submit_followup(&native, "while-held").await;
+    assert_eq!(refused.status.as_u16(), 409);
+    native.assert_no_input_frame().await;
+
+    finish_input(&mut native, &original.command_id, 2, 3).await;
+    let f = &native.worker.f;
+    let settled: (String, String, i64, bool) = sqlx::query_as(
+        "select i.state,a.state,a.completion_seq,n.finished_at is not null
+           from inputs i join quota_turn_assignments a on a.turn_id=i.command_id
+           join runs n on n.input_command_id=i.command_id
+          where i.command_id=$1 and n.execution_id=$2 and a.billing='paid'",
+    )
+    .bind(command)
+    .bind(native.execution)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(settled, ("accepted".into(), "completed".into(), 1, true));
+    let replay = agent(f, parent, call, &args).await;
+    let completed: Value = serde_json::from_str(&replay.result_json).unwrap();
+    assert_eq!(completed["status"], "started");
+    assert_eq!(completed["session_id"], json!(child));
+    assert_eq!(native.counts().await, (2, 1, 1, 1, 2));
+    native.assert_no_input_frame().await;
+
+    let response = submit_followup(&native, "after-late-brief").await;
+    assert_eq!(
+        response.status.as_u16(),
+        201,
+        "{}",
+        String::from_utf8_lossy(&response.body)
+    );
+    let submitted: Value = response.json();
+    // Второе место в ленте уже занято служебной записью об удержании.
+    assert_eq!(submitted["input_seq"], 3);
+    let followup = native.deliver().await.command.unwrap();
+    assert_eq!(followup.execution_id, original.execution_id);
+    assert_eq!(
+        followup.command_id,
+        submitted["command_id"].as_str().unwrap()
+    );
+    assert_ne!(followup.command_id, original.command_id);
+    finish_input(&mut native, &followup.command_id, 3, 6).await;
+    assert_eq!(native.counts().await, (3, 2, 2, 2, 3));
+    native.assert_no_input_frame().await;
 }

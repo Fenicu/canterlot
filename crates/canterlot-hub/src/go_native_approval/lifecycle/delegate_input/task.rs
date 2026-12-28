@@ -151,6 +151,8 @@ pub(in crate::go_native_approval::lifecycle) async fn brief_completed_in_tx(
     child: Uuid,
     start: Uuid,
 ) -> Result<bool, sqlx::Error> {
+    // Подтверждение уже выданного брифа может прийти после удержания.
+    // Проверяем завершение именно его хода, не открывая выдачу повторно.
     sqlx::query_scalar(
         "select exists(select 1 from go_native_delegate_tasks t
            join go_native_reservations sr on sr.command_id=t.start_command_id and sr.start_anchor
@@ -164,7 +166,7 @@ pub(in crate::go_native_approval::lifecycle) async fn brief_completed_in_tx(
                 and r.authority_initiator=sr.authority_initiator and r.authority_grant_id=sr.authority_grant_id
            join runs n on n.input_command_id=i.command_id and n.execution_id=r.execution_id
                 and n.conversation_id=i.conversation_id
-          where t.conversation_id=$1 and t.start_command_id=$2 and t.state='input'
+          where t.conversation_id=$1 and t.start_command_id=$2 and t.state in ('input','held')
             and i.input_seq=1 and i.state='accepted' and n.finished_at is not null)",
     )
     .bind(child)
