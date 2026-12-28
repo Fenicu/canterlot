@@ -217,7 +217,7 @@ async fn preview_native_auto(
         (Some(id), Some(base)) => Some((id, base)),
         _ => return Err(ApiError::new(ErrorCode::ScheduleInvalid)),
     };
-    let mut tx = state.pool.begin().await?;
+    let mut tx = crate::db::begin(&state.pool).await?;
     let result =
         native_auto::preview(&mut tx, &state.registry, owner.owner_id, edit, &req.target).await;
     tx.rollback().await?;
