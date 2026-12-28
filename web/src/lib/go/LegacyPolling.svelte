@@ -62,7 +62,7 @@
       {#if !blocked && machine.preview}
         {@const preview = machine.preview}
         {#if pending === preview}
-          <p class="warning">Отключение на машине {machine.name} необратимо. Начинайте только если сможете лично проверить завершение старых опросчиков и их потомков и исключить повторный запуск.{#if !runner} Дождитесь ответа воркера.{/if}</p>
+          <p class="warning">Отключение на машине {machine.name} необратимо. Начинайте только если сможете лично проверить завершение старых опросчиков и их потомков и исключить повторный запуск.{runner ? '' : ' Дождитесь ответа воркера.'}</p>
           <Button full variant="primary" onclick={() => send(machine.machine_id, 'begin', preview)}>
             {machine.closed ? 'Запросить проверку' : 'Отключить старый опрос'}
           </Button>

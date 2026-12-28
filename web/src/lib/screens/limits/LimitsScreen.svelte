@@ -207,7 +207,7 @@
         <article class="trial">
           <h3>OpenCode Go · {account.account}</h3>
           <GoTrialWindows {account} {now} />
-          <p class="note">{#if poll.freshness !== "fresh"}{poll.freshnessText} · {/if}{poll.lastGood ?? poll.evidence}</p>
+          <p class="note">{poll.freshness === 'fresh' ? '' : `${poll.freshnessText} · `}{poll.lastGood ?? poll.evidence}</p>
         </article>
       {/each}
       {#if trials.length}<p class="note">Пробные замеры не участвуют в Авто и не разрешают расход.</p>{/if}
