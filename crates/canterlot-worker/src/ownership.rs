@@ -97,6 +97,10 @@ pub struct OwnershipStore {
     probe: Option<crate::fault_injection::StoreProbe>,
 }
 
+fn absent(path: &Path) -> bool {
+    fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+}
+
 impl OwnershipStore {
     #[cfg(test)]
     pub(crate) fn open(path: &Path) -> Result<Self, StoreError> {
@@ -228,6 +232,10 @@ impl OwnershipStore {
         result
     }
 
+    pub(crate) fn ids(&self) -> std::collections::HashSet<Uuid> {
+        self.latest.keys().copied().collect()
+    }
+
     pub fn get(&self, execution_id: Uuid) -> Option<&Ownership> {
         self.latest.get(&execution_id)
     }
@@ -268,7 +276,7 @@ impl OwnershipStore {
         let superseded: Vec<Uuid> = self
             .latest
             .iter()
-            .filter(|(_, record)| {
+            .filter(|(id, record)| {
                 record.phase == OwnershipPhase::Released as i32
                     // Снимок сохраняет запрет повторного открытия по тому же id.
                     && record.go_native_binding.is_none()
@@ -279,8 +287,12 @@ impl OwnershipStore {
                     && !record.exec_dir.is_empty()
                     // Каталог убран, только если это подтверждено: ошибка проверки (например,
                     // нет прав на родителя) оставляет запись для уборки.
-                    && fs::symlink_metadata(&record.exec_dir)
-                        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+                    && [&record.exec_dir, &record.ipc_socket].into_iter().all(|path|
+                        path.is_empty() || absent(Path::new(path)))
+                    && (record.ipc_socket.is_empty() || absent(&Path::new(&record.ipc_socket).with_extension("tmp")))
+                    // После отделения дерева право повтора нужно до последнего rmdir.
+                    && absent(&Path::new(&record.exec_dir).with_file_name(
+                        crate::exec::retired::bin_name(**id, record.generation)))
             })
             .map(|(id, _)| *id)
             .collect();

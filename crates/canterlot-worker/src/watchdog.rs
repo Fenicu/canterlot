@@ -50,6 +50,8 @@ pub enum LagEvent {
 
 #[derive(Debug)]
 struct LagState {
+    /// Только метка места в коде. Содержимое кадра и пути сюда не попадают.
+    phase: &'static str,
     /// Время последнего поворота; `None` до `READY=1` и после него.
     last_beat: Option<Instant>,
     /// Главный цикл ушёл в намеренное ожидание (пауза переподключения, ожидание диска,
@@ -85,6 +87,7 @@ impl LoopLag {
         Self {
             warn_after,
             state: Arc::new(Mutex::new(LagState {
+                phase: "startup",
                 last_beat: None,
                 wait: None,
                 in_episode: false,
@@ -231,6 +234,7 @@ impl LoopLag {
     }
 
     fn log(&self, event: LagEvent) {
+        let phase = self.lock().phase;
         let (kind, lag, max) = match event {
             LagEvent::Warned { lag, max } => ("worker_loop_lag", lag, max),
             LagEvent::Recovered { lag, max } => ("worker_loop_lag_recovered", lag, max),
@@ -244,6 +248,7 @@ impl LoopLag {
         {
             Some(memory) => tracing::warn!(
                 kind = kind,
+                phase,
                 lag_ms = millis(lag),
                 max_lag_ms = millis(max),
                 memory_current_bytes = memory.current_bytes,
@@ -253,6 +258,7 @@ impl LoopLag {
             ),
             None => tracing::warn!(
                 kind = kind,
+                phase,
                 lag_ms = millis(lag),
                 max_lag_ms = millis(max),
                 "main loop turn took too long"
@@ -331,6 +337,10 @@ impl SystemdWatchdog {
             last_ping: None,
             lag: LoopLag::new(LOOP_LAG_WARN),
         }
+    }
+
+    pub(crate) fn phase(&self, phase: &'static str) {
+        self.lag.lock().phase = phase;
     }
 
     /// Готовность: после неё systemd ждёт первый пинг не дольше `WatchdogSec`.

@@ -148,6 +148,7 @@ pub(crate) fn base_spec_toml(
 /// Готовит каталог исполнения и пишет уже собранную `supervisor_spec_toml` приватным файлом.
 pub(super) fn prepare(
     data_dir: &Path,
+    identity: (u64, u64),
     execution_id: Uuid,
     runtime_dir: Option<&Path>,
     spec: &str,
@@ -174,14 +175,7 @@ pub(super) fn prepare(
         .create(&root)?;
     fs::File::open(data_dir)?.sync_all()?;
     let dir = root.join(execution_id.to_string());
-    // Каталог без записи принадлежности остался от прерванной подготовки: процесса там нет.
-    match fs::remove_dir_all(&dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
-    fs::DirBuilder::new().mode(0o700).create(&dir)?;
-    fs::File::open(&root)?.sync_all()?;
+    super::retired::publish_preparation(data_dir, identity, execution_id)?;
     let secret: [u8; 32] = rand::random();
     private_file(&dir.join("secret"), &secret)?;
     private_file(&dir.join("spec.toml"), spec.as_bytes())?;

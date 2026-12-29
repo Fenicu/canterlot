@@ -63,14 +63,18 @@ const CACHEDIR_SIGNATURE: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55"
 /// обычный файл (не ссылка), начинающийся с подписи. Имя `target` без него ничего
 /// не значит: в нём могут лежать исходники репозитория.
 pub(crate) fn is_cargo_target(target: &Path) -> bool {
-    let tag = target.join("CACHEDIR.TAG");
-    let Ok(meta) = fs::symlink_metadata(&tag) else {
+    super::nofollow::open_dir(target).is_ok_and(|dir| cargo_signature(&dir))
+}
+
+pub(crate) fn cargo_signature(dir: &std::os::fd::OwnedFd) -> bool {
+    use std::io::Read;
+    let Ok(mut file) = super::nofollow::open_file(dir, "CACHEDIR.TAG") else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
-    fs::read(&tag).is_ok_and(|bytes| bytes.starts_with(CACHEDIR_SIGNATURE))
+    let mut signature = [0; CACHEDIR_SIGNATURE.len()];
+    file.metadata().is_ok_and(|meta| meta.is_file())
+        && file.read_exact(&mut signature).is_ok()
+        && signature == CACHEDIR_SIGNATURE
 }
 
 fn classify(path: &Path, name: &str) -> Option<Kind> {

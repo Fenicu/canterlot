@@ -289,6 +289,7 @@ fn start_reader(
 async fn ownership_update(
     shared: &Shared,
     id: Uuid,
+    generation: u64,
     change: impl FnOnce(&mut Ownership) + Send + 'static,
 ) -> Result<(), ExecError> {
     let record = shared
@@ -298,6 +299,9 @@ async fn ownership_update(
             let Some(mut record) = store.ownership().get(id).cloned() else {
                 return Ok(None);
             };
+            if record.generation != generation || record.phase == OwnershipPhase::Released as i32 {
+                return Ok(None);
+            }
             change(&mut record);
             store.update_ownership(record.clone())?;
             Ok(Some(record))
@@ -477,92 +481,10 @@ pub(super) fn spawn_actor(shared: &Arc<Shared>, id: Uuid, start: Start) {
     shared.track_task(task);
 }
 
-/// Сокеты и каталоги прерванных запусков: только то, на что нет записи принадлежности.
-pub(super) async fn sweep_runtime(shared: &Shared) -> Result<(), ExecError> {
-    let data_dir = shared.data_dir().await?.clone();
-    let runtime_dir = shared.runtime_dir.clone();
-    let spawn_timeout = shared.config.spawn_timeout;
-    maintenance::ensure_test_runtime_allowed(runtime_dir.as_deref())?;
-    let executions_dir = data_dir.join("executions");
-    let now = SystemTime::now();
-    let (executions, sockets) = tokio::task::spawn_blocking({
-        let data_dir = data_dir.clone();
-        let runtime_dir = runtime_dir.clone();
-        move || {
-            Ok::<_, io::Error>((
-                maintenance::stale_executions(
-                    &data_dir,
-                    runtime_dir.as_deref(),
-                    spawn_timeout,
-                    now,
-                )?,
-                maintenance::stale_sockets(&data_dir, runtime_dir.as_deref())?,
-            ))
-        }
-    })
-    .await
-    .map_err(|_| ExecError::Shutdown)??;
-    for execution in executions {
-        before_recheck(&execution.id.to_string()).await;
-        // Актор регистрируется до создания каталога: если он есть, это запуск
-        // в подготовке, и уборка не имеет права забрать его каталог.
-        if shared
-            .actors
-            .lock()
-            .expect("actors lock")
-            .contains_key(&execution.id)
-        {
-            continue;
-        }
-        shared
-            .store
-            .call(move |slot| {
-                if open(slot)?.ownership().get(execution.id).is_some() {
-                    return Ok(());
-                }
-                if let Err(error) = maintenance::remove_stale_execution(
-                    &execution,
-                    spawn_timeout,
-                    SystemTime::now(),
-                ) {
-                    tracing::warn!(
-                        path = %execution.dir.display(),
-                        reason = %error,
-                        "stale execution removal failed"
-                    );
-                }
-                Ok(())
-            })
-            .await?;
-    }
-    for (id, path) in sockets {
-        before_recheck(&id.to_string()).await;
-        let executions_dir = executions_dir.clone();
-        shared
-            .store
-            .call(move |slot| {
-                let store = open(slot)?;
-                let unreleased = store
-                    .ownership()
-                    .unreleased()
-                    .iter()
-                    .any(|record| Path::new(&record.ipc_socket) == path.as_path());
-                if unreleased {
-                    return Ok(());
-                }
-                if let Err(error) = maintenance::remove_stale_socket(id, &path, &executions_dir) {
-                    tracing::warn!(
-                        path = %path.display(),
-                        reason = %error,
-                        "stale socket removal failed"
-                    );
-                }
-                Ok(())
-            })
-            .await?;
-    }
-    Ok(())
-}
+mod cleanup;
+#[cfg(test)]
+pub(super) use cleanup::cleanup_released;
+pub(super) use cleanup::{cleanup_requested, sweep_runtime};
 
 /// Тестовый барьер между перечислением и удалением: проверяет, что решение перечитывается.
 #[cfg(test)]
@@ -608,117 +530,83 @@ pub(super) async fn gc_worktrees(shared: &Shared) -> Result<(), ExecError> {
     .await
     .map_err(|_| ExecError::Shutdown)??;
     for candidate in candidates {
+        if *shared.shutdown.borrow() {
+            break;
+        }
         before_recheck(&candidate.conversation_id).await;
-        let conversation_id = candidate.conversation_id.clone();
-        let path = candidate.path.clone();
-        let trash = trash.clone();
-        let staged = shared
+        let conversation = candidate.conversation_id.clone();
+        let live = shared
             .store
             .call(move |slot| {
-                let store = open(slot)?;
-                let live = store
+                Ok(open(slot)?
                     .ownership()
                     .unreleased()
                     .iter()
-                    .any(|record| record.conversation_id == conversation_id);
-                let (grade, age) = if live {
-                    (maintenance::Grade::Idle, ages.idle)
-                } else {
-                    (maintenance::Grade::Released, ages.released)
-                };
-                let target = path.join("target");
-                let idle = maintenance::build_newest(&target)
-                    .and_then(|newest| SystemTime::now().duration_since(newest).ok())
-                    .is_some_and(|elapsed| elapsed > age);
-                if !idle {
-                    return Ok(None);
-                }
-                // Замки cargo держатся до конца переименования: новая сборка ждёт их.
-                let Some(locks) = maintenance::lock_build(&target) else {
-                    return Ok(None);
-                };
-                if maintenance::target_in_use(&target, Path::new("/proc"), std::process::id()) {
-                    return Ok(None);
-                }
-                let staged = match maintenance::stage_build(&path, grade, &trash) {
-                    Ok(staged) => staged,
-                    Err(error) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            reason = %error,
-                            "worktree build staging failed"
-                        );
-                        return Ok(None);
-                    }
-                };
-                drop(locks);
-                Ok(staged)
+                    .any(|record| record.conversation_id == conversation))
             })
             .await?;
-        if let Some(batch) = staged {
-            let path = batch.clone();
-            let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&batch))
+        let (grade, age) = if live {
+            (maintenance::Grade::Idle, ages.idle)
+        } else {
+            (maintenance::Grade::Released, ages.released)
+        };
+        let path = candidate.path.clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            let target = path.join("target");
+            let roots = maintenance::Roots::open(&path).ok()?;
+            let locks = maintenance::lock_build(&target)?;
+            let idle = maintenance::build_newest(&target)
+                .and_then(|newest| SystemTime::now().duration_since(newest).ok())
+                .is_some_and(|elapsed| elapsed > age);
+            if !idle || maintenance::target_in_use(&target, Path::new("/proc"), std::process::id())
+            {
+                return None;
+            }
+            Some((locks, maintenance::plan_build(&path, grade, roots)))
+        })
+        .await
+        .map_err(|_| ExecError::Shutdown)?;
+        let Some((locks, paths)) = plan else { continue };
+        let mut batches = Vec::new();
+        // В хранилище остаётся только повторная проверка назначения и короткая
+        // серия переименований. Замки cargo держим до последнего переноса.
+        for chunk in paths.chunks(32) {
+            let path = candidate.path.clone();
+            let conversation = candidate.conversation_id.clone();
+            let trash = trash.clone();
+            let chunk = chunk.to_vec();
+            let staged = shared
+                .store
+                .call(move |slot| {
+                    let current = open(slot)?
+                        .ownership()
+                        .unreleased()
+                        .iter()
+                        .any(|r| r.conversation_id == conversation);
+                    if current != live {
+                        return Ok(None);
+                    }
+                    match maintenance::stage_paths(&path, &chunk, &trash) {
+                        Ok(batch) => Ok(batch),
+                        Err(error) => {
+                            tracing::warn!(reason=%error,"worktree build staging failed");
+                            Ok(None)
+                        }
+                    }
+                })
+                .await?;
+            let Some(batch) = staged else { break };
+            batches.push(batch);
+        }
+        drop(locks);
+        for batch in batches {
+            let removed = tokio::task::spawn_blocking(move || batch.purge())
                 .await
                 .map_err(|_| ExecError::Shutdown)?;
             if let Err(error) = removed
-                && error.kind() != std::io::ErrorKind::NotFound
+                && error.kind() != io::ErrorKind::NotFound
             {
-                tracing::warn!(
-                    path = %path.display(),
-                    reason = %error,
-                    "gc trash batch removal failed"
-                );
-            }
-        }
-    }
-    Ok(())
-}
-
-pub(super) async fn cleanup_released(shared: &Shared) -> Result<(), ExecError> {
-    let records = shared
-        .store
-        .call(|store| Ok(open(store)?.ownership().released()))
-        .await?;
-    let root = shared.data_dir().await?.join("executions");
-    for record in records {
-        let Ok(id) = Uuid::parse_str(&record.execution_id) else {
-            continue;
-        };
-        let dir = root.join(id.to_string());
-        if Path::new(&record.exec_dir) != dir {
-            continue;
-        }
-        if procfs::is_same_process(record.supervisor_pid, record.supervisor_start_ticks) {
-            continue;
-        }
-        if dir.exists() {
-            let spec = fs::read_to_string(dir.join("spec.toml"))
-                .ok()
-                .and_then(|text| toml::from_str::<crate::supervisor::PersistedSpec>(&text).ok());
-            if let Some(spec) = spec {
-                let socket = spec.ipc_socket.unwrap_or_else(|| dir.join("ipc.sock"));
-                if socket == Path::new(&record.ipc_socket) {
-                    match fs::remove_file(&socket) {
-                        Ok(()) => {}
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(error) => {
-                            tracing::warn!(
-                                path = %socket.display(),
-                                reason = %error,
-                                "released exec socket removal failed"
-                            );
-                        }
-                    }
-                }
-            }
-            if let Err(error) = fs::remove_dir_all(&dir)
-                && error.kind() != std::io::ErrorKind::NotFound
-            {
-                tracing::warn!(
-                    path = %dir.display(),
-                    reason = %error,
-                    "released exec dir removal failed"
-                );
+                tracing::warn!(reason=%error,"gc trash batch removal failed");
             }
         }
     }
@@ -730,7 +618,7 @@ pub(super) async fn report_owner_lost(
     id: Uuid,
     generation: u64,
 ) -> Result<(), ExecError> {
-    ownership_update(shared, id, |record| {
+    ownership_update(shared, id, generation, |record| {
         if !is_reported(record) && !is_orphaned(record) {
             record.released_reason = OWNER_LOST_INTENT.into();
         }
@@ -752,7 +640,7 @@ pub(super) async fn report_owner_lost(
             vec![],
         )
         .await?;
-    ownership_update(shared, id, |record| {
+    ownership_update(shared, id, generation, |record| {
         if record.released_reason == OWNER_LOST_INTENT {
             record.released_reason = ORPHANED.into();
         }
@@ -819,6 +707,11 @@ pub(super) async fn close_never_started(
                 .store
                 .call(move |slot| {
                     let store = open(slot)?;
+                    if store.ownership().get(id).is_none_or(|r| {
+                        r.generation != generation || r.phase != OwnershipPhase::Spawning as i32
+                    }) {
+                        return Err(WorkerError::Execution);
+                    }
                     settle_go_commands(store, id, generation, false, "spawn_failed")?;
                     let mut record = store
                         .ownership()
@@ -832,8 +725,7 @@ pub(super) async fn close_never_started(
                 })
                 .await?;
             shared.remember_ownership(&released);
-            let path = |text: &String| (!text.is_empty()).then(|| PathBuf::from(text));
-            remove_failed_spawn(path(&record.ipc_socket), path(&record.exec_dir)).await;
+            shared.request_cleanup(id);
         }
         // Команда старта уже погашена: исполнение выходит через `owner_lost`.
         _ => {
@@ -888,31 +780,6 @@ fn spawned_supervisor_alive(record: &Ownership) -> Option<Ownership> {
         found.supervisor_start_ticks = ticks;
         found
     })
-}
-
-/// Неудачный запуск не оставляет каталог и сокет до следующего старта воркера: уборка
-/// находит их только по записи без владельца.
-async fn remove_failed_spawn(socket: Option<PathBuf>, dir: Option<PathBuf>) {
-    if let Some(socket) = socket
-        && let Err(error) = tokio::fs::remove_file(&socket).await
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(
-            path = %socket.display(),
-            reason = %error,
-            "failed spawn socket removal failed"
-        );
-    }
-    if let Some(dir) = dir
-        && let Err(error) = tokio::fs::remove_dir_all(&dir).await
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::warn!(
-            path = %dir.display(),
-            reason = %error,
-            "failed spawn directory removal failed"
-        );
-    }
 }
 
 /// `verify` снова доказал то же живое сопровождение: хаб получает факт раньше записей `SJ`,
@@ -1205,15 +1072,29 @@ pub(super) async fn validate_with_roots(
 /// Удаление файла секрета до названного поколения не привязано к исполнению:
 /// команда гасится вместе с фактом, а подтверждение выдаётся только проверкой.
 pub(super) async fn revoke_secret(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     command: &Command,
     request: &canterlot_proto::worker::v1::RevokeSecret,
 ) -> Result<(), ExecError> {
+    let terminal = terminal_self(command);
+    let config = shared.secrets.get().cloned();
+    let request = request.clone();
+    crate::secret::ordered(shared, terminal, move |_| {
+        revoke_fact(config.as_ref(), &request)
+    })
+    .await?;
+    Ok(())
+}
+
+fn revoke_fact(
+    config: Option<&crate::config::SecretConfig>,
+    request: &canterlot_proto::worker::v1::RevokeSecret,
+) -> Body {
     let request_id = Uuid::parse_str(&request.request_id).ok();
     let conversation_id = Uuid::parse_str(&request.conversation_id).ok();
     // Без установленной конфигурации не трогаем файлы: молчаливый переход к
     // каталогу по умолчанию удалял бы не тот файл.
-    let body = match (shared.secrets.get(), request_id, conversation_id) {
+    match (config, request_id, conversation_id) {
         (Some(config), Some(request_id), Some(conversation_id)) => {
             match crate::secret::revoke(
                 config,
@@ -1249,8 +1130,7 @@ pub(super) async fn revoke_secret(
             request.up_to,
             "invalid",
         )),
-    };
-    shared.cj(vec![body], terminal_self(command)).await
+    }
 }
 
 /// Записи тредов Codex удалённого разговора убираются вне исполнения: итог идёт фактом в CJ,
@@ -1365,7 +1245,14 @@ pub(super) async fn remove_worktree(
     .await
     .map_err(|_| ExecError::Shutdown)?;
     let done = match source {
-        Some(source) => crate::worktree::remove(&root, &source, request).await,
+        Some(source) => {
+            let request = request.clone();
+            crate::worktree::run(shared.shutdown.clone(), async move {
+                crate::worktree::remove(&root, &source, &request).await
+            })
+            .await
+            .ok_or(ExecError::Shutdown)?
+        }
         None => crate::worktree::Removed::failed("source_not_allowed"),
     };
     shared
@@ -2189,6 +2076,8 @@ pub(super) struct Actor {
     native_received: HashSet<(Uuid, u32)>,
     native_unwritten: HashSet<(Uuid, u32)>,
     registration: Option<mpsc::WeakUnboundedSender<Msg>>,
+    #[cfg(test)]
+    stop_at_ownership: bool,
     retry_unprepared_native: bool,
     native_start_aborted: bool,
     native_stops_sent: HashSet<(Uuid, u32)>,
@@ -2253,6 +2142,8 @@ impl Actor {
             native_received: HashSet::new(),
             native_unwritten: HashSet::new(),
             registration: None,
+            #[cfg(test)]
+            stop_at_ownership: false,
             retry_unprepared_native: false,
             native_start_aborted: false,
             native_stops_sent: HashSet::new(),
@@ -2318,7 +2209,19 @@ impl Actor {
             }
         }
         if !watched {
-            self.shared.actors.lock().expect("actors lock").remove(&id);
+            let mut actors = self.shared.actors.lock().expect("actors lock");
+            if actors.get(&id).is_some_and(|current| {
+                self.registration.as_ref().is_none_or(|registration| {
+                    registration
+                        .upgrade()
+                        .is_some_and(|mine| mine.same_channel(current))
+                })
+            }) {
+                actors.remove(&id);
+            }
+        }
+        if self.released {
+            self.shared.request_cleanup(id);
         }
         if self.orphaned || self.released {
             self.retire_commands().await;
@@ -2735,8 +2638,23 @@ impl Actor {
             }
         }
         if let (Some(spec), Some(source)) = (&start.worktree, &source) {
-            // Подготовка идёт в акторе: медленная распаковка не задерживает остальные команды.
-            if let Err(reason) = crate::worktree::prepare(&workdir, source, spec).await {
+            let permit = self
+                .shared
+                .file_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ExecError::Shutdown)?;
+            let (target, source, spec) = (workdir.clone(), source.clone(), spec.clone());
+            let Some(result) = crate::worktree::run(self.shutdown.clone(), async move {
+                let _permit = permit;
+                crate::worktree::prepare(&target, &source, &spec).await
+            })
+            .await
+            else {
+                return Ok(false);
+            };
+            if let Err(reason) = result {
                 return self.spawn_failed(&command, false, reason).await;
             }
             self.drain_mailbox();
@@ -2766,6 +2684,11 @@ impl Actor {
             .unwrap_or_else(|| self.shared.config.delegate_mcp_servers.clone());
         let usage_only_go_sources = self.shared.usage_only_sources();
         let native_spec = native.as_ref().map(|native| native.spec.clone());
+        let Ok(identity) = cleanup::before_prepare(&self.shared, id).await else {
+            return self
+                .preparation_failed(&command, native.as_ref(), "supervisor_start_failed")
+                .await;
+        };
         let prepared = tokio::task::spawn_blocking(move || {
             let params = SupervisorSpecParams {
                 execution_id: id,
@@ -2786,7 +2709,7 @@ impl Actor {
                 Some(native) => super::supervisor_spec_toml_with_native_go(&params, &native)?,
                 None => supervisor_spec_toml(&params)?,
             };
-            let prepared = spawn::prepare(&data_dir, id, runtime_dir.as_deref(), &spec)?;
+            let prepared = spawn::prepare(&data_dir, identity, id, runtime_dir.as_deref(), &spec)?;
             fs::File::open(prepared.dir.join("spec.toml"))?.sync_all()?;
             Ok::<_, ExecError>(prepared)
         })
@@ -2883,6 +2806,12 @@ impl Actor {
             self.retry_unprepared_native = true;
             return Ok(false);
         }
+        // Проверка повторной подготовки проходит до записи владения включительно,
+        // но не запускает вместо сопровождения исполняемый файл тестов.
+        #[cfg(test)]
+        if self.stop_at_ownership {
+            return Ok(true);
+        }
         // Сопровождение идёт из того же бинарника, что воркер; детям для аренды отдаётся
         // путь, который переживёт выкатку (`current/bin`, если воркер запущен по нему).
         let (exe, worker_bin) = match &self.shared.config.supervisor_exe {
@@ -2922,7 +2851,7 @@ impl Actor {
         // Личность процесса ложится в запись до подключения: сбой IPC при рестарте
         // не выдаст живое сопровождение за пропавшее. Загрузку запись уже несёт.
         let ticks = procfs::stat(pid).map_or(0, |stat| stat.start_ticks);
-        ownership_update(&self.shared, id, move |record| {
+        ownership_update(&self.shared, id, generation, move |record| {
             record.supervisor_pid = pid;
             record.supervisor_start_ticks = ticks;
         })
@@ -2968,7 +2897,7 @@ impl Actor {
             linked.attached.start_ticks,
             linked.attached.sj_journal_id.clone(),
         );
-        ownership_update(&self.shared, id, move |record| {
+        ownership_update(&self.shared, id, generation, move |record| {
             record.phase = OwnershipPhase::Attached as i32;
             record.supervisor_pid = supervisor_pid;
             record.supervisor_start_ticks = ticks;
@@ -3087,12 +3016,11 @@ impl Actor {
         };
         reject(&self.shared, command, reason).await?;
         if owned {
-            ownership_update(&self.shared, self.id, |record| {
+            ownership_update(&self.shared, self.id, self.generation, |record| {
                 record.phase = OwnershipPhase::Released as i32;
                 record.released_reason = "spawn_failed".into();
             })
             .await?;
-            remove_failed_spawn(self.ipc_socket.clone(), self.exec_dir.clone()).await;
         }
         self.released = true;
         Ok(false)
@@ -3113,7 +3041,7 @@ impl Actor {
     }
 
     async fn cancel_start(&mut self) -> Result<(), ExecError> {
-        ownership_update(&self.shared, self.id, |record| {
+        ownership_update(&self.shared, self.id, self.generation, |record| {
             record.phase = OwnershipPhase::Released as i32;
             record.released_reason = "start_cancelled".into();
         })
@@ -3436,6 +3364,10 @@ impl Actor {
     }
 
     async fn release(&mut self) -> Result<(), ExecError> {
+        if self.released {
+            return Ok(());
+        }
+        let supervisor = self.supervisor;
         // Каталог исполнения удаляется ниже: незавершённые загрузки возвращают ввод хабу.
         self.cancel_fetches().await?;
         // Ввод, вручённый сопровождению в IPC, но не подтверждённый им до закрытия
@@ -3492,11 +3424,22 @@ impl Actor {
             .store
             .call(move |slot| {
                 let store = open(slot)?;
+                if store.ownership().get(id).is_some_and(|r| {
+                    r.generation != generation
+                        || supervisor.is_some_and(|pair| {
+                            pair != (r.supervisor_pid, r.supervisor_start_ticks)
+                        })
+                }) {
+                    return Ok(None);
+                }
                 settle_go_commands(store, id, generation, incomplete, reason)?;
                 let Some(mut record) = store.ownership().get(id).cloned() else {
                     return Ok(None);
                 };
-                if record.generation == generation && record.go_native_binding.is_some() {
+                if record.phase == OwnershipPhase::Released as i32 {
+                    return Ok(Some(record));
+                }
+                if record.go_native_binding.is_some() {
                     for command in store.stored_commands()?.into_iter().filter(|command| {
                         command.execution_id == record.execution_id
                             && command.execution_generation == generation
@@ -3514,28 +3457,19 @@ impl Actor {
         if let Some(record) = record {
             self.shared.remember_ownership(&record);
         }
-        if let Some((pid, ticks)) = self.supervisor {
-            while procfs::is_same_process(pid, ticks) {
-                tokio::time::sleep(Duration::from_millis(20)).await;
-            }
-        }
-        if let Some(socket) = &self.ipc_socket {
-            match fs::remove_file(socket) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-        if let Some(dir) = &self.exec_dir {
-            match fs::remove_dir_all(dir) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+        if let Some((pid, ticks)) = supervisor {
+            while !procfs::exited(pid, ticks) {
+                tokio::select! {
+                    _=tokio::time::sleep(Duration::from_millis(20)) => {},
+                    _=self.shutdown.wait_for(|stop|*stop)=>break,
+                }
             }
         }
         self.shared.with_info(self.id, |info| {
-            info.retired = true;
-            info.attached = false;
+            if info.generation == generation {
+                info.retired = true;
+                info.attached = false;
+            }
         });
         self.released = true;
         Ok(())
@@ -4005,7 +3939,7 @@ impl Actor {
             return Ok(());
         }
         self.cli_started = true;
-        ownership_update(&self.shared, self.id, move |record| {
+        ownership_update(&self.shared, self.id, self.generation, move |record| {
             record.cli_pid = pid;
             record.cli_start_ticks = ticks;
         })
@@ -5824,6 +5758,7 @@ fn install_attached_actor(
 
 #[cfg(test)]
 mod tests {
+    mod cleanup;
     mod native_input_control;
     mod native_input_readiness;
     mod native_stop_relink;
@@ -6115,6 +6050,15 @@ mod tests {
         let exec_dir = data.join("executions").join(id.to_string());
         fs::create_dir_all(&exec_dir).unwrap();
         let socket = runtime.join("canterlot").join(format!("{id}.sock"));
+        // Подготовка записывает спецификацию до перехода в Spawning.
+        fs::write(
+            exec_dir.join("spec.toml"),
+            format!(
+                "execution_id = '{id}'\ngeneration = 1\nipc_socket = '{}'\n",
+                socket.display()
+            ),
+        )
+        .unwrap();
         fs::create_dir_all(socket.parent().unwrap()).unwrap();
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
         let command = Command {
@@ -6133,6 +6077,7 @@ mod tests {
                 open(slot)?.ownership_mut()?.append(Ownership {
                     execution_id: id.to_string(),
                     exec_dir: dir_text,
+                    generation: 1,
                     ipc_socket: socket_text,
                     phase: OwnershipPhase::Spawning as i32,
                     ..Default::default()
@@ -6149,6 +6094,7 @@ mod tests {
             .spawn_failed(&command, true, "supervisor_start_failed")
             .await
             .unwrap();
+        cleanup_released(&manager.shared).await.unwrap();
         assert!(!exec_dir.exists(), "a failed spawn leaves no exec dir");
         assert!(!socket.exists(), "a failed spawn leaves no socket");
         drop(actor);

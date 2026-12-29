@@ -22,7 +22,7 @@ use std::{
     io::{Read as _, Write as _},
     os::fd::OwnedFd,
     path::{Path, PathBuf},
-    sync::Mutex,
+    sync::{Arc, Mutex},
     time::Duration,
 };
 
@@ -914,6 +914,13 @@ pub fn epoch(config: &SecretConfig, boot_id: &str) -> String {
     format!("{boot_id}:{inode}")
 }
 
+#[cfg(test)]
+pub(crate) type DeliveryProbe = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+pub(crate) static DELIVERY_PROBE: std::sync::Mutex<Option<DeliveryProbe>> =
+    std::sync::Mutex::new(None);
+
 /// Публикует файл поколения `generation`: забор первым, манифест последним.
 ///
 /// Отказ до записи забора оставляет диск нетронутым; отказ после — убирает
@@ -923,6 +930,10 @@ pub fn deliver(
     request: &SecretDeliver,
     live: &HashSet<Uuid>,
 ) -> Result<Written, Failure> {
+    #[cfg(test)]
+    if let Some(probe) = DELIVERY_PROBE.lock().unwrap().take() {
+        probe();
+    }
     let _operations = operations();
     if storage_disabled(config) {
         return Err(Failure::StorageDisabled);
@@ -1512,6 +1523,77 @@ pub fn remove_failed_fact(
     }
 }
 
+/// Разрыв соединения отменяет ещё не начатую доставку. Если запись файла уже
+/// началась, задача менеджера завершит и запись факта до следующего поколения.
+/// Единственный слот берём до запуска задачи, в том числе после переподключения.
+pub(crate) async fn ordered(
+    shared: &Arc<crate::exec::Shared>,
+    terminal: Vec<(String, u32)>,
+    operation: impl FnOnce(&crate::exec::Shared) -> canterlot_proto::worker::v1::record_body::Body
+    + Send
+    + 'static,
+) -> Result<(), crate::session::WorkerError> {
+    use crate::session::WorkerError;
+    let permit = shared
+        .secret_slot
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| WorkerError::Execution)?;
+    let (reply, result) = tokio::sync::oneshot::channel();
+    let state = shared.clone();
+    shared.track_task(tokio::spawn(async move {
+        let _permit = permit;
+        let worker = state.clone();
+        let fact = tokio::task::spawn_blocking(move || operation(&worker)).await;
+        let outcome = match fact {
+            Ok(body) => state.store.call(move |slot| {
+                let store = crate::exec::open(slot)?;
+                store.append_cj_fact(body)?;
+                for (id, attempt) in terminal {
+                    store.mark_terminal(&id, attempt)?;
+                }
+                Ok(())
+            }).await,
+            Err(_) => Err(WorkerError::Execution),
+        };
+        if let Err(Err(error)) = reply.send(outcome) {
+            tracing::warn!(error_kind=?std::mem::discriminant(&error), "secret fact after disconnect failed");
+        }
+    }));
+    result.await.map_err(|_| WorkerError::Execution)?
+}
+
+pub(crate) async fn publish(
+    shared: &Arc<crate::exec::Shared>,
+    config: SecretConfig,
+    request: SecretDeliver,
+) -> Result<(), crate::session::WorkerError> {
+    use canterlot_proto::worker::v1::record_body::Body;
+    ordered(shared, Vec::new(), move |shared| {
+        let live = shared
+            .infos
+            .lock()
+            .ok()
+            .map(|infos| live_conversations(&infos))
+            .unwrap_or_default()
+            .into_iter()
+            .collect();
+        match deliver(&config, &request, &live) {
+            Ok(written) => Body::SecretDelivered(delivered_fact(&request, &written)),
+            Err(failure) => {
+                tracing::warn!(
+                    kind = "secret_file_failed",
+                    reason = failure.code(),
+                    "secret file was not written"
+                );
+                Body::SecretFailed(failed_fact(&request, failure))
+            }
+        }
+    })
+    .await
+}
+
 /// Живые разговоры: списанные и остановленные исполнения не принимают доставку.
 pub(crate) fn live_conversations(infos: &HashMap<Uuid, crate::exec::ExecInfo>) -> Vec<Uuid> {
     infos
@@ -1546,7 +1628,11 @@ pub(crate) async fn run_sweeper(
 }
 
 async fn sweep_and_report(config: &SecretConfig, shared: &std::sync::Arc<crate::exec::Shared>) {
-    let swept = sweep(config, now_ms());
+    let config = config.clone();
+    let Ok(swept) = tokio::task::spawn_blocking(move || sweep(&config, now_ms())).await else {
+        tracing::warn!("secret file sweep failed");
+        return;
+    };
     if !swept.removed.is_empty() || !swept.failed.is_empty() {
         let removed = swept.removed.clone();
         let failed = swept.failed.clone();

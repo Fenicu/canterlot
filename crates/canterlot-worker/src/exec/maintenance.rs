@@ -3,24 +3,26 @@
 
 use std::{
     fs, io,
-    os::unix::{fs::FileTypeExt, net::UnixStream},
+    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
 
 use uuid::Uuid;
 
+mod staging;
+pub(super) use staging::{Roots, stage_paths};
+
 /// Каталог исполнения, оставшийся от прерванного запуска.
 pub(crate) struct StaleExecution {
     pub id: Uuid,
-    pub dir: PathBuf,
-    pub socket: PathBuf,
+    pub inode: u64,
+    pub staged: bool,
 }
 
 /// Каталоги старше срока запуска: каталог мог остаться от прерванной подготовки.
 pub(crate) fn stale_executions(
     data_dir: &Path,
-    runtime_dir: Option<&Path>,
     spawn_timeout: Duration,
     now: SystemTime,
 ) -> io::Result<Vec<StaleExecution>> {
@@ -36,20 +38,29 @@ pub(crate) fn stale_executions(
         if !file_type.is_dir() {
             continue;
         }
-        let Ok(id) = Uuid::parse_str(&entry.file_name().to_string_lossy()) else {
+        use std::os::unix::fs::DirEntryExt;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let staged = name
+            .strip_prefix(".retired-")
+            .and_then(|s| s.strip_suffix("-0"));
+        let Ok(id) = Uuid::parse_str(staged.unwrap_or(name)) else {
             continue;
         };
+        if id.to_string() != staged.unwrap_or(name) {
+            continue;
+        }
         let old = entry
             .metadata()
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > spawn_timeout);
-        if old {
+        if staged.is_some() || old {
             stale.push(StaleExecution {
                 id,
-                dir: entry.path(),
-                socket: socket_path(runtime_dir, &executions, id),
+                inode: entry.ino(),
+                staged: staged.is_some(),
             });
         }
     }
@@ -84,7 +95,9 @@ pub(crate) fn stale_sockets(
         let Ok(id) = Uuid::parse_str(name) else {
             continue;
         };
-        if executions.join(id.to_string()).exists() {
+        if (path != sockets.join(format!("{id}.sock")) && path != sockets.join(format!("{id}.tmp")))
+            || executions.join(id.to_string()).exists()
+        {
             continue;
         }
         stale.push((id, path));
@@ -92,38 +105,28 @@ pub(crate) fn stale_sockets(
     Ok(stale)
 }
 
-/// Удаляет каталог, если его не занял запуск: возраст и сокеты сверяются снова.
-pub(crate) fn remove_stale_execution(
+/// После отделения дерева его исходное имя может сразу занять новое исполнение.
+pub(super) fn stage_stale(
     execution: &StaleExecution,
-    spawn_timeout: Duration,
+    data: &Path,
+    identity: (u64, u64),
+    checked: Option<super::retired::Checked>,
+    timeout: Duration,
     now: SystemTime,
-) -> io::Result<()> {
-    let old = fs::symlink_metadata(&execution.dir)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age > spawn_timeout);
-    if !old || is_live_socket(&execution.socket) || is_live_socket(&execution.dir.join("ipc.sock"))
-    {
-        return Ok(());
+) -> io::Result<Option<super::retired::Batch>> {
+    let root = super::retired::root(data, identity)?;
+    if execution.staged {
+        let name = super::retired::bin_name(execution.id, 0);
+        if rustix::fs::statat(&root, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?.st_ino
+            != execution.inode
+        {
+            return Ok(None);
+        }
+        return super::retired::resume(data, identity, execution.id, 0);
     }
-    match fs::remove_dir_all(&execution.dir) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
-}
-
-/// Удаляет сокет, если каталог исполнения не появился и сокет не ожил.
-pub(crate) fn remove_stale_socket(id: Uuid, path: &Path, executions: &Path) -> io::Result<()> {
-    if executions.join(id.to_string()).exists() || is_live_socket(path) {
-        return Ok(());
-    }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+    checked
+        .ok_or(io::ErrorKind::InvalidData)?
+        .stale(data, identity, execution.inode, timeout, now)
 }
 
 /// В тестовой сборке уборка не имеет права трогать общий каталог сокетов.
@@ -156,21 +159,11 @@ pub(crate) fn ensure_test_runtime_allowed(runtime_dir: Option<&Path>) -> io::Res
     }
 }
 
-fn socket_path(runtime_dir: Option<&Path>, executions: &Path, id: Uuid) -> PathBuf {
+pub(super) fn socket_path(runtime_dir: Option<&Path>, executions: &Path, id: Uuid) -> PathBuf {
     runtime_dir.map_or_else(
         || executions.join(id.to_string()).join("ipc.sock"),
         |runtime| runtime.join("canterlot").join(format!("{id}.sock")),
     )
-}
-
-fn is_live_socket(path: &Path) -> bool {
-    match UnixStream::connect(path) {
-        Ok(_) => true,
-        Err(error) => !matches!(
-            error.kind(),
-            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-        ),
-    }
 }
 
 /// Рабочая копия со сборкой, которая не писала дольше наименьшего срока уборки.
@@ -284,12 +277,12 @@ pub(crate) fn lock_build(target: &Path) -> Option<BuildLocks> {
     use rustix::fs::{FlockOperation, flock};
     let mut held = Vec::new();
     for profile in profiles(target) {
+        let dir = crate::machine::nofollow::open_dir(&profile).ok()?;
         for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
-            let path = profile.join(name);
-            let file = match fs::OpenOptions::new().read(true).open(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
+            let file = match crate::machine::nofollow::open_file(&dir, name) {
+                Ok(file) if file.metadata().ok()?.is_file() => file,
+                Err(rustix::io::Errno::NOENT) => continue,
+                _ => return None,
             };
             if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
                 return None;
@@ -540,21 +533,35 @@ fn has_heavy_executable(out: &Path) -> bool {
     })
 }
 
-/// Переименовывает убираемое в новый каталог корзины и возвращает его. Переименование
-/// мгновенно, долгое удаление идёт потом, вне потока хранилища. Пустой результат —
-/// убирать нечего.
+#[cfg(test)]
 pub(crate) fn stage_build(
     worktree: &Path,
     grade: Grade,
     trash_root: &Path,
 ) -> io::Result<Option<PathBuf>> {
+    Ok(
+        stage_paths(worktree, &build_paths(worktree, grade), trash_root)?
+            .map(|batch| batch.path(trash_root)),
+    )
+}
+
+#[cfg(test)]
+fn build_paths(worktree: &Path, grade: Grade) -> Vec<staging::Planned> {
+    let Ok(roots) = Roots::open(worktree) else {
+        return Vec::new();
+    };
+    plan_build(worktree, grade, roots)
+}
+
+/// Поиск по отпечаткам и сборкам может обойти тысячи файлов.
+pub(super) fn plan_build(worktree: &Path, grade: Grade, roots: Roots) -> Vec<staging::Planned> {
     let Some(target) = direct_dir(worktree, "target") else {
-        return Ok(None);
+        return Vec::new();
     };
     // Каталог мог измениться между перечислением и переименованием: без подписи
     // это не кэш cargo, а обычный каталог репозитория.
     if !crate::machine::hotspots::is_cargo_target(&target) {
-        return Ok(None);
+        return Vec::new();
     }
     let mut doomed = Vec::new();
     match grade {
@@ -582,29 +589,15 @@ pub(crate) fn stage_build(
             }
         }
     }
-    if doomed.is_empty() {
-        return Ok(None);
-    }
-    fs::create_dir_all(trash_root)?;
-    let batch = trash_root.join(Uuid::now_v7().to_string());
-    fs::create_dir(&batch)?;
-    for (index, path) in doomed.iter().enumerate() {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match fs::rename(path, batch.join(format!("{index}-{name}"))) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(Some(batch))
+    staging::plan(roots, doomed)
 }
 
 /// Удаляет содержимое корзины, включая остатки прерванных уборок.
 pub(crate) fn purge_trash(trash_root: &Path) -> io::Result<()> {
-    let Ok(entries) = fs::read_dir(trash_root) else {
+    let Ok(trash) = crate::machine::nofollow::open_dir(trash_root) else {
+        return Ok(());
+    };
+    let Ok(entries) = fs::read_dir(staging::anchored(&trash)) else {
         return Ok(());
     };
     for entry in entries.flatten() {
@@ -645,8 +638,8 @@ mod tests {
 
     use super::{
         Grade, TRASH_DIR, build_candidates, ensure_test_runtime_allowed, lock_build, purge_trash,
-        remove_stale_execution, remove_stale_socket, stage_build, stale_build_units,
-        stale_executions, stale_sockets, target_in_use, trash_root,
+        stage_build, stage_stale, stale_build_units, stale_executions, stale_sockets,
+        target_in_use, trash_root,
     };
 
     fn old(path: &Path) {
@@ -878,6 +871,63 @@ mod tests {
         assert!(wrong.join("target/debug/old").exists());
         assert!(linked.join("target/debug/old").exists());
         assert!(!trash.exists());
+    }
+
+    #[test]
+    fn cache_plan_cannot_be_redirected_through_a_replaced_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        let target = tree.join("target");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(target.join("debug/incremental")).unwrap();
+        cargo_tag(&target);
+        let plan = super::build_paths(&tree, Grade::Idle);
+        assert!(!plan.is_empty());
+        fs::rename(target.join("debug"), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, target.join("debug")).unwrap();
+        let _ = super::stage_paths(&tree, &plan, &root.path().join("trash"));
+        assert!(outside.join("incremental").exists());
+    }
+
+    #[test]
+    fn cache_plan_rechecks_an_inner_entry_in_the_same_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        let target = tree.join("target");
+        let path = target.join("debug/incremental");
+        fs::create_dir_all(&path).unwrap();
+        cargo_tag(&target);
+        let plan = super::build_paths(&tree, Grade::Idle);
+        assert!(!plan.is_empty());
+        fs::rename(&path, path.with_file_name("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("sentinel"), "keep").unwrap();
+        let _ = super::stage_paths(&tree, &plan, &root.path().join("trash"));
+        assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"keep");
+    }
+
+    #[test]
+    fn cache_plan_rejects_replaced_entries_and_trash_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        let target = tree.join("target");
+        let trash = root.path().join("trash");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&target).unwrap();
+        cargo_tag(&target);
+        let plan = super::build_paths(&tree, Grade::Released);
+        assert!(!plan.is_empty());
+        fs::rename(&target, &outside).unwrap();
+        fs::create_dir(&target).unwrap();
+        cargo_tag(&target);
+        let _ = super::stage_paths(&tree, &plan, &trash);
+        assert!(target.exists());
+        let plan = super::build_paths(&tree, Grade::Released);
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let _ = super::stage_paths(&tree, &plan, &link);
+        assert!(target.exists());
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 1);
     }
 
     #[test]
@@ -1411,8 +1461,8 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
-    #[test]
-    fn sweep_removes_only_stale_runtime_state() {
+    #[tokio::test]
+    async fn sweep_removes_only_stale_runtime_state() {
         let root = tempfile::Builder::new()
             .prefix("cl-")
             .tempdir_in("/tmp")
@@ -1423,6 +1473,8 @@ mod tests {
         let sockets = runtime.join("canterlot");
         fs::create_dir_all(&executions).unwrap();
         fs::create_dir_all(&sockets).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
 
         let stale_socket = Uuid::now_v7();
         drop(UnixListener::bind(socket(&sockets, stale_socket)).unwrap());
@@ -1490,8 +1542,15 @@ mod tests {
         let now = SystemTime::now();
         let timeout = Duration::from_secs(10);
         let records = [released, unreleased, released_dir_record];
-        let executions_stale = stale_executions(&data, Some(&runtime), timeout, now).unwrap();
+        let executions_stale = stale_executions(&data, timeout, now).unwrap();
         let sockets_stale = stale_sockets(&data, Some(&runtime)).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(&data).unwrap();
+        let identity = (meta.dev(), meta.ino());
+        let capture = |id| {
+            crate::exec::retired::Candidate::capture(&data, identity, Some(runtime.clone()), id)
+                .unwrap()
+        };
         for execution in executions_stale {
             if records
                 .iter()
@@ -1499,7 +1558,14 @@ mod tests {
             {
                 continue;
             }
-            remove_stale_execution(&execution, timeout, now).unwrap();
+            let Ok(checked) = capture(execution.id).probe().await else {
+                continue;
+            };
+            if let Some(batch) =
+                stage_stale(&execution, &data, identity, Some(checked), timeout, now).unwrap()
+            {
+                batch.purge().unwrap();
+            }
         }
         for (id, path) in sockets_stale {
             let unreleased = records.iter().any(|record| {
@@ -1509,7 +1575,9 @@ mod tests {
             if unreleased {
                 continue;
             }
-            remove_stale_socket(id, &path, &executions).unwrap();
+            if let Ok(checked) = capture(id).probe().await {
+                checked.remove_orphan(&data, identity).unwrap();
+            }
         }
 
         assert!(!socket(&sockets, stale_socket).exists());

@@ -886,6 +886,9 @@ async fn startup_sweeps_stale_runtime_state() {
         fs::File::open(path).unwrap().set_modified(old).unwrap();
     }
     env.manager().startup_verify().await.unwrap();
+    timeout(WAIT, env.manager().wait_startup_sweep())
+        .await
+        .expect("startup maintenance completed");
     assert!(!path.exists());
     assert!(!worktree.join("target").exists());
     env.close_manager().await;
@@ -3035,7 +3038,7 @@ async fn terminal_sj_observation_and_cursor_remain_until_ack() {
         cursor.last_seq,
     );
     timeout(WAIT, async {
-        while !env.manager().observations().is_empty() {
+        while !env.manager().observations().is_empty() || dir.exists() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })

@@ -51,6 +51,7 @@ pub use manager::native_probe::NativeInputWitness;
 pub(crate) use manager::{install_paired_actor, install_probe_test_actor};
 
 mod procfs;
+pub(crate) mod retired;
 mod spawn;
 
 use manager::{Msg, Start};
@@ -556,8 +557,13 @@ pub(crate) struct Shared {
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Уборки рабочих копий в работе: повтор той же команды не запускает вторую.
     pub worktree_jobs: Mutex<HashSet<String>>,
+    pub secret_slot: Arc<tokio::sync::Semaphore>,
+    file_slots: Arc<tokio::sync::Semaphore>,
     pub runtime_dir: Option<PathBuf>,
-    pub maintenance_started: AtomicBool,
+    cleanup: mpsc::Sender<Uuid>,
+    cleanup_rx: Mutex<Option<mpsc::Receiver<Uuid>>>,
+    #[cfg(feature = "synthetic-adapter")]
+    startup_swept: watch::Sender<bool>,
     /// Сроки уборки сборки: простаивающая живая копия и копия без живого исполнения.
     pub cache_ages: Mutex<CacheAges>,
     pub data_dir: OnceCell<PathBuf>,
@@ -747,6 +753,53 @@ fn retain_unfinished(tasks: &mut Vec<JoinHandle<()>>) {
 }
 
 impl Shared {
+    /// Очередь лишь ускоряет уборку. Если она полна, доказательство остаётся в
+    /// журнале владения, а следующий часовой проход подберёт пропущенное.
+    fn request_cleanup(self: &Arc<Self>, id: Uuid) {
+        self.start_maintenance();
+        let _ = self.cleanup.try_send(id);
+    }
+
+    fn start_maintenance(self: &Arc<Self>) {
+        let Some(mut pending) = self.cleanup_rx.lock().expect("cleanup lock").take() else {
+            return;
+        };
+        let shared = self.clone();
+        let mut shutdown = self.shutdown.clone();
+        let mut tasks = self.tasks.lock().expect("tasks lock");
+        if *shutdown.borrow() {
+            return;
+        }
+        tasks.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.changed() => break,
+                    _ = tick.tick() => {
+                        if let Err(error) = manager::sweep_runtime(&shared).await {
+                            tracing::warn!(reason = %error, "runtime sweep failed");
+                        }
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        if let Err(error) = manager::gc_worktrees(&shared).await {
+                            tracing::warn!(reason = %error, "worktree build gc failed");
+                        }
+                        #[cfg(feature = "synthetic-adapter")]
+                        shared.startup_swept.send_replace(true);
+                    }
+                    Some(id) = pending.recv() => {
+                        if let Err(error) = manager::cleanup_requested(&shared, id).await {
+                            tracing::warn!(execution_id = %id, reason = %error, "execution cleanup failed");
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
     /// Держит только незавершённые задачи: законченную уже нечего ждать, а список
     /// иначе растёт на каждое исполнение и уборку.
     pub(crate) fn track_task(&self, task: JoinHandle<()>) {
@@ -898,18 +951,6 @@ impl Shared {
 
 pub(crate) fn runtime_dir_from_env() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
-}
-
-/// Уборка при старте: ошибка файловой системы только логируется, а не мешает
-/// запуску воркера. Ошибки хранилища и владения возвращаются как раньше.
-fn best_effort_cleanup(error: ExecError, step: &'static str) -> Result<(), ExecError> {
-    match error {
-        ExecError::Io(error) => {
-            tracing::warn!(step, reason = %error, "startup maintenance skipped");
-            Ok(())
-        }
-        error => Err(error),
-    }
 }
 
 #[derive(Clone)]
@@ -1819,6 +1860,7 @@ impl ExecutionManager {
         runtime_dir: Option<PathBuf>,
     ) -> Self {
         let (shutdown, shutdown_rx) = watch::channel(false);
+        let (cleanup, cleanup_rx) = mpsc::channel(32);
         ExecutionManager {
             shared: Arc::new(Shared {
                 route_lock: tokio::sync::Mutex::new(()),
@@ -1846,8 +1888,13 @@ impl ExecutionManager {
                 session_catalogs: Mutex::default(),
                 tasks: Mutex::default(),
                 worktree_jobs: Mutex::default(),
+                secret_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                file_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 runtime_dir,
-                maintenance_started: AtomicBool::new(false),
+                cleanup,
+                cleanup_rx: Mutex::new(Some(cleanup_rx)),
+                #[cfg(feature = "synthetic-adapter")]
+                startup_swept: watch::channel(false).0,
                 cache_ages: Mutex::new(CacheAges::default()),
                 data_dir: OnceCell::new(),
                 boot_id: OnceCell::new(),
@@ -2423,53 +2470,17 @@ impl ExecutionManager {
         }
     }
 
-    fn start_maintenance(&self) {
-        if self
-            .shared
-            .maintenance_started
-            .swap(true, Ordering::Relaxed)
-        {
-            return;
-        }
-        let shared = self.shared.clone();
-        let mut shutdown = self.shared.shutdown.clone();
-        let task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(3600));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            tick.tick().await;
-            loop {
-                tokio::select! {
-                    _ = tick.tick() => {
-                        if let Err(error) = manager::sweep_runtime(&shared).await {
-                            tracing::warn!(reason = %error, "runtime sweep failed");
-                        }
-                        if let Err(error) = manager::gc_worktrees(&shared).await {
-                            tracing::warn!(reason = %error, "worktree build gc failed");
-                        }
-                    }
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        self.shared.track_task(task);
+    /// В тесте ждём весь первый проход, даже если его сигнал пришёл до подписки.
+    #[cfg(feature = "synthetic-adapter")]
+    #[doc(hidden)]
+    pub async fn wait_startup_sweep(&self) {
+        let mut done = self.shared.startup_swept.subscribe();
+        done.wait_for(|done| *done).await.expect("manager is alive");
     }
 
     pub async fn startup_verify(&self) -> Result<Vec<Uuid>, ExecError> {
+        self.shared.start_maintenance();
         let _route = self.shared.route_lock.lock().await;
-        manager::cleanup_released(&self.shared)
-            .await
-            .or_else(|error| best_effort_cleanup(error, "cleanup_released"))?;
-        manager::sweep_runtime(&self.shared)
-            .await
-            .or_else(|error| best_effort_cleanup(error, "sweep_runtime"))?;
-        manager::gc_worktrees(&self.shared)
-            .await
-            .or_else(|error| best_effort_cleanup(error, "gc_worktrees"))?;
-        self.start_maintenance();
         let records = self
             .shared
             .store
@@ -2645,6 +2656,7 @@ impl ExecutionManager {
             .store
             .call(|store| Ok(open(store)?.stored_commands()?))
             .await?;
+        let mut files = Vec::new();
         let mut closed_go = HashSet::new();
         for command in commands {
             if (lost::go_operation(&command)
@@ -2697,11 +2709,8 @@ impl ExecutionManager {
             ) {
                 continue;
             }
-            if matches!(
-                command.kind,
-                Some(Kind::RemoveWorktree(_) | Kind::RevokeSecret(_) | Kind::ForgetConversation(_))
-            ) {
-                self.route(command).await?;
+            if Self::is_file_command(&command) {
+                files.push(command);
                 continue;
             }
             let Ok(id) = Uuid::parse_str(&command.execution_id) else {
@@ -2724,6 +2733,10 @@ impl ExecutionManager {
             }
         }
         self.shared.remember_cj_states(states);
+        drop(_route);
+        for command in files {
+            self.file_command(command).await?;
+        }
         Ok(attached)
     }
 
@@ -2803,7 +2816,12 @@ impl ExecutionManager {
                 reason: "unsupported_command",
             });
         }
-        self.route(command).await?;
+        if Self::is_file_command(&command) {
+            drop(_route);
+            self.file_command(command).await?;
+        } else {
+            self.route(command).await?;
+        }
         Ok(if named {
             outcome
         } else {
@@ -2886,21 +2904,6 @@ impl ExecutionManager {
             }
             let start = start.clone();
             return self.start(command, start).await;
-        }
-        if let Kind::RemoveWorktree(request) = kind {
-            let request = request.clone();
-            self.remove_worktree(command, request);
-            return Ok(());
-        }
-        if let Kind::RevokeSecret(request) = kind {
-            let request = request.clone();
-            self.revoke_secret(command, request);
-            return Ok(());
-        }
-        if let Kind::ForgetConversation(request) = kind {
-            let request = request.clone();
-            self.forget_conversation(command, request);
-            return Ok(());
         }
         // Команда остаётся в хранилище неподтверждённой: сеанс доиграет её после перезапуска.
         if matches!(kind, Kind::StartInPlaceJob(_))
@@ -3193,63 +3196,48 @@ impl ExecutionManager {
         Ok(())
     }
 
-    /// Вне актора исполнения: у уборки его нет. Остановка менеджера обрывает её, команда
-    /// остаётся непогашенной и доигрывается при следующем старте.
-    /// Отзыв секрета: файл удаляется в отдельной задаче, факт и гашение — в ней же.
-    fn revoke_secret(&self, command: Command, request: canterlot_proto::worker::v1::RevokeSecret) {
-        let shared = self.shared.clone();
-        tokio::spawn(async move {
-            if let Err(error) = manager::revoke_secret(&shared, &command, &request).await {
-                tracing::warn!(
-                    error_kind = ?std::mem::discriminant(&error),
-                    "secret revocation failed"
-                );
-            }
-        });
+    fn is_file_command(command: &Command) -> bool {
+        matches!(
+            command.kind,
+            Some(Kind::RemoveWorktree(_) | Kind::RevokeSecret(_) | Kind::ForgetConversation(_))
+        )
     }
 
-    /// Забыть записи тредов удалённого разговора: отдельная задача, как у отзыва секрета.
-    /// Остановка менеджера обрывает её, команда остаётся непогашенной и доигрывается при старте.
-    fn forget_conversation(
-        &self,
-        command: Command,
-        request: canterlot_proto::worker::v1::ForgetConversation,
-    ) {
+    /// Отзыв остаётся в порядке команд и доставок. Долгие независимые работы
+    /// занимают слот до запуска задачи, очередь уже ограничена в сеансе.
+    async fn file_command(&self, command: Command) -> Result<(), ExecError> {
+        if let Some(Kind::RevokeSecret(request)) = &command.kind {
+            return manager::revoke_secret(&self.shared, &command, request).await;
+        }
         let shared = self.shared.clone();
-        tokio::spawn(async move {
-            if let Err(error) = manager::forget_conversation(&shared, &command, &request).await {
-                tracing::warn!(
-                    error_kind = ?std::mem::discriminant(&error),
-                    "conversation forget failed"
-                );
-            }
-        });
-    }
-
-    fn remove_worktree(
-        &self,
-        command: Command,
-        request: canterlot_proto::worker::v1::RemoveWorktree,
-    ) {
+        let permit = shared
+            .file_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ExecError::Shutdown)?;
         let key = command.command_id.clone();
-        if !self
-            .shared
+        if !shared
             .worktree_jobs
             .lock()
             .expect("worktree jobs lock")
             .insert(key.clone())
         {
-            return;
+            return Ok(());
         }
-        let shared = self.shared.clone();
-        let mut shutdown = shared.shutdown.clone();
         let task = tokio::spawn(async move {
-            let done = tokio::select! {
-                result = manager::remove_worktree(&shared, &command, &request) => Some(result),
-                _ = shutdown.wait_for(|stop| *stop) => None,
+            let _permit = permit;
+            let result = match &command.kind {
+                Some(Kind::RemoveWorktree(request)) => {
+                    manager::remove_worktree(&shared, &command, request).await
+                }
+                Some(Kind::ForgetConversation(request)) => {
+                    manager::forget_conversation(&shared, &command, request).await
+                }
+                _ => unreachable!(),
             };
-            if let Some(Err(error)) = done {
-                tracing::warn!(error_kind = ?std::mem::discriminant(&error), "worktree removal failed");
+            if let Err(error) = result {
+                tracing::warn!(error_kind = ?std::mem::discriminant(&error), "file operation failed");
             }
             shared
                 .worktree_jobs
@@ -3258,6 +3246,7 @@ impl ExecutionManager {
                 .remove(&key);
         });
         self.shared.track_task(task);
+        Ok(())
     }
 
     fn spawn_actor(&self, id: Uuid, start: Start) {

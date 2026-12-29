@@ -700,6 +700,12 @@ impl Watch {
             .store
             .call(move |store| {
                 let store = open(store)?;
+                if store.ownership().get(id).is_none_or(|record| {
+                    record.generation != generation
+                        || record.phase == OwnershipPhase::Released as i32
+                }) {
+                    return Err(WorkerError::Execution);
+                }
                 let execution = id.to_string();
                 let commands: Vec<Command> = store
                     .stored_commands()?
@@ -748,9 +754,7 @@ impl Watch {
             info.attached = false;
         });
         self.shared.actors.lock().expect("actors lock").remove(&id);
-        if let Err(error) = manager::cleanup_released(&self.shared).await {
-            tracing::warn!(execution_id = %id, error_kind = ?std::mem::discriminant(&error), "lost execution directory not removed");
-        }
+        self.shared.request_cleanup(id);
         self.done = true;
         Ok(())
     }
