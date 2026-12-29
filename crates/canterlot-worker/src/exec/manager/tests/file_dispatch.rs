@@ -131,3 +131,62 @@ async fn saturated_file_slots_do_not_spawn_waiting_worktree_actors() {
     assert_eq!(pending, 40);
     assert_eq!(actors, 0, "spawned actors waiting for file slots");
 }
+
+#[tokio::test]
+async fn superseded_forced_removal_cannot_run_from_a_replay_snapshot() {
+    let (root, thread, manager, _relay) = catalog_environment().await;
+    let first = forced_removal(root.path());
+    let mut second = first.clone();
+    second.dispatch_attempt = 2;
+    if let Some(Kind::RemoveWorktree(request)) = &mut second.kind {
+        request.force = false;
+    }
+    let old = first.clone();
+    thread
+        .call(move |slot| Ok(open(slot)?.accept_command(&old)?))
+        .await
+        .unwrap();
+    let slots = manager.shared.file_slots.clone();
+    let held = slots.acquire_many(4).await.unwrap();
+    {
+        let replay = manager.file_command(first);
+        tokio::pin!(replay);
+        let done = tokio::select! {
+            biased;
+            result = &mut replay => { result.unwrap(); true }
+            () = std::future::ready(()) => false,
+        };
+        let latest = second.clone();
+        let accept = thread
+            .call(move |slot| Ok(open(slot)?.accept_command(&latest)?))
+            .await
+            .unwrap();
+        drop(held);
+        if !done {
+            replay.await.unwrap();
+        }
+        manager.handle(second.clone(), accept).await.unwrap();
+    }
+    drop(slots.acquire_many(4).await.unwrap());
+    manager.shutdown().await;
+    thread
+        .call(move |slot| {
+            let store = open(slot)?;
+            let attempts: Vec<_> = store
+                .cj_records_from(1, usize::MAX)?
+                .into_iter()
+                .filter_map(|record| match record.body?.body? {
+                    Body::WorktreeRemoved(f) if f.command_id == second.command_id => {
+                        Some(f.dispatch_attempt)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(attempts, [2]);
+            assert!(store.command_state(&second.command_id)?.unwrap().terminal);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    thread.close().await.unwrap();
+}
