@@ -12,8 +12,9 @@
     now,
     interrupt = null,
     waiting = null,
+    inFooter = false,
     quiet = false
-  }: { phase?: string; tool?: string; startedAt: number; now: number; interrupt?: InterruptControl | null; waiting?: LeaseWait | null; quiet?: boolean } = $props();
+  }: { phase?: string; tool?: string; startedAt: number; now: number; interrupt?: InterruptControl | null; waiting?: LeaseWait | null; quiet?: boolean; inFooter?: boolean } = $props();
   // Процесс стоит в очереди тяжёлых задач машины: место в очереди важнее имени инструмента.
   const text = $derived(waiting ? leaseWaitText(waiting) : liveLineText(phase, Math.max(0, now - startedAt), tool));
   // Занятие («Генерирует», «Выполняет Bash») сменяется подписью, а часы хода после « · » тикают на месте без движения.
@@ -25,14 +26,14 @@
   const labelText = $derived(parts.tail ? `${parts.label} ·` : parts.label);
 </script>
 
-<div class="live" data-working data-quiet={quiet ? '' : undefined} data-lease-wait={waiting ? '' : undefined}>
+<div class="live" class:embedded={inFooter} data-working data-quiet={quiet ? '' : undefined} data-lease-wait={waiting ? '' : undefined}>
   {#if waiting || phase === 'starting' || phase === 'error' || phase === 'done'}
     <span class="still" class:failed={!waiting && phase === 'error'} aria-hidden="true">
       <Icon name={waiting ? 'hammer' : phase === 'error' ? 'warning' : phase === 'done' ? 'doc' : 'hourglass'} />
     </span>
   {:else}
     <WorkMotif tool={phase === 'tool'} />
-  {/if}<span class="text" class:sr-only={quiet}><span class="label" use:swapOn={{ text: labelText, key: waiting ? 'wait' : parts.label, direct: true }}></span><span class="tail">{parts.tail}</span></span>
+  {/if}<span class="text" title={text} class:sr-only={quiet}><span class="label" use:swapOn={{ text: labelText, key: waiting ? 'wait' : parts.label, direct: true }}></span><span class="tail">{parts.tail}</span></span>
   <!-- Прервать ход можно здесь, вдали от «Отправить»: промах по кнопке отправки не прерывает работу. -->
   {#if interrupt}
     <button type="button" class="stop" data-interrupt aria-busy={interrupt.running} onclick={() => void interrupt.interrupt()}><Icon name="stop" /><span>{interrupt.label}</span></button>
@@ -67,6 +68,19 @@
     font-size: var(--fs-sm);
     font-weight: var(--weight-medium);
     white-space: nowrap;
+  }
+  /* Подпись и действия делят одну строку. Кнопка в ней занимает всю цель касания
+     без выступающих полей, а длинная фаза сохраняет место для часов. */
+  .embedded { flex: 1; min-width: 0; margin-block: var(--s0); }
+  .embedded .stop { margin-block: var(--s0); padding-inline: var(--s2); max-width: 58%; white-space: normal; overflow-wrap: anywhere; }
+  @media (hover: hover) and (pointer: fine) {
+    .embedded .stop { min-height: var(--row-footer); }
+  }
+  @container (max-width: 23rem) {
+    .embedded:not([data-quiet]) :global(.write) { display: none; }
+    .embedded .text { flex-direction: column; overflow: hidden; line-height: var(--lh-tight); }
+    .embedded .tail { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .embedded .stop :global(svg) { display: none; }
   }
   .stop:hover { background: var(--hover); color: var(--text); }
   .stop :global(svg) { width: var(--icon-small); height: var(--icon-small); }

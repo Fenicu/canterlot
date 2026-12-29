@@ -1,7 +1,7 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
   import { fmt } from '#lib/format/ru.js';
-  import { durationMs, easing, motionScale, prefersReducedMotion, scaledDurationMs } from '#lib/motion.js';
+  import { durationMs, easing, motionScale, prefersReducedMotion } from '#lib/motion.js';
   import { reasoningPref } from '#lib/screens/settings/preferences.js';
   import { TextReveal } from '#lib/render/reveal.js';
   import type { BlockModel } from '#lib/stores/blocks.js';
@@ -20,8 +20,7 @@
     suffixPrefixOverlap,
     type ReasoningChoice,
     type ReasoningLiveLine,
-    type ReasoningLiveStyle,
-    type ReasoningPresentation
+    type ReasoningLiveStyle
   } from '#lib/timeline/reasoning.js';
   import TextBlock from '#lib/timeline/TextBlock.svelte';
   import Icon from '#lib/ui/Icon.svelte';
@@ -29,73 +28,16 @@
 
   let { block, folds, now }: { block: BlockModel; folds: FeedFolds; now: number } = $props();
 
-  /** Сколько живое окно стоит после финала: строке дают дочитаться, а потом она складывается. */
-  const LIVE_PAUSE_MS = 600;
-
   const streaming = $derived(block.state === 'streaming' || block.state === 'stale');
   const choice = $derived.by((): ReasoningChoice => {
     const value = folds.choice(block.id);
     return value === undefined ? null : value ? 'open' : 'closed';
   });
   const preference = $derived(reasoningPref());
-  const base = $derived(
-    reasoningPresentation(preference, streaming, choice, reasoningWordCount(block.text))
+  const shown = $derived(
+    reasoningPresentation(preference, streaming, choice, streaming ? 0 : reasoningWordCount(block.text))
   );
-
-  // Живое окно уже свёрнуто: блок, пришедший готовым, не раскрывается задним числом.
-  let settled = $state(untrack(() => !streaming));
-  let wasStreaming = untrack(() => streaming);
-
-  $effect(() => {
-    if (streaming) {
-      wasStreaming = true;
-      settled = false;
-      return;
-    }
-    if (!wasStreaming) {
-      if (preference !== 'live' || choice !== null) settled = true;
-      return;
-    }
-    wasStreaming = false;
-    // Окно остаётся только там, где его открыла настройка: выбор владельца и «Строкой» не ждут.
-    if (preference !== 'live' || choice !== null) {
-      settled = true;
-      return;
-    }
-    const pause = scaledDurationMs(LIVE_PAUSE_MS);
-    if (pause <= 0) {
-      settled = true;
-      return;
-    }
-    const timer = setTimeout(() => {
-      // Пока шла пауза, владелец мог раскрыть блок или сменить настройку: тогда окно не трогаем.
-      if (reasoningPref() !== 'live' || folds.choice(block.id) !== undefined) return;
-      // Сворачивание идёт тем же путём, что и ручное: лента у хвоста остаётся прижатой.
-      folds.autoChange(true);
-      settled = true;
-    }, pause);
-    return () => clearTimeout(timer);
-  });
-
-  const liveWindow = $derived(preference === 'live' && choice === null && !settled);
-  const shown = $derived<ReasoningPresentation>(liveWindow && base === 'collapsed' ? 'live' : base);
-  // Окно растёт по содержимому до шести строк: тень сверху нужна, только когда более ранние строки уже срезаны.
-  let windowHeight = $state(0);
-  let tailHeight = $state(0);
-  const tailClipped = $derived(tailHeight > windowHeight + 1);
-  // Высоты меряет ResizeObserver, а не расчёт на каждую дельту; без него остаётся мерка при появлении окна.
-  function watchHeight(set: (height: number) => void) {
-    return (node: HTMLElement) => {
-      const measure = (): void => set(node.clientHeight);
-      measure();
-      if (typeof ResizeObserver === 'undefined') return;
-      const observer = new ResizeObserver(measure);
-      observer.observe(node);
-      return { destroy: () => observer.disconnect() };
-    };
-  }
-  const watchWindow = watchHeight((value) => { windowHeight = value; });
-  const watchTail = watchHeight((value) => { tailHeight = value; });
+  let tailClipped = $state(false);
 
   let revision = $state(0);
   function bumpRevision(): void {
@@ -120,51 +62,32 @@
   let displayStart = initialRange.start;
   let windowBlock: BlockModel = untrack(() => block);
   let windowSource = initialReveal.text;
-  let renderedSourceEnd = untrack(() =>
-    meaningfulEnd(initialReveal.text, initialReveal.text.length)
-  );
-
-  function meaningfulEnd(source: string, limit: number): number {
-    let end = Math.max(0, Math.min(limit, source.length));
-    if (end > 0 && end < source.length) {
-      const before = source.charCodeAt(end - 1);
-      const after = source.charCodeAt(end);
-      if (before >= 0xd800 && before <= 0xdbff && after >= 0xdc00 && after <= 0xdfff) end -= 1;
-    }
-    while (end > 0) {
-      const code = source.charCodeAt(end - 1);
-      if (code !== 10 && code !== 13) break;
-      end -= 1;
-    }
-    return end;
-  }
-
-  // Показывается префикс канонического текста: устойчивое начало не сдвигается на каждом слове.
+  // Границу длинного абзаца берём из предыдущей раскладки. При большой порции
+  // или до первого замера режем по слову, не теряя весь абзац из-за короткого суффикса.
+  let visualBreak = 0;
   const visibleTail = $derived.by(() => {
     void revision;
     const source = block.text;
-    const end = meaningfulEnd(source, reveal.shownLength);
-    if (windowBlock !== block) {
-      windowBlock = block;
-      windowSource = source;
-      displayStart = reasoningTailRange(source, end).start;
-      renderedSourceEnd = end;
-      return reasoningWindow(source, displayStart, reveal.shownLength);
-    }
-    if (source !== windowSource) {
-      if (!source.startsWith(windowSource)) {
-        displayStart = reasoningTailRange(source, end).start;
-        renderedSourceEnd = end;
-        windowSource = source;
-        return reasoningWindow(source, displayStart, reveal.shownLength);
+    const limit = reveal.shownLength;
+    const replaced = windowBlock !== block || !source.startsWith(windowSource);
+    windowBlock = block;
+    windowSource = source;
+    if (replaced || limit - displayStart > REASONING_TAIL_CHARS) {
+      const { start, end } = reasoningTailRange(source, limit);
+      if (replaced || end - displayStart > REASONING_TAIL_CHARS) {
+        displayStart = start;
+        if (start > 0 && !/\s/.test(source[start - 1]!)) {
+          if (!replaced && visualBreak >= start && visualBreak < end) displayStart = visualBreak;
+          else {
+            const boundary = source.slice(start, end).search(/\s+\S/);
+            if (boundary >= 0 && boundary < REASONING_TAIL_CHARS / 2)
+              displayStart += boundary + 1;
+          }
+        }
+        visualBreak = 0;
       }
-      windowSource = source;
     }
-    if (end - displayStart > REASONING_TAIL_CHARS)
-      displayStart = advanceWindow(source, displayStart, end);
-    const tail = reasoningWindow(source, displayStart, reveal.shownLength);
-    renderedSourceEnd = end;
-    return tail;
+    return reasoningWindow(source, displayStart, limit);
   });
 
   interface LiveSpanModel {
@@ -182,7 +105,6 @@
   interface LiveView {
     lines: LiveLineModel[];
     plain: string;
-    previousAnchor: LiveAnchor | null;
     anchor: LiveAnchor | null;
   }
   interface LiveAnchor {
@@ -198,7 +120,6 @@
   let renderedLines: LiveLineModel[] = [];
   let renderedPlain = '';
   let renderedStarts: number[] = [];
-  let renderedAnchor: LiveAnchor | null = null;
 
   function rawLinePlain(line: ReasoningLiveLine): string {
     return line.spans.map((span) => span.text).join('');
@@ -342,11 +263,10 @@
 
   // Разбирается только видимый хвост, а не весь поток; старые строки и слова переиспользуются.
   const live = $derived.by((): LiveView => {
-    const source = block.text;
+    const source = untrack(() => block.text);
     const rawLines = reasoningLiveLines(visibleTail);
     const rawPlains = rawLines.map(rawLinePlain);
     const plain = rawPlains.join('\n');
-    const previousAnchor = renderedAnchor;
     if (!liveInitialized || liveBlockModel !== block) {
       liveInitialized = true;
       liveBlockModel = block;
@@ -361,19 +281,18 @@
       renderedLines = nextLines;
       renderedPlain = plain;
       renderedStarts = startsOf(nextLines);
-      renderedAnchor = lastWordOf(nextLines);
-      return { lines: nextLines, plain, previousAnchor: null, anchor: renderedAnchor };
+      return { lines: nextLines, plain, anchor: lastWordOf(nextLines) };
     }
     if (source !== seenSource) {
       liveAppend = source.startsWith(seenSource) && source.length > seenSource.length;
       seenSource = source;
     }
     let overlap = 0;
-    if (animate && liveAppend && renderedPlain.length > 0)
+    if (liveAppend && renderedPlain.length > 0)
       overlap = suffixPrefixOverlap(renderedPlain, plain);
     const revealFrom = animate && liveAppend ? overlap : plain.length;
     const canAlign =
-      animate && liveAppend && renderedPlain.length > 0 && overlap > 0 && renderedLines.length > 0;
+      liveAppend && renderedPlain.length > 0 && overlap > 0 && renderedLines.length > 0;
     let nextLines: LiveLineModel[] = [];
     if (!canAlign) {
       let lineStart = 0;
@@ -466,9 +385,7 @@
     renderedLines = nextLines;
     renderedPlain = plain;
     renderedStarts = startsOf(nextLines);
-    const anchor = lastWordOf(nextLines);
-    renderedAnchor = anchor;
-    return { lines: nextLines, plain, previousAnchor, anchor };
+    return { lines: nextLines, plain, anchor: lastWordOf(nextLines) };
   });
 
   // В строке во время потока достаточно хвоста: последняя мысль не требует разбора всего блока на каждой дельте.
@@ -479,13 +396,13 @@
   const duration = $derived(streaming ? running : reasoningDuration(block));
 
   function toggle(): void {
-    // Тап по живому окну раскрывает блок целиком, а не сворачивает его: окно уже открыто.
+    // Тап по живому хвосту открывает полное рассуждение.
     folds.toggle(block.id, shown === 'expanded');
   }
 
   let frame = 0;
-  let windowEl: HTMLDivElement | undefined = $state();
-  let tailEl: HTMLDivElement | undefined = $state();
+  let windowEl: HTMLSpanElement | undefined = $state();
+  let tailEl: HTMLSpanElement | undefined = $state();
   const lineNodes: Record<number, HTMLElement> = Object.create(null);
   function lineNode(node: HTMLElement, key: number) {
     lineNodes[key] = node;
@@ -509,21 +426,9 @@
   let slideDuration = 0;
   let slideEase: (value: number) => number = (value) => value;
   let slideActive = false;
-  let seenWindowNode: HTMLDivElement | undefined;
-  let seenTailNode: HTMLDivElement | undefined;
-  let geometryModel: BlockModel | undefined;
-  let geometrySource = '';
-  let geometryAppend = false;
-  let geometryVisible = '';
-  let geometryTailHeight = 0;
-  let geometryWindowHeight = 0;
-  let geometryWidth = 0;
-  let geometryResize = 0;
-  let resizeTick = $state(0);
-  let pendingAnchor: { view: LiveView; node: HTMLElement; top: number } | null = null;
+  let measured: { node: Element; top: number; width: number; plain: string } | null = null;
 
-  function findVisualDropOnLine(line: LiveLineModel | undefined, minDrop: number): number | null {
-    if (!line) return null;
+  function firstVisualBreak(line: LiveLineModel): number | null {
     const text = line.plain;
     if (text.length < 2) return null;
     const lineNode = lineNodes[line.key];
@@ -553,83 +458,20 @@
       const rect = range.getBoundingClientRect();
       return Number.isFinite(rect.top) ? rect.top : null;
     };
-    const offset = Math.min(Math.max(0, minDrop), text.length - 1);
-    const baseTop = topAt(offset);
-    let candidate = -1;
-    if (baseTop !== null) {
-      if (offset === 0) candidate = 0;
-      else {
-        const previousTop = topAt(offset - 1);
-        if (previousTop !== null && previousTop < baseTop - 0.5) candidate = offset;
-        else {
-          let low = offset + 1;
-          let high = text.length - 1;
-          while (low <= high) {
-            const middle = (low + high) >> 1;
-            const top = topAt(middle);
-            if (top !== null && top > baseTop + 0.5) {
-              candidate = middle;
-              high = middle - 1;
-            } else low = middle + 1;
-          }
-        }
-      }
+    const baseTop = topAt(0);
+    if (baseTop === null) return null;
+    let low = 1;
+    let high = text.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      const top = topAt(middle);
+      if (top !== null && top > baseTop + 0.5) high = middle;
+      else low = middle + 1;
     }
-    if (candidate <= 0 || candidate >= text.length) return null;
-    if (candidate > 0) {
-      const code = text.charCodeAt(candidate);
-      if (code >= 0xdc00 && code <= 0xdfff) candidate -= 1;
-    }
-    return candidate > 0 ? candidate : null;
-  }
-
-  /** Одна согласованная проекция до обновления DOM: сдвигает начало только на нужные строки. */
-  function advanceWindow(source: string, start: number, end: number): number {
-    const excess = end - start - REASONING_TAIL_CHARS;
-    if (excess <= 0) return start;
-    const oldEnd = renderedSourceEnd;
-    const oldSpan = oldEnd - start;
-    if (renderedLines.length === 0 || renderedPlain.length === 0 || oldSpan <= 0 || excess >= oldSpan)
-      return reasoningTailRange(source, end).start;
-    const line = renderedLines[0]!;
-    const oldTail = reasoningWindow(source, start, oldEnd);
-    const newline = oldTail.indexOf("\n");
-    const rawFirst = newline >= 0 ? oldTail.slice(0, newline) : oldTail;
-    let drop = findVisualDropOnLine(line, excess);
-    let sourceDrop: number | null = null;
-    if (drop === null) {
-      const text = line.plain;
-      const node = lineNodes[line.key];
-      const rects = node && typeof node.getClientRects === "function" ? node.getClientRects().length : 0;
-      if (newline >= 0 && rects <= 1) {
-        sourceDrop = rawFirst.length + 1;
-      } else {
-        let cut = Math.max(1, Math.min(excess, Math.max(0, text.length - 1)));
-        while (cut < text.length && /\S/.test(text[cut] ?? "")) cut += 1;
-        while (cut < text.length && /\s/.test(text[cut] ?? "")) cut += 1;
-        if (cut > 0 && cut < text.length) drop = cut;
-        else drop = Math.max(1, Math.min(excess, Math.max(0, text.length - 1)));
-      }
-    }
-    if (sourceDrop === null) {
-      const renderedDrop = drop ?? Math.max(1, excess);
-      if (rawFirst === line.plain) sourceDrop = renderedDrop;
-      else {
-        const surviving = line.plain.slice(renderedDrop);
-        const word = surviving.match(/\S+/)?.[0] ?? "";
-        const found = word ? rawFirst.indexOf(word, Math.max(0, renderedDrop - 1)) : -1;
-        sourceDrop = found >= 0 ? found : renderedDrop;
-      }
-    }
-    let nextStart = start + sourceDrop;
-    if (nextStart < start + excess) nextStart = start + excess;
-    if (end - nextStart > REASONING_TAIL_CHARS) nextStart = end - REASONING_TAIL_CHARS;
-    if (nextStart > start) {
-      const code = source.charCodeAt(nextStart);
-      if (code >= 0xdc00 && code <= 0xdfff) nextStart += 1;
-    }
-    if (nextStart <= start || nextStart >= end) return reasoningTailRange(source, end).start;
-    return nextStart;
+    if (low >= text.length) return null;
+    const code = text.charCodeAt(low);
+    if (code >= 0xdc00 && code <= 0xdfff) low -= 1;
+    return low || null;
   }
 
   function applySlide(offset: number): void {
@@ -676,9 +518,8 @@
         bumpRevision();
         return;
       }
-      reveal.tick(time);
+      if (reveal.tick(time)) bumpRevision();
       stepSlide(time);
-      bumpRevision();
       if (!reveal.done || slideActive) ensureFrame();
     });
   }
@@ -701,7 +542,8 @@
   $effect(() => {
     const onResize = (): void => {
       snapSlide();
-      resizeTick += 1;
+      measured = null;
+      visualBreak = 0;
     };
     window.addEventListener('resize', onResize);
     return () => window.removeEventListener('resize', onResize);
@@ -733,121 +575,38 @@
     if (!reveal.done) ensureFrame();
   });
 
-  // Якорь старого слова измеряется до обновления DOM и переиспользует тот же узел после него.
-  $effect.pre(() => {
-    const view = live;
-    const win = windowEl;
-    const tail = tailEl;
-    const windowShown = shown === 'live';
-    const isHidden = hidden;
-    const anchor = view.previousAnchor;
-    if (
-      !windowShown ||
-      isHidden ||
-      !win ||
-      !tail ||
-      anchor === null ||
-      view.plain === geometryVisible
-    ) {
-      pendingAnchor = null;
-      return;
+  // Один проход после раскладки. Храним координату последнего слова без
+  // текущего сдвига, чтобы не читать старый DOM перед каждой порцией текста.
+  function measure(win: HTMLElement, tail: HTMLElement, view: LiveView): void {
+    const rect = win.getBoundingClientRect();
+    const newWindowHeight = rect.height;
+    const newTailHeight = tail.getBoundingClientRect().height;
+    const previous = measured;
+    const anchor = view.anchor;
+    const node = anchor && lineNodes[anchor.lineKey]?.children[anchor.spanIndex];
+    const canSlide = animate && liveAppend && previous && previous.plain !== view.plain &&
+      Math.abs(previous.width - rect.width) <= 0.5 && tail.contains(previous.node);
+    const anchorRect = canSlide ? previous.node.getBoundingClientRect() : null;
+    const top = node ? node.getBoundingClientRect().top - rect.top - slideOffset : 0;
+    const line = view.lines[0];
+    if (previous && Math.abs(previous.width - rect.width) > 0.5) visualBreak = 0;
+    if (!visualBreak && line && line.plain.length > REASONING_TAIL_CHARS / 2 &&
+        windowSource.startsWith(line.plain, displayStart)) {
+      const drop = firstVisualBreak(line);
+      if (drop) visualBreak = displayStart + drop;
     }
-    const lineNodeEl = lineNodes[anchor.lineKey];
-    const node = lineNodeEl?.children[anchor.spanIndex] as HTMLElement | undefined;
-    if (!node || !node.isConnected || !tail.contains(node)) {
-      pendingAnchor = null;
-      return;
-    }
-    pendingAnchor = {
-      view,
-      node,
-      top: node.getBoundingClientRect().top - win.getBoundingClientRect().top
-    };
-  });
-
-  $effect(() => {
-    const view = live;
-    const source = block.text;
-    const visible = view.plain;
-    const windowShown = shown === 'live';
-    const isHidden = hidden;
-    const resize = resizeTick;
-    // Высоты от ResizeObserver тоже перезапускают замер: смена размера сбрасывает перенос.
-    void windowHeight;
-    void tailHeight;
-    const instantPref = isHidden || prefersReducedMotion() || motionScale() === 0;
-    const win = windowEl;
-    const tail = tailEl;
-    const anchor = pendingAnchor && pendingAnchor.view === view ? pendingAnchor : null;
-    pendingAnchor = null;
-    if (!windowShown || !win || !tail) {
-      snapSlide();
-      seenWindowNode = undefined;
-      seenTailNode = undefined;
-      return;
-    }
-    if (win !== seenWindowNode || tail !== seenTailNode || block !== geometryModel) {
-      snapSlide();
-      seenWindowNode = win;
-      seenTailNode = tail;
-      geometryModel = block;
-      geometrySource = source;
-      geometryAppend = false;
-      geometryVisible = visible;
-      geometryResize = resize;
-      geometryWidth = win.getBoundingClientRect().width;
-      geometryWindowHeight = win.getBoundingClientRect().height;
-      geometryTailHeight = tail.getBoundingClientRect().height;
-      return;
-    }
-    const sourceChanged = source !== geometrySource;
-    if (sourceChanged) {
-      geometryAppend = source.startsWith(geometrySource) && source.length > geometrySource.length;
-      geometrySource = source;
-    }
-    const visibleChanged = visible !== geometryVisible;
-    const resized = resize !== geometryResize;
-    const windowRect = win.getBoundingClientRect();
-    const tailRect = tail.getBoundingClientRect();
-    const newWindowHeight = windowRect.height;
-    const newTailHeight = tailRect.height;
-    const newWidth = windowRect.width;
-    const layoutChanged =
-      Math.abs(newTailHeight - geometryTailHeight) > 0.5 ||
-      Math.abs(newWindowHeight - geometryWindowHeight) > 0.5;
-    const oldSlideOffset = slideOffset;
-    if (
-      Math.abs(newWidth - geometryWidth) > 0.5 ||
-      resized ||
-      (!sourceChanged && !visibleChanged && layoutChanged)
-    ) {
-      snapSlide();
-      geometryResize = resize;
-      geometryWidth = newWidth;
-      geometryWindowHeight = newWindowHeight;
-      geometryTailHeight = newTailHeight;
-      geometryVisible = visible;
-      return;
-    }
-    geometryResize = resize;
-    geometryWidth = newWidth;
-    geometryVisible = visible;
-    geometryWindowHeight = newWindowHeight;
-    geometryTailHeight = newTailHeight;
-    if (!geometryAppend || instantPref) {
+    const scale = motionScale();
+    const lineHeight = scale > 0 && scale < 1 && anchorRect
+      ? parseFloat(getComputedStyle(tail).lineHeight) : 0;
+    measured = node ? { node, top, width: rect.width, plain: view.plain } : null;
+    tailClipped = newTailHeight > newWindowHeight + 1;
+    if (!previous || !anchorRect || prefersReducedMotion() || !scale) {
       snapSlide();
       return;
     }
-    if (!visibleChanged) return;
-    if (!anchor || !anchor.node.isConnected || !tail.contains(anchor.node)) {
-      snapSlide();
-      return;
-    }
-    const anchorRect = anchor.node.getBoundingClientRect();
-    const newTop = anchorRect.top - windowRect.top;
-    const delta = anchor.top - newTop;
+    const delta = previous.top - (anchorRect.top - rect.top - slideOffset);
     if (Math.abs(delta) <= 0.5) return;
-    let next = oldSlideOffset + delta;
+    let next = slideOffset + delta;
     if (!(next > 0.5)) {
       snapSlide();
       return;
@@ -861,22 +620,9 @@
     }
     // Быстрая настройка (0.5): быстрая пачка строк слегка растягивает локальный срок
     // по измеренной высоте строки (не больше 1.5×). Обычная и медленная идут токеном.
-    const scale = motionScale();
     let duration = baseDuration;
     if (scale > 0 && scale < 1) {
-      const computedLineHeight =
-        typeof getComputedStyle === "function" && tailEl
-          ? parseFloat(getComputedStyle(tailEl).lineHeight)
-          : Number.NaN;
-      const lineHeight =
-        Number.isFinite(computedLineHeight) && computedLineHeight > 0
-          ? computedLineHeight
-          : anchorRect.height > 0
-            ? anchorRect.height
-            : newWindowHeight > 0
-              ? newWindowHeight / 6
-              : next;
-      const outstanding = Math.max(1, next / Math.max(1, lineHeight));
+      const outstanding = Math.max(1, next / Math.max(1, lineHeight || anchorRect.height));
       duration = baseDuration * Math.min(1.5, outstanding);
     }
     slideFrom = next;
@@ -886,6 +632,27 @@
     applySlide(next);
     slideActive = true;
     ensureFrame();
+  }
+
+  $effect(() => {
+    const win = windowEl;
+    const tail = tailEl;
+    if (shown !== 'live' || !win || !tail || hidden) {
+      measured = null;
+      return;
+    }
+    const view = live;
+    const read = () => measure(win, tail, view);
+    if (typeof ResizeObserver === 'undefined') {
+      untrack(read);
+      return;
+    }
+    // Новая подписка даёт первый замер и при равной высоте: окно может
+    // потерять строку сверху и одновременно получить новую снизу.
+    const observer = new ResizeObserver(read);
+    observer.observe(win);
+    observer.observe(tail);
+    return () => observer.disconnect();
   });
 
   onDestroy(() => {
@@ -896,29 +663,40 @@
   });
 </script>
 
-<div class="reasoning" data-open={shown !== 'collapsed' ? '' : undefined} data-presentation={shown}>
-  <button type="button" class="toggle" aria-expanded={shown !== 'collapsed'} onclick={toggle}>
+<div class="reasoning" data-open={shown === 'expanded' ? '' : undefined} data-presentation={shown}>
+  <button type="button" class="toggle" aria-label={shown === 'live' ? `Рассуждает · ${duration}. Раскрыть целиком` : undefined} aria-expanded={shown === 'expanded'} onclick={toggle}>
     <span class="chevron"><Icon name="chevron" /></span>
-    <span class="label">{streaming ? 'Рассуждает' : 'Рассуждение'}</span>
-    {#if preview}
-      <span class="sep" aria-hidden="true">·</span>
-      <span class="preview">{preview}</span>
-    {/if}
-    {#if duration && shown === 'live'}
-      <span class="sep" aria-hidden="true">·</span>
-      <span class="duration live">{duration}</span>
-    {:else if duration}
-      <span class="duration">{duration}</span>
+    <span class="label">
+      {streaming ? 'Рассуждает' : 'Рассуждение'}
+      {#if duration && shown === 'live'}<span class="duration live">{duration}</span>{/if}
+    </span>
+    {#if shown === 'live'}
+      <!-- Два видимых ряда и запас на сдвиг. Выше них нет смысла держать
+           отдельный узел для каждого слова и пробела. -->
+      <span class="window" data-role="reasoning-window" aria-live="off" data-clipped={tailClipped ? '' : undefined} bind:this={windowEl}>
+        <span class="tail" bind:this={tailEl} onanimationend={liveAnimationEnd}>
+          {#each live.lines as line, lineIndex (line.key)}
+            <span class="live-line" data-heading={line.heading ? '' : undefined} use:lineNode={line.key}>
+              {#if lineIndex < live.lines.length - 6}
+                {line.plain}
+              {:else}
+                {#each line.spans as span (span.key)}<span class:bold={span.style === 'bold'} class:code={span.style === 'code'} class:reveal-word={span.reveal}>{span.text}</span>{/each}
+              {/if}
+            </span>{#if lineIndex < live.lines.length - 1}<br />{/if}
+          {/each}
+        </span>
+      </span>
+    {:else}
+      {#if preview}
+        <span class="sep" aria-hidden="true">·</span>
+        <span class="preview">{preview}</span>
+      {/if}
+      {#if duration}<span class="duration">{duration}</span>{/if}
     {/if}
   </button>
-  {#if shown !== 'collapsed'}
+  {#if shown === 'expanded'}
     <div class="fold" transition:blockFold>
-      {#if shown === 'live'}
-        <!-- Поток идёт дешёвой разметкой: заголовки и жирный текст без сырых знаков, но без полного Markdown. -->
-        <div class="window" data-role="reasoning-window" aria-live="off" data-clipped={tailClipped ? '' : undefined} use:watchWindow bind:this={windowEl}><div class="tail" use:watchTail bind:this={tailEl} onanimationend={liveAnimationEnd}>{#each live.lines as line, lineIndex (line.key)}<span class="live-line" data-heading={line.heading ? '' : undefined} use:lineNode={line.key}>{#each line.spans as span (span.key)}<span class:bold={span.style === 'bold'} class:code={span.style === 'code'} class:reveal-word={span.reveal}>{span.text}</span>{/each}</span>{#if lineIndex < live.lines.length - 1}<br />{/if}{/each}</div></div>
-      {:else}
-        <div class="body"><TextBlock {block} /></div>
-      {/if}
+      <div class="body"><TextBlock {block} /></div>
     </div>
   {/if}
 </div>
@@ -926,7 +704,7 @@
 <style>
   .reasoning { display: flex; flex-direction: column; min-width: 0; margin-block: calc(var(--s2) * -1); color: var(--secondary); transition: margin-block-end var(--duration-expand) var(--ease-expand); }
   /* Отрицательные поля ставят строку вровень с соседями, а у раскрытого блока нижнее из них
-     отнимает место у последней строки: тело и живое окно заканчиваются под шапкой следующей
+     отнимает место у последней строки: тело заканчивается под шапкой следующей
      карточки. Раскрытый блок возвращает поле за тот же срок, что идёт складка, поэтому сосед
      едет вместе с ней, а не прыгает в конце. */
   .reasoning[data-open] { margin-block-end: 0; }
@@ -939,31 +717,31 @@
   /* Длинная строка не расширяет карточку: хвост обрезается многоточием по ширине строки. */
   .preview { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .duration { flex: none; margin-inline-start: auto; color: var(--muted); font-variant-numeric: tabular-nums; white-space: nowrap; }
-  /* В живом окне часы стоят рядом со словом, как в строке хода: «Рассуждает · 12 с». */
-  .duration.live { margin-inline-start: var(--s0); }
+  .duration.live { display: block; margin-inline-start: var(--s0); }
   /* Колонка сетки не берёт ширину содержимого: строка кода и таблица шире карточки
      прокручиваются внутри себя, а не растягивают тело рассуждения и всю ленту вбок. */
   .fold { display: grid; grid-template-rows: 1fr; grid-template-columns: minmax(0, 1fr); }
   /* clip, а не hidden: иначе тело прокручиваемо, и ссылка внутри уезжает из-под пальца посреди раскрытия. */
-  .body { min-height: 0; overflow: clip; font-size: var(--fs-meta); }
-  /* Окно растёт по содержимому до шести строк: короткая мысль начинается сразу под шапкой,
-     без пустоты, а длинная прижимается к низу и срезает только ранние строки. */
+  .body { max-width: var(--prose-max); min-height: 0; overflow: clip; font-size: var(--fs-meta); }
+  /* Две строки хвоста помещаются в цель касания. После финала её занимает начало мысли. */
   .window {
     display: flex;
     flex-direction: column;
     justify-content: flex-end;
     min-height: 0;
-    max-height: calc(var(--fs-meta) * var(--lh-body) * 6);
+    min-width: 0;
+    flex: 1;
+    contain: layout paint;
+    max-height: calc(var(--fs-meta) * var(--lh-body) * 2);
     overflow: clip;
-    padding-inline: var(--s4);
     color: var(--secondary);
     font-size: var(--fs-meta);
     line-height: var(--lh-body);
   }
   /* Тень сверху только у срезанного хвоста: пока все строки влезли, она не нужна. */
   .window[data-clipped] {
-    -webkit-mask-image: linear-gradient(to bottom, transparent, currentColor var(--s10));
-    mask-image: linear-gradient(to bottom, transparent, currentColor var(--s10));
+    -webkit-mask-image: linear-gradient(to bottom, transparent, currentColor var(--s4));
+    mask-image: linear-gradient(to bottom, transparent, currentColor var(--s4));
   }
   /* Хвост прижат к низу: новые строки появляются внизу, старые уезжают вверх под градиент. */
   .tail { flex: none; min-width: 0; white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -176,6 +176,43 @@ describe("live reasoning motion", () => {
     return window?.textContent?.match(new RegExp(`${prefix}\\d{2}`, "g"))?.length ?? 0;
   }
 
+  it("leaves_geometry_to_the_browser_layout_pass_during_reveal", () => {
+    // До уведомления о раскладке не читаем координаты из только что изменённого DOM.
+    vi.stubGlobal("ResizeObserver", class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    });
+    const { block } = mountLive("Начало");
+    const reads = vi.mocked(HTMLElement.prototype.getBoundingClientRect);
+    reads.mockClear();
+    block.text += "\nВторая строка и ещё несколько слов.";
+    flushSync();
+    for (let i = 0; i < 20; i++) frames.advance();
+    expect(target.textContent).toContain("несколько слов.");
+    expect(reads).not.toHaveBeenCalled();
+  });
+
+  it("finishes_without_waiting_for_a_timer", () => {
+    const text = "Проверяю связи модулей. ".repeat(20);
+    const { block } = mountLive(text);
+    block.state = "final";
+    flushSync();
+    expect(target.querySelector(".preview")).not.toBeNull();
+    expect(target.querySelector('[data-role="reasoning-window"]')).toBeNull();
+  });
+
+  it("respects_manual_reading_when_the_stream_ends", () => {
+    document.documentElement.style.setProperty("--motion-scale", "0");
+    const { block } = mountLive("Проверяю связи модулей. ".repeat(20));
+    target.querySelector("button")!.click();
+    flushSync();
+    expect(target.querySelector(".body")).not.toBeNull();
+    block.state = "final";
+    flushSync();
+    expect(target.querySelector(".body")).not.toBeNull();
+  });
+
   it("paces_live_reasoning_in_both_bursts_without_replaying_old_text", () => {
     const initial = ["строка0", "строка1", "строка2", "строка3", "строка4", "строка5", "строка6", "Метка"].join("\n");
     const { block, window: windowEl } = mountLive(initial);
