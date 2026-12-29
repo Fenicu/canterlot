@@ -914,11 +914,10 @@ impl Catalogs {
         config: &WorkerConfig,
         filter: Option<Filter>,
     ) -> bool {
-        if let Some(Err((provider, pattern))) = filter.as_ref().map(Filter::check) {
+        if let Some(Err(_)) = filter.as_ref().map(Filter::check) {
             tracing::warn!(
                 kind = "opencode_filter_invalid",
-                provider = %provider,
-                pattern = pattern.as_deref().unwrap_or_default(),
+                site = "catalog_setting",
                 "ignoring an invalid OpenCode catalog setting from the hub"
             );
             return false;

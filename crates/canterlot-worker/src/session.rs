@@ -51,6 +51,10 @@ use crate::{
 
 mod catalog;
 mod data;
+mod diagnostics;
+#[cfg(test)]
+use diagnostics::status_error;
+use diagnostics::{at, failure, hub_error};
 mod go_catalog;
 mod go_native;
 mod go_poll;
@@ -2588,7 +2592,7 @@ impl Worker {
                     self.transition(SessionState::Disconnected);
                     return Ok(());
                 }
-                result = self.attempt(&boot_id, &mut live_since) => result,
+                result = self.attempt(Uuid::now_v7(), &boot_id, &mut live_since) => result,
             };
             // Пинг сразу после попытки: до следующего цикла впереди может быть
             // длинная пауза переподключения.
@@ -2604,15 +2608,13 @@ impl Worker {
             if live_since.is_some() {
                 refusal = None;
             }
-            if let WorkerError::Hub { code, message } = &error {
-                if refused_record(message) && refusal.as_ref() != Some(message) {
-                    tracing::error!(kind = "journal_refused", reason = %message,
+            if let WorkerError::Hub { message, .. } = &error
+                && refused_record(message)
+                && refusal.as_ref() != Some(message)
+            {
+                tracing::error!(kind = "journal_refused", reason = %message,
                         "hub refused a journal record; retrying until hub or worker is updated");
-                    refusal = Some(message.clone());
-                }
-                tracing::warn!(error_kind = ?last_error, code = ?code, "session attempt failed");
-            } else {
-                tracing::warn!(error_kind = ?last_error, "session attempt failed");
+                refusal = Some(message.clone());
             }
             let read_error = matches!(
                 &error,
@@ -2810,8 +2812,10 @@ impl Worker {
 
     /// Один control-сеанс без `data`: `Hello` называет потерянные хвосты, ответ даёт
     /// закоммиченный номер каждого журнала. Данные после этого не нужны.
+    #[tracing::instrument(name = "session", skip_all, fields(%connection_id), level = "warn")]
     async fn truncation_handshake(
         &mut self,
+        connection_id: Uuid,
         boot_id: &str,
         candidates: &[TruncationCandidate],
     ) -> Result<Accepted, WorkerError> {
@@ -2826,23 +2830,25 @@ impl Worker {
                     store.restore_generation()?.ok_or(WorkerError::Protocol)?,
                 ))
             })
-            .await?;
+            .await
+            .map_err(at("truncate_store"))?;
         let token_file = self.config.token_file.clone();
         let ca_cert = self.config.ca_cert.clone();
         let (token, ca) = tokio::task::spawn_blocking(move || {
             Ok::<_, WorkerError>((read_token(&token_file)?, fs::read(ca_cert)?))
         })
         .await
-        .map_err(|_| WorkerError::StoreThread)??;
+        .map_err(|_| failure("truncate_read_task", WorkerError::StoreThread))?
+        .map_err(at("truncate_read"))?;
         let mut metadata: MetadataValue<Ascii> = format!("Bearer {token}")
             .parse()
-            .map_err(|_| WorkerError::InvalidConfig)?;
+            .map_err(|_| failure("truncate_metadata", WorkerError::InvalidConfig))?;
         metadata.set_sensitive(true);
         let auth = Bearer(metadata);
         let endpoint = Endpoint::from_shared(self.config.hub_url.clone())
-            .map_err(|_| WorkerError::InvalidConfig)?
+            .map_err(|_| failure("truncate_endpoint", WorkerError::InvalidConfig))?
             .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
-            .map_err(|_| WorkerError::Transport)?
+            .map_err(|_| failure("truncate_tls", WorkerError::Transport))?
             .connect_timeout(self.config.timers.handshake)
             .http2_keep_alive_interval(self.config.timers.http2_keepalive_interval)
             .keep_alive_timeout(self.config.timers.http2_keepalive_timeout)
@@ -2851,8 +2857,8 @@ impl Worker {
         let dial = self
             .config
             .hub_dial_path()
-            .map_err(|_| WorkerError::InvalidConfig)?;
-        let connection_id = Uuid::now_v7();
+            .map_err(|_| failure("truncate_dial_path", WorkerError::InvalidConfig))?;
+
         let hello = Hello {
             machine_time_ms: crate::machine::now_ms(),
             installation_id: self.config.installation_id.to_string(),
@@ -2893,7 +2899,7 @@ impl Worker {
         timeout(self.config.timers.handshake, async {
             let control = dial_hub(&endpoint, dial.as_deref())
                 .await
-                .map_err(|_| WorkerError::Transport)?;
+                .map_err(|_| failure("truncate_connect", WorkerError::Transport))?;
             let mut control = WorkerControlClient::with_interceptor(control, auth)
                 .max_decoding_message_size(MAX_MESSAGE_BYTES)
                 .max_encoding_message_size(MAX_MESSAGE_BYTES);
@@ -2906,31 +2912,34 @@ impl Worker {
                 },
                 self.config.timers.handshake,
             )
-            .await?;
+            .await
+            .map_err(at("truncate_hello_send"))?;
             let mut inbound = control
                 .control(ReceiverStream::new(rx))
                 .await
-                .map_err(status_error)?
+                .map_err(hub_error("truncate_open"))?
                 .into_inner();
             match inbound
                 .message()
                 .await
-                .map_err(status_error)?
+                .map_err(hub_error("truncate_hello_receive"))?
                 .and_then(|message| message.msg)
             {
                 Some(control_down::Msg::HelloReply(reply)) => {
-                    let accepted = accept(reply)?;
+                    let accepted = accept(reply).map_err(at("truncate_hello_result"))?;
                     check_generation(
-                        Uuid::parse_str(&restore_generation).map_err(|_| WorkerError::Protocol)?,
+                        Uuid::parse_str(&restore_generation)
+                            .map_err(|_| failure("truncate_generation", WorkerError::Protocol))?,
                         &accepted,
-                    )?;
+                    )
+                    .map_err(at("truncate_generation_check"))?;
                     Ok(accepted)
                 }
-                _ => Err(WorkerError::Protocol),
+                _ => Err(failure("truncate_frame", WorkerError::Protocol)),
             }
         })
         .await
-        .map_err(|_| WorkerError::Timeout)?
+        .map_err(|_| failure("truncate_timeout", WorkerError::Timeout))?
     }
 
     /// Сверяет точку обрезки с курсором хаба: выше точки — журнал запечатывается и новых
@@ -2955,7 +2964,7 @@ impl Worker {
             self.transition(SessionState::Connecting);
             let handshake = tokio::select! {
                 _ = stopped(shutdown) => return Ok(None),
-                result = self.truncation_handshake(boot_id, &candidates) => result,
+                result = self.truncation_handshake(Uuid::now_v7(), boot_id, &candidates) => result,
             };
             match handshake {
                 Ok(accepted) => {
@@ -3210,8 +3219,10 @@ impl Worker {
         }
     }
 
+    #[tracing::instrument(name = "session", skip_all, fields(%connection_id), level = "warn")]
     async fn attempt(
         &mut self,
+        connection_id: Uuid,
         boot_id: &str,
         live_since: &mut Option<Instant>,
     ) -> Result<(), WorkerError> {
@@ -3230,7 +3241,7 @@ impl Worker {
         if let Some(manager) = self.manager.as_ref() {
             manager.set_hub_go_execution(false);
         }
-        let connection_id = Uuid::now_v7();
+
         let configured = self.config.restore_generation;
         let (cursor, generation, open_last_seq) = self
             .store
@@ -3243,23 +3254,25 @@ impl Worker {
                     store.cj_open_last_seq(),
                 ))
             })
-            .await?;
+            .await
+            .map_err(at("control_store"))?;
         let token_file = self.config.token_file.clone();
         let ca_cert = self.config.ca_cert.clone();
         let (token, ca) = tokio::task::spawn_blocking(move || {
             Ok::<_, WorkerError>((read_token(&token_file)?, fs::read(ca_cert)?))
         })
         .await
-        .map_err(|_| WorkerError::StoreThread)??;
+        .map_err(|_| failure("control_read_task", WorkerError::StoreThread))?
+        .map_err(at("control_read"))?;
         let mut metadata: MetadataValue<Ascii> = format!("Bearer {token}")
             .parse()
-            .map_err(|_| WorkerError::InvalidConfig)?;
+            .map_err(|_| failure("control_metadata", WorkerError::InvalidConfig))?;
         metadata.set_sensitive(true);
         let auth = Bearer(metadata);
         let endpoint = Endpoint::from_shared(self.config.hub_url.clone())
-            .map_err(|_| WorkerError::InvalidConfig)?
+            .map_err(|_| failure("control_endpoint", WorkerError::InvalidConfig))?
             .tls_config(ClientTlsConfig::new().ca_certificate(Certificate::from_pem(ca)))
-            .map_err(|_| WorkerError::Transport)?
+            .map_err(|_| failure("control_tls", WorkerError::Transport))?
             .connect_timeout(self.config.timers.handshake)
             .http2_keep_alive_interval(self.config.timers.http2_keepalive_interval)
             .keep_alive_timeout(self.config.timers.http2_keepalive_timeout)
@@ -3268,18 +3281,18 @@ impl Worker {
         let dial = self
             .config
             .hub_dial_path()
-            .map_err(|_| WorkerError::InvalidConfig)?;
+            .map_err(|_| failure("control_dial_path", WorkerError::InvalidConfig))?;
         let (control, data) = timeout(self.config.timers.handshake, async {
             let control = dial_hub(&endpoint, dial.as_deref())
                 .await
-                .map_err(|_| WorkerError::Transport)?;
+                .map_err(|_| failure("control_connect", WorkerError::Transport))?;
             let data = dial_hub(&endpoint, dial.as_deref())
                 .await
-                .map_err(|_| WorkerError::Transport)?;
+                .map_err(|_| failure("data_connect", WorkerError::Transport))?;
             Ok::<_, WorkerError>((control, data))
         })
         .await
-        .map_err(|_| WorkerError::Timeout)??;
+        .map_err(|_| failure("connect_timeout", WorkerError::Timeout))??;
         self.transition(SessionState::Handshaking);
         tracing::info!(%connection_id, "session connected");
         let cj_pilot = self
@@ -3288,13 +3301,15 @@ impl Worker {
                 let store = store_mut(slot)?;
                 Ok(store.journal_next_requires_pilot(store.cj_journal_id()?)?)
             })
-            .await?;
+            .await
+            .map_err(at("cj_capabilities"))?;
         let initial_sj = self
             .manager
             .as_ref()
             .unwrap()
             .permitted_cursors(false)
-            .await?;
+            .await
+            .map_err(at("sj_cursors"))?;
         // Нативный форк объявляется только на проверенной версии CLI: проба та же, что
         // у запуска, и делит с ним кэш по бинарнику.
         let version_cache = self.config.data_dir.join(".cli-versions.json");
@@ -3443,7 +3458,8 @@ impl Worker {
                 },
                 self.config.timers.handshake,
             )
-            .await?;
+            .await
+            .map_err(at("control_hello_send"))?;
             let main = ReceiverStream::new(rx);
             let reply = match readiness_rx {
                 Some(replies) => {
@@ -3461,21 +3477,23 @@ impl Worker {
                 }
                 None => control.control(main).await,
             };
-            let mut inbound = reply.map_err(status_error)?.into_inner();
+            let mut inbound = reply.map_err(hub_error("control_open"))?.into_inner();
             let mut accepted = match inbound
                 .message()
                 .await
-                .map_err(status_error)?
+                .map_err(hub_error("control_hello_receive"))?
                 .and_then(|message| message.msg)
             {
-                Some(control_down::Msg::HelloReply(reply)) => accept(reply)?,
-                _ => return Err(WorkerError::Protocol),
+                Some(control_down::Msg::HelloReply(reply)) => {
+                    accept(reply).map_err(at("control_hello_result"))?
+                }
+                _ => return Err(failure("control_hello_frame", WorkerError::Protocol)),
             };
             // Незапрошенная возможность из ответа не даёт хабу новых прав.
             accepted
                 .capabilities
                 .retain(|cap| hello.optional_capabilities.contains(cap));
-            check_generation(generation, &accepted)?;
+            check_generation(generation, &accepted).map_err(at("control_generation"))?;
             let pilot = accepted.capabilities.iter().any(|c| c == "pilot_v1");
             if pilot {
                 hello.cursors = std::iter::once(cursor.clone())
@@ -3491,7 +3509,7 @@ impl Worker {
                     Some(proof)
                 }
                 None if !bind_data => None,
-                _ => return Err(WorkerError::Protocol),
+                _ => return Err(failure("control_incarnation", WorkerError::Protocol)),
             };
             hello.truncated.clear();
             hello.stream_kind = StreamKind::Data as i32;
@@ -3503,26 +3521,32 @@ impl Worker {
                 },
                 self.config.timers.handshake,
             )
-            .await?;
+            .await
+            .map_err(at("data_hello_send"))?;
             let mut data_inbound = data
                 .data(ReceiverStream::new(data_rx))
                 .await
-                .map_err(status_error)?
+                .map_err(hub_error("data_open"))?
                 .into_inner();
             let data_accepted = match data_inbound
                 .message()
                 .await
-                .map_err(status_error)?
+                .map_err(hub_error("data_hello_receive"))?
                 .and_then(|message| message.msg)
             {
-                Some(data_down::Msg::HelloReply(reply)) => accept(reply)?,
-                _ => return Err(WorkerError::Protocol),
+                Some(data_down::Msg::HelloReply(reply)) => {
+                    accept(reply).map_err(at("data_hello_result"))?
+                }
+                _ => return Err(failure("data_hello_frame", WorkerError::Protocol)),
             };
             if data_accepted.data_incarnation.is_some() {
-                return Err(WorkerError::Protocol);
+                return Err(failure("data_incarnation", WorkerError::Protocol));
             }
             if data_accepted.restore_generation != accepted.restore_generation {
-                return Err(WorkerError::RestoreGenerationChanged);
+                return Err(failure(
+                    "data_generation",
+                    WorkerError::RestoreGenerationChanged,
+                ));
             }
             for remote in data_accepted.committed {
                 if !accepted
@@ -3536,7 +3560,7 @@ impl Worker {
             Ok((inbound, data_inbound, accepted))
         })
         .await
-        .map_err(|_| WorkerError::Timeout)??;
+        .map_err(|_| failure("handshake_timeout", WorkerError::Timeout))??;
         if !self.cj_open_checked {
             let committed = accepted
                 .committed
@@ -3549,7 +3573,10 @@ impl Worker {
                     .iter()
                     .any(|cap| cap == CAPABILITY_JOURNAL_SEAL_V1)
                 {
-                    return Err(WorkerError::JournalSealUnsupported);
+                    return Err(failure(
+                        "seal_unsupported",
+                        WorkerError::JournalSealUnsupported,
+                    ));
                 }
                 let last_intact_seq = open_last_seq;
                 self.store
@@ -3558,7 +3585,8 @@ impl Worker {
                             .resolve_cj_truncation(TruncationDecision::Seal, last_intact_seq)?;
                         Ok(())
                     })
-                    .await?;
+                    .await
+                    .map_err(at("cj_seal"))?;
                 tracing::error!(
                     kind = "journal_sealed",
                     journal_id = %hello.cj_journal_id,
@@ -3567,7 +3595,7 @@ impl Worker {
                     committed_seq = committed,
                     "storage lost journal records below the hub cursor; the journal is sealed"
                 );
-                return Err(WorkerError::CjSealed);
+                return Err(failure("cj_sealed", WorkerError::CjSealed));
             }
             self.cj_open_checked = true;
         }
@@ -3671,8 +3699,10 @@ impl Worker {
             .any(|cap| cap == CAPABILITY_PROVIDER_CREDITS_V1);
         let diagnostics = JournalDiagnostics::default();
         if cj_pilot && !pilot {
-            diagnostics
-                .withheld(Uuid::parse_str(&cursor.journal_id).map_err(|_| WorkerError::Protocol)?);
+            diagnostics.withheld(
+                Uuid::parse_str(&cursor.journal_id)
+                    .map_err(|_| failure("cj_withheld_id", WorkerError::Protocol))?,
+            );
         }
         if !pilot {
             for local in self.manager.as_ref().unwrap().journal_cursors() {
@@ -3682,7 +3712,8 @@ impl Worker {
                     .any(|c| c.journal_id == local.journal_id)
                 {
                     diagnostics.withheld(
-                        Uuid::parse_str(&local.journal_id).map_err(|_| WorkerError::Protocol)?,
+                        Uuid::parse_str(&local.journal_id)
+                            .map_err(|_| failure("sj_withheld_id", WorkerError::Protocol))?,
                     );
                 }
             }
@@ -3843,7 +3874,7 @@ impl Worker {
             refresh.notify_one();
         }
         self.transition(SessionState::Reconciling);
-        check_generation(generation, &accepted)?;
+        check_generation(generation, &accepted).map_err(at("reconcile_generation"))?;
         let withheld_cj = cj_pilot && !pilot;
         let committed = accepted
             .committed
@@ -3861,14 +3892,15 @@ impl Worker {
             || committed < cursor.acked_seq_known_to_worker
             || cursor.first_stored_seq > committed.saturating_add(1)
         {
-            return Err(WorkerError::StateDivergence);
+            return Err(failure("cj_cursor_diverged", WorkerError::StateDivergence));
         }
         self.store
             .call(move |slot| {
                 store_mut(slot)?.on_cj_ack(committed)?;
                 Ok(())
             })
-            .await?;
+            .await
+            .map_err(at("cj_handshake_ack"))?;
         self.manager.as_ref().unwrap().on_cj_ack(committed);
         let replay_end = if withheld_cj {
             committed
@@ -4052,7 +4084,8 @@ impl Worker {
                     &hello,
                     &accepted,
                     self.manager.as_ref().unwrap(),
-                )?,
+                )
+                .map_err(at("data_committed"))?,
             },
             manager,
             self.relay.as_mut().unwrap(),
@@ -4149,7 +4182,7 @@ impl Worker {
         let live_limits = self.live_limits.clone();
         let limits_source = self.limits_source.clone();
         type StoreFuture = Pin<Box<dyn Future<Output = Result<StoreReply, WorkerError>> + Send>>;
-        let mut operation: Option<StoreFuture> = None;
+        let mut operation: Option<(&'static str, StoreFuture)> = None;
         type ExecutionFuture<'a> = Pin<
             Box<
                 dyn Future<
@@ -4164,7 +4197,8 @@ impl Worker {
         let mut replay: VecDeque<Command> = self
             .store
             .call(|slot| Ok(store_mut(slot)?.stored_commands()?))
-            .await?
+            .await
+            .map_err(at("command_replay"))?
             .into_iter()
             .filter(|command| {
                 !canterlot_proto::go_native_execution::is_native_command(command)
@@ -4564,7 +4598,7 @@ impl Worker {
                         msg: Some(control_up::Msg::JobsReport(report)),
                     };
                     if message.encoded_len() > MAX_MESSAGE_BYTES {
-                        return Err(WorkerError::Protocol);
+                        return Err(failure("jobs_report_size", WorkerError::Protocol));
                     }
                     jobs_outbound = Some(message);
                 }
@@ -4589,15 +4623,14 @@ impl Worker {
                         })),
                     };
                     if report.encoded_len() > MAX_MESSAGE_BYTES {
-                        return Err(WorkerError::Protocol);
+                        return Err(failure("reconcile_report_size", WorkerError::Protocol));
                     }
                     report_outbound = Some(report);
                 } else {
-                    manager.on_hub_session(data::session_committed(
-                        &hello,
-                        &accepted,
-                        self.manager.as_ref().unwrap(),
-                    )?);
+                    manager.on_hub_session(
+                        data::session_committed(&hello, &accepted, self.manager.as_ref().unwrap())
+                            .map_err(at("sj_activate"))?,
+                    );
                     activate_data.send_replace(true);
                     reconciled = true;
                     if *data_attached.borrow() {
@@ -4619,32 +4652,45 @@ impl Worker {
             );
             if operation.is_none() {
                 if let Some(up_to) = store_ack.take() {
-                    operation = Some(Box::pin(self.store.call(move |slot| {
-                        store_mut(slot)?
-                            .on_cj_ack(up_to)
-                            .map_err(|error| match error {
-                                StoreError::CjAckBeyondEnd => WorkerError::Protocol,
-                                error => WorkerError::Store(error),
-                            })?;
-                        Ok(StoreReply::Ack(up_to))
-                    })));
+                    operation = Some((
+                        "cj_store_ack",
+                        Box::pin(self.store.call(move |slot| {
+                            store_mut(slot)?
+                                .on_cj_ack(up_to)
+                                .map_err(|error| match error {
+                                    StoreError::CjAckBeyondEnd => WorkerError::Protocol,
+                                    error => WorkerError::Store(error),
+                                })?;
+                            Ok(StoreReply::Ack(up_to))
+                        })),
+                    ));
                 } else if dirty && ready_batch.is_none() && pending_batches.len() < 8 {
                     let from = next_seq;
-                    operation = Some(Box::pin(self.store.call(move |slot| {
-                        let store = store_mut(slot)?;
-                        let head = store.cj_records_from(from, 0)?.into_iter().next();
-                        let head = head.as_ref().and_then(|r| r.body.as_ref());
-                        let withheld = (!pilot && head.is_some_and(crate::store::requires_pilot))
-                            || (!jobs_enabled && head.is_some_and(crate::store::requires_jobs))
-                            || (!runners_enabled
-                                && head.is_some_and(crate::store::requires_runners));
-                        Ok(StoreReply::Batch(
-                            from,
-                            batch_for_session(store, from, pilot, jobs_enabled, runners_enabled)?
+                    operation = Some((
+                        "cj_load_batch",
+                        Box::pin(self.store.call(move |slot| {
+                            let store = store_mut(slot)?;
+                            let head = store.cj_records_from(from, 0)?.into_iter().next();
+                            let head = head.as_ref().and_then(|r| r.body.as_ref());
+                            let withheld = (!pilot
+                                && head.is_some_and(crate::store::requires_pilot))
+                                || (!jobs_enabled && head.is_some_and(crate::store::requires_jobs))
+                                || (!runners_enabled
+                                    && head.is_some_and(crate::store::requires_runners));
+                            Ok(StoreReply::Batch(
+                                from,
+                                batch_for_session(
+                                    store,
+                                    from,
+                                    pilot,
+                                    jobs_enabled,
+                                    runners_enabled,
+                                )?
                                 .map(Box::new),
-                            withheld,
-                        ))
-                    })));
+                                withheld,
+                            ))
+                        })),
+                    ));
                     dirty = false;
                 } else if native_retry_due
                     && execution_operation.is_none()
@@ -4653,20 +4699,23 @@ impl Worker {
                 {
                     native_retry_due = false;
                     let dispatch = native_hub_link.dispatch.clone();
-                    operation = Some(Box::pin(self.store.call(move |slot| {
-                        let store = store_mut(slot)?;
-                        let commands = if let Some(dispatch) = dispatch {
-                            dispatch.prune(store);
-                            store
-                                .stored_commands()?
-                                .into_iter()
-                                .filter(|command| dispatch.permits(command))
-                                .collect()
-                        } else {
-                            Vec::new()
-                        };
-                        Ok(StoreReply::NativeReplay(commands))
-                    })));
+                    operation = Some((
+                        "native_replay",
+                        Box::pin(self.store.call(move |slot| {
+                            let store = store_mut(slot)?;
+                            let commands = if let Some(dispatch) = dispatch {
+                                dispatch.prune(store);
+                                store
+                                    .stored_commands()?
+                                    .into_iter()
+                                    .filter(|command| dispatch.permits(command))
+                                    .collect()
+                            } else {
+                                Vec::new()
+                            };
+                            Ok(StoreReply::NativeReplay(commands))
+                        })),
+                    ));
                 } else if execution_operation.is_none()
                     && named_go_outcomes.len() < 32
                     && native_go_outcomes.len() < 32
@@ -4676,35 +4725,43 @@ impl Worker {
                         .or_else(|| commands.pop_front().map(|command| (command, false)))
                 {
                     let native_dispatch = native_hub_link.dispatch.clone();
-                    operation = Some(Box::pin(self.store.call(move |slot| {
-                        let store = store_mut(slot)?;
-                        let accept =
-                            if matches!(command.kind, Some(command::Kind::GoNativeInput(_))) {
-                                Accept::NativeRetryBlocked {
-                                    reason: "unsupported_command",
-                                }
-                            } else if canterlot_proto::go_native_execution::is_native_command(
-                                &command,
-                            ) {
-                                if replayed {
-                                    Accept::Duplicate
-                                } else {
-                                    match native_dispatch {
-                                        Some(dispatch) => dispatch.admit(store, &command, pilot)?,
-                                        None => store.accept_native_command(&command, false)?,
+                    operation = Some((
+                        "command_admit",
+                        Box::pin(self.store.call(move |slot| {
+                            let store = store_mut(slot)?;
+                            let accept =
+                                if matches!(command.kind, Some(command::Kind::GoNativeInput(_))) {
+                                    Accept::NativeRetryBlocked {
+                                        reason: "unsupported_command",
                                     }
-                                }
-                            } else if crate::go_execution::named_kind(&command).is_some() {
-                                match named_go_authorization {
-                                    Some(authorization) if named_go_enabled => store
-                                        .accept_named_command_authorized(&command, authorization)?,
-                                    _ => store.accept_command_with_pilot(&command, pilot)?,
-                                }
-                            } else {
-                                store.accept_command_with_pilot(&command, pilot)?
-                            };
-                        Ok(StoreReply::Command(Box::new(command), accept, replayed))
-                    })));
+                                } else if canterlot_proto::go_native_execution::is_native_command(
+                                    &command,
+                                ) {
+                                    if replayed {
+                                        Accept::Duplicate
+                                    } else {
+                                        match native_dispatch {
+                                            Some(dispatch) => {
+                                                dispatch.admit(store, &command, pilot)?
+                                            }
+                                            None => store.accept_native_command(&command, false)?,
+                                        }
+                                    }
+                                } else if crate::go_execution::named_kind(&command).is_some() {
+                                    match named_go_authorization {
+                                        Some(authorization) if named_go_enabled => store
+                                            .accept_named_command_authorized(
+                                                &command,
+                                                authorization,
+                                            )?,
+                                        _ => store.accept_command_with_pilot(&command, pilot)?,
+                                    }
+                                } else {
+                                    store.accept_command_with_pilot(&command, pilot)?
+                                };
+                            Ok(StoreReply::Command(Box::new(command), accept, replayed))
+                        })),
+                    ));
                 }
             }
             let heartbeat_deadline = pending_heartbeat
@@ -4790,12 +4847,12 @@ impl Worker {
                     dirty = true;
                 }
                 changed = catalog_updates.changed(), if pilot => {
-                    changed.map_err(|_| WorkerError::Transport)?;
+                    changed.map_err(|_| failure("catalog_watch", WorkerError::Transport))?;
                     let _ = catalog_updates.borrow_and_update();
                     machine_dirty = true;
                 }
                 message = inbound.message(), if commands.len() < 32 => {
-                    let message = message.map_err(status_error)?.ok_or(WorkerError::Transport)?;
+                    let message = message.map_err(hub_error("control_receive"))?.ok_or_else(|| failure("control_eof", WorkerError::Transport))?;
                     inbound::Inbound {
                         ignored_frames: &mut ignored_frames,
                         config: &self.config,
@@ -4887,9 +4944,9 @@ impl Worker {
                         &mut audit,
                     ).await?;
                 }
-                result = async { operation.as_mut().unwrap().await }, if operation.is_some() => {
-                    operation = None;
-                    match result? {
+                result = async { operation.as_mut().unwrap().1.as_mut().await }, if operation.is_some() => {
+                    let (site, _) = operation.take().unwrap();
+                    match result.map_err(at(site))? {
                         StoreReply::Command(command, accept, replayed) => {
                             dirty |= matches!(accept, Accept::Stored { .. } | Accept::Redelivered { .. } | Accept::Rejected { .. });
                             let native = canterlot_proto::go_native_execution::is_native_command(&command);
@@ -4913,7 +4970,7 @@ impl Worker {
                                             gate.notified().await;
                                         }
                                         manager.route_durable_native(*command, dispatch).await
-                                            .map_err(|_| WorkerError::Execution)?;
+                                            .map_err(|_| failure("native_execute", WorkerError::Execution))?;
                                         Ok(None)
                                     }));
                                 }
@@ -4936,7 +4993,7 @@ impl Worker {
                                     let outcome = manager
                                         .handle_with_outcome(*command, accept)
                                         .await
-                                        .map_err(|_| WorkerError::Execution)?;
+                                        .map_err(|_| failure("command_execute", WorkerError::Execution))?;
                                     Ok(Some((outcome, command_id, dispatch_attempt, named_managed)))
                                 }));
                             }
@@ -4947,7 +5004,7 @@ impl Worker {
                             self.manager.as_ref().unwrap().on_cj_ack(up_to);
                         },
                         StoreReply::Batch(from, result,withheld) => {
-                            if withheld {diagnostics.withheld(Uuid::parse_str(&journal_id).map_err(|_|WorkerError::Protocol)?);}
+                            if withheld {diagnostics.withheld(Uuid::parse_str(&journal_id).map_err(|_|failure("cj_batch_id", WorkerError::Protocol))?);}
                             if from == next_seq { ready_batch = result.map(|batch| *batch); }
                             else { dirty = true; }
                         }
@@ -4986,7 +5043,7 @@ impl Worker {
                     }
                     tx.reserve().await
                 }, if can_send => {
-                    let permit = permit.map_err(|_| WorkerError::Transport)?;
+                    let permit = permit.map_err(|_| failure("control_send", WorkerError::Transport))?;
                     let mut machine_lane = false;
                     let selected: Option<ControlUp>;
                     // При непрерывных просьбах к каталогу сохраняем место под
@@ -5015,7 +5072,7 @@ impl Worker {
                     else if let Some(message)=runners_outbound.take() {selected=Some(message);}
                     else if let Some(message)=watch_outbound.take() {selected=Some(message);}
                     else if let Some(message) = report_outbound.take() {
-                        manager.on_hub_session(data::session_committed(&hello, &accepted,self.manager.as_ref().unwrap())?);
+                        manager.on_hub_session(data::session_committed(&hello, &accepted,self.manager.as_ref().unwrap()).map_err(at("sj_reconcile"))?);
                         activate_data.send_replace(true);
                         reconciled = true;
                         if *data_attached.borrow() {
@@ -5063,11 +5120,11 @@ impl Worker {
                             native_epoch,
                             &mut catalog_updates,
                             |message| permit.send(message),
-                        )?;
+                        ).map_err(at("machine_report"))?;
                         continue;
                     }
                     let mut message = selected.expect("selected outbound message");
-                    if message.encoded_len() > MAX_MESSAGE_BYTES { return Err(WorkerError::Protocol); }
+                    if message.encoded_len() > MAX_MESSAGE_BYTES { return Err(failure("control_message_size", WorkerError::Protocol)); }
                     if let Some(control_up::Msg::Heartbeat(heartbeat))=&mut message.msg {heartbeat.machine_time_ms=crate::machine::now_ms();}
                     permit.send(message);
                 }
@@ -5197,8 +5254,8 @@ impl Worker {
                     watch_operation = Some(Box::pin(async move {
                         let records = match records.await {
                             Ok(records) => records,
-                            Err(error) => {
-                                tracing::warn!(reason = %error, "watch records unavailable");
+                            Err(_) => {
+                                tracing::warn!(site = "watch_records", "watch records unavailable");
                                 return None;
                             }
                         };
@@ -5223,7 +5280,7 @@ impl Worker {
                 }
                 result = &mut data_loop => return result,
                 changed = data_attached.changed() => {
-                    changed.map_err(|_| WorkerError::Transport)?;
+                    changed.map_err(|_| failure("data_watch", WorkerError::Transport))?;
                     if *data_attached.borrow_and_update() {
                         if reconciled {
                             *live_since = Some(Instant::now());
@@ -5237,7 +5294,7 @@ impl Worker {
                 _ = sleep_until(heartbeat_deadline) => {
                     dirty = true;
                     if let Some(pending) = &mut pending_heartbeat {
-                        heartbeat_outbound = Some(pending.resend(self.config.timers.heartbeat_ack)?);
+                        heartbeat_outbound = Some(pending.resend(self.config.timers.heartbeat_ack).map_err(at("heartbeat_ack_timeout"))?);
                     } else {
                         heartbeat_seq += 1;
                         #[cfg(feature = "fault-injection")]
@@ -5252,7 +5309,7 @@ impl Worker {
                     if let Some(deadline) = batch_deadline { sleep_until(deadline).await; }
                     else { std::future::pending::<()>().await; }
                 } => {
-                    range_outbound = Some(pending_batches.front_mut().unwrap().resend(self.config.timers.range_ack)?);
+                    range_outbound = Some(pending_batches.front_mut().unwrap().resend(self.config.timers.range_ack).map_err(at("cj_ack_timeout"))?);
                 }
             }
         }
@@ -5490,13 +5547,6 @@ fn accept(reply: HelloReply) -> Result<Accepted, WorkerError> {
             retryable: rejected.retryable,
         }),
         None => Err(WorkerError::Protocol),
-    }
-}
-
-fn status_error(status: Status) -> WorkerError {
-    WorkerError::Hub {
-        code: status.code(),
-        message: status.message().to_owned(),
     }
 }
 

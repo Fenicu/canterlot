@@ -146,9 +146,10 @@ pub(super) async fn run(
             let result = timeout(timers.handshake, async {
                 let cursor = store
                     .call(|slot| Ok(slot.as_ref().ok_or(WorkerError::StoreThread)?.cj_cursor()?))
-                    .await?;
-                let cj_id =
-                    Uuid::parse_str(&cursor.journal_id).map_err(|_| WorkerError::Protocol)?;
+                    .await
+                    .map_err(at("reattach_cj_cursor"))?;
+                let cj_id = Uuid::parse_str(&cursor.journal_id)
+                    .map_err(|_| failure("reattach_cj_id", WorkerError::Protocol))?;
                 let cj_pilot = store
                     .call(move |slot| {
                         Ok(slot
@@ -156,11 +157,17 @@ pub(super) async fn run(
                             .ok_or(WorkerError::StoreThread)?
                             .journal_next_requires_pilot(cj_id)?)
                     })
-                    .await?;
+                    .await
+                    .map_err(at("reattach_cj_capabilities"))?;
                 hello.cursors = (pilot || !cj_pilot)
                     .then_some(cursor)
                     .into_iter()
-                    .chain(manager.permitted_cursors(pilot).await?)
+                    .chain(
+                        manager
+                            .permitted_cursors(pilot)
+                            .await
+                            .map_err(at("reattach_sj_cursors"))?,
+                    )
                     .collect();
                 hello.machine_time_ms = crate::machine::now_ms();
                 let (sender, rx) = mpsc::channel(1);
@@ -171,28 +178,32 @@ pub(super) async fn run(
                     },
                     timers.handshake,
                 )
-                .await?;
+                .await
+                .map_err(at("reattach_hello_send"))?;
                 let mut stream = client
                     .data(ReceiverStream::new(rx))
                     .await
-                    .map_err(status_error)?
+                    .map_err(hub_error("reattach_open"))?
                     .into_inner();
                 let accepted = match stream
                     .message()
                     .await
-                    .map_err(status_error)?
+                    .map_err(hub_error("reattach_hello_receive"))?
                     .and_then(|m| m.msg)
                 {
-                    Some(data_down::Msg::HelloReply(reply)) => accept(reply)?,
-                    _ => return Err(WorkerError::Protocol),
+                    Some(data_down::Msg::HelloReply(reply)) => {
+                        accept(reply).map_err(at("reattach_hello_result"))?
+                    }
+                    _ => return Err(failure("reattach_frame", WorkerError::Protocol)),
                 };
                 if accepted.data_incarnation.is_some() {
-                    return Err(WorkerError::Protocol);
+                    return Err(failure("reattach_incarnation", WorkerError::Protocol));
                 }
                 let generation = Uuid::parse_str(&hello.restore_generation)
-                    .map_err(|_| WorkerError::Protocol)?;
-                check_generation(generation, &accepted)?;
-                let committed = session_committed(&hello, &accepted, manager)?;
+                    .map_err(|_| failure("reattach_generation_id", WorkerError::Protocol))?;
+                check_generation(generation, &accepted).map_err(at("reattach_generation"))?;
+                let committed = session_committed(&hello, &accepted, manager)
+                    .map_err(at("reattach_committed"))?;
                 // Хаб мог смениться между подключениями, в том числе откатиться на старую версию.
                 hub_records = HubRecords::from_capabilities(&accepted.capabilities);
                 // Старые элементы восстанавливаются сопровождением от durable cursor.
@@ -203,7 +214,7 @@ pub(super) async fn run(
                 Ok((sender, stream, committed))
             })
             .await
-            .map_err(|_| WorkerError::Timeout)
+            .map_err(|_| failure("reattach_timeout", WorkerError::Timeout))
             .and_then(|result| result);
             match result {
                 Ok((sender, stream, committed)) => {
@@ -267,21 +278,21 @@ async fn ship(
     loop {
         let deadline = pending.front().and_then(|p| p.deadline);
         tokio::select! {
-            result = active.changed() => { result.map_err(|_| WorkerError::Transport)?; }
+            result = active.changed() => { result.map_err(|_| failure("data_active", WorkerError::Transport))?; }
             message = inbound.message() => {
                 let message = match message {
-                    Ok(message) => message.ok_or(WorkerError::Transport)?,
+                    Ok(message) => message.ok_or_else(|| failure("data_eof", WorkerError::Transport))?,
                     Err(status) => {
                         // Хаб отвечает строго по порядку: отказ относится к старейшему диапазону.
                         if refused_record(status.message()) && let Some(head) = pending.front() {
                             diagnostics.refused(head.journal, status.message());
                         }
-                        return Err(status_error(status));
+                        return Err(hub_error("data_receive")(status));
                     }
                 };
-                let Some(data_down::Msg::SjAck(ack)) = message.msg else { return Err(WorkerError::Protocol); };
-                let journal = Uuid::parse_str(&ack.journal_id).map_err(|_| WorkerError::Protocol)?;
-                if ack.up_to_seq > sent.get(&journal).copied().unwrap_or(0) { return Err(WorkerError::Protocol); }
+                let Some(data_down::Msg::SjAck(ack)) = message.msg else { return Err(failure("data_frame", WorkerError::Protocol)); };
+                let journal = Uuid::parse_str(&ack.journal_id).map_err(|_| failure("sj_ack_journal", WorkerError::Protocol))?;
+                if ack.up_to_seq > sent.get(&journal).copied().unwrap_or(0) { return Err(failure("sj_ack_range", WorkerError::Protocol)); }
                 let previous = acknowledged.entry(journal).or_default();
                 if ack.up_to_seq > *previous {
                     *previous = ack.up_to_seq;
@@ -302,7 +313,7 @@ async fn ship(
                 }
             }
             batch = relay.recv(), if *active.borrow() && ready.is_empty() && pending.len() < 8 => {
-                let Some(batch) = batch else { return Err(WorkerError::Execution); };
+                let Some(batch) = batch else { return Err(failure("sj_relay", WorkerError::Execution)); };
                 let journal = batch.journal_id;
                 let after = sent.get(&journal).copied().unwrap_or(0);
                 let resent_up_to = batch.records.last().map_or(0, |r| r.seq);
@@ -332,10 +343,10 @@ async fn ship(
                         _ => {}
                     }
                 }
-                ready = pack(journal, records, hub_records, batch_limit.records())?;
+                ready = pack(journal, records, hub_records, batch_limit.records()).map_err(at("sj_pack"))?;
             }
             permit = tx.reserve(), if retry.is_some() || (!ready.is_empty() && pending.len() < 8) => {
-                let permit = permit.map_err(|_| WorkerError::Transport)?;
+                let permit = permit.map_err(|_| failure("data_send", WorkerError::Transport))?;
                 let message = if let Some(message) = retry.take() { message } else {
                     let (message, journal, last) = ready.pop_front().unwrap();
                     sent.insert(journal, last);
@@ -355,7 +366,7 @@ async fn ship(
                     // Хаб не уложил коммит этого пакета в два окна, а закрытие потока откатит
                     // его транзакцию: тот же пакет после переподключения упёрся бы в то же.
                     batch_limit.on_timeout(head.records);
-                    return Err(WorkerError::Timeout);
+                    return Err(failure("sj_ack_timeout", WorkerError::Timeout));
                 }
                 head.retried = true;
                 head.deadline = Some(Instant::now() + timers.range_ack);

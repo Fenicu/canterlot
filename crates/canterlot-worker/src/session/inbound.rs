@@ -471,12 +471,13 @@ impl Inbound<'_, '_> {
                         store_mut(slot)?.append_cj_fact(body)?;
                         Ok(())
                     })
-                    .await?;
+                    .await
+                    .map_err(at("secret_fact_store"))?;
                 *self.dirty = true;
             }
             Some(Down::CjAck(ack)) => {
                 if ack.journal_id != self.journal_id {
-                    return Err(WorkerError::Protocol);
+                    return Err(failure("cj_ack_journal", WorkerError::Protocol));
                 }
                 if ack.up_to_seq <= *self.received_ack {
                     self.ignored("cj_ack_stale");
@@ -489,12 +490,16 @@ impl Inbound<'_, '_> {
                     let cursor = self
                         .store
                         .call(|slot| Ok(store_mut(slot)?.cj_cursor()?))
-                        .await?;
+                        .await
+                        .map_err(at("cj_ack_cursor"))?;
                     if cursor.journal_id != self.journal_id || ack.up_to_seq > cursor.last_seq {
-                        return Err(WorkerError::Protocol);
+                        return Err(failure("cj_ack_range", WorkerError::Protocol));
                     }
                 }
-                let after = ack.up_to_seq.checked_add(1).ok_or(WorkerError::Protocol)?;
+                let after = ack
+                    .up_to_seq
+                    .checked_add(1)
+                    .ok_or_else(|| failure("cj_ack_overflow", WorkerError::Protocol))?;
                 *self.store_ack = Some(ack.up_to_seq);
                 *self.next_seq = (*self.next_seq).max(after);
                 while self
@@ -635,7 +640,10 @@ impl Inbound<'_, '_> {
             Some(Down::OwnerJobRefused(_)) => self.ignored("owner_job_refused_disabled"),
             Some(Down::RunnerTokenRefused(_)) => self.ignored("runner_token_refused_disabled"),
             Some(Down::SecretDeliver(_)) => self.ignored("secret_deliver_disabled"),
-            Some(Down::HelloReply(_)) | None => return Err(WorkerError::Protocol),
+            Some(Down::HelloReply(_)) => {
+                return Err(failure("control_second_hello", WorkerError::Protocol));
+            }
+            None => return Err(failure("control_empty", WorkerError::Protocol)),
         }
         Ok(())
     }
