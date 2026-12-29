@@ -702,7 +702,7 @@ export class ChatStore {
     readonly status: ScopeStatus;
     readonly cursor: string;
   } | null = null;
-  /** Сколько страниц хвоста сейчас в пути: пока их больше нуля, события ленты ждут. */
+  /** Сколько страниц истории сейчас в пути: пока их больше нуля, события ленты ждут. */
   #holds = 0;
   #held: HubEvent[] = [];
   /** Ожидание переполнилось: события потеряны, нужен новый снимок. */
@@ -1342,16 +1342,44 @@ export class ChatStore {
     }
   }
 
-  async loadOlder(): Promise<void> {
+  loadOlder(): Promise<void> {
+    return this.#loadPage("before");
+  }
+
+  loadNewer(): Promise<void> {
+    return this.#loadPage("after");
+  }
+
+  async #loadPage(dir: "before" | "after"): Promise<void> {
     const navigation = this.navigation;
-    const costClock = this.#costClock;
-    const page = await this.#historyBeyond("before", this.timeline.before ?? this.timeline.oldestSeq(), navigation);
-    // Прежнее окно заменили, пока страница была в пути: её место уже не здесь.
-    if (!page || navigation !== this.navigation) return;
-    this.#takeRunCosts(page.runs, costClock);
-    this.#ingest(page.items, "older");
-    this.timeline.before = page.next_before ?? null;
-    this.timeline.hasOlder = Boolean(page.next_before);
+    const version = this.timeline.windowVersion;
+    const edge = () => dir === "before"
+      ? this.timeline.before ?? this.timeline.oldestSeq()
+      : this.timeline.after ?? this.timeline.newestSeq();
+    const cursor = edge();
+    // На полном окне даже одна живая строка вытеснила бы запись на стыке.
+    this.#holds += 1;
+    try {
+      const costClock = this.#costClock;
+      const page = await this.#historyBeyond(dir, cursor, navigation);
+      // Поиск мог заменить окно, а встречная страница — обрезать его с нашего края.
+      if (!page || navigation !== this.navigation || version !== this.timeline.windowVersion || cursor !== edge()) return;
+      this.#takeRunCosts(page.runs, costClock);
+      if (dir === "before") {
+        this.#ingest(page.items, "older");
+        this.timeline.before = page.next_before ?? null;
+        this.timeline.hasOlder = Boolean(page.next_before);
+        return;
+      }
+      this.#ingest(page.items, "newer");
+      this.timeline.after = page.next_after ?? null;
+      if (page.next_after) return;
+      this.timeline.tailDetached = false;
+      this.timeline.newerCount = 0;
+      this.#placeSecretRequests();
+    } finally {
+      this.#release(navigation);
+    }
   }
 
   /** Список секретных запросов дополняет события: состояния и старые карточки живут и после перезагрузки. */
@@ -1501,25 +1529,6 @@ export class ChatStore {
       };
     });
     return { entries, nextBefore: page.next_before ?? null };
-  }
-
-  async loadNewer(): Promise<void> {
-    const navigation = this.navigation;
-    this.#holds += 1;
-    try {
-      const costClock = this.#costClock;
-      const page = await this.#historyBeyond("after", this.timeline.after ?? this.timeline.newestSeq(), navigation);
-      if (!page || navigation !== this.navigation) return;
-      this.#takeRunCosts(page.runs, costClock);
-      this.#ingest(page.items, "newer");
-      this.timeline.after = page.next_after ?? null;
-      if (page.next_after) return;
-      this.timeline.tailDetached = false;
-      this.timeline.newerCount = 0;
-      this.#placeSecretRequests();
-    } finally {
-      this.#release(navigation);
-    }
   }
 
   async reloadTail(): Promise<void> {
@@ -1797,8 +1806,8 @@ export class ChatStore {
       if (event.payload.conversation_id === this.id) this.jobs = event.payload.jobs;
       return;
     }
-    // Пока страница хвоста в пути, события ленты ждут её; остальное состояние живёт сразу.
-    // Оторванное окно ничего не держит: новые строки только считаются и придут страницами.
+    // Пока страница истории в пути, события ленты ждут её; остальное состояние живёт сразу.
+    // Между запросами оторванное окно ничего не держит: новые строки только считаются и придут страницами.
     if (this.#holds > 0 && SHAPING.has(event.kind)) {
       if (this.#lost) return;
       this.#held.push(event);

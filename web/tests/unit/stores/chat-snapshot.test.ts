@@ -386,6 +386,141 @@ async function detach(chat: ChatStore, total: number): Promise<void> {
   while (!chat.timeline.tailDetached) await chat.loadOlder();
 }
 
+describe("страница на границе окна", () => {
+  function fullWindow() {
+    const requests: Parameters<ChatApi["history"]>[1][] = [];
+    const pages: PromiseWithResolvers<HistoryPage>[] = [];
+    const chat = chatOf({
+      history: (_id, query) => {
+        requests.push(query);
+        const page = Promise.withResolvers<HistoryPage>();
+        pages.push(page);
+        return page.promise;
+      },
+    });
+    const items = Array.from({ length: 3000 }, (_, index) => blockItem(101 + index));
+    snapshot(chat, { history: { items, next_before: "101" } });
+    const id = blockItem(3101).id;
+    const start = ev("block_started", {
+      block_id: id, rev: 0, kind: "text", input_command_id: null, parent_block_id: null,
+      agent: "a", model: "m", tool_name: null, summary: null, approved_by: null,
+    }, "3101");
+    const delta = ev("block_delta", { block_id: id, base_rev: 0, rev: 1, append: "строка 3101" }, "3102");
+    function continuous(first: number) {
+      const entries = chat.timeline.entries;
+      expect(entries).toHaveLength(3000);
+      expect(entries.findIndex((entry, index) => Number(entry.seq) !== first + index)).toBe(-1);
+      expect(new Set(entries.map((entry) => entry.key)).size).toBe(3000);
+      expect(chat.blocks.size).toBeLessThanOrEqual(3001);
+    }
+    return { chat, requests, pages, id, start, delta, continuous };
+  }
+
+  it("живое начало не вытесняет стык, после обрезки обе границы доступны снова", async () => {
+    const { chat, pages, requests, id, start, delta, continuous } = fullWindow();
+    const history = longHistory(3101);
+    const older = chat.loadOlder();
+    apply(chat, start, delta);
+    pages[0]!.resolve(await history(CONV, requests[0]));
+    await older;
+    continuous(1);
+    expect(chat.timeline.hasOlder).toBe(false);
+    expect(chat.timeline.tailDetached).toBe(true);
+    expect(chat.timeline.newerCount).toBe(1);
+    expect(chat.blocks.get(id)?.text).toBe("строка 3101");
+    for (const [index, first] of [101, 102, 2, 1].entries()) {
+      const page = index < 2 ? chat.loadNewer() : chat.loadOlder();
+      pages[index + 1]!.resolve(await history(CONV, requests[index + 1]));
+      await page;
+      continuous(first);
+      expect(chat.timeline.hasOlder).toBe(first > 1);
+      expect(chat.timeline.tailDetached).toBe(first !== 102);
+    }
+    expect(requests).toEqual([
+      { before: "101" }, { after: "3000" }, { after: "3100" }, { before: "102" }, { before: "2" },
+    ]);
+    expect(chat.deltaSerial).toBe(1);
+  });
+
+  it("ошибка освобождает события один раз и повтор берёт обновлённый край", async () => {
+    const { chat, pages, requests, start, delta, continuous } = fullWindow();
+    const older = chat.loadOlder();
+    apply(chat, start, delta);
+    expect(chat.deltaSerial).toBe(0);
+    pages[0]!.reject(new Error("offline"));
+    await expect(older).rejects.toThrow("offline");
+    continuous(102);
+    expect(chat.deltaSerial).toBe(1);
+    const retry = chat.loadOlder();
+    expect(requests[1]).toEqual({ before: "102" });
+    pages[1]!.resolve(await longHistory(3101)(CONV, requests[1]));
+    await retry;
+    continuous(2);
+    expect(chat.deltaSerial).toBe(1);
+  });
+
+  it("снимок заменяет отложенные события, старая страница не меняет его данные", async () => {
+    const { chat, pages, id, start, delta } = fullWindow();
+    const older = chat.loadOlder();
+    apply(chat, start, delta);
+    snapshot(chat, { history: { items: [blockItem(3101)], next_before: "3101" } });
+    pages[0]!.resolve({ items: [blockItem(1)] });
+    await older;
+    expect(chat.timeline.oldestSeq()).toBe("3101");
+    expect(chat.deltaSerial).toBe(0);
+    expect(chat.blocks.get(id)?.state).toBe("final");
+    apply(chat, ev("request_opened", { request_id: "r", kind: "permission", payload: {} }, "3103"));
+    expect(chat.requests.items.has("r")).toBe(true);
+  });
+
+  it("ошибка отменённой страницы не снимает удержание поиска", async () => {
+    const { chat, pages, id, start, delta } = fullWindow();
+    const older = chat.loadOlder();
+    apply(chat, start);
+    const search = chat.focusAt("target", "5");
+    apply(chat, delta);
+    pages[0]!.reject(new Error("offline"));
+    await expect(older).rejects.toThrow("offline");
+    expect(chat.deltaSerial).toBe(0);
+    pages[1]!.resolve({ items: [blockItem(5)], next_after: "5" });
+    await search;
+    expect(chat.timeline.newestSeq()).toBe("5");
+    expect(chat.blocks.get(id)?.text).toBe("строка 3101");
+    expect(chat.deltaSerial).toBe(1);
+  });
+
+  it("встречная страница сдвинула край, повтор начинается с новой границы", async () => {
+    const { chat, pages, requests, continuous } = fullWindow();
+    chat.timeline.tailDetached = true;
+    const history = longHistory(3101);
+    const older = chat.loadOlder();
+    const newer = chat.loadNewer();
+    pages[1]!.resolve(await history(CONV, requests[1]));
+    await newer;
+    pages[0]!.resolve(await history(CONV, requests[0]));
+    await older;
+    continuous(102);
+    const retry = chat.loadOlder();
+    expect(requests[2]).toEqual({ before: "102" });
+    pages[2]!.resolve(await history(CONV, requests[2]));
+    await retry;
+    continuous(2);
+  });
+
+  it("страница старого края не склеивается с окном, поставленным поиском", async () => {
+    const { chat, pages } = fullWindow();
+    const search = chat.focusAt("target", "5");
+    const older = chat.loadOlder();
+    pages[0]!.resolve({ items: [blockItem(5)], next_before: "5", next_after: "5" });
+    await search;
+    pages[1]!.resolve({ items: [blockItem(100)], next_before: "100" });
+    await older;
+    expect(chat.timeline.entries.map((entry) => entry.seq)).toEqual(["5"]);
+    expect(chat.timeline.before).toBe("5");
+    expect(chat.blocks.has(blockItem(100).id)).toBe(false);
+  });
+});
+
 describe("лента дальше 3000 записей", () => {
   it("пока хвост оторван, очередь, активность, исполнение и ввод применяются сразу", async () => {
     const chat = chatOf({ history: longHistory(3300) });
