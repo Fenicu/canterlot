@@ -11,7 +11,7 @@ import { sha256Hex } from "#lib/stores/blocks.js";
 import { freshInput } from "#lib/stores/inputs.js";
 import { LOCAL_SEQ } from "#lib/stores/timeline.js";
 import { FakeClock } from "../../../testing/fake-hub";
-import { ChatStore, type ChatApi, type HistoryItem, type SnapshotData } from "#lib/stores/chat.svelte.js";
+import { ChatStore, type ChatApi, type HistoryItem, type HistoryPage, type SnapshotData } from "#lib/stores/chat.svelte.js";
 import type { HubEvent } from "#lib/sync/wire.js";
 
 const CONV = "00000000-0000-4000-8000-0000000000aa";
@@ -961,7 +961,7 @@ describe("записи незнакомого вида", () => {
     expect(keys(chat)).toEqual(["input:k5", "input:k6"]);
   });
 
-  it("курсоры страниц берутся по известным записям", async () => {
+  it("указатель хаба учитывает незнакомые записи, без него край берётся по известным", async () => {
     const asked: ({ before?: string; after?: string } | undefined)[] = [];
     const chat = chatOf({
       history: async (_id, query) => {
@@ -977,7 +977,7 @@ describe("записи незнакомого вида", () => {
     });
     await chat.loadOlder();
     await chat.loadNewer();
-    expect(asked).toEqual([{ before: "5" }, { after: "6" }]);
+    expect(asked).toEqual([{ before: "4" }, { after: "6" }]);
   });
 
   it("страница старых из одних незнакомых записей не останавливает прокрутку", async () => {
@@ -1195,5 +1195,213 @@ describe("замена хвоста ленты", () => {
     expect(block.body).toBe("тело из истории");
     expect(block.pending).toEqual([]);
     expect(block.ticket).toBeGreaterThan(ticket);
+  });
+});
+
+describe("место чтения после переподключения", () => {
+  function pendingHistory() {
+    const requests: Parameters<ChatApi["history"]>[1][] = [];
+    const pages: PromiseWithResolvers<HistoryPage>[] = [];
+    const chat = chatOf({
+      history: (_id, query) => {
+        requests.push(query);
+        const page = Promise.withResolvers<HistoryPage>();
+        pages.push(page);
+        return page.promise;
+      },
+    });
+    snapshot(chat, { history: { items: [blockItem(19), blockItem(20)], next_before: "19" } });
+    return { chat, requests, pages };
+  }
+
+  function read(chat: ChatStore) {
+    const anchor = { key: chat.timeline.entries[1]!.key, seq: "20", offset: -73 };
+    const placed: typeof anchor[] = [];
+    chat.timeline.reader = { capture: () => anchor, restore: (item) => placed.push(item) };
+    return placed;
+  }
+
+  const gap = { detail: { title: "Новая тема" }, history: { items: [blockItem(500)], next_before: "500" } };
+
+  it("оставляет хвост без дополнительного запроса у низа", () => {
+    const { chat, requests } = pendingHistory();
+    snapshot(chat, gap);
+    expect(requests).toEqual([]);
+    expect(chat.timeline.oldestSeq()).toBe("500");
+  });
+
+  it("отбрасывает старую страницу даже при сохранении окна", async () => {
+    const { chat, pages, requests } = pendingHistory();
+    read(chat);
+    const loading = chat.loadOlder();
+    snapshot(chat, { history: { items: [blockItem(20), blockItem(21)], next_before: "20" } });
+    pages[0]!.resolve({ items: [blockItem(1)] });
+    await loading;
+    expect(requests).toEqual([{ before: "19" }]);
+    expect(chat.timeline.oldestSeq()).toBe("19");
+    expect(chat.blocks.has(blockItem(1).id)).toBe(false);
+  });
+
+  it("последний поиск побеждает до изменения общих блоков, даже если первый ответ запоздал", async () => {
+    const { chat, pages } = pendingHistory();
+    const first = chat.focusAt("a", "1");
+    const second = chat.focusAt("b", "5");
+    pages[1]!.resolve({ items: [blockItem(5)], next_after: "5" });
+    await second;
+    apply(chat, ev("request_opened", { request_id: "r1", kind: "permission", payload: {} }, "501"));
+    expect(chat.requests.items.has("r1")).toBe(true);
+    pages[0]!.resolve({ items: [blockItem(1)] });
+    await first;
+    expect(chat.timeline.oldestSeq()).toBe("5");
+    expect(chat.blocks.has(blockItem(1).id)).toBe(false);
+  });
+
+  it("поиск внутри окна отменяет запрос за его пределами", async () => {
+    const { chat, pages } = pendingHistory();
+    const lookup = chat.focusAt("a", "1");
+    await chat.focusAt(blockItem(20).id, "20");
+    pages[0]!.resolve({ items: [blockItem(1)] });
+    await lookup;
+    expect(chat.timeline.oldestSeq()).toBe("19");
+  });
+
+  it("при разрыве держит окно до ответа и листает в обе стороны по указателям хаба", async () => {
+    const { chat, requests, pages } = pendingHistory();
+    const placed = read(chat);
+    snapshot(chat, gap);
+    expect(chat.detail?.title).toBe("Новая тема");
+    expect(chat.timeline.newestSeq()).toBe("20");
+    expect(chat.timeline.tailDetached).toBe(true);
+    expect(requests).toEqual([{ around: "20", limit: 80 }]);
+    pages[0]!.resolve({ items: [blockItem(20)], next_before: "18", next_after: "22" });
+    await chat.restoring;
+    expect(placed).toEqual([{ key: chat.timeline.entries[0]!.key, seq: "20", offset: -73 }]);
+    const back = chat.loadOlder();
+    pages[1]!.resolve({ items: [blockItem(17)] });
+    await back;
+    const forward = chat.loadNewer();
+    pages[2]!.resolve({ items: [blockItem(25)], next_after: "25" });
+    await forward;
+    expect(chat.timeline.tailDetached).toBe(true);
+    const last = chat.loadNewer();
+    pages[3]!.resolve({ items: [blockItem(500)] });
+    await last;
+    expect(requests.slice(1)).toEqual([{ before: "18" }, { after: "22" }, { after: "25" }]);
+    expect(chat.timeline.entries.map((entry) => entry.seq)).toEqual(["17", "20", "25", "500"]);
+    expect(chat.timeline.tailDetached).toBe(false);
+    expect(chat.timeline.hasOlder).toBe(false);
+  });
+
+  it("живое продолжение хвоста не теряется при восстановлении отдельного окна", async () => {
+    const { chat, pages } = pendingHistory();
+    read(chat);
+    const live = { ...blockItem(500), state: "streaming", content: "a", content_bytes: 1 } as HistoryItem;
+    snapshot(chat, { history: { items: [live], next_before: "500" } });
+    apply(chat, ev("block_delta", { block_id: live.id, base_rev: 1, rev: 2, append: "b" }, "501"));
+    pages[0]!.resolve({ items: [blockItem(20)], next_after: "20" });
+    await chat.restoring;
+    expect(chat.blocks.get(live.id)?.text).toBe("ab");
+    expect(chat.timeline.newestSeq()).toBe("20");
+    apply(chat, ev("block_delta", { block_id: live.id, base_rev: 2, rev: 3, append: "c" }, "502"));
+    expect(chat.blocks.get(live.id)?.text).toBe("abc");
+  });
+
+  it("откат на хвосте скрывает восстановленную запись, отмена снова её открывает", async () => {
+    const { chat, pages } = pendingHistory();
+    read(chat);
+    snapshot(chat, gap);
+    apply(chat, ev("session_rewound", {
+      id: "rewind", input_id: "input", from_seq: "19", state: "pending", hidden_items: 2,
+      excerpt_bytes: 0, truncated: false, restore_text_bytes: 0, restore_attachments: [],
+    }, "501"));
+    pages[0]!.resolve({ items: [blockItem(20)], next_after: "20" });
+    await chat.restoring;
+    const block = chat.blocks.get(blockItem(20).id)!;
+    expect(block.rewoundBy).toBe("rewind");
+    apply(chat, ev("rewind_updated", { id: "rewind", state: "undone" }, "502"));
+    expect(block.rewoundBy).toBeNull();
+  });
+
+  it("пустой ответ вокруг удалённого места не оставляет старые строки", async () => {
+    const { chat, pages } = pendingHistory();
+    const placed = read(chat);
+    snapshot(chat, gap);
+    pages[0]!.resolve({ items: [] });
+    await chat.restoring;
+    expect(chat.timeline.entries).toEqual([]);
+    expect(chat.timeline.tailDetached).toBe(false);
+    expect(placed).toEqual([]);
+  });
+
+  it("явный конец истории убирает удалённые записи до начала снимка", () => {
+    const { chat, requests } = pendingHistory();
+    const placed = read(chat);
+    snapshot(chat, { history: { items: [blockItem(21), blockItem(22)], next_before: null } });
+    expect(chat.timeline.oldestSeq()).toBe("21");
+    expect(chat.timeline.hasOlder).toBe(false);
+    expect(placed).toEqual([{ key: chat.timeline.entries[0]!.key, seq: "21", offset: 0 }]);
+    expect(requests).toEqual([]);
+  });
+
+  it("не обращается за старшей страницей повторно по тому же указателю", async () => {
+    const { chat, requests, pages } = pendingHistory();
+    const pending = chat.loadOlder();
+    pages[0]!.resolve({ items: [], next_before: "19" });
+    await expect(pending).rejects.toThrow("history cursor did not advance");
+    expect(requests).toEqual([{ before: "19" }]);
+    expect(chat.timeline.oldestSeq()).toBe("19");
+  });
+
+  it("при удалении центра берёт ближайшую запись, при равенстве старшую", async () => {
+    const { chat, pages } = pendingHistory();
+    const placed = read(chat);
+    snapshot(chat, gap);
+    pages[0]!.resolve({ items: [blockItem(15), blockItem(18), blockItem(22)], next_after: "22" });
+    await chat.restoring;
+    expect(placed).toEqual([{ key: chat.timeline.entries[1]!.key, seq: "18", offset: 0 }]);
+  });
+
+  it("ошибка восстановления оставляет читаемую страницу, пустой снимок очищает её", async () => {
+    const { chat, pages, requests } = pendingHistory();
+    const placed = read(chat);
+    snapshot(chat, gap);
+    pages[0]!.reject(new Error("offline"));
+    await chat.restoring;
+    expect(chat.timeline.newestSeq()).toBe("20");
+    expect(chat.timeline.tailDetached).toBe(true);
+    snapshot(chat, { history: { items: [] } });
+    expect(chat.timeline.entries).toEqual([]);
+    expect(chat.timeline.tailDetached).toBe(false);
+    expect(requests).toHaveLength(1);
+    expect(placed).toEqual([]);
+  });
+
+  it("повторный снимок и возврат вниз отменяют оба восстановления", async () => {
+    const { chat, pages } = pendingHistory();
+    const placed = read(chat);
+    snapshot(chat, gap);
+    const first = chat.restoring;
+    snapshot(chat, gap);
+    const second = chat.restoring;
+    const tail = chat.reloadTail();
+    pages[2]!.resolve(gap.history);
+    await tail;
+    for (const page of pages.slice(0, 2)) page.resolve({ items: [blockItem(20)] });
+    await Promise.all([first, second]);
+    expect(placed).toEqual([]);
+    expect(chat.timeline.oldestSeq()).toBe("500");
+    expect(chat.timeline.tailDetached).toBe(false);
+  });
+
+  it("удаление разговора отменяет восстановление", async () => {
+    const { chat, pages } = pendingHistory();
+    const placed = read(chat);
+    snapshot(chat, gap);
+    const pending = chat.restoring;
+    chat.markDeleted();
+    pages[0]!.resolve({ items: [blockItem(1)] });
+    await pending;
+    expect(chat.blocks.has(blockItem(1).id)).toBe(false);
+    expect(placed).toEqual([]);
   });
 });

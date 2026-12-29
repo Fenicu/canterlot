@@ -82,7 +82,7 @@ it('offers a return for one growing answer without moving the reader, and clears
   delta();
   expect(jump()).toBeNull();
   readAbove();
-  expect(jump()).toBeNull();
+  expect(jump()?.textContent).toBe('К последним сообщениям');
   height.mockReturnValue(4300);
   delta();
   expect(feed.scrollTop).toBe(1200);
@@ -102,7 +102,7 @@ it('does not re-pin a small move under the finger or require a frame for the nex
   readAbove(1780);
   delta();
   expect(feed.hasAttribute('data-pinned')).toBe(false);
-  expect(jump()).toBeNull();
+  expect(jump()?.textContent).toBe('К последним сообщениям');
   height.mockReturnValue(3500);
   block.text += 'Новый абзац';
   serial.set(serial.get() + 1);
@@ -126,7 +126,7 @@ it('does not replay the last delta on history, reflow, or an unrelated delta', (
   flushSync();
   vi.advanceTimersToNextFrame();
   flushSync();
-  expect(jump()).toBeNull();
+  expect(jump()?.textContent).toBe('К последним сообщениям');
 });
 
 const log = Array.from({ length: 361 }, (_, i) => `row ${i + 1}: ${'x'.repeat(i % 90)}`).join('\n');
