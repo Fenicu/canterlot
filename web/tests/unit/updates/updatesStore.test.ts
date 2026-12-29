@@ -1,7 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
+import { requestId } from '#lib/updates/pendingApply.js';
 import type { components } from '#lib/api/generated/openapi.js';
 import {
 	applyConfirmation,
+	hubReleaseApi,
 	DISMISSED_KEY,
 	dismissVersion,
 	enableUpdaterCommand,
@@ -81,7 +83,10 @@ describe('состояние обновления установки', () => {
 	});
 
 	it('button_confirmation_names_the_running_sessions', () => {
-		expect(applyConfirmation(3)).toBe('Стек остановится на несколько минут; идущие сессии (3) прервутся');
+		expect(applyConfirmation(3)).toBe('Хаб будет недоступен несколько минут. Обновление прервёт 3 сессии.');
+		expect(applyConfirmation(1)).toContain('прервёт 1 сессию');
+		expect(applyConfirmation(7)).toContain('прервёт 7 сессий');
+		expect(applyConfirmation(0)).toBe('Хаб будет недоступен несколько минут. Активных сессий нет.');
 	});
 
 	it('a_release_is_newer_only_forward', () => {
@@ -130,4 +135,38 @@ describe('состояние обновления установки', () => {
 			expect(text).not.toBe('Обновление не удалось. Подробности в журнале обновлялки');
 		}
 	});
+});
+
+it('matches discovery.rs request_id_is_stable_and_well_formed and reads its exact address', async () => {
+	const id = requestId('00000000-0000-0000-0000-000000000000', 'key_one');
+	expect(id).toBe('fb0c87736a9f4874f79d0b1de32e6c0f');
+	expect(requestId('00010203-0405-0607-0809-0A0B0C0D0E0F', 'key_one')).toBe('1ffa353a0186e79d431f053b8faa19a0');
+	const fetcher = vi.fn(async () => Response.json({ request_id: id }));
+	vi.stubGlobal('fetch', fetcher);
+	try {
+		await hubReleaseApi().request(id);
+		expect(fetcher).toHaveBeenCalledWith('/api/v1/hub-release/requests/' + id, expect.objectContaining({ method: 'GET' }));
+	} finally {
+		vi.unstubAllGlobals();
+	}
+});
+
+it('sends one apply with the stored key, then gets a fresh hub version independently', async () => {
+	const fetcher = vi.fn().mockResolvedValueOnce(Response.json({ run_id: 'accepted' }, { status: 202 }))
+		.mockResolvedValueOnce(Response.json({ deployment: 'compose', version: '1.3.0' }));
+	vi.stubGlobal('fetch', fetcher);
+	try {
+		const api = hubReleaseApi();
+		await expect(api.apply('1.3.0', 'key_one')).resolves.toEqual({ run_id: 'accepted' });
+		const [url, options] = fetcher.mock.calls[0]!;
+		expect(url).toBe('/api/v1/hub-release/apply');
+		expect(options.method).toBe('POST');
+		expect(options.headers.get('Idempotency-Key')).toBe('key_one');
+		expect(JSON.parse(options.body)).toEqual({ version: '1.3.0' });
+		await expect(api.version()).resolves.toBe('1.3.0');
+		expect(fetcher).toHaveBeenLastCalledWith('/api/v1/config', expect.objectContaining({ method: 'GET' }));
+		expect(fetcher).toHaveBeenCalledTimes(2);
+	} finally {
+		vi.unstubAllGlobals();
+	}
 });

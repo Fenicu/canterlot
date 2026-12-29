@@ -50,6 +50,21 @@ describe('settings/compose update notice', () => {
     expect(copy().disabled).toBe(true);
   });
 
+  it('keeps the active installation visible when the new hub no longer advertises a release', () => {
+    instance = mount(ComposeUpdate, { target: document.body, props: {
+      deployment: 'compose', current: '1.3.0', updates: {
+        current: '1.3.0', check: 'on', running_sessions: 0, latest: null,
+        updater: { available: true, current: {
+          schema: 1, id: 'existing', from: '1.2.2', target: '1.3.0', state: 'verifying',
+          sticky_no_restore: false, started_at: '2026-12-01T00:00:00Z', steps: []
+        } }
+      }
+    } });
+    flushSync();
+    expect(document.querySelector('[data-run]')?.textContent).toContain('контрольные суммы');
+    expect(document.querySelector('[data-update-command]')).toBeNull();
+  });
+
   it('stays away from other deployments', () => {
     for (const deployment of ['installer', 'manual'] as const) {
       show(deployment);

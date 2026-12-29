@@ -1,12 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
-	clearPendingApply,
 	HOST_INSTRUCTIONS,
 	HOST_INSTRUCTIONS_AFTER_MS,
 	PENDING_KEY,
 	pendingPhase,
-	readPendingApply,
-	writePendingApply,
+	readEvidence,
 	type PendingStorage
 } from '#lib/updates/pendingApply.js';
 
@@ -17,25 +15,23 @@ function memory(): PendingStorage & { map: Map<string, string> } {
 		getItem: (key) => map.get(key) ?? null,
 		setItem: (key, value) => {
 			map.set(key, value);
-		},
-		removeItem: (key) => {
-			map.delete(key);
 		}
 	};
 }
 
+const owner = '00000000-0000-0000-0000-000000000000';
 const started = '2026-12-07T10:00:00.000Z';
 const key = '3f7c1c1e-6f6a-4e3e-9a4e-2b4c5d6e7f80';
 
 describe('ожидание обновления на устройстве', () => {
 	it('pending_apply_survives_hub_restart', () => {
 		const storage = memory();
-		writePendingApply(storage, { version: '2.0.0', started_at: started, idempotency_key: key });
+		storage.setItem(PENDING_KEY, JSON.stringify({ version: '2.0.0', started_at: started, idempotency_key: key }));
 		// Хаб пересоздан: страница читает хранилище устройства заново.
 		const afterRestart = memory();
 		for (const [entry, value] of storage.map) afterRestart.setItem(entry, value);
 		expect(PENDING_KEY).toBe('canterlot.pending-update');
-		expect(readPendingApply(afterRestart)).toEqual({
+		expect(readEvidence(afterRestart, owner).legacy).toEqual({
 			version: '2.0.0',
 			started_at: started,
 			idempotency_key: key
@@ -48,7 +44,7 @@ describe('ожидание обновления на устройстве', () =
 			PENDING_KEY,
 			JSON.stringify({ version: '2.0.0', started_at: started })
 		);
-		expect(readPendingApply(storage)).toBeNull();
+		expect(() => readEvidence(storage, owner)).toThrow();
 	});
 
 	it('host_instructions_after_30_minutes', () => {
@@ -63,15 +59,24 @@ describe('ожидание обновления на устройстве', () =
 
 	it('broken_or_missing_record_is_ignored', () => {
 		const storage = memory();
-		expect(readPendingApply(storage)).toBeNull();
+		expect(readEvidence(storage, owner).legacy).toBeUndefined();
 		storage.setItem(PENDING_KEY, '{not json');
-		expect(readPendingApply(storage)).toBeNull();
+		expect(() => readEvidence(storage, owner)).toThrow();
 		storage.setItem(PENDING_KEY, JSON.stringify({ version: '', started_at: started }));
-		expect(readPendingApply(storage)).toBeNull();
+		expect(() => readEvidence(storage, owner)).toThrow();
 		storage.setItem(PENDING_KEY, JSON.stringify({ version: '2.0.0', started_at: 'nope' }));
-		expect(readPendingApply(storage)).toBeNull();
-		writePendingApply(storage, { version: '2.0.0', started_at: started, idempotency_key: key });
-		clearPendingApply(storage);
-		expect(readPendingApply(storage)).toBeNull();
+		expect(() => readEvidence(storage, owner)).toThrow();
+		storage.setItem(PENDING_KEY, JSON.stringify({ version: '2.0.0', started_at: started, idempotency_key: key }));
+		expect(readEvidence(storage, owner).legacy?.idempotency_key).toBe(key);
+	});
+
+	it('rejects stale replacement and keeps different owners separate', () => {
+		const storage = memory();
+		const stale = readEvidence(storage, owner);
+		const receipt = { version: '2.0.0', started_at: started, idempotency_key: key, phase: 'sent' as const };
+		readEvidence(storage, owner).save({ receipt });
+		expect(() => stale.save({ receipt: { ...receipt, idempotency_key: 'late' } })).toThrow();
+		expect(readEvidence(storage, owner).data.receipt).toEqual(receipt);
+		expect(readEvidence(storage, owner.slice(0, -1) + '1').data).toEqual({});
 	});
 });

@@ -1,12 +1,14 @@
 /** Выпуск canterlot и ход обновления установки: ответы хаба, тексты и команды для хоста. */
 
-import { http } from '#lib/api/http.js';
+import { http, NetworkError } from '#lib/api/http.js';
 import type { components } from '#lib/api/generated/openapi.js';
 import { composeUpdateCommand, RELEASES_URL, releaseNumber } from '#lib/updates/compose.js';
+import { fmt } from '#lib/format/ru.js';
 import { compareVersions } from '#lib/version.js';
 
 export type UpdatesView = components['schemas']['UpdatesView'];
 export type LatestRelease = components['schemas']['LatestRelease'];
+export type ApplyState = components['schemas']['ApplyStateView'];
 export type ApplyView = components['schemas']['ApplyView'];
 export type RunView = components['schemas']['RunView'];
 
@@ -20,14 +22,18 @@ export interface DismissStorage {
 export interface HubReleaseApi {
 	get(): Promise<UpdatesView>;
 	check(): Promise<UpdatesView>;
+	request(id: string): Promise<ApplyState>;
+	version(): Promise<string>;
 	apply(version: string, key: string): Promise<ApplyView>;
 }
+
+const fresh = { headers: { 'Cache-Control': 'no-cache' } };
 
 /** Тонкая обёртка над сгенерированным клиентом: экраны не собирают адреса сами. */
 export function hubReleaseApi(): HubReleaseApi {
 	return {
 		async get() {
-			return (await http<UpdatesView>('GET', '/api/v1/hub-release')).data;
+			return (await http<UpdatesView>('GET', '/api/v1/hub-release', undefined, fresh)).data;
 		},
 		async check() {
 			// Проверка не меняет данные хаба, но POST по общему правилу несёт ключ повтора.
@@ -37,15 +43,18 @@ export function hubReleaseApi(): HubReleaseApi {
 				})
 			).data;
 		},
+		async request(id) {
+			return (await http<ApplyState>('GET', '/api/v1/hub-release/requests/' + encodeURIComponent(id), undefined, fresh)).data;
+		},
+		async version() {
+			const { data } = await http<components['schemas']['ConfigView']>('GET', '/api/v1/config', undefined, fresh);
+			if (data.deployment !== 'compose' || !releaseNumber(data.version)) throw new NetworkError();
+			return data.version;
+		},
 		async apply(version, key) {
-			return (
-				await http<ApplyView>(
-					'POST',
-					'/api/v1/hub-release/apply',
-					{ version },
-					{ idempotencyKey: key }
-				)
-			).data;
+			const response = await http<ApplyView>('POST', '/api/v1/hub-release/apply', { version }, { idempotencyKey: key });
+			if (response.status !== 202 || !response.data?.run_id) throw new NetworkError();
+			return response.data;
 		}
 	};
 }
@@ -90,7 +99,9 @@ export function unavailableReasonText(reason: string | null | undefined): string
 /** Подтверждение перед остановкой стека: число идущих сессий владелец видит заранее. */
 export function applyConfirmation(runningSessions: number): string {
 	const count = Math.max(0, Math.trunc(runningSessions));
-	return `Стек остановится на несколько минут; идущие сессии (${count}) прервутся`;
+	const impact = count === 0 ? 'Активных сессий нет.'
+		: `Обновление прервёт ${count} ${fmt.plural(count, ['сессию', 'сессии', 'сессий'])}.`;
+	return `Хаб будет недоступен несколько минут. ${impact}`;
 }
 
 /** Включение обновлялки: файл своей установленной версии и её же контрольные суммы. */
@@ -140,19 +151,18 @@ export function isDismissed(storage: DismissStorage, version: string): boolean {
 	return version.length > 0 && readDismissedVersion(storage) === version;
 }
 
-const ACTIVE_STATES = new Set(['downloading', 'verifying', 'applying', 'waiting_init', 'restoring']);
-
 /** Запись хода из ответа хаба; отсутствие записи — это не ход. */
 export function runOf(view: UpdatesView | null): RunView | null {
-	return view?.updater?.run ?? null;
+	const updater = view?.updater;
+	return updater?.current ?? updater?.run ?? updater?.last ?? null;
 }
 
 export function runActive(run: RunView | null): boolean {
-	return !!run?.state && ACTIVE_STATES.has(run.state);
+	return !!run && run.state !== 'idle' && !runSettled(run);
 }
 
 export function runSettled(run: RunView | null): boolean {
-	return !!run && !runActive(run);
+	return !!run && ['done', 'restored', 'failed'].includes(run.state) && run.outcome === run.state;
 }
 
 const STATE_TEXT: Record<string, string> = {
@@ -169,10 +179,16 @@ const STATE_TEXT: Record<string, string> = {
 
 export function runStateText(run: RunView | null): string {
 	if (!run?.state) return '';
-	return STATE_TEXT[run.state] ?? `Состояние обновления: ${run.state}`;
+	if (['done', 'restored', 'failed'].includes(run.state) && !runSettled(run)) return 'Итог обновления неизвестен';
+	return Object.hasOwn(STATE_TEXT, run.state) ? STATE_TEXT[run.state]! : `Состояние обновления: ${run.state}`;
 }
 
 const ERROR_TEXT: Record<string, string> = {
+	not_latest: 'Выпуск уже не последний. Проверьте новую версию',
+	not_enabled: 'Обновление кнопкой не включено',
+	prepare_timeout: 'Подготовка обновления не уложилась в срок',
+	init_unknown: 'Результат подготовки неизвестен',
+	restore_conflict: 'Файлы установки изменились. Возврат остановлен',
 	running: 'Обновление уже идёт',
 	half_updated: 'Файлы установки не совпадают с версией хаба',
 	downgrade_refused: 'Обновление только вперёд',
@@ -183,17 +199,21 @@ const ERROR_TEXT: Record<string, string> = {
 	verify_failed: 'Файлы выпуска не прошли проверку',
 	file_dropped: 'В новом выпуске нет файла, который использует установка',
 	updater_rejected: 'Обновлялка не приняла заявку: версии протокола не совпадают',
-	pull_failed: 'Не удалось скачать новые образы: прежняя версия осталась',
+	pull_failed: 'Не удалось скачать новые образы',
 	timeout: 'Обновление не уложилось в 30 минут и остановлено',
-	helper_lost: 'Помощник обновления пропал: итог неизвестен, повторите обновление',
+	helper_lost: 'Связь с помощником потеряна. Итог неизвестен',
 	restore_failed: 'Не удалось вернуть прежнюю версию: посмотрите журнал на хосте',
 	file_missing: 'В выпуске не нашёлся файл, нужный установке',
 	hub_unhealthy: 'Новый хаб не запустился или не отвечает',
 	service_failed: 'Одна из служб установки не запустилась',
 	init_not_started: 'Подготовка новой версии так и не началась',
-	init_exit_3: 'Подготовка новой версии не удалась до миграций: прежняя версия возвращена',
+	init_exit_3: 'Подготовка новой версии не удалась до миграций',
 	init_failed: 'Подготовка новой версии завершилась с ошибкой'
 };
+
+export function causeText(code: string): string {
+	return Object.hasOwn(ERROR_TEXT, code) ? ERROR_TEXT[code]! : `Неизвестная причина «${code}»`;
+}
 
 /** Итог словами: без машинных кодов, с версией, если она известна. */
 export function runOutcomeText(run: RunView | null): string {
@@ -201,6 +221,7 @@ export function runOutcomeText(run: RunView | null): string {
 	if (run.outcome === 'done') {
 		return run.target ? `Установлена версия ${run.target}` : 'Обновление завершено';
 	}
+	if (run.outcome === 'restored' && run.error_code === 'pull_failed') return 'Не удалось скачать новые образы: прежняя версия осталась';
 	if (run.error_code) {
 		return (
 			ERROR_TEXT[run.error_code] ??
