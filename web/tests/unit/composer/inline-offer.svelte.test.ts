@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { ComposerModel } from '#lib/composer/model.svelte.js';
+import { controlBusy } from '#lib/screens/chat/controls.js';
 import { ApiError } from '#lib/api/http.js';
 import type { DraftRecord } from '#lib/drafts/sync.js';
 import type { ChatStore, InlineLive } from '#lib/stores/chat.svelte.js';
@@ -355,6 +356,32 @@ describe('composer/inline offer', () => {
     expect(target.querySelector('[data-details]')?.textContent).toContain('300 тыс. из 272 тыс. токенов');
     expect(action().disabled).toBe(false);
     expect(accept(target)).not.toBeNull();
+  });
+
+  it.each(['rejection', 'execution change'])('does not re-arm compaction after %s', async (outcome) => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    const reply = Promise.withResolvers<void>();
+    mocks.compact.mockReturnValueOnce(reply.promise);
+    target.querySelector<HTMLButtonElement>('button[aria-label^="Контекст"]')!.click();
+    flushSync();
+    const action = () => target.querySelector<HTMLButtonElement>('[data-details] button')!;
+    action().click();
+    flushSync();
+    action().click();
+    await vi.waitFor(() => expect(mocks.compact).toHaveBeenCalledOnce());
+    if (outcome === 'rejection') {
+      reply.reject(new Error('refused'));
+      await vi.waitFor(() => expect(target.querySelector('[data-details] [role="status"]')).not.toBeNull());
+      expect(action().disabled).toBe(false);
+    } else {
+      chat.execution.execution_id = 'exec-2';
+      flushSync();
+      reply.resolve();
+      await vi.waitFor(() => expect(controlBusy(`compact:${chat.id}`)).toBe(false));
+      expect(target.querySelector('[data-details]')).toBeNull();
+    }
+    expect(chat.compacting).toBe(false);
   });
 
   it.each(['read_only', 'unsupported', 'busy', 'stopping', 'stopped', 'requested', 'compacting'])(

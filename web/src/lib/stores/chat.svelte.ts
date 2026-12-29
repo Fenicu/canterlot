@@ -1566,9 +1566,16 @@ export class ChatStore {
   }
 
   /** Хаб принял запрос сжатия: идущее состояние видно сразу, не дожидаясь агента. */
-  noteCompactionRequested(): void {
+  noteCompactionRequested(after = this.cursor): void {
+    // Пока шёл ответ HTTP, ручное сжатие могло уже закончиться. Другие события
+    // тоже двигают курсор, поэтому сверяем именно начало эпизода сжатия.
+    if (after !== null) {
+      for (const { compaction, seq } of this.#compactions.values()) {
+        if (compaction.trigger === "manual" && cmpSeq(seq, after) > 0) return;
+      }
+    }
     this.compactRequested = true;
-    this.#compactAfter = this.cursor;
+    this.#compactAfter = after;
     this.#compactTimer?.();
     this.#compactTimer = this.#later(() => {
       this.#compactTimer = null;

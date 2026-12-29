@@ -94,9 +94,10 @@
 		error = '';
 		try {
 			const execution = chat.execution?.execution_id;
+			const after = chat.cursor;
 			await compactSessionContext(chat.id);
 			if (chat.execution?.execution_id === execution && chat.execution?.state === 'running' && !compacting)
-				chat.noteCompactionRequested();
+				chat.noteCompactionRequested(after);
 			open = false;
 		} catch (err) {
 			error = errorText(err, 'Сжать не удалось');

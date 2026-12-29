@@ -422,6 +422,69 @@ test('контекст Pi при открытии и возврате показ
 test.describe('Сенсорный ввод', () => {
   test.use({ hasTouch: true });
 
+  for (const eventsFirst of [true, false]) {
+    test(`ответ на сжатие Pi приходит ${eventsFirst ? 'после' : 'до'} событий сжатия`, async ({ page }) => {
+      const boot = await contextChat(page);
+      const posts: string[] = [];
+      const received = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      await page.route(`**/conversations/${boot.id}/compact`, async (route) => {
+        if (route.request().method() === 'POST') {
+          posts.push('compact');
+          received.resolve();
+          await release.promise;
+        }
+        await route.fallback();
+      });
+      page.on('request', (request) => {
+        if (request.method() === 'POST' && request.url().endsWith('/inputs')) posts.push('input');
+      });
+      const compact = () => {
+        boot.api.pushCompaction(boot.id, { trigger: 'manual', ok: true });
+        boot.api.pushContext(boot.id, null, null);
+        boot.api.pushContext(boot.id, 11_000, 272_000);
+        boot.hub.flush();
+      };
+      await page.goto(`/c/${boot.id}`);
+      await waitSubscribed(boot);
+      liveEvents(boot, 'Готово.\n\n⟦next: Продолжить работу.⟧', boot.api.id());
+      await expectLivePlaceholder(page, /^Продолжить работу/);
+      const indicator = page.getByRole('button', { name: /^Контекст/ });
+      await indicator.tap();
+      await page.getByRole('button', { name: 'Сжать контекст' }).tap();
+      await page.getByRole('button', { name: 'Точно сжать?' }).tap();
+      try {
+        await received.promise;
+        if (eventsFirst) {
+          compact();
+          await expect(page.locator('.feed')).toContainText('Контекст сжат вручную');
+          await expect(indicator).toHaveAccessibleName('Контекст: ост. 96%');
+        } else {
+          // Свежий замер двигает курсор разговора, но не закрывает запрос сжатия.
+          boot.api.pushContext(boot.id, 136_000, 272_000);
+          boot.hub.flush();
+          await expect(indicator).toHaveAccessibleName('Контекст: ост. 50%');
+        }
+        await page.getByRole('button', { name: 'Сжимается…' }).tap();
+      } finally {
+        release.resolve();
+      }
+      // Подробности закрывает обработчик успешного ответа, а не событие из потока.
+      await expect(indicator).toHaveAttribute('aria-expanded', 'false');
+      if (!eventsFirst) {
+        await expect(indicator).toHaveAttribute('data-compacting', 'true');
+        compact();
+      }
+      await expect(indicator).toHaveAccessibleName('Контекст: ост. 96%');
+      await expect(indicator).not.toHaveAttribute('data-compacting', 'true');
+      await expect(page.locator('[data-key="compaction-live"]')).toHaveCount(0);
+      await indicator.tap();
+      await expect(page.getByRole('button', { name: 'Сжать контекст' })).toBeEnabled();
+      await expect(page.getByRole('textbox', { name: 'Сообщение' })).toHaveValue('');
+      expect(posts).toEqual(['compact']);
+    });
+  }
+
   test('телефон с подсказкой Pi позволяет сжать контекст без замера', async ({ page }) => {
     const boot = await contextChat(page);
     const sent = watchSentInputs(page);
