@@ -3555,7 +3555,7 @@ async fn supervised_admission(crash: bool, lose_lock: bool) -> TestResult {
         .fetch_one(&f.pool)
         .await?;
     if crash {
-        reached(&mut entry, 2).await;
+        assert!(crate::singleton::down_services(&f.pool).contains(&"scheduler"));
         assert!(!is_admitting(&run_id));
         // Только истёкшая аренда допускает нового владельца заявки.
         sqlx::query("update schedule_runs set lease_at=now()-interval '1 hour' where id=$1")
@@ -3565,6 +3565,7 @@ async fn supervised_admission(crash: bool, lose_lock: bool) -> TestResult {
         f.scheduler.notify();
         reached(&mut admission, 2).await;
         wait_state(&f.pool, run_id, "started").await;
+        assert_eq!(*entry.borrow(), 1, "child panic restarted the scheduler");
     } else {
         assert!(is_admitting(&run_id));
         if lose_lock {

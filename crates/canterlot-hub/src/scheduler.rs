@@ -598,7 +598,9 @@ fn submit_failure(error: &SubmitError) -> (&'static str, bool) {
 
 #[derive(Clone)]
 pub struct Scheduler {
-    pub(crate) children: crate::singleton::Children,
+    children: crate::singleton::Children,
+    /// Общая для HTTP и всех сроков лидерства очередь продолжений после Start.
+    pub(crate) submissions: crate::singleton::Children,
     pool: PgPool,
     dispatcher: Dispatcher,
     service: Arc<Service>,
@@ -645,8 +647,10 @@ impl Scheduler {
             ..Default::default()
         });
         services.insert(key, Arc::downgrade(&service));
+        let submissions = crate::singleton::Children::new(&pool, "scheduler");
         Self {
-            children: Default::default(),
+            children: submissions.clone(),
+            submissions,
             pool,
             dispatcher,
             service,
@@ -776,6 +780,9 @@ impl Scheduler {
                     let cache = self.probes.clone();
                     let pool = self.pool.clone();
                     let job_id = job.id;
+                    let guard = std::mem::DropGuard::new(cache, move |cache| {
+                        cache.abandon(job_id, generation);
+                    });
                     self.children.spawn("schedule_probe", async move {
                         #[cfg(test)]
                         crate::background::tests::checkpoint("schedule_probe");
@@ -786,7 +793,7 @@ impl Scheduler {
                             request.read_head_bytes,
                         )
                         .await;
-                        cache.finish(job_id, generation, result);
+                        guard.finish(job_id, generation, result);
                         notify_pool(&pool);
                     });
                 }
@@ -1822,8 +1829,7 @@ impl Scheduler {
         // старше аренды (C): второй хаб не кладёт живую предпроверку первого,
         // а поздние записи активной приёмки условны (A) и призрак не воскреснет.
         crate::singleton::run(
-            &self.pool,
-            "scheduler",
+            self.submissions.clone(),
             crate::singleton::Mode::Leader,
             Default::default(),
             shutdown,

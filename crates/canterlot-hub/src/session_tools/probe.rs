@@ -182,6 +182,8 @@ fn sweep(entries: &mut HashMap<Uuid, Entry>) {
 #[derive(Default)]
 pub struct Prefetch {
     entries: Mutex<HashMap<Uuid, Entry>>,
+    // Даже после удаления ключа запоздавший ответ или отмена относятся к старой пробе.
+    generation: std::sync::atomic::AtomicU64,
 }
 
 impl Prefetch {
@@ -190,37 +192,34 @@ impl Prefetch {
     pub fn claim(&self, job_id: Uuid) -> Option<u64> {
         let mut entries = self.entries.lock().expect("probe cache lock");
         sweep(&mut entries);
-        let claimed = match entries.get(&job_id) {
-            None => {
-                entries.insert(
-                    job_id,
-                    Entry {
-                        generation: 1,
-                        started: Instant::now(),
-                        result: None,
-                    },
-                );
-                Some(1)
-            }
-            Some(entry)
-                if entry.result.is_none()
-                    && entry.started.elapsed() >= RPC_DEADLINE + STALE_GRACE =>
-            {
-                let generation = entry.generation.wrapping_add(1);
-                entries.insert(
-                    job_id,
-                    Entry {
-                        generation,
-                        started: Instant::now(),
-                        result: None,
-                    },
-                );
-                Some(generation)
-            }
-            Some(_) => None,
-        };
+        if entries.get(&job_id).is_some_and(|entry| {
+            entry.result.is_some() || entry.started.elapsed() < RPC_DEADLINE + STALE_GRACE
+        }) {
+            return None;
+        }
+        let generation = self
+            .generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        entries.insert(
+            job_id,
+            Entry {
+                generation,
+                started: Instant::now(),
+                result: None,
+            },
+        );
         sweep(&mut entries);
-        claimed
+        Some(generation)
+    }
+
+    pub(crate) fn abandon(&self, job_id: Uuid, generation: u64) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        if entries
+            .get(&job_id)
+            .is_some_and(|entry| entry.generation == generation && entry.result.is_none())
+        {
+            entries.remove(&job_id);
+        }
     }
 
     /// Забрать готовый ответ; незавершённая запись остаётся ждать свою задачу.
@@ -373,6 +372,7 @@ mod tests {
         }
         let second = cache.claim(job).expect("stale attempt is replaced");
         assert_ne!(first, second);
+        cache.abandon(job, first);
         cache.finish(job, first, PathProbe::Error("late".into()));
         assert_eq!(
             cache.take(job),

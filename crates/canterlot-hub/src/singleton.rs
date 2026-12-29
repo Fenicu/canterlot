@@ -52,7 +52,7 @@ use std::{
     panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -61,7 +61,26 @@ use tokio_util::{sync::CancellationToken, task::TaskTracker};
 
 use crate::dispatcher::wait_for_shutdown;
 
-type HealthMap = HashMap<String, BTreeMap<&'static str, Arc<AtomicBool>>>;
+#[derive(Default)]
+struct Status {
+    running: AtomicBool,
+    retrying: AtomicUsize,
+    last_child_failure: Mutex<Option<tokio::time::Instant>>,
+}
+
+impl Status {
+    fn healthy(&self) -> bool {
+        self.running.load(Ordering::Acquire)
+            && self.retrying.load(Ordering::Acquire) == 0
+            && self
+                .last_child_failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_none_or(|last| last.elapsed() >= Duration::from_secs(1))
+    }
+}
+
+type HealthMap = HashMap<String, BTreeMap<&'static str, Arc<Status>>>;
 static HEALTH: OnceLock<Mutex<HealthMap>> = OnceLock::new();
 fn pool_key(pool: &PgPool) -> String {
     let options = pool.connect_options();
@@ -72,10 +91,10 @@ fn pool_key(pool: &PgPool) -> String {
         options.get_database().unwrap_or("postgres")
     )
 }
-struct Health(Arc<AtomicBool>);
+struct Health(Arc<Status>);
 impl Drop for Health {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Release);
+        self.0.running.store(false, Ordering::Release);
     }
 }
 pub fn down_services(pool: &PgPool) -> Vec<&'static str> {
@@ -87,7 +106,7 @@ pub fn down_services(pool: &PgPool) -> Vec<&'static str> {
         .map(|services| {
             services
                 .iter()
-                .filter(|(_, healthy)| !healthy.load(Ordering::Acquire))
+                .filter(|(_, status)| !status.healthy())
                 .map(|(name, _)| *name)
                 .collect()
         })
@@ -111,17 +130,82 @@ impl Default for Backoff {
     }
 }
 
-/// Задачи одного захода службы. У каждой попытки свой сигнал остановки.
-/// Короткая задача завершается штатно, паника будит родителя. Отменённую
-/// работу восстанавливают из базы по обычным правилам захвата и аренды.
-#[derive(Clone, Default)]
+struct Reports {
+    pool: PgPool,
+    service: &'static str,
+    status: Arc<Status>,
+    failures: crate::notify::ServiceFailures,
+}
+
+/// Служба и её заходы разделяют только учёт ошибок. Смена лидера отменяет
+/// задачи захвата, остановка хаба — ещё и продолжения уже переданных команд.
+#[derive(Clone)]
 pub(crate) struct Children {
     tracker: TaskTracker,
     stop: CancellationToken,
-    failed: CancellationToken,
+    reports: Arc<Reports>,
 }
 
 impl Children {
+    pub fn new(pool: &PgPool, service: &'static str) -> Self {
+        Self {
+            tracker: TaskTracker::new(),
+            stop: CancellationToken::new(),
+            reports: Arc::new(Reports {
+                pool: pool.clone(),
+                service,
+                status: Default::default(),
+                failures: Default::default(),
+            }),
+        }
+    }
+
+    fn attempt(&self) -> Self {
+        Self {
+            tracker: TaskTracker::new(),
+            stop: CancellationToken::new(),
+            reports: self.reports.clone(),
+        }
+    }
+
+    pub async fn pause_after_panic(&self, child: &'static str, delay: Duration) {
+        // При одновременных сбоях готовность вернётся после последней паузы.
+        let retrying = &self.reports.status.retrying;
+        retrying.fetch_add(1, Ordering::AcqRel);
+        let _retry = std::mem::DropGuard::new(retrying, |count| {
+            count.fetch_sub(1, Ordering::AcqRel);
+        });
+        self.report_panic(child).await;
+        tokio::time::sleep(delay).await;
+    }
+
+    async fn report_panic(&self, child: &'static str) {
+        let reports = &self.reports;
+        tracing::error!(
+            kind = "service_child_panic",
+            service = reports.service,
+            child,
+            "background task panicked"
+        );
+        // Кратковременная деградация видна даже у пассивного хаба с ручным
+        // запуском. Соседние предпроверки не должны терять уже выданные запросы.
+        {
+            let mut last = reports
+                .status
+                .last_child_failure
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if last.is_some_and(|at| at.elapsed() >= Duration::from_secs(60)) {
+                reports.failures.reset();
+            }
+            *last = Some(tokio::time::Instant::now());
+        }
+        reports
+            .failures
+            .record(&reports.pool, reports.service)
+            .await;
+    }
+
     pub fn spawn(&self, name: &'static str, work: impl Future<Output = ()> + Send + 'static) {
         let stop = self.stop.clone();
         self.track(name, async move {
@@ -134,15 +218,10 @@ impl Children {
 
     /// После передачи команды отмена должна успеть записать неопределённый исход.
     pub fn track(&self, name: &'static str, work: impl Future<Output = ()> + Send + 'static) {
-        let failed = self.failed.clone();
+        let children = self.clone();
         self.tracker.spawn(async move {
             if AssertUnwindSafe(work).catch_unwind().await.is_err() {
-                tracing::error!(
-                    kind = "service_child_panic",
-                    child = name,
-                    "background task panicked"
-                );
-                failed.cancel();
+                children.report_panic(name).await;
             }
         });
     }
@@ -180,7 +259,14 @@ pub(crate) async fn supervise_with<F, Fut>(
     F: FnMut() -> Fut + Send,
     Fut: Future<Output = ()> + Send,
 {
-    run(pool, service, Mode::Leader, pauses, shutdown, |_| work()).await;
+    run(
+        Children::new(pool, service),
+        Mode::Leader,
+        pauses,
+        shutdown,
+        |_| work(),
+    )
+    .await;
 }
 
 pub(crate) enum Mode {
@@ -195,8 +281,7 @@ pub(crate) async fn local<Fut: Future<Output = ()> + Send>(
     work: impl FnMut(Children) -> Fut + Send,
 ) {
     run(
-        pool,
-        service,
+        Children::new(pool, service),
         Mode::Local,
         Backoff::default(),
         shutdown,
@@ -249,22 +334,28 @@ async fn acquire(
 async fn monitor(
     mut lock: Option<&mut Singleton>,
     shutdown: &mut watch::Receiver<bool>,
-    children: &Children,
     work: impl Future<Output = ()>,
 ) -> &'static str {
     let attempt = AssertUnwindSafe(work).catch_unwind();
-    tokio::pin!(attempt);
+    // Локальные циклы сначала сами завершают проход. Зависший запрос к БД
+    // не должен держать остановку хаба. При потере лидерства ждать нельзя.
+    let local = lock.is_none();
+    let stop = async {
+        wait_for_shutdown(shutdown).await;
+        if local {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    };
+    tokio::pin!(attempt, stop);
     let mut check = tokio::time::interval(Duration::from_secs(1));
     check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {biased;
-            // Локальные службы сами заканчивают начатый проход при остановке.
-            _ = wait_for_shutdown(shutdown), if lock.is_some() => return "shutdown",
-            _ = children.failed.cancelled() => return "service_child_failed",
+            _ = &mut stop => return "shutdown",
             _ = check.tick(), if lock.is_some() => {
                 if let Some(lock) = lock.as_mut() {
                     let held = tokio::select! {biased;
-                        _ = wait_for_shutdown(shutdown) => return "shutdown",
+                        _ = &mut stop => return "shutdown",
                         held = lock.still_held() => held,
                     };
                     if !held {
@@ -281,14 +372,16 @@ async fn monitor(
 }
 
 pub(crate) async fn run<Fut: Future<Output = ()> + Send>(
-    pool: &PgPool,
-    service: &'static str,
+    process: Children,
     mode: Mode,
     pauses: Backoff,
     mut shutdown: watch::Receiver<bool>,
     mut work: impl FnMut(Children) -> Fut + Send,
 ) {
-    let health = Health(Arc::new(AtomicBool::new(false)));
+    let _stop_process = process.stop.clone().drop_guard();
+    let pool = &process.reports.pool;
+    let service = process.reports.service;
+    let health = Health(process.reports.status.clone());
     let map = HEALTH.get_or_init(Default::default);
     let key = pool_key(pool);
     map.lock()
@@ -307,21 +400,21 @@ pub(crate) async fn run<Fut: Future<Output = ()> + Send>(
             Start::Shutdown => break,
             Start::Passive => {
                 // Второй хаб штатно ждёт освобождения замка.
-                health.0.store(true, Ordering::Release);
+                health.0.running.store(true, Ordering::Release);
                 failures.reset();
             }
             Start::Active(mut lock) => {
-                let children = Children::default();
+                let children = process.attempt();
                 let _abort = children.stop.clone().drop_guard();
                 let started = tokio::time::Instant::now();
-                let ended = monitor(lock.as_deref_mut(), &mut shutdown, &children, async {
-                    health.0.store(true, Ordering::Release);
+                let ended = monitor(lock.as_deref_mut(), &mut shutdown, async {
+                    health.0.running.store(true, Ordering::Release);
                     #[cfg(test)]
                     crate::background::tests::checkpoint(service);
                     work(children.clone()).await;
                 })
                 .await;
-                health.0.store(false, Ordering::Release);
+                health.0.running.store(false, Ordering::Release);
                 let healthy = started.elapsed() >= Duration::from_secs(60);
                 children.drain().await;
                 if let Some(lock) = lock {
@@ -338,7 +431,7 @@ pub(crate) async fn run<Fut: Future<Output = ()> + Send>(
                 failures.record(pool, service).await;
             }
             Start::Unavailable => {
-                health.0.store(false, Ordering::Release);
+                health.0.running.store(false, Ordering::Release);
                 failures.record(pool, service).await;
             }
         }
@@ -348,6 +441,7 @@ pub(crate) async fn run<Fut: Future<Output = ()> + Send>(
         }
         backoff = backoff.saturating_mul(2).min(pauses.max);
     }
+    process.drain().await;
     // Штатная остановка снимает регистрацию, аварийный drop оставляет красный флаг.
     let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(entries) = map.get_mut(&key)

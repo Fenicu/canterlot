@@ -518,6 +518,12 @@ async fn child_alert_retry_after_temporary_insert_failure() {
 async fn sibling_sender_panic_preserves_other_machine_receipt_wait() {
     use canterlot_proto::worker::v1::control_down;
     let pool = testkit::db().await;
+    sqlx::query(
+        "insert into push_settings(waiting,turn_finished,failures) values(false,false,true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
     let timers = HubTimers {
         dispatch_sweep: Duration::from_secs(3600),
         command_stored_receipt: Duration::from_secs(60),
@@ -552,7 +558,7 @@ async fn sibling_sender_panic_preserves_other_machine_receipt_wait() {
         .unwrap()
         .unwrap();
     assert!(matches!(frame.msg, Some(control_down::Msg::Command(_))));
-    let mut hits = arm("before_handoff", 1);
+    let mut hits = arm("before_handoff", 2);
     crate::executions::start(&pool, b.owner_id, b.conversation_id, Uuid::now_v7())
         .await
         .unwrap();
@@ -561,12 +567,20 @@ async fn sibling_sender_panic_preserves_other_machine_receipt_wait() {
         .execute(&pool)
         .await
         .unwrap();
-    reached(&mut hits, 2).await;
+    reached(&mut hits, 3).await;
     let frame = timeout(Duration::from_secs(5), second.recv())
         .await
         .unwrap()
         .unwrap();
     assert!(matches!(frame.msg, Some(control_down::Msg::Command(_))));
+    let alerts = sqlx::query_scalar::<_, serde_json::Value>("select payload from owner_pushes")
+        .fetch_all(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        alerts,
+        [serde_json::json!({"code":"service_failure","service":"outbox"})]
+    );
     stop.send(true).unwrap();
     task.await.unwrap();
     assert!(

@@ -1456,18 +1456,21 @@ async fn native_auto_schedule_create_compares_owner_preview_before_saving() {
     assert_eq!(members[0]["choice"]["account"], MAIN.1);
 }
 
-async fn supervised_native_start(
-    pool: PgPool,
-    manual_fault: Option<schedules::fault::Fault>,
-) -> OwnerInput {
+enum NativeScenario {
+    SiblingPanic,
+    Manual(Option<schedules::fault::Fault>),
+}
+
+async fn supervised_native_start(pool: PgPool, scenario: NativeScenario) -> OwnerInput {
     use schedules::fault::{self, Fault};
 
     let (mut worker, _) = ready(pool, "pi").await;
     let f = &mut worker.f;
     let schedule = save(f, "pi", MODEL).await;
-    let conversation = if let Some(mode) = manual_fault {
-        // Пока нет подтверждения запуска, остановка должна передать отмену до отправки задания.
-        fault::arm(schedule.id, mode);
+    let conversation = if let NativeScenario::Manual(mode) = scenario {
+        if let Some(mode) = mode {
+            fault::arm(schedule.id, mode);
+        }
         let owner = http::client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
         let reply = owner
             .send(
@@ -1527,7 +1530,7 @@ async fn supervised_native_start(
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    if manual_fault.is_none() {
+    if matches!(scenario, NativeScenario::SiblingPanic) {
         fault::arm(schedule.id, Fault::PanicAdmission);
         supervised_due(f, schedule.id, 10).await;
         timeout(WAIT, async {
@@ -1579,13 +1582,49 @@ async fn supervised_due(f: &Fixture, id: Uuid, seconds: i32) {
 #[tokio::test]
 async fn sibling_admission_panic_preserves_native_start() {
     let pool = testkit::db().await;
-    let mut native = supervised_native_start(pool, None).await;
+    let native = supervised_native_start(pool, NativeScenario::SiblingPanic).await;
+    finish_supervised(native).await;
+}
+
+#[tokio::test]
+async fn manual_native_start_survives_leader_change() {
+    let pool = testkit::db().await;
+    let native = supervised_native_start(pool.clone(), NativeScenario::Manual(None)).await;
+    let lock = "select pid from pg_locks where locktype='advisory' and granted
+                 and database=(select oid from pg_database where datname=current_database())
+                 and classid::bigint=((hashtextextended('canterlot:scheduler',0)>>32)&4294967295)
+                 and objid::bigint=(hashtextextended('canterlot:scheduler',0)&4294967295)
+                 and objsubid=1";
+    let old: i32 = sqlx::query_scalar(lock).fetch_one(&pool).await.unwrap();
+    let terminated: bool = sqlx::query_scalar("select pg_terminate_backend($1)")
+        .bind(old)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(terminated);
+    timeout(WAIT, async {
+        loop {
+            let current: Option<i32> = sqlx::query_scalar(lock)
+                .fetch_optional(&pool)
+                .await
+                .unwrap();
+            if current.is_some_and(|pid| pid != old) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("scheduler did not reacquire its lock");
+    finish_supervised(native).await;
+}
+
+async fn finish_supervised(mut native: OwnerInput) {
     native.establish().await;
     let command = native
         .deliver()
         .await
         .command
-        .expect("native input after sibling panic");
+        .expect("native input after recovery");
     delegate::finish_input(&mut native, &command.command_id, 2, 3).await;
     assert_eq!(native.counts().await, (1, 1, 1, 1, 1));
     native.assert_no_input_frame().await;
@@ -1593,7 +1632,7 @@ async fn sibling_admission_panic_preserves_native_start() {
 
 async fn manual_native_interrupted(mode: schedules::fault::Fault) {
     let pool = testkit::db().await;
-    let native = supervised_native_start(pool.clone(), Some(mode)).await;
+    let native = supervised_native_start(pool.clone(), NativeScenario::Manual(Some(mode))).await;
     if mode == schedules::fault::Fault::PanicNativeSubmit {
         timeout(WAIT, async {
             while !canterlot_hub::singleton::down_services(&pool).contains(&"scheduler") {

@@ -1036,9 +1036,8 @@ impl ServiceFailures {
             ),
         }
         // Недоступность самой очереди не должна гасить дальнейшие попытки.
-        let _ = self
-            .0
-            .compare_exchange(2, 1, Ordering::Relaxed, Ordering::Relaxed);
+        // Во время вставки могли упасть и другие задачи той же службы.
+        self.0.store(1, Ordering::Relaxed);
     }
 }
 

@@ -2247,9 +2247,10 @@ fn wake_machine(
     if workers.get(&machine).is_none_or(mpsc::Sender::is_closed) {
         let (tx, rx) = mpsc::channel(1);
         workers.insert(machine, tx);
-        context
-            .children
-            .spawn("outbox_machine", run_machine(context.clone(), machine, rx));
+        context.children.spawn(
+            "outbox_machine",
+            supervise_machine(context.clone(), machine, rx),
+        );
     }
     let _ = workers[&machine].try_send(());
 }
@@ -2327,7 +2328,41 @@ fn spawn_app_probe(
     });
 }
 
-async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Receiver<()>) {
+async fn supervise_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Receiver<()>) {
+    use futures_util::FutureExt;
+    let pauses = crate::singleton::Backoff::default();
+    let mut pause = pauses.initial;
+    let mut retry = false;
+    loop {
+        let started = Instant::now();
+        let attempt = run_machine(context.clone(), machine, &mut wake, retry);
+        if std::panic::AssertUnwindSafe(attempt)
+            .catch_unwind()
+            .await
+            .is_ok()
+        {
+            return;
+        }
+        // Только эта машина перечитает pending с прежними id и номерами попыток.
+        // Остальные отправители продолжают ждать свои квитанции.
+        if started.elapsed() >= std::time::Duration::from_secs(60) {
+            pause = pauses.initial;
+        }
+        context
+            .children
+            .pause_after_panic("outbox_machine", pause)
+            .await;
+        pause = pause.saturating_mul(2).min(pauses.max);
+        retry = true;
+    }
+}
+
+async fn run_machine(
+    context: SenderContext,
+    machine: Uuid,
+    wake: &mut mpsc::Receiver<()>,
+    mut retry: bool,
+) {
     let SenderContext {
         children,
         pool,
@@ -2354,6 +2389,7 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
         tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown) => break,
+            _ = std::future::ready(()), if retry => retry = false,
             _ = wake.recv() => {},
             _ = tokio::time::sleep_until(deadline) => {},
         }

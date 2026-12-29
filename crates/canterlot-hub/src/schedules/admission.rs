@@ -2089,7 +2089,7 @@ async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
             limits: std::sync::Arc::new(runtime.limits.clone()),
             release: runtime.registry.schedule_release,
             restore: launch.control.scope().restore,
-            shutdown: scheduler.children.stop_token(),
+            shutdown: scheduler.submissions.stop_token(),
         };
         let notices = crate::bus::EventBus::local().subscribe();
         let now = Utc::now();
@@ -2115,15 +2115,28 @@ async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
         #[cfg(feature = "testkit")]
         let panic_submit = super::fault::hit(schedule.id, super::fault::Fault::PanicNativeSubmit);
         scheduler
-            .children
+            .submissions
             .track("schedule_native_input", async move {
-                #[cfg(feature = "testkit")]
-                assert!(!panic_submit, "synthetic native submission panic");
-                #[cfg(feature = "testkit")]
-                if wait_for_stop {
-                    context.shutdown.cancelled().await;
+                use futures_util::FutureExt;
+                let submit = async {
+                    #[cfg(feature = "testkit")]
+                    assert!(!panic_submit, "synthetic native submission panic");
+                    #[cfg(feature = "testkit")]
+                    if wait_for_stop {
+                        context.shutdown.cancelled().await;
+                    }
+                    launch
+                        .submit(
+                            &context,
+                            notices,
+                            enqueued && !context.shutdown.is_cancelled(),
+                        )
+                        .await;
+                };
+                if let Err(panic) = std::panic::AssertUnwindSafe(submit).catch_unwind().await {
+                    launch.hold_after_panic(&context).await;
+                    std::panic::resume_unwind(panic);
                 }
-                launch.submit(&context, notices, enqueued).await;
             });
         return Ok(AdmitOk);
     }

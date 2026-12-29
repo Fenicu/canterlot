@@ -110,7 +110,7 @@ impl Launch {
     }
 
     pub(crate) async fn submit(
-        self,
+        &self,
         context: &Context,
         mut notices: broadcast::Receiver<Arc<Notice>>,
         enqueued: bool,
@@ -129,6 +129,16 @@ impl Launch {
             Some(Outcome::Refused(brief)) => Some(brief),
             None => None,
         };
+        self.hold(context, refusal).await;
+    }
+
+    /// После паники выдача могла состояться. Не повторяем её и не снимаем
+    /// фактическое принятие ввода, если его уже подтвердил журнал.
+    pub(crate) async fn hold_after_panic(&self, context: &Context) {
+        self.hold(context, None).await;
+    }
+
+    async fn hold(&self, context: &Context, refusal: Option<task::RefusedBrief>) {
         let held = async {
             let mut tx = crate::db::begin(&context.pool).await?;
             task::hold_in_tx(&mut tx, self.conversation, refusal).await?;
