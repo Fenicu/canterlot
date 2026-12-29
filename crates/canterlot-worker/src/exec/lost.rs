@@ -828,6 +828,123 @@ mod tests {
     /// Печать живёт в файле, а не только в памяти прошлого запуска: после рестарта
     /// объявление потерянного журнала снова помечает его запечатанным, иначе сессия
     /// приняла бы больший курсор хаба за расхождение и уронила воркер.
+    async fn omitted_snapshot(previous: u64, explicit: Option<u64>) {
+        use crate::{exec::ExecutionManager, session_store::StoreThread, store::WorkerStore};
+        use canterlot_journal::{JournalId, JournalOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        let mut store = WorkerStore::open(&root.path().join("store")).unwrap();
+        let (sender, mut relay) = mpsc::channel(1);
+        let journal_id = Uuid::now_v7();
+        let end = previous + 2;
+        let dir = root.path().join("exec");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut journal = Journal::create(
+            &dir.join("sj"),
+            JournalId(journal_id),
+            JournalOptions::default(),
+        )
+        .unwrap();
+        let body = RecordBody {
+            body: Some(Body::BlockDelta(Default::default())),
+        }
+        .encode_to_vec();
+        journal
+            .append_batch(&vec![body.as_slice(); end as usize])
+            .unwrap();
+        drop(journal);
+
+        let id = Uuid::now_v7();
+        let record = Ownership {
+            execution_id: id.to_string(),
+            generation: 1,
+            phase: OwnershipPhase::Attached as i32,
+            exec_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        store.update_ownership(record.clone()).unwrap();
+        let thread = StoreThread::new(store);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            Default::default(),
+            thread.client(),
+            sender.clone(),
+            Some(root.path().join("runtime")),
+        );
+        let shared = manager.shared();
+        let snapshot = std::collections::HashMap::new();
+        assert!(manager.journal_cursors().is_empty());
+        manager.on_hub_session(snapshot.clone());
+        let _actor = manager.test_actor(journal_id, true);
+        let info = shared.infos.lock().unwrap().drain().next().unwrap().1;
+        shared.infos.lock().unwrap().insert(id, info);
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut watcher = Watch::new(&shared, id, record, rx, Some(SUPERVISOR_DIED));
+        watcher.start_drain().await.unwrap();
+        if previous != 0 {
+            let first = watcher.outbox.pop_front().unwrap();
+            assert_eq!(first.records.last().unwrap().seq, previous);
+            watcher.on_ack(previous).await.unwrap();
+        }
+        let queued = watcher.outbox.pop_front().unwrap();
+        assert_eq!(queued.records[0].seq, previous + 1);
+        sender.send(queued).await.unwrap();
+        // Между сбором курсоров и публикацией новой сессии наблюдатель
+        // успел передать пакет. При перепривязке Data очищает этот канал.
+        assert_eq!(relay.try_recv().unwrap().records.last().unwrap().seq, end);
+        assert!(relay.try_recv().is_err());
+        let mut snapshot = snapshot;
+        if let Some(committed) = explicit {
+            snapshot.insert(journal_id, committed);
+        }
+        manager.on_hub_session(snapshot);
+        watcher.on_hub().await.unwrap();
+        if explicit != Some(end) {
+            assert!(!watcher.done, "unacknowledged journal released");
+            assert_eq!(watcher.outbox.len(), 1);
+            let resumed = watcher.outbox.pop_front().unwrap();
+            assert_eq!(resumed.records[0].seq, explicit.unwrap_or(previous) + 1);
+            assert_eq!(resumed.records.last().unwrap().seq, end);
+            watcher.on_ack(previous).await.unwrap();
+            assert!(!watcher.done && watcher.outbox.is_empty());
+            watcher.on_ack(end).await.unwrap();
+        }
+        assert!(watcher.done);
+        watcher.on_ack(end).await.unwrap();
+        assert!(watcher.outbox.is_empty());
+        let (phase, count) = thread
+            .call(move |slot| {
+                let store = open(slot)?;
+                Ok((
+                    store.ownership().get(id).unwrap().phase,
+                    store.cj_last_seq(),
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(phase, OwnershipPhase::Released as i32);
+        assert_eq!(count, 1);
+        drop(watcher);
+        drop(shared);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn omitted_lost_cursor_replays_first_queued_batch() {
+        omitted_snapshot(0, None).await;
+    }
+
+    #[tokio::test]
+    async fn omitted_lost_cursor_preserves_the_previous_ack() {
+        omitted_snapshot(MAX_SJ_BATCH_RECORDS as u64, None).await;
+    }
+
+    #[tokio::test]
+    async fn explicit_lost_cursor_controls_partial_replay_and_release() {
+        omitted_snapshot(0, Some(1)).await;
+        omitted_snapshot(0, Some(2)).await;
+    }
+
     #[tokio::test]
     async fn announcing_a_sealed_lost_journal_marks_it_sealed_after_a_restart() {
         use crate::{exec::ExecutionManager, session_store::StoreThread, store::WorkerStore};
