@@ -210,11 +210,7 @@ pub(super) async fn run(
                     .map_err(at("reattach_committed"))?;
                 // Хаб мог смениться между подключениями, в том числе откатиться на старую версию.
                 hub_records = HubRecords::from_capabilities(&accepted.capabilities);
-                // Старые элементы восстанавливаются сопровождением от durable cursor.
-                while relay.try_recv().is_ok() {}
-                if *active.borrow() {
-                    manager.on_hub_session(committed.clone());
-                }
+                manager.reset_data_relay(relay, &committed, *active.borrow());
                 Ok((sender, stream, committed))
             })
             .await
@@ -322,6 +318,14 @@ async fn ship(
             batch = relay.recv(), if *active.borrow() && ready.is_empty() && pending.len() < 8 => {
                 let Some(batch) = batch else { return Err(failure("sj_relay", WorkerError::Execution)); };
                 let journal = batch.journal_id;
+                // Наблюдатель мог объявить журнал уже после сбора курсоров.
+                // Без его подтверждённого префикса первая запись выглядит разрывом.
+                if let std::collections::hash_map::Entry::Vacant(slot) = sent.entry(journal)
+                    && let Some(confirmed) = manager.lost_acknowledged(journal)
+                {
+                    slot.insert(confirmed);
+                    acknowledged.insert(journal, confirmed);
+                }
                 let after = sent.get(&journal).copied().unwrap_or(0);
                 let resent_up_to = batch.records.last().map_or(0, |r| r.seq);
                 let mut records: Vec<_> = batch.records.into_iter().filter(|r| r.seq > after).collect();
