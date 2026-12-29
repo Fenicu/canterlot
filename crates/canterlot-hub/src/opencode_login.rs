@@ -428,6 +428,8 @@ pub async fn run(
     registry: Registry,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
+    #[cfg(test)]
+    crate::background::tests::checkpoint("opencode_login");
     let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {

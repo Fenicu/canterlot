@@ -1493,6 +1493,8 @@ pub async fn run(
     mut stopped: tokio::sync::watch::Receiver<bool>,
     ready: Option<tokio::sync::watch::Sender<bool>>,
 ) {
+    #[cfg(test)]
+    crate::background::tests::checkpoint("secret_requests");
     if let Err(error) = recover_after_restart(&pool, &registry).await {
         tracing::error!(
             kind = "secret_recovery_error",

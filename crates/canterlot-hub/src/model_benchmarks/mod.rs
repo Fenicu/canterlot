@@ -770,6 +770,8 @@ pub async fn run(
                 };
                 drop(manual);
                 if let Some(request) = request {
+                    #[cfg(test)]
+                    crate::background::tests::checkpoint("manual_received");
                     manual_refresh(&pool, &client, &url, &key, interval, request).await;
                     continue;
                 }

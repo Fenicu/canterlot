@@ -164,6 +164,8 @@ pub async fn wait_visible(
 }
 
 async fn listen(pool: PgPool, bus: EventBus, mut shutdown: watch::Receiver<bool>) {
+    #[cfg(test)]
+    crate::background::tests::checkpoint("event_bus");
     let mut backoff = Duration::from_millis(100);
     loop {
         if *shutdown.borrow() {

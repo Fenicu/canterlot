@@ -367,6 +367,8 @@ impl GoUsageScheduler {
         if *stopped.borrow() {
             return;
         }
+        #[cfg(test)]
+        crate::background::tests::checkpoint("go_usage_poll");
         let mut demand = subscribe_poll_demand();
         let mut tick = tokio::time::interval(self.config.tick);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -403,6 +405,8 @@ impl GoUsageScheduler {
                     "go usage scheduler pass failed"
                 );
             }
+            #[cfg(test)]
+            crate::background::tests::checkpoint("poll_pass");
         }
     }
 }

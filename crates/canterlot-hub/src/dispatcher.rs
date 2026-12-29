@@ -182,6 +182,8 @@ pub async fn run_with_limits_and_authority(
     }
     // Отложенные запуски ждут строку провайдера, поэтому идут своим шагом: занятая не
     // задерживает доставку остальным разговорам.
+    #[cfg(test)]
+    crate::background::tests::checkpoint("dispatcher");
     let due = Notify::new();
     let period = timers.dispatch_sweep;
     tokio::join!(
@@ -262,6 +264,8 @@ async fn deliveries(input: Deliveries<'_>) {
             conversation = rx.recv(), if !rx.is_closed() || !rx.is_empty() => {
                 if let Some(conversation) = conversation {
                     // Конец исполнения мог отложить запуск.
+                    #[cfg(test)]
+                    crate::background::tests::checkpoint("dispatch_received");
                     due.notify_one();
                     tokio::select! {
                         biased;

@@ -159,6 +159,8 @@ pub(crate) async fn supervise_with<F, Fut>(
                 health.0.store(true, Ordering::Release);
                 let acquired_at = tokio::time::Instant::now();
                 let ended = {
+                    #[cfg(test)]
+                    crate::background::tests::checkpoint(service);
                     let work = work();
                     tokio::pin!(work);
                     let mut check = tokio::time::interval(Duration::from_secs(1));

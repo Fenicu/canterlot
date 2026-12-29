@@ -273,3 +273,6 @@ impl Background {
         failed.map_or(Ok(()), Err)
     }
 }
+
+#[cfg(test)]
+pub(crate) mod tests;

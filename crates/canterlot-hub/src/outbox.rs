@@ -2154,6 +2154,8 @@ pub async fn run_with_limits_and_authority(
     if *shutdown.borrow() {
         return;
     }
+    #[cfg(test)]
+    crate::background::tests::checkpoint("outbox");
     let mut changes = registry.subscribe_changes();
     let restarts = Arc::new(Mutex::new(HashMap::new()));
     let context = SenderContext {
@@ -2563,6 +2565,8 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
                     continue;
                 }
             };
+            #[cfg(test)]
+            crate::background::tests::checkpoint("before_handoff");
             match hand_off_inner(
                 &pool,
                 &row,
@@ -2574,6 +2578,8 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
             .await
             {
                 HandOff::Sent => {
+                    #[cfg(test)]
+                    crate::background::tests::checkpoint("after_handoff");
                     let resent = sent.contains_key(&row.id);
                     if resent {
                         tracing::info!(kind = "outbox_resend", command_id = %row.id, machine_id = %machine, "command resent");

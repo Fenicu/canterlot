@@ -1505,3 +1505,36 @@ async fn run_exits_on_initial_stop_closed_sender_and_remote_stop() -> TestResult
     tokio::time::timeout(StdDuration::from_secs(1), task).await??;
     Ok(())
 }
+
+#[tokio::test]
+async fn poll_pass_panic_preserves_outstanding_attempt_and_demand() -> TestResult {
+    use crate::background::tests::{arm, reached};
+
+    let pool = testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let registry = Registry::new(Default::default());
+    let mut lease =
+        registry.connect_for_tests(seed.machine_id, &[CAPABILITY_GO_USAGE_POLL_V1.to_owned()]);
+    let mut cfg = config();
+    cfg.tick = StdDuration::from_secs(3600);
+    let runner = scheduler(&pool, &registry, Arc::new(short_limits()), cfg);
+    let src = || source(seed.machine_id, PROFILE_A, REVISION_A);
+    designate(&pool, seed.owner_id, "a-1", src(), at(0)).await?;
+    let mut passes = arm("poll_pass", 1);
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(runner.run(stopped));
+    reached(&mut passes, 1).await;
+    let first = take_polls(&mut lease);
+    assert_eq!(first.len(), 1);
+    assert_eq!(first[0].account, "a-1");
+    designate(&pool, seed.owner_id, "a-2", src(), at(0)).await?;
+    reached(&mut passes, 2).await;
+    let next = take_polls(&mut lease);
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].account, "a-2");
+    let outstanding = state(&pool, seed.owner_id, "a-1").await?.unwrap();
+    assert_eq!(outstanding.outstanding.unwrap().request.attempt, 1);
+    stop.send(true).unwrap();
+    task.await?;
+    Ok(())
+}
