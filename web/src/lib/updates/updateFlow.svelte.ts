@@ -22,7 +22,7 @@ export class UpdateFlow {
 	now = $state(Date.now());
 
 	#address = $state.raw<ApplyState | null>(null);
-	historical = $derived(historicalRun(this.view, this.data, this.version, this.#address));
+	historical = $derived(historicalRun(this.view, this.data, this.version, this.#address, this.#id(this.data.receipt)));
 	receipt = $derived(this.data.receipt);
 	installation = $derived(this.data.installation);
 	foreign = $derived(this.installation?.id !== this.receipt?.runId ? this.installation : undefined);
@@ -83,6 +83,15 @@ export class UpdateFlow {
 
 	#id(r?: Receipt) {
 		return r && requestId(this.owner, r.idempotency_key);
+	}
+
+	async #lookup(id?: string) {
+		if (!id) return null;
+		try { return await this.api.request(id); }
+		catch (error) {
+			if (error instanceof ApiError && error.status === 404) return null;
+			throw error;
+		}
 	}
 
 	start() {
@@ -166,13 +175,12 @@ export class UpdateFlow {
 		const id = this.#id(candidate);
 		try {
 			const [general, lookup] = await Promise.allSettled([
-				this.api.get(), id ? this.api.request(id) : Promise.resolve(null)
+				this.api.get(), this.#lookup(id)
 			]);
 			if (epoch !== this.#epoch) return;
 			const view = general.status === 'fulfilled' ? general.value : null;
 			const response = lookup.status === 'fulfilled' ? lookup.value : null;
-			const missing = lookup.status === 'rejected' && lookup.reason instanceof ApiError && lookup.reason.status === 404;
-			let disconnected = !view || (lookup.status === 'rejected' && !missing);
+			let disconnected = !view || lookup.status === 'rejected';
 			const unverified = !!candidate && candidate.phase !== 'refused' &&
 				(!response || (!!candidate.runId && response.state !== 'confirmed'));
 			const applyRead = (stored: Evidence): Evidence => {
@@ -258,7 +266,7 @@ export class UpdateFlow {
 				const id = this.#id(this.receipt);
 				try {
 					if (prior) {
-						[version, address] = await Promise.all([this.api.version(), id ? this.api.request(id) : null]);
+						[version, address] = await Promise.all([this.api.version(), this.#lookup(id)]);
 					}
 					view = await this.api.get();
 				} catch { this.disconnected = true; return; }
@@ -268,7 +276,7 @@ export class UpdateFlow {
 				if (prior && data.receipt && address && id) {
 					data.receipt = addressed(data.receipt, id, address);
 				}
-				const historical = prior && historicalRun(view, data, version, address);
+				const historical = prior && historicalRun(view, data, version, address, id);
 				this.view = view;
 				this.onview?.(view);
 				if (saved.legacy || this.offer !== preview || decision(view, data, historical) !== preview ||

@@ -33,7 +33,8 @@ export function mergeLocal(stored: Evidence, local: Evidence): Evidence {
 	let receipt = stored.receipt;
 	const memory = local.receipt;
 	if (receipt && memory && receipt.idempotency_key === memory.idempotency_key) {
-		if (memory.phase === 'conflict' || (!receipt.runId && memory.phase === 'refused')) receipt = memory;
+		if (receipt.phase === 'conflict' || receipt.version !== memory.version) receipt = { ...receipt, phase: 'conflict' };
+		else if (memory.phase === 'conflict' || (!receipt.runId && memory.phase === 'refused')) receipt = memory;
 		else if (memory.runId) {
 			receipt = accepted(receipt, memory.runId);
 			receipt = { ...receipt, run: newerRun(memory.run, receipt.run) };
@@ -110,7 +111,7 @@ export function expectedVersion(run?: RunView): string | undefined {
 // После ручного запуска хаба запись обновлялки не меняется. Файлы установки
 // проверит сама обновлялка при новой заявке, их версия браузеру неизвестна.
 export function historicalRun(
-	view: UpdatesView | null, data: Evidence, version: string, address: ApplyState | null
+	view: UpdatesView | null, data: Evidence, version: string, address: ApplyState | null, id?: string
 ): boolean {
 	const { installation: run, receipt } = data;
 	if (view?.updater.available !== true || view.updater.current || !run || !runSettled(run) ||
@@ -121,7 +122,16 @@ export function historicalRun(
 		&& other.outcome === run.outcome && other.error_code === run.error_code
 		&& other.request_id === run.request_id && !!other.sticky_no_restore === !!run.sticky_no_restore;
 	if (!same(runOf(view)) || (view.updater.last && !same(view.updater.last))) return false;
-	if (receipt && (receipt.phase !== 'confirmed' || !same(receipt.run) ||
+	if (receipt?.phase === 'refused') {
+		// После отказа до запуска остаётся прежний ход установки. Старый хаб
+		// может удалить запись заявки, тогда нужен явный отказ из ответа POST.
+		if (!id || receipt.runId || receipt.run || run.request_id === id) return false;
+		if (address) {
+			if (address.state !== 'refused' || address.request_id !== id || address.version !== receipt.version ||
+				address.run_id != null || address.current || address.last || address.revision != null ||
+				address.reserved_run_id === run.id) return false;
+		} else if (!receipt.reason || !refusals.has(receipt.reason)) return false;
+	} else if (receipt && (receipt.phase !== 'confirmed' || !same(receipt.run) ||
 		address?.state !== 'confirmed' || address.run_id !== receipt.runId || address.current ||
 		!same(address.last))) return false;
 	if (run.state === 'failed') {
