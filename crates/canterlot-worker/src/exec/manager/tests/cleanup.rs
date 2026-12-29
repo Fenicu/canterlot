@@ -355,3 +355,179 @@ async fn replaced_socket_is_not_unlinked_after_the_probe() {
     manager.shutdown().await;
     thread.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn released_cleanup_requires_evidence_for_a_legacy_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = fixture(root.path());
+    fs::remove_file(dir.join("spec.toml")).unwrap();
+    fs::write(dir.join("replacement"), "keep").unwrap();
+    store.ownership_mut().unwrap().append(owner).unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert_eq!(fs::read(dir.join("replacement")).unwrap(), b"keep");
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn retired_name_stays_protected_after_restart_and_compaction() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = fixture(root.path());
+    let data = store.data_dir().to_owned();
+    let id = Uuid::parse_str(&owner.execution_id).unwrap();
+    let spec = fs::read(dir.join("spec.toml")).unwrap();
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(owner.clone())
+        .unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    cleanup_released(&manager.shared).await.unwrap();
+    assert!(!dir.exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+    let mut store = WorkerStore::open(&data).unwrap();
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(Ownership {
+            execution_id: Uuid::now_v7().to_string(),
+            generation: 2,
+            conversation_id: owner.conversation_id,
+            phase: OwnershipPhase::Attached as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    store.ownership_mut().unwrap().compact().unwrap();
+    drop(store);
+    let store = WorkerStore::open(&data).unwrap();
+    assert!(store.ownership().get(id).is_none());
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("spec.toml"), spec).unwrap();
+    fs::write(dir.join("replacement"), "keep").unwrap();
+    age_tree(&dir);
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert_eq!(fs::read(dir.join("replacement")).unwrap(), b"keep");
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn interrupted_purge_resumes_only_the_detached_tree() {
+    use std::os::unix::fs::MetadataExt;
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = fixture(root.path());
+    let data = store.data_dir().to_owned();
+    let id = Uuid::parse_str(&owner.execution_id).unwrap();
+    let bin = dir.with_file_name(crate::exec::retired::bin_name(id, 1));
+    let blocked = bin
+        .join(fs::metadata(&dir).unwrap().ino().to_string())
+        .join("blocked");
+    let spec = fs::read(dir.join("spec.toml")).unwrap();
+    fs::create_dir(dir.join("blocked")).unwrap();
+    fs::set_permissions(dir.join("blocked"), fs::Permissions::from_mode(0)).unwrap();
+    store.ownership_mut().unwrap().append(owner).unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    cleanup_released(&manager.shared).await.unwrap();
+    assert!(!dir.exists() && blocked.exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+    fs::set_permissions(blocked, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("spec.toml"), spec).unwrap();
+    fs::write(dir.join("replacement"), "keep").unwrap();
+    let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
+    let manager = gc_manager(root.path(), &thread);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert!(!bin.exists());
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert_eq!(fs::read(dir.join("replacement")).unwrap(), b"keep");
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_sweep_cannot_reuse_a_detached_unowned_name() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _, dir) = fixture(root.path());
+    age_tree(&dir);
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert!(!dir.exists());
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("replacement"), "keep").unwrap();
+    age_tree(&dir);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert_eq!(fs::read(dir.join("replacement")).unwrap(), b"keep");
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn supervisor_staging_sockets_are_probed_and_swept() {
+    use std::os::unix::net::UnixListener;
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = fixture(root.path());
+    let path = PathBuf::from(&owner.ipc_socket).with_extension("tmp");
+    let orphan = path.with_file_name(format!("{}.tmp", Uuid::now_v7()));
+    let other = path.with_extension("other");
+    drop(UnixListener::bind(&orphan).unwrap());
+    drop(UnixListener::bind(&other).unwrap());
+    let listener = UnixListener::bind(&path).unwrap();
+    store.ownership_mut().unwrap().append(owner).unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert!(dir.exists() && path.exists() && other.exists());
+    assert!(!orphan.exists());
+    drop(listener);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert!(!dir.exists() && !path.exists() && other.exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn saturated_listener_cannot_stall_cleanup_or_store() {
+    use tokio::{net::UnixStream, time::timeout};
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = fixture(root.path());
+    let path = PathBuf::from(&owner.ipc_socket);
+    let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    let mut clients = Vec::new();
+    loop {
+        match timeout(Duration::from_secs(1), UnixStream::connect(&path)).await {
+            Ok(Ok(stream)) => clients.push(stream),
+            Ok(Err(e)) if e.kind() == io::ErrorKind::WouldBlock => break,
+            Err(_) => break,
+            Ok(Err(e)) => panic!("unexpected connect error: {e}"),
+        }
+        assert!(clients.len() < 1024);
+    }
+    store.ownership_mut().unwrap().append(owner).unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    let result = timeout(Duration::from_secs(3), async {
+        cleanup_released(&manager.shared).await.unwrap();
+        thread
+            .call(|slot| {
+                open(slot)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert!(manager.shared.actors.try_lock().is_ok());
+    })
+    .await;
+    drop(listener);
+    assert!(result.is_ok() && dir.exists() && path.exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}

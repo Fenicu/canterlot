@@ -888,6 +888,46 @@ mod tests {
     }
 
     #[test]
+    fn cache_plan_cannot_be_redirected_through_a_replaced_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        let target = tree.join("target");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(target.join("debug/incremental")).unwrap();
+        cargo_tag(&target);
+        let plan = super::build_paths(&tree, Grade::Idle);
+        assert!(!plan.is_empty());
+        fs::rename(target.join("debug"), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, target.join("debug")).unwrap();
+        let _ = super::stage_paths(&tree, &plan, &root.path().join("trash"));
+        assert!(outside.join("incremental").exists());
+    }
+
+    #[test]
+    fn cache_plan_rejects_replaced_entries_and_trash_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        let target = tree.join("target");
+        let trash = root.path().join("trash");
+        let outside = root.path().join("outside");
+        fs::create_dir_all(&target).unwrap();
+        cargo_tag(&target);
+        let plan = super::build_paths(&tree, Grade::Released);
+        assert!(!plan.is_empty());
+        fs::rename(&target, &outside).unwrap();
+        fs::create_dir(&target).unwrap();
+        cargo_tag(&target);
+        let _ = super::stage_paths(&tree, &plan, &trash);
+        assert!(target.exists());
+        let plan = super::build_paths(&tree, Grade::Released);
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let _ = super::stage_paths(&tree, &plan, &link);
+        assert!(target.exists());
+        assert_eq!(fs::read_dir(outside).unwrap().count(), 1);
+    }
+
+    #[test]
     fn stage_build_rechecks_the_tag_before_renaming() {
         let root = tempfile::Builder::new()
             .prefix("cl-")
