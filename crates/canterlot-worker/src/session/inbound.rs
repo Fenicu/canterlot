@@ -333,55 +333,42 @@ impl Inbound<'_, '_> {
                 });
             }
             Some(Down::RequestOpencodeLogin(request)) if self.opencode_login_enabled => {
-                if self.login_outbound.len() >= MAX_PENDING_INSTRUCTIONS {
+                use crate::adapter::opencode::login::{LoginState, Started};
+                let id = &request.request_id;
+                let reply = if self.login_outbound.len() >= 2 * MAX_PENDING_INSTRUCTIONS {
                     self.ignored("login_full");
                     return Ok(());
-                }
-                match self.config.opencode.clone() {
-                    Some(opencode) => {
-                        let started = self.login.request(
-                            &request.request_id,
-                            opencode,
-                            self.config.data_dir.clone(),
-                        );
-                        // Повторный старт того же запроса отдаёт идущую попытку
-                        // с её последним состоянием.
-                        if let crate::adapter::opencode::login::Started::Running(Some(state)) =
-                            started
-                        {
-                            self.login_outbound
-                                .push_back(opencode_login_message(&request.request_id, &state));
-                        }
+                } else if self.login_outbound.len() >= MAX_PENDING_INSTRUCTIONS {
+                    LoginState::terminal("failed", "not_ready")
+                } else if let Some(opencode) = self.config.opencode.clone() {
+                    match self
+                        .login
+                        .request(id, opencode, self.config.data_dir.clone())
+                    {
+                        Started::Started | Started::Running(None) => return Ok(()),
+                        Started::Running(Some(state)) => state,
+                        Started::Busy => LoginState::terminal("failed", "not_ready"),
                     }
-                    None => self.login_outbound.push_back(opencode_login_message(
-                        &request.request_id,
-                        &crate::adapter::opencode::login::LoginState {
-                            state: "failed",
-                            url: String::new(),
-                            user_code: String::new(),
-                            expires_at_ms: 0,
-                            account_label: String::new(),
-                            reason: "server_error",
-                        },
-                    )),
-                }
+                } else {
+                    LoginState::terminal("failed", "server_error")
+                };
+                self.login_outbound
+                    .push_back(opencode_login_message(id, &reply));
             }
             Some(Down::CancelOpencodeLogin(request)) if self.opencode_login_enabled => {
-                // Отменить можно только идущую попытку с тем же запросом; её
-                // исход задача сообщит сама.
-                if !self.login.cancel(&request.request_id)
-                    && self.login_outbound.len() < MAX_PENDING_INSTRUCTIONS
-                {
+                // Отмена идущей попытки не зависит от окна отказов. Её исход
+                // задача сообщит сама, в том числе при гонке с успешным входом.
+                if !self.login.cancel(&request.request_id) {
+                    if self.login_outbound.len() >= 2 * MAX_PENDING_INSTRUCTIONS {
+                        self.ignored("login_cancel_full");
+                        return Ok(());
+                    }
                     self.login_outbound.push_back(opencode_login_message(
                         &request.request_id,
-                        &crate::adapter::opencode::login::LoginState {
-                            state: "cancelled",
-                            url: String::new(),
-                            user_code: String::new(),
-                            expires_at_ms: 0,
-                            account_label: String::new(),
-                            reason: "cancelled",
-                        },
+                        &crate::adapter::opencode::login::LoginState::terminal(
+                            "cancelled",
+                            "cancelled",
+                        ),
                     ));
                 }
             }

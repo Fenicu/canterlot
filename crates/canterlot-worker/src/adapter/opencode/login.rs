@@ -74,7 +74,7 @@ impl LoginState {
         }
     }
 
-    fn terminal(state: &'static str, reason: &'static str) -> Self {
+    pub(crate) fn terminal(state: &'static str, reason: &'static str) -> Self {
         Self {
             state,
             url: String::new(),
@@ -109,9 +109,10 @@ pub struct Login {
 #[derive(Default)]
 struct Shared {
     running: Option<Running>,
+    attempts: usize,
     /// Последнее состояние попытки: его переотправляет новое соединение.
     current: Option<Update>,
-    subscribers: Vec<mpsc::UnboundedSender<Update>>,
+    subscribers: Vec<mpsc::Sender<Update>>,
 }
 
 struct Running {
@@ -125,6 +126,8 @@ struct Running {
 pub enum Started {
     /// Попытка с этим запросом уже идёт; состояние — последнее, что она сообщила.
     Running(Option<LoginState>),
+    /// Замена уже ждёт остановки сервера или нет места для её ответов.
+    Busy,
     /// Открыта новая попытка; состояние придёт обновлением.
     Started,
 }
@@ -133,7 +136,7 @@ pub enum Started {
 pub struct Connection {
     /// Последнее состояние попытки: новое соединение переотправляет его хабу.
     pub current: Option<Update>,
-    updates: mpsc::UnboundedReceiver<Update>,
+    updates: mpsc::Receiver<Update>,
 }
 
 impl Connection {
@@ -166,8 +169,9 @@ impl Login {
 
     /// Подписка на попытку. Соединение забирает последнее состояние и все следующие.
     pub fn connect(&self) -> Connection {
-        let (sender, updates) = mpsc::unbounded_channel();
+        let (sender, updates) = mpsc::channel(16);
         let mut shared = self.shared.lock().expect("login lock");
+        shared.subscribers.retain(|tx| !tx.is_closed());
         shared.subscribers.push(sender);
         let current = shared.current.clone();
         drop(shared);
@@ -189,6 +193,18 @@ impl Login {
             let state = shared.current.as_ref().map(|update| update.state.clone());
             return Started::Running(state);
         }
+        // Одновременно живут сервер и максимум одна его замена. Под блокировкой
+        // оставляем место для pending и одного исхода. После replace обновления
+        // старой попытки отсечёт publish, даже если сервер ещё завершается.
+        if shared.attempts >= 2
+            || shared
+                .subscribers
+                .iter()
+                .any(|tx| !tx.is_closed() && tx.capacity() < 2)
+        {
+            return Started::Busy;
+        }
+        shared.attempts += 1;
         let (cancel, cancel_rx) = watch::channel(false);
         let finished = Arc::new(tokio::sync::Notify::new());
         let previous = shared.running.replace(Running {
@@ -261,11 +277,12 @@ impl Login {
         shared.current = Some(update.clone());
         shared
             .subscribers
-            .retain(|sender| sender.send(update.clone()).is_ok());
+            .retain(|sender| sender.try_send(update.clone()).is_ok());
     }
 
     fn finish(&self, request_id: &str) {
         let mut shared = self.shared.lock().expect("login lock");
+        shared.attempts -= 1;
         if shared
             .running
             .as_ref()
