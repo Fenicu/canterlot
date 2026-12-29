@@ -1,3 +1,4 @@
+import type { Locator, Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { FakeHub, FakeHubApi, seedMachine } from '../../testing/fake-hub';
 import { installChatRoutes } from '../../testing/fake-hub/http-playwright';
@@ -14,7 +15,7 @@ test.use({ reducedMotion: 'reduce' });
 const OWNER = '00000000-0000-4000-8000-0000000000d1';
 
 /** Касание с инерцией через CDP: есть только в Chromium. */
-async function swipe(page: import('@playwright/test').Page, direction: 'up' | 'down', distance = 1100): Promise<void> {
+async function swipe(page: import('@playwright/test').Page, direction: 'up' | 'down', distance = 1100, during?: () => void): Promise<void> {
   const cdp = await page.context().newCDPSession(page);
   try {
     const box = await page.locator('.feed').boundingBox();
@@ -29,7 +30,8 @@ async function swipe(page: import('@playwright/test').Page, direction: 'up' | 'd
         type: 'touchMove',
         touchPoints: [{ x, y: startY + ((endY - startY) * i) / steps, id: 1 }]
       });
-      await page.waitForTimeout(16);
+      if (i === steps / 2) during?.();
+      await frames(page, 1);
     }
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
   } finally {
@@ -160,10 +162,20 @@ async function returnToBottom(
   // раскладку (команда меряет ширину). Замеряемый возврат идёт уже без этих
   // переходных скачков: видна только работа замера идущего хвоста.
   for (let i = 0; i < 8; i += 1) await away();
-  // Инерция прошлого жеста ещё тянет вверх: программный прыжок вниз ждёт её конца.
-  await page.waitForTimeout(1200);
-  await feed.evaluate((el) => {
-    el.scrollTop = el.scrollHeight;
+  // Ждём окончания инерции и замера растущего хвоста. Если прыгнуть
+  // перед замером, к событию scroll низ успеет отъехать на целую дельту.
+  await feed.evaluate(async (el) => {
+    let top = el.scrollTop;
+    let height = el.scrollHeight;
+    let changes = 0;
+    while (changes < 3) {
+      await new Promise(requestAnimationFrame);
+      if (el.scrollTop !== top || el.hasAttribute('data-paging')) changes = 0;
+      else if (el.scrollHeight > height) changes++;
+      top = el.scrollTop;
+      height = el.scrollHeight;
+    }
+    el.scrollTop = height;
   });
   await expect.poll(async () => feed.evaluate((el) => el.hasAttribute('data-pinned')), { timeout: 15_000 }).toBe(true);
 
@@ -288,13 +300,13 @@ const COLLAPSE_TEXT = (n: number): string =>
 
 interface CollapsingTail {
   feed: import('@playwright/test').Locator;
-  stop: () => void;
+  grow: () => void;
   finish: () => void;
 }
 
 /**
  * Хвост хода как у владельца: живое рассуждение, длинный итог под ним и идущий
- * вызов Bash с тикающим счётчиком. Рассуждение дописывается каждые 90 мс, итог
+ * вызов Bash с тикающим счётчиком. Рассуждение дописывается во время жеста, итог
  * и вызов уже на месте.
  */
 async function bootCollapsingTail(page: import('@playwright/test').Page, viewport: { width: number; height: number }): Promise<CollapsingTail> {
@@ -364,21 +376,18 @@ async function bootCollapsingTail(page: import('@playwright/test').Page, viewpor
 
   // Живой поток мыслей: без него пустое рассуждение — шум и не рисуется.
   let rev = 0;
-  const growth = setInterval(() => {
-    try {
-      rev += 1;
-      const append = [`Поток ${rev}.1: думаю над модулем.`, `Поток ${rev}.2: смотрю связи.`].join('\n');
-      for (const thinkId of thinkIds) {
-        hub.append(scope, { kind: 'block_delta', conversation_id: id, payload: { block_id: thinkId, base_rev: rev - 1, rev, append: `${append}\n` } });
-      }
-      hub.flush();
-    } catch {
-      // Тест уже завершается.
+  function grow() {
+    rev += 1;
+    const append = rev === 1 ? 'Начинаю проверку.\n' : COLLAPSE_TEXT(rev);
+    for (const thinkId of thinkIds) {
+      hub.append(scope, { kind: 'block_delta', conversation_id: id, payload: { block_id: thinkId, base_rev: rev - 1, rev, append } });
     }
-  }, 90);
+    hub.flush();
+  }
+  grow();
   return {
     feed,
-    stop: () => clearInterval(growth),
+    grow,
     finish: () => {
       thinkIds.forEach((thinkId, n) => {
         const text = COLLAPSE_TEXT(n);
@@ -393,79 +402,230 @@ async function bootCollapsingTail(page: import('@playwright/test').Page, viewpor
   };
 }
 
-test('спуск к низу во время хода: схлопывание выше не возвращает ленту', async ({ page }, testInfo) => {
-  test.setTimeout(120_000);
-  // Владелец почти у низа спускается колесом, пока идёт ход. В середине спуска
-  // рассуждение выше окна заканчивается и складывается строкой: усадка не должна
-  // возвращать ленту к месту, откуда жест начался, — жест доводит ленту до низа.
-  const tail = await bootCollapsingTail(page, { width: 1440, height: 900 });
-  try {
-    const box = await tail.feed.boundingBox();
-    if (!box) throw new Error('Лента не видна');
-    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
-    // Владелец уходит вверх настоящим жестом, пока зазор не станет около полутора экранов.
-    for (let i = 0; i < 12; i += 1) {
-      const gap = await tail.feed.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
-      if (gap >= 1400) break;
-      await page.mouse.wheel(0, -300);
-      await page.waitForTimeout(250);
-    }
-    const staged = await tail.feed.evaluate((el) => Math.round(el.scrollHeight - el.clientHeight - el.scrollTop));
-    testInfo.attach('staged', { body: `gap=${staged}`, contentType: 'text/plain' });
+for (const direction of [1, -1]) {
+  test(`${direction > 0 ? 'спуск к низу' : 'подъём'} во время хода: рост и схлопывание выше сохраняют строку`, async ({ page }) => {
+    const tail = await bootCollapsingTail(page, { width: 1440, height: 900 });
+    const { feed } = tail;
+    const windows = feed.locator('[data-role="reasoning-window"]');
+    await expect(windows).toHaveCount(3);
+    const gap = () => feed.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+    await wheel(page, direction > 0 ? -600 : -200);
+    await expect(feed).not.toHaveAttribute('data-pinned', '');
+    await frames(page, 4);
+    const trace = await trackLines(feed);
+    await gesture(page, direction * 100, tail.grow);
+    await expect(feed.locator('[data-role="reasoning-window"][data-clipped]')).toHaveCount(3);
+    await gesture(page, direction * 100, tail.finish);
+    await expect(windows).toHaveCount(0);
+    await frames(page, 35);
+    const result = await trace.jsonValue();
+    await test.info().attach('collapse', { body: JSON.stringify(result), contentType: 'application/json' });
+    expect(result.growth).toBeGreaterThan(100);
+    expect(result.collapse).toBeGreaterThan(120);
+    expect(direction > 0 ? result.down : result.up).toBeGreaterThan(100);
+    expect(result.samples).toBeGreaterThan(5);
+    expect(result.lost).toBe(0);
+    expect(result.drift).toBeLessThan(2);
+    await reachEdge(page, feed, 1);
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await expect(feed).toHaveAttribute('data-pinned', '');
+  });
+}
 
-    await page.evaluate(() => {
-      const el = document.querySelector('.feed') as HTMLElement;
-      const events: Array<{ t: number; top: number }> = [];
-      const t0 = performance.now();
-      (window as unknown as { __events: unknown }).__events = events;
-      el.addEventListener('scroll', () => events.push({ t: Math.round(performance.now() - t0), top: el.scrollTop }), { passive: true });
-    });
+async function frames(page: Page, count: number): Promise<void> {
+  await page.evaluate(async (n) => {
+    for (let i = 0; i < n; i++) await new Promise(requestAnimationFrame);
+  }, count);
+}
 
-    // Спуск тачпадом: мелкие тики без пауз на инерцию. Когда до низа остаётся
-    // меньше 850px, рассуждение заканчивается и складывается строкой выше окна:
-    // это усадка, а не жест владельца. Дальше — ещё семь тиков к низу.
-    let finalized = false;
-    let after = -1;
-    for (let i = 0; i < 24 && after !== 0; i += 1) {
-      await page.mouse.wheel(0, 150);
-      await page.waitForTimeout(100);
-      if (!finalized) {
-        const gap = await tail.feed.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
-        if (gap < 850) {
-          finalized = true;
-          after = 7;
-          tail.finish();
-        }
-      } else {
-        after -= 1;
-      }
-    }
-    await page.waitForTimeout(2000);
-    const events = await page.evaluate(() => (window as unknown as { __events: Array<{ t: number; top: number }> }).__events);
-    const end = await tail.feed.evaluate((el) => ({
-      top: Math.round(el.scrollTop),
-      gap: Math.round(el.scrollHeight - el.clientHeight - el.scrollTop),
-      pinned: el.hasAttribute('data-pinned')
-    }));
-    let against = 0;
-    let maxAgainst = 0;
-    for (let i = 1; i < events.length; i += 1) {
-      const step = events[i]!.top - events[i - 1]!.top;
-      if (step < -2) {
-        against += 1;
-        maxAgainst = Math.max(maxAgainst, -step);
-      }
-    }
-    testInfo.attach('scroll-trace', {
-      body: [`events=${events.length} against=${against} maxAgainst=${Math.round(maxAgainst)} end=${JSON.stringify(end)}`,
-        ...events.map((e) => `t=${e.t} top=${Math.round(e.top)}`)].join('\n'),
-      contentType: 'text/plain'
-    });
-    expect(against, 'схлопывание не возвращает ленту против жеста').toBe(0);
-    expect(maxAgainst, 'нет рывков против жеста').toBeLessThanOrEqual(100);
-    expect(end.gap, 'лента доходит до низа').toBeLessThanOrEqual(48);
-    expect(end.pinned, 'низ прижат').toBe(true);
-  } finally {
-    tail.stop();
+async function history(page: Page, grouped: boolean) {
+  const hub = new FakeHub();
+  const api = new FakeHubApi(hub);
+  seedMachine(api, { id: 'workstation', name: 'workstation', harnesses: [] });
+  const id = seedConversation(api, { title: 'Прокрутка истории' });
+  const seed = new Feed(api, Date.now() - 3_600_000);
+  const answer = api.id();
+  for (let i = 0; i < (grouped ? 58 : 20); i++) {
+    if (!grouped || i === 0) seed.input(`Задача ${i}`);
+    const run = grouped ? answer : api.id();
+    const length = grouped || i >= 10 ? 1 : [1, 3, 10, 2, 14][i % 5]!;
+    seed.text(run, Array.from({ length }, (_, j) =>
+      `Шаг ${i}.${j}. ${'Проверяю связи модуля и записываю результаты. '.repeat(1 + i % 4)}`).join('\n\n'));
+    seed.call(run, `check-${i}`, 'Bash', { command: `check ${i}` }, 'ok');
   }
-});
+  api.histories.set(id, seed.items);
+  api.bindConversation(id);
+  const scope = `conversation:${id}`;
+  hub.reach(scope, String(seed.seq));
+  await installChatRoutes(page, hub, api, OWNER);
+  await page.goto(`/c/${id}`);
+  const feed = page.locator('.feed');
+  await expect(feed.locator('.entry').last()).toBeVisible();
+  await frames(page, 5);
+  const run = api.id();
+  function append(label: string) {
+    const block_id = api.id();
+    const text = Array.from({ length: 6 }, (_, j) => `${label} ${j}. Проверка закончилась успешно.`).join('\n\n');
+    api.blocks.set(block_id, { text, rev: 1, state: 'final' });
+    hub.append(scope, { kind: 'block_started', conversation_id: id,
+      payload: { block_id, rev: 0, kind: 'text', input_command_id: run, parent_block_id: null, agent: 'orchestrator', model: 'opus', tool_name: null, summary: null, approved_by: null } });
+    hub.append(scope, { kind: 'block_final', conversation_id: id,
+      payload: { block_id, rev: 1, text, checksum: createHash('sha256').update(text).digest('hex'), text_omitted: false, summary: null } });
+    hub.flush();
+  }
+  return { feed, append, total: seed.items.length };
+}
+
+// Берём фрагмент текста в окне. Из полного хода вычитаем записи приложения,
+// чтобы сравнить движение той же строки на экране с действительным жестом.
+async function trackLines(feed: Locator) {
+  return feed.evaluateHandle((el) => {
+    let written = 0;
+    const top = Object.getOwnPropertyDescriptor(Element.prototype, 'scrollTop')!;
+    Object.defineProperty(el, 'scrollTop', {
+      configurable: true,
+      get: () => top.get!.call(el),
+      set(value) {
+        const before = el.scrollTop;
+        top.set!.call(el, value);
+        written += el.scrollTop - before;
+      }
+    });
+    const trace = { drift: 0, lost: 0, samples: 0, up: 0, down: 0, growth: 0, collapse: 0 };
+    let last = el.scrollTop;
+    let previous: { range: Range; index: number; y: number } | undefined;
+    function sample() {
+      const travel = el.scrollTop - last - written;
+      trace.up += Math.max(0, -travel);
+      trace.down += Math.max(0, travel);
+      if (previous) {
+        const line = previous.range.getClientRects()[previous.index];
+        if (line) {
+          const drift = line.top - previous.y + travel;
+          trace.drift = Math.max(trace.drift, Math.abs(drift));
+          trace.growth += Math.max(0, drift + written);
+          trace.collapse += Math.max(0, -drift - written);
+          trace.samples++;
+        } else trace.lost++;
+      }
+      last = el.scrollTop;
+      written = 0;
+      previous = undefined;
+      const bounds = el.getBoundingClientRect();
+      for (const p of el.querySelectorAll('.flow > .row .text.prose p, .flow > .row .bubble')) {
+        const box = p.getBoundingClientRect();
+        if (box.bottom < bounds.top + 40 || box.top > bounds.bottom) continue;
+        const range = document.createRange();
+        range.selectNodeContents(p);
+        const lines = [...range.getClientRects()];
+        const index = lines.findIndex((r) => r.top >= bounds.top + 40 && r.bottom <= bounds.bottom);
+        if (index < 0) continue;
+        previous = { range, index, y: lines[index]!.top };
+        break;
+      }
+      requestAnimationFrame(sample);
+    }
+    sample();
+    return trace;
+  });
+}
+
+async function gesture(page: Page, dy: number, during?: () => void) {
+  if (page.context().browser()?.browserType().name() === 'chromium') {
+    await swipe(page, dy < 0 ? 'down' : 'up', Math.abs(dy), during);
+  } else {
+    await wheel(page, dy);
+    if (during) {
+      // Колесо продолжает движение после первого тика, как тачпад.
+      await frames(page, 3);
+      during();
+      await wheel(page, dy);
+    }
+  }
+  await frames(page, 3);
+}
+
+async function reachEdge(page: Page, feed: Locator, direction: number) {
+  for (let i = 0; i < 20; i++) {
+    await wheel(page, direction * 2500);
+    await frames(page, 3);
+    if (await feed.evaluate((el, down) => down ? el.hasAttribute('data-pinned') : el.scrollTop === 0, direction > 0)) return;
+  }
+}
+
+for (const grouped of [false, true]) {
+  test(grouped ? 'страница внутри одного ответа сохраняет строку' : 'замер старых строк сохраняет движение', async ({ page }) => {
+    const { feed, total } = await history(page, grouped);
+    await wheel(page, -100);
+    await expect(feed).not.toHaveAttribute('data-pinned', '');
+    await feed.evaluate((el, single) => {
+      el.scrollTop = single ? 350 : el.querySelector('.pad')!.getBoundingClientRect().height + 1.5 * el.clientHeight + 200;
+    }, grouped);
+    await frames(page, 4);
+    const trace = await trackLines(feed);
+    for (let i = 0; i < (grouped ? 1 : 10); i++) await gesture(page, -440);
+    if (grouped) await expect(feed).toHaveAttribute('data-loaded', String(total));
+    await frames(page, 35);
+    const result = await trace.jsonValue();
+    await test.info().attach('history', { body: JSON.stringify(result), contentType: 'application/json' });
+    expect(result.up).toBeGreaterThan(grouped ? 250 : 1500);
+    expect(result.samples).toBeGreaterThan(5);
+    expect(result.growth).toBeGreaterThan(grouped ? 2500 : 500);
+    expect(result.lost).toBe(0);
+    expect(result.drift).toBeLessThan(2);
+    if (grouped) {
+      await reachEdge(page, feed, -1);
+      await expect.poll(() => feed.evaluate((el) => el.scrollTop)).toBe(0);
+      await expect(feed.getByText('Задача 0')).toBeInViewport();
+    }
+    await reachEdge(page, feed, 1);
+    await expect(feed).toHaveAttribute('data-pinned', '');
+  });
+}
+
+for (const mode of ['въезд', 'покой', 'без движения'] as const) {
+  test(`слежение после касания или колеса вниз: ${mode}`, async ({ page, browserName }) => {
+    if (mode !== 'без движения') await page.emulateMedia({ reducedMotion: 'no-preference' });
+    const { feed, append } = await history(page, false);
+    const box = (await feed.boundingBox())!;
+    const x = box.x + box.width / 2;
+    const y = box.y + box.height / 2;
+    await page.mouse.move(x, y);
+    const interrupt = mode === 'въезд';
+    // Фиксируем сдвиг до обработчика ленты, который его сразу снимет.
+    await feed.evaluate((el, touch) => {
+      el.addEventListener(touch ? 'touchstart' : 'wheel', () => {
+        el.dataset.interrupted = String(!!el.querySelector('.row[style*="translate3d"]'));
+      }, { once: true, passive: true, capture: true });
+    }, browserName === 'chromium');
+    append('Первая часть');
+    if (mode !== 'без движения') await page.waitForFunction(() => document.querySelector('.feed .row[style*="translate3d"]'));
+    if (!interrupt) {
+      await expect(feed.getByText(/Первая часть 5/)).toBeVisible();
+      await expect(feed.locator('.row[style*="translate3d"]')).toHaveCount(0);
+    }
+    if (browserName === 'chromium') await page.touchscreen.tap(x, y);
+    else await page.mouse.wheel(0, 40);
+    await expect(feed).toHaveAttribute('data-interrupted', String(interrupt));
+    const gap = () => feed.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+    await test.info().attach('gap', { body: String(await gap()), contentType: 'text/plain' });
+    await expect(feed).toHaveAttribute('data-pinned', '');
+    if (!interrupt) await frames(page, 35);
+    append('Вторая часть');
+    await expect(feed.getByText(/Вторая часть 5/)).toBeVisible();
+    await expect(feed).toHaveAttribute('data-pinned', '');
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+    await gesture(page, -200);
+    await expect(feed).not.toHaveAttribute('data-pinned', '');
+    append('Третья часть');
+    await expect(feed.getByText(/Третья часть 5/)).toBeVisible();
+    expect(await gap()).toBeGreaterThan(150);
+    await expect(feed).not.toHaveAttribute('data-pinned', '');
+    await reachEdge(page, feed, 1);
+    await expect(feed).toHaveAttribute('data-pinned', '');
+    await frames(page, 35);
+    append('Конец');
+    await expect(feed.getByText(/Конец 5/)).toBeVisible();
+    await expect.poll(gap).toBeLessThanOrEqual(1);
+  });
+}

@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ScrollController } from "#lib/timeline/scrollController.js";
+import { viewAnchor } from "#lib/timeline/virtual.js";
 
 /** Прокручиваемый узел с настраиваемой геометрией: браузер сам прижимает scrollTop к пределу. */
 function scroller(content: number, view: number, top = 0) {
@@ -271,4 +272,85 @@ describe("timeline/ScrollController", () => {
     view.emit("touchend");
     expect(controller.pinned).toBe(true);
   });
+
+  it.each(["touchstart", "wheel"])("resumes following after %s absorbs a shift without moving up", (event) => {
+    vi.useFakeTimers({ toFake: ["performance", "requestAnimationFrame", "setTimeout", "clearTimeout"] });
+    const view = scroller(1200, 500, 700);
+    let offset = 180;
+    const controller = new ScrollController(view.el, {
+      onInterrupt: () => {
+        controller.absorbShift(offset);
+        offset = 0;
+      },
+    });
+    view.emit(event);
+    view.fire();
+    expect(view.el.scrollTop).toBe(520);
+    if (event === "touchstart") view.emit("touchend");
+    else view.scroll(560);
+    expect(controller.pinned).toBe(true);
+    (view.el as unknown as { scrollHeight: number }).scrollHeight = 1300;
+    controller.onContentChange("tail-growth");
+    vi.advanceTimersByTime(600);
+    expect(view.el.scrollTop).toBe(800);
+    expect(controller.showJump).toBe(false);
+    controller.destroy();
+  });
+
+  it("preserves upward travel already applied before the interrupt and scroll events", () => {
+    const view = scroller(1200, 500, 700);
+    const controller = new ScrollController(view.el, {
+      onInterrupt: () => controller.absorbShift(180),
+    });
+    view.el.scrollTop = 610;
+    view.emit("wheel");
+    view.fire();
+    expect(view.el.scrollTop).toBe(430);
+    expect(controller.pinned).toBe(false);
+    controller.destroy();
+  });
+
+  it("keeps a real upward movement after absorption and follows again on return", () => {
+    vi.useFakeTimers({ toFake: ["performance", "requestAnimationFrame", "setTimeout", "clearTimeout"] });
+    const view = scroller(1200, 500, 700);
+    const controller = new ScrollController(view.el);
+    view.emit("touchstart");
+    controller.absorbShift(180);
+    view.scroll(450);
+    view.emit("touchend");
+    controller.onContentChange("content");
+    vi.advanceTimersByTime(600);
+    expect(controller.pinned).toBe(false);
+    expect(view.el.scrollTop).toBe(450);
+    view.scroll(700);
+    expect(controller.pinned).toBe(true);
+    controller.release();
+    controller.absorbShift(10);
+    view.fire();
+    expect(controller.pinned).toBe(false);
+    controller.destroy();
+  });
+});
+
+it("tracks the visible paragraph inside an answer in content coordinates", () => {
+  const feed = document.createElement("div");
+  feed.getBoundingClientRect = () => new DOMRect(0, 0, 320, 350);
+  function child(parent: HTMLElement, y: number, height: number, tag = "div") {
+    const node = document.createElement(tag);
+    parent.append(node);
+    node.getBoundingClientRect = () => new DOMRect(0, y - feed.scrollTop, 320, height);
+    return node;
+  }
+  const row = child(feed, 0, 1000);
+  row.dataset.key = "answer";
+  const entry = child(row, 200, 800);
+  entry.dataset.key = "text";
+  const text = child(entry, 200, 800);
+  text.className = "text prose";
+  child(text, 200, 250, "p");
+  child(text, 450, 550, "p");
+  feed.scrollTop = 500;
+  expect(viewAnchor(feed)).toMatchObject({ key: "text", row: "answer", offset: 450 });
+  feed.scrollTop = 620;
+  expect(viewAnchor(feed)?.offset).toBe(450);
 });

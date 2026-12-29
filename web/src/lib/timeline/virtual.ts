@@ -117,11 +117,15 @@ export interface OutputScroll {
 }
 
 export interface ViewAnchor {
-  /** Самая глубокая строка, которую пересекает верхний край окна. */
+  /** Запись с читаемым текстом или ближайшая к верхнему краю окна. */
   key: string;
   /** Её строка ленты: без неё положение восстанавливается по высотам. */
   row: string;
-  top: number;
+  /** Видимый абзац или сама запись. При перемонтаже остаётся отступ от её начала. */
+  node: HTMLElement;
+  inset: number;
+  /** Координата внутри ленты. Прокрутка её не меняет, вставка выше — меняет. */
+  offset: number;
 }
 
 /**
@@ -144,7 +148,7 @@ export function liveTailKey(
 }
 
 export function viewAnchor(el: HTMLElement): ViewAnchor | null {
-  const edge = el.getBoundingClientRect().top;
+  const { top: edge, bottom } = el.getBoundingClientRect();
   let best: HTMLElement | null = null;
   let row: HTMLElement | null = null;
   for (const node of el.querySelectorAll<HTMLElement>('[data-key]')) {
@@ -157,7 +161,22 @@ export function viewAnchor(el: HTMLElement): ViewAnchor | null {
     row ??= node;
   }
   if (!best || !row) return null;
-  return { key: best.dataset.key ?? '', row: row.dataset.key ?? '', top: best.getBoundingClientRect().top - edge };
+  // Верх окна может пересекать сворачивающийся шаг. Держим видимый
+  // абзац того же ответа, даже если его запись начинается ниже шага.
+  for (let entry: Element | null = best; entry && row.contains(entry); entry = entry.nextElementSibling) {
+    const start = entry.getBoundingClientRect().top;
+    if (start >= bottom) break;
+    const key = entry.getAttribute('data-key');
+    if (!key) continue;
+    for (const node of entry.querySelectorAll<HTMLElement>(':scope > .text.prose p')) {
+      const rect = node.getBoundingClientRect();
+      if (rect.top >= bottom) break;
+      if (rect.bottom <= edge) continue;
+      return { key, row: row.dataset.key ?? '', node, inset: rect.top - start, offset: rect.top - edge + el.scrollTop };
+    }
+  }
+  const offset = best.getBoundingClientRect().top - edge + el.scrollTop;
+  return { key: best.dataset.key ?? '', row: row.dataset.key ?? '', node: best, inset: 0, offset };
 }
 
 export function captureAnchor(ix: HeightIndex, keys: string[], scrollTop: number): Anchor | null {
