@@ -2113,3 +2113,25 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+pub(crate) mod sweep_faults {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL: Cell<(bool, bool)> = const { Cell::new((false, false)) };
+    }
+
+    pub fn set(expire: bool, side: bool) {
+        FAIL.set((expire, side));
+    }
+
+    pub fn check(expire: bool) -> Result<(), sqlx::Error> {
+        let (first, second) = FAIL.get();
+        let fail = if expire { first } else { second };
+        if fail {
+            return Err(sqlx::Error::Protocol("synthetic sweep failure".into()));
+        }
+        Ok(())
+    }
+}

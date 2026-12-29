@@ -817,6 +817,8 @@ async fn release_one(pool: &PgPool, id: Uuid, owner_id: Uuid) -> Result<(), sqlx
 }
 
 async fn stop_idle(pool: &PgPool, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    #[cfg(test)]
+    crate::scheduler::sweep_faults::check(false)?;
     let cutoff = now - chrono::TimeDelta::minutes(30);
     let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "select c.id, c.owner_id

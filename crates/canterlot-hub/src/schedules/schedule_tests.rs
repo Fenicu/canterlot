@@ -3430,3 +3430,95 @@ async fn public_create_update_wrappers_keep_embedded_go_intent_and_reject_confli
     assert_eq!(cleared.go_account, None);
     Ok(())
 }
+
+async fn sweep_progress(expire: bool, side: bool) -> TestResult {
+    use crate::scheduler::{NewScheduled, schedule_message, sweep_faults};
+
+    let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
+    sqlx::query("insert into push_settings(waiting,turn_finished,failures) values(false,false,true)")
+        .execute(&f.pool)
+        .await?;
+    let id = create(
+        &f,
+        ScheduleTarget::ExistingSession {
+            conversation_id: f.seed.conversation_id,
+        },
+        ScheduleGoIntent::Absent,
+        false,
+    )
+    .await?;
+    let now = at(0);
+    let other = testkit::seed_conversation(&f.pool, f.owner(), f.machine()).await;
+    let message = schedule_message(
+        &f.pool,
+        f.owner(),
+        "sweep-progress",
+        NewScheduled {
+            conversation_id: other,
+            run_at: now + TimeDelta::seconds(2),
+            content: vec![crate::delivery::ContentBlock::Text {
+                text: "delayed".into(),
+            }],
+            attachment_ids: vec![],
+        },
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    sweep_faults::set(expire, side);
+    let run_id = due_and_tick(&f, id, now + TimeDelta::seconds(3)).await?;
+    wait_state(&f.pool, run_id, "started").await;
+    let alerts = || {
+        sqlx::query_scalar::<_, String>(
+            "select payload->>'service' from owner_pushes where payload->>'code'='service_failure'
+             order by 1",
+        )
+        .fetch_all(&f.pool)
+    };
+    assert!(alerts().await?.is_empty());
+    for seconds in [5, 6] {
+        f.scheduler.tick(now + TimeDelta::seconds(seconds)).await?;
+    }
+    let counts: (i64, i64, i64) = sqlx::query_as(
+        "select (select count(*) from schedule_runs where schedule_id=$1),
+                (select count(*) from inputs where conversation_id=$2),
+                (select count(*) from inputs where idempotency_key=$3)",
+    )
+    .bind(id)
+    .bind(f.seed.conversation_id)
+    .bind(format!("sched:{}", message.id))
+    .fetch_one(&f.pool)
+    .await?;
+    assert_eq!(counts, (1, 1, 1));
+    let mut expected = Vec::new();
+    if expire {
+        expected.push("expire_pending");
+    }
+    if side {
+        expected.push("side_sweep");
+    }
+    assert_eq!(alerts().await?, expected);
+    sweep_faults::set(false, false);
+    f.scheduler.tick(now + TimeDelta::seconds(7)).await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn sweep_progress_control() -> TestResult {
+    sweep_progress(false, false).await
+}
+
+#[tokio::test]
+async fn sweep_progress_expire() -> TestResult {
+    sweep_progress(true, false).await
+}
+
+#[tokio::test]
+async fn sweep_progress_side() -> TestResult {
+    sweep_progress(false, true).await
+}
+
+#[tokio::test]
+async fn sweep_progress_both() -> TestResult {
+    sweep_progress(true, true).await
+}

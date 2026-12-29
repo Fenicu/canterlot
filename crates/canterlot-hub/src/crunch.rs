@@ -7850,6 +7850,8 @@ pub(crate) async fn clear_resume_in_tx(
 }
 
 pub(crate) async fn expire_pending(pool: &PgPool, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
+    #[cfg(test)]
+    crate::scheduler::sweep_faults::check(true)?;
     let ids: Vec<Uuid> = sqlx::query_scalar("select id from conversations where resume_pending and resume_pending_until <= $1 order by id").bind(now).fetch_all(pool).await?;
     for id in ids {
         crate::db::in_tx(pool, move |conn| {
