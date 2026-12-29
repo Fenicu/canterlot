@@ -28,10 +28,16 @@ async fn input_is_not_transmitted_until_all_attachments_published() {
 #[ignore = "запускается под strace из execution_directory_parents_are_synced_before_ownership_and_readiness"]
 async fn transmission_waits_for_attachments_under_strace() {
     let pool = canterlot_hub::testkit::db().await;
-    transmission_waits_for_attachments(pool).await;
+    let f = transmission_waits_for_attachments(pool).await;
+    until_within(WAIT, "both AttachmentReady records", async || {
+        shipped_ready(&f).len() >= 2
+    })
+    .await;
+    // Метка в трассе связывает наблюдение хаба с каталогом именно этого исполнения.
+    fs::create_dir(f.exec_dir().join(".ready-observed")).expect("mark observed readiness");
 }
 
-async fn transmission_waits_for_attachments(pool: PgPool) {
+async fn transmission_waits_for_attachments(pool: PgPool) -> Fixture {
     let f = Fixture::new(&pool).await;
     let first = f.ready(&vec![3; 1024 * 1024]).await;
     let second = f.ready(&vec![7; 1024 * 1024]).await;
@@ -45,6 +51,7 @@ async fn transmission_waits_for_attachments(pool: PgPool) {
     release.send(()).unwrap();
     f.accepted(&input).await;
     assert!(f.published(first).exists() && f.published(second).exists());
+    f
 }
 
 #[tokio::test]
@@ -580,8 +587,13 @@ fn execution_directory_parents_are_synced_before_ownership_and_readiness() {
             "-f",
             "-qq",
             "-yy",
+            // С фильтром успешных вызовов strace печатает целые строки при завершении
+            // вызова, даже если в это время другой поток тоже пишет в трассу.
+            "-z",
+            "-s",
+            "512",
             "-e",
-            "trace=fsync,fdatasync,mkdir,rename",
+            "trace=fsync,fdatasync,mkdir,mkdirat,linkat,rename,renameat2",
             "-o",
         ])
         .arg(&trace)
@@ -593,50 +605,151 @@ fn execution_directory_parents_are_synced_before_ownership_and_readiness() {
         ])
         .status()
         .unwrap();
-    assert!(status.success());
-    let calls = fs::read_to_string(trace).unwrap();
-    let calls: Vec<_> = calls.lines().collect();
-    let execution_mkdir = calls
-        .iter()
-        .position(|line| line.contains("mkdir(") && line.contains("/store/executions/"))
-        .unwrap();
-    let line = calls[execution_mkdir];
-    let path = line.split('"').nth(1).unwrap();
-    let execution = std::path::Path::new(path);
-    let executions = execution.parent().unwrap();
-    let data = executions.parent().unwrap();
-    let synced = |path: &std::path::Path, after: usize| {
-        calls
-            .iter()
-            .enumerate()
-            .skip(after)
-            .find(|(_, line)| {
-                line.contains("fsync(") && line.contains(&format!("<{}>", path.display()))
-            })
-            .map(|(i, _)| i)
-            .expect("execution ancestor must be synced")
-    };
-    let executions_mkdir = calls
-        .iter()
-        .position(|line| {
-            line.contains("mkdir(") && line.contains(&format!("\"{}\"", executions.display()))
-        })
-        .unwrap();
-    let data_sync = synced(data, executions_mkdir);
-    let parent_sync = synced(executions, execution_mkdir);
-    let ownership = calls
+    assert!(status.success(), "traced attachment fixture failed");
+    check_publication(&fs::read_to_string(trace).expect("read publication trace"));
+}
+
+// У синтетической оснастки простые имена без запятых. Для fd из -yy важен путь,
+// а не номер: при синхронизации каталог открывается заново.
+fn successful_call(line: &str) -> Option<Vec<&str>> {
+    let (call, result) = line.rsplit_once('=')?;
+    if result.trim() != "0" {
+        return None;
+    }
+    let (prefix, args) = call.trim_end().strip_suffix(')')?.split_once('(')?;
+    let mut fields = vec![prefix.split_whitespace().next_back()?];
+    for arg in args.split(',').map(str::trim) {
+        fields.push(if let Some((_, path)) = arg.split_once('<') {
+            path.strip_suffix('>')?
+        } else {
+            arg.trim_matches('"')
+        });
+    }
+    Some(fields)
+}
+
+fn check_publication(trace: &str) {
+    let calls: Vec<_> = trace.lines().filter_map(successful_call).collect();
+    let (ready, execution) = calls
         .iter()
         .enumerate()
-        .skip(execution_mkdir)
-        .find(|(_, line)| {
-            (line.contains("fsync(") || line.contains("fdatasync("))
-                && line.contains("/store/ownership/")
+        .find_map(|(i, call)| match call.as_slice() {
+            ["mkdir", path, _] => Some((i, path.strip_suffix("/.ready-observed")?)),
+            _ => None,
         })
-        .map(|(i, _)| i)
-        .unwrap();
-    let attachment_sync = synced(&execution.join("attachments"), execution_mkdir);
-    assert!(executions_mkdir < data_sync && data_sync < execution_mkdir);
+        .expect("missing readiness marker from the traced execution");
+    let (data, id) = execution
+        .rsplit_once("/executions/")
+        .expect("readiness marker outside the execution directory");
+    let root = format!("{data}/executions");
+    let retired = format!("{data}/.retired");
+    let (publish, name) = calls
+        .iter()
+        .enumerate()
+        .find_map(|(i, call)| match call.as_slice() {
+            ["renameat2", src, name, dst, target, "RENAME_NOREPLACE"]
+                if *src == retired
+                    && name.starts_with(".new-")
+                    && *dst == root
+                    && *target == id =>
+            {
+                Some((i, *name))
+            }
+            _ => None,
+        })
+        .expect("missing no-replace publication of the traced execution");
+    let staging = format!("{retired}/{name}");
+    let witness = format!("{id}.attempt-");
+    let link = calls
+        .iter()
+        .position(|call| {
+            matches!(call.as_slice(),
+                ["linkat", dir, ".attempt", parent, key, "0"]
+                if *dir == staging && *parent == retired && key.starts_with(&witness))
+        })
+        .expect("missing preparation witness for the published directory");
+
+    let first = |args: &[&str], message: &str| {
+        calls
+            .iter()
+            .position(|call| call.starts_with(args))
+            .expect(message)
+    };
+    let synced = |path: &str, after: usize, before: usize, message: &str| {
+        assert!(
+            calls
+                .iter()
+                .enumerate()
+                .any(|(i, call)| { after < i && i < before && call.as_slice() == ["fsync", path] }),
+            "{message}"
+        );
+    };
+    let create = first(&["mkdir", &root], "missing executions directory creation");
+    let receipts = first(&["mkdirat", data, ".retired"], "missing receipts creation");
+    let prepare = first(&["mkdirat", &retired, name], "missing staging mkdirat");
+    synced(data, create, receipts, "store not synced after executions");
+    synced(&retired, receipts, prepare, "preparation marker not synced");
+    synced(data, receipts, prepare, "store not synced after receipts");
+    assert!(prepare < link, "witness precedes staging directory");
+    synced(&staging, link, publish, "staging not synced before rename");
+    synced(&retired, link, publish, "witness not synced before rename");
+
+    // Журнал общий для хранилища. В оснастке одно исполнение, поэтому берём
+    // первую запись, иначе следующая может скрыть запоздалый fsync.
+    let segments = format!("{data}/ownership/seg-");
+    let ownership = calls
+        .iter()
+        .position(|call| {
+            matches!(call.as_slice(), ["fsync" | "fdatasync", path]
+                if path.starts_with(&segments) && path.ends_with(".log"))
+        })
+        .expect("missing ownership journal sync");
+    synced(
+        &root,
+        publish,
+        ownership,
+        "destination not synced before ownership",
+    );
+    synced(
+        &retired,
+        publish,
+        ownership,
+        "source not synced before ownership",
+    );
+    synced(
+        execution,
+        publish,
+        ownership,
+        "execution not synced before ownership",
+    );
+
+    let attachments = format!("{execution}/attachments");
+    let attachment_sync = first(&["fsync", &attachments], "missing attachments sync");
     assert!(
-        execution_mkdir < parent_sync && parent_sync < ownership && ownership < attachment_sync
+        ownership < attachment_sync,
+        "attachments synced before ownership"
+    );
+    let temporary = format!("{attachments}/.tmp/");
+    let mut publications = calls.iter().enumerate().filter_map(|(i, call)| {
+        let ["rename", src, dst] = call.as_slice() else {
+            return None;
+        };
+        (src.starts_with(&temporary) && dst.rsplit_once('/')?.0 == attachments).then_some(i)
+    });
+    let first_file = publications
+        .next()
+        .expect("missing first attachment publication");
+    let second_file = publications
+        .next()
+        .expect("missing second attachment publication");
+    assert!(
+        attachment_sync < first_file,
+        "attachments not synced before first file"
+    );
+    synced(
+        &attachments,
+        second_file,
+        ready,
+        "published attachments not synced before readiness",
     );
 }
