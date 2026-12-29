@@ -39,6 +39,21 @@ async fn post(owner: &TestClient, path: &str, body: Value) -> Value {
 // Подключаем настоящую приватную очередь к тому же Control, который
 // объявил обе привязки и получил замеры. Ответы журналов даёт стенд.
 pub(super) async fn both(hub: &HubGrpc, owner: &TestClient, link: Link) -> Result {
+    selected(
+        hub,
+        owner,
+        link,
+        &[("main", "opencode"), ("secondary", "pi")],
+    )
+    .await
+}
+
+pub(super) async fn selected(
+    hub: &HubGrpc,
+    owner: &TestClient,
+    link: Link,
+    pairs: &[(&str, &str)],
+) -> Result {
     let Link {
         id,
         lease,
@@ -53,7 +68,7 @@ pub(super) async fn both(hub: &HubGrpc, owner: &TestClient, link: Link) -> Resul
         .await?;
     let ingest = Ingest::new(hub.pool.clone()).with_registry(hub.registry.clone());
     let wait = std::time::Duration::from_secs(8);
-    for (number, (label, harness)) in [(1, ("main", "opencode")), (2, ("secondary", "pi"))] {
+    for (number, &(label, harness)) in (1u64..).zip(pairs) {
         let view = inventory(owner).await;
         let choice = view["native_choices"]
             .as_array()
@@ -193,10 +208,10 @@ pub(super) async fn both(hub: &HubGrpc, owner: &TestClient, link: Link) -> Resul
     .await?;
     assert_eq!(
         charged,
-        [
-            ("main".into(), "opencode".into()),
-            ("secondary".into(), "pi".into())
-        ]
+        pairs
+            .iter()
+            .map(|(label, harness)| (label.to_string(), harness.to_string()))
+            .collect::<Vec<_>>()
     );
     Ok(())
 }

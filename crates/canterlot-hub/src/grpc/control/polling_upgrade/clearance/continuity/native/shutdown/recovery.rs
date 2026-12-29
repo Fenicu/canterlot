@@ -238,3 +238,248 @@ async fn recovery_rolls_back_if_pin_insert_writes_nothing(pool: PgPool) -> Resul
     assert_eq!(preview(&owner, "recovery").await["blockers"], json!([]));
     Ok(())
 }
+
+fn pi_report(hub: &HubGrpc, link: &Link) -> pb::MachineReport {
+    let mut catalog = hub
+        .registry
+        .native_catalog_snapshot(OWNER, SOURCE, link.id, RESTORE)
+        .unwrap()
+        .catalog;
+    catalog.entries.retain(|entry| entry.usage_source == B);
+    pb::MachineReport {
+        worker_version: "fixture".into(),
+        allowed_roots: vec!["/tmp/synthetic".into()],
+        harnesses: vec![
+            pb::HarnessInfo {
+                harness: "opencode".into(),
+                provider: "opencode".into(),
+                title: "Synthetic".into(),
+                account: "other".into(),
+                permission_modes: vec!["bypass".into()],
+                ..Default::default()
+            },
+            pb::HarnessInfo {
+                harness: "pi".into(),
+                title: "Synthetic".into(),
+                permission_modes: vec!["bypass".into()],
+                ..Default::default()
+            },
+        ],
+        go_declarations: Some(declarations()),
+        go_native_catalog: Some(catalog),
+        ..Default::default()
+    }
+}
+
+#[sqlx::test(migrations = false)]
+async fn recovery_rejects_source_round_trip_and_foreign_owner(pool: PgPool) -> Result {
+    let (hub, _scheduler, owner, _dir, link) = upgraded(&pool).await?;
+    let view = preview(&owner, "recovery").await;
+    assert_eq!(view["blockers"], json!([]));
+    let foreign = Uuid::now_v7();
+    sqlx::query("insert into owners(id) values($1)")
+        .bind(foreign)
+        .execute(&pool)
+        .await?;
+    let request = go_sources::GoConversionPreviewBody {
+        account: B.into(),
+        kind: go_sources::GoConversionKind::Recovery,
+        polling_machine_id: SOURCE,
+        legacy_scopes: vec![],
+    };
+    assert!(matches!(
+        go_sources::preview_for_owner(
+            &pool,
+            foreign,
+            &request,
+            sqlx::query_scalar("select clock_timestamp()")
+                .fetch_one(&pool)
+                .await?,
+            &hub.limits,
+            Some((&hub.registry, RESTORE))
+        )
+        .await,
+        Err(go_sources::GoSourcesError::Invalid("polling_machine"))
+    ));
+    confirm(
+        &owner.clone().without_header("Cookie"),
+        &view,
+        "anon",
+        true,
+        401,
+    )
+    .await;
+    let original = pi_report(&hub, &link);
+    let mut changed = original.clone();
+    changed.go_declarations.as_mut().unwrap().sources[1].profile_id = Uuid::now_v7().to_string();
+    publish_source(&hub, &link, changed).await?;
+    confirm(&owner, &view, "changed", true, 409).await;
+    publish_source(&hub, &link, original).await?;
+    confirm(&owner, &view, "returned", true, 409).await;
+    assert_ne!(preview(&owner, "recovery").await["status"], "ready");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select account_revision from go_profile_sources where account='secondary'"
+        )
+        .fetch_one(&pool)
+        .await?,
+        3
+    );
+    Ok(())
+}
+
+async fn scheduled(
+    hub: &HubGrpc,
+    scheduler: &GoUsageScheduler,
+    link: &mut Link,
+    expected: &[&str],
+) -> Result {
+    let at = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&hub.pool)
+        .await?;
+    let pass = scheduler.run_once(at).await?;
+    let mut seen = BTreeSet::new();
+    while let Ok(frame) = link.commands.try_recv() {
+        let Some(Msg::GoUsagePoll(poll)) = frame.msg else {
+            panic!("unexpected control frame")
+        };
+        assert!(seen.insert(poll.account.clone()));
+        let mut result = reply(&poll, at, 21);
+        if poll.account == "main" {
+            let monthly = result.success.as_mut().unwrap().monthly.as_mut().unwrap();
+            monthly.percent = Some(100);
+            monthly.status = GoUsageWindowStatus::RateLimited as i32;
+        }
+        go_usage::record_transport_reply(
+            &hub.pool,
+            &hub.registry,
+            &hub.limits,
+            RESTORE,
+            hub.go_usage_poll.as_ref().unwrap(),
+            SOURCE,
+            link.id,
+            at,
+            &result,
+        )
+        .await?;
+    }
+    assert_eq!(
+        seen.iter().map(String::as_str).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(pass.dispatched, expected.len());
+    Ok(())
+}
+
+fn exhausted(view: &Value) {
+    let a = view["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["account"] == "main")
+        .unwrap();
+    blocked(a, "catalog_missing");
+    assert_eq!(a["evidence"], "trial");
+    assert_eq!(a["windows"]["monthly"]["used_permille"], 1000);
+}
+
+fn pi_pair(view: &Value) -> &Value {
+    view["native_pairs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["usage_source"] == B)
+        .unwrap()
+}
+
+#[sqlx::test(migrations = false)]
+async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: PgPool) -> Result {
+    let (hub, scheduler, owner, _dir, link) = upgraded(&pool).await?;
+    let stale = preview(&owner, "recovery").await;
+    assert_eq!(stale["blockers"], json!([]));
+    let catalog = hub
+        .registry
+        .native_catalog_snapshot(OWNER, SOURCE, link.id, RESTORE)
+        .unwrap()
+        .catalog;
+    let pins = std::array::from_fn(|i| {
+        let entry = &catalog.entries[i];
+        (
+            Uuid::parse_str(&entry.native_profile_id).unwrap(),
+            Uuid::parse_str(&entry.native_revision).unwrap(),
+        )
+    });
+    drop(link);
+    let mut link = source_connection(&hub, true, Uuid::now_v7(), pins, false).await?;
+    publish_source(&hub, &link, pi_report(&hub, &link)).await?;
+    confirm(&owner, &stale, "reconnected", true, 409).await;
+    blocked(&preview(&owner, "recovery").await, "recovery_trial");
+    let old = connect(&hub, LEGACY, Some("owner"), true).await?;
+    age_round(&pool).await?;
+    scheduled(&hub, &scheduler, &mut link, &PAIRS).await?;
+    exhausted(&inventory(&owner).await);
+    sqlx::query("insert into go_account_permissions(owner_id,provider,account,auto_enabled,delegates_allowed)
+        values($1,'opencode','secondary',true,true)").bind(OWNER).execute(&pool).await?;
+    let view = preview(&owner, "recovery").await;
+    assert_eq!(view["blockers"], json!([]));
+    let registered = confirm(&owner, &view, "recover", true, 200).await;
+    assert!(pi_pair(&registered)["live_revision"].is_null());
+    let rights: (bool, bool, i64, i64) = sqlx::query_as(
+        "select auto_enabled,delegates_allowed,auto_epoch,delegate_epoch
+        from go_account_permissions where account='secondary'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(rights, (false, false, 1, 1));
+    assert_eq!(history(&pool).await?, (3, 2, 0, 1));
+    age_round(&pool).await?;
+    scheduled(&hub, &scheduler, &mut link, &["main"]).await?;
+    restart::retire(&hub, &owner, &link, "other", Uuid::now_v7()).await?;
+    scheduled(&hub, &scheduler, &mut link, &[]).await?;
+    restart::retire(&hub, &owner, &old, "owner", Uuid::now_v7()).await?;
+    assert!(
+        pi_pair(&inventory(&owner).await)["live_revision"].is_null(),
+        "trial must not enable the separate Pi binding"
+    );
+    scheduled(&hub, &scheduler, &mut link, &[B]).await?;
+    let ready = inventory(&owner).await;
+    exhausted(&ready);
+    let pair = pi_pair(&ready);
+    assert!(pair["live_revision"].is_string(), "{pair}");
+    assert_eq!(pair["approved"], false);
+    assert_eq!(pair["delegates_allowed"], false);
+    let res = owner
+        .send(
+            Method::PUT,
+            "/api/v1/go-accounts/native-pair",
+            Some("bind-pi"),
+            Some(json!({"action":"confirm","revision":pair["live_revision"]})),
+        )
+        .await;
+    assert_eq!(res.status.as_u16(), 204);
+    let waiting = inventory(&owner).await;
+    assert!(
+        waiting["native_choices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["revision"].is_null())
+    );
+    age_round(&pool).await?;
+    scheduled(&hub, &scheduler, &mut link, &PAIRS).await?;
+    let measured = inventory(&owner).await;
+    exhausted(&measured);
+    assert_eq!(history(&pool).await?, (3, 2, 2, 1));
+    delivery::selected(&hub, &owner, link, &[(B, "pi")]).await?;
+    let independent: bool = sqlx::query_scalar(
+        "select not exists(select from quota_turn_assignments where account='main')
+        and not exists(select from quota_pair_lifecycle where account='main')
+        and (select completion_seq=0 from go_usage_poll_state where account='main')
+        and (select count(*)=1 from go_native_owner_approvals where usage_source='secondary'
+           and state='active' and delegation_grant_id is null and owner_auto_grant_id is null)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(independent);
+    Ok(())
+}

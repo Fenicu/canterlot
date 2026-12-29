@@ -28,7 +28,7 @@ async fn restart_peer(hub: &HubGrpc, id: Uuid, account: &str) -> Result<Link> {
     Ok(link)
 }
 
-async fn retire(
+pub(super) async fn retire(
     hub: &HubGrpc,
     owner: &TestClient,
     link: &Link,
