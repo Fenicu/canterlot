@@ -54,6 +54,7 @@ mod data;
 mod go_catalog;
 mod go_native;
 mod go_poll;
+mod inbound;
 #[cfg(feature = "test-seams")]
 mod input_audit;
 
@@ -4779,396 +4780,94 @@ impl Worker {
                 }
                 message = inbound.message(), if commands.len() < 32 => {
                     let message = message.map_err(status_error)?.ok_or(WorkerError::Transport)?;
-                    match message.msg {
-                        Some(control_down::Msg::GoNativeInputReconcileRequest(_request)) => {
-                            #[cfg(feature = "test-seams")]
-                            audit.submit(_request);
-                            #[cfg(all(test, feature = "test-seams"))]
-                            audit.received(commands.len(), operation.is_some(), execution_operation.is_some());
-                        }
-                        Some(control_down::Msg::GoNativeInputProbe(probe)) => {
-                            if let Some(reply_to) = &readiness_tx {
-                                #[cfg(feature = "fault-injection")]
-                                self.probe.native_probe_received(&probe.request_id, &tx).await;
-                                #[cfg(feature = "test-seams")]
-                                audit.probe(probe, reply_to);
-                                #[cfg(not(feature = "test-seams"))]
-                                native_hub_link.try_probe(probe, reply_to);
-                            }
-                        }
-                        Some(control_down::Msg::GoNativeInputDelivery(delivery)) => {
-                            if native_probe_enabled {
-                                native_hub_link.try_input_delivery(delivery, pilot);
-                            }
-                        }
-                        // Корректная просьба старого формата не по адресу этой машины
-                        // отбрасывается без вызова источника и без разрыва связи.
-                        Some(control_down::Msg::PollLimits(request)) => {
-                            if !pilot { return Err(WorkerError::Protocol); }
-                            if (matches!(request.provider.as_str(), "opencode" | "codex" | "claude" | "pi")
-                                || request.provider == crate::machine::limits::KIMI_PROVIDER)
-                                && legacy_address_matches(&self.config, &request.provider, &request.account).is_some()
-                            {
-                                if legacy_go_gate.allows_legacy(&request.provider) {
-                                    let kind = if request.owner_refresh { PollKind::OwnerRefresh } else { PollKind::Hub };
-                                    queue_limits_poll(&mut polls, request.provider, kind);
-                                }
-                            } else {
-                                tracing::debug!(kind = "limits_poll_ignored", reason = "address", provider = %request.provider, "legacy limits poll for another address ignored");
-                            }
-                        }
-                        Some(control_down::Msg::GoUsagePoll(request)) => {
-                            let blocked = if shutdown_requested {
-                                !inspected.as_deref().is_some_and(|fence|
-                                    LegacyGoUncertain::intact(&self.config.data_dir, legacy_go_uncertain, fence))
-                            } else {
-                                legacy_blocks_account(&request.account)
-                            };
-                            if blocked {
-                                go_poll_lane.reject_legacy_conflict(request);
-                            } else {
-                                go_poll_lane.submit(request);
-                            }
-                        }
-                        Some(control_down::Msg::GoLegacyDrain(request)) if go_drain_enabled => {
-                            if valid_go_legacy_drain(&request)
-                                && request.connection_id == hello.connection_id
-                                && (if request.machine_shutdown {
-                                    shutdown_enabled && legacy_opencode_account.as_deref().unwrap_or_default() == request.account
-                                } else {
-                                    !shutdown_requested && legacy_opencode_account.as_deref() == Some(request.account.as_str())
-                                })
-                            {
-                                legacy_go_gate.apply_status(true, true);
-                                self.limits_cache.clear("opencode");
-                                if request.machine_shutdown {
-                                    shutdown_requested = true;
-                                    inspected = None;
-                                    let dir = self.config.data_dir.clone();
-                                    let expected = legacy_go_uncertain.cloned();
-                                    shutdown_fence = tokio::task::spawn_blocking(move || LegacyGoUncertain::fence(&dir,expected.as_ref()))
-                                        .await.ok().and_then(Result::ok);
-                                    if shutdown_fence.is_none() {
-                                        tracing::error!(kind="legacy_shutdown_failed", "cannot persist legacy polling shutdown");
-                                    }
-                                }
-                                pending_go_drain = Some(request);
-                                #[cfg(feature = "test-seams")]
-                                if let Some(watch) = &legacy_go_status_watch {
-                                    watch.send_replace(Some(true));
-                                }
-                            }
-                        }
-                        Some(control_down::Msg::GoLegacySuppression(status)) => {
-                            if go_suppression_enabled {
-                                let valid = canterlot_proto::limits::valid_go_legacy_suppression(&status)
-                                    && legacy_opencode_account.as_deref()
-                                        == Some(status.account.as_str());
-                                legacy_go_gate.apply_status(valid, valid && status.suppressed);
-                                if valid && status.suppressed {
-                                    // Окончательное подавление новой версии: прежняя
-                                    // запись вместе с окнами, резервом и временем больше
-                                    // не действует на этом соединении.
-                                    self.limits_cache.clear("opencode");
-                                }
-                                #[cfg(feature = "test-seams")]
-                                if let Some(watch) = &legacy_go_status_watch {
-                                    watch.send_replace(if valid { Some(status.suppressed) } else { None });
-                                }
-                                if !valid {
-                                    tracing::debug!(kind = "go_legacy_suppression_invalid", "invalid legacy Go suppression status ignored");
-                                }
-                            }
-                        }
-                        Some(control_down::Msg::LimitsSnapshot(snapshot)) => {
-                            if !pilot { return Err(WorkerError::Protocol); }
-                            if !legacy_snapshot_matches(&self.config, &snapshot) {
-                                tracing::debug!(kind = "limits_snapshot_ignored", reason = "address", provider = %snapshot.provider, "legacy limits snapshot for another address ignored");
-                            } else if !legacy_go_gate.allows_legacy(&snapshot.provider) {
-                                tracing::debug!(kind = "limits_snapshot_ignored", reason = "suppressed", provider = %snapshot.provider, "legacy limits snapshot held by local gate ignored");
-                            } else {
-                                self.limits_cache.update(snapshot);
-                            }
-                        }
-                        Some(control_down::Msg::SuggestWorkdirs(request)) if suggest_enabled => {suggest_next = Some(request);}
-                        Some(control_down::Msg::ListClaudeHistories(request)) if histories_enabled => {histories_next = Some(request);}
-                        Some(control_down::Msg::ReadOwner(request)) if owner_enabled => {owner_next = Some(request);}
-                        Some(control_down::Msg::WriteOwner(request)) if write_enabled => {
-                            let request_id = request.request_id.clone();
-                            let kind = request.kind.clone();
-                            if !push_bounded(&mut owner_write_next, request, MAX_PENDING_INSTRUCTIONS) {
-                                owner_write_outbound.push_back(ControlUp { msg: Some(control_up::Msg::OwnerWrite(
-                                    canterlot_proto::worker::v1::OwnerWriteResult { request_id, kind, code: "busy".into(), ..Default::default() },
-                                )) });
-                            }
-                        }
-                        Some(control_down::Msg::ProjectInstructions(request)) if write_enabled => {
-                            let request_id = request.request_id.clone();
-                            let op = request.op;
-                            if !push_bounded(&mut project_next, request, MAX_PENDING_INSTRUCTIONS) {
-                                project_outbound.push_back(ControlUp { msg: Some(control_up::Msg::ProjectInstructions(
-                                    canterlot_proto::worker::v1::ProjectInstructionsReply { request_id, op, code: "busy".into(), ..Default::default() },
-                                )) });
-                            }
-                        }
-                        Some(control_down::Msg::RequestMcpServers(request)) if mcp_enabled => {mcp_next = Some(request);}
-                        Some(control_down::Msg::OpencodeCatalogSetting(setting)) if opencode_catalog_enabled => {
-                            self.catalogs.set_opencode_filter(
-                                &self.config,
-                                setting.filter.map(catalog::filter_from_message),
-                            );
-                        }
-                        Some(control_down::Msg::RequestOpencodeCatalog(request)) if opencode_catalog_enabled && opencode_outbound.len() < MAX_PENDING_INSTRUCTIONS => {
-                            opencode_outbound.push_back(ControlUp { msg: Some(control_up::Msg::OpencodeCatalog(
-                                self.catalogs.opencode_overview(&self.config, &request),
-                            )) });
-                        }
-                        Some(control_down::Msg::RequestOpencodeLogin(request)) if opencode_login_enabled => {
-                            match self.config.opencode.clone() {
-                                Some(opencode) => {
-                                    let started = login.request(
-                                        &request.request_id,
-                                        opencode,
-                                        self.config.data_dir.clone(),
-                                    );
-                                    // Повторный старт того же запроса отдаёт идущую попытку
-                                    // с её последним состоянием.
-                                    if let crate::adapter::opencode::login::Started::Running(Some(state)) = started {
-                                        login_outbound.push_back(opencode_login_message(&request.request_id, &state));
-                                    }
-                                }
-                                None => login_outbound.push_back(opencode_login_message(
-                                    &request.request_id,
-                                    &crate::adapter::opencode::login::LoginState {
-                                        state: "failed",
-                                        url: String::new(),
-                                        user_code: String::new(),
-                                        expires_at_ms: 0,
-                                        account_label: String::new(),
-                                        reason: "server_error",
-                                    },
-                                )),
-                            }
-                        }
-                        Some(control_down::Msg::CancelOpencodeLogin(request)) if opencode_login_enabled => {
-                            // Отменить можно только идущую попытку с тем же запросом; её
-                            // исход задача сообщит сама.
-                            if !login.cancel(&request.request_id) {
-                                login_outbound.push_back(opencode_login_message(
-                                    &request.request_id,
-                                    &crate::adapter::opencode::login::LoginState {
-                                        state: "cancelled",
-                                        url: String::new(),
-                                        user_code: String::new(),
-                                        expires_at_ms: 0,
-                                        account_label: String::new(),
-                                        reason: "cancelled",
-                                    },
-                                ));
-                            }
-                        }
-                        Some(control_down::Msg::McpConfig(request)) if mcp_config_enabled => {
-                            if mcp_config_queue.len() < 8 {
-                                mcp_config_queue.push_back(request);
-                            } else {
-                                mcp_config_outbound = Some(ControlUp {
-                                    msg: Some(control_up::Msg::McpConfigResult(McpConfigResult {
-                                        request_id: request.request_id,
-                                        harness: request.harness,
-                                        code: "busy".into(),
-                                        detail: String::new(),
-                                    })),
-                                });
-                            }
-                        }
-                        Some(control_down::Msg::ProbePath(request)) if probe_enabled => {
-                            if let Err(request) = probe_queue.submit(request) {
-                                let request_id = request.request_id;
-                                probe_outbound.push_back(ControlUp{msg:Some(control_up::Msg::PathProbe(
-                                    crate::machine::probe::reply(request_id, crate::machine::probe::Outcome::Error("busy")),
-                                ))});
-                            }
-                        }
-                        Some(control_down::Msg::SchedulePrecheck(request)) if precheck_enabled => {
-                            if precheck_next.is_some()
-                                || precheck_operation.is_some()
-                                || !precheck_outbound.is_empty()
-                            {
-                                // Слот ответа зарезервирован: новая просьба получает
-                                // `busy` в очередь (ограниченную), готовый ответ не затирается.
-                                queue_precheck_busy(&mut precheck_outbound, request.attempt_id);
-                            } else {
-                                precheck_next = Some(request);
-                            }
-                        }
-                        Some(control_down::Msg::Command(command)) => {
-                            #[cfg(feature = "test-seams")]
-                            audit.command();
-                            commands.push_back(command);
-                        }
-                        Some(control_down::Msg::RunnersAssigned(list)) if runners_bridge.is_some() => {
-                            runners_bridge.as_ref().unwrap().on_assigned(list);
-                        }
-                        Some(control_down::Msg::RunnerToken(token)) if runners_bridge.is_some() => {
-                            runners_bridge.as_ref().unwrap().on_token(token);
-                        }
-                        Some(control_down::Msg::OwnerJobAccepted(accepted)) if runners_bridge.is_some() => {
-                            runners_bridge.as_ref().unwrap().on_owner_accepted(accepted);
-                        }
-                        Some(control_down::Msg::OwnerJobRefused(refused)) if runners_bridge.is_some() => {
-                            runners_bridge.as_ref().unwrap().on_owner_refused(refused);
-                        }
-                        Some(control_down::Msg::RunnerTokenRefused(refused)) if runners_bridge.is_some() => {
-                            runners_bridge.as_ref().unwrap().on_refused(refused);
-                        }
-                        Some(control_down::Msg::SecretDeliver(request)) if secret_enabled => {
-                            // Запись файла коротка и не держит пульс: значение живёт
-                            // только в этом сообщении и в файле.
-                            let config = self.config.secrets.clone();
-                            let live: std::collections::HashSet<Uuid> = self
-                                .manager
-                                .as_ref()
-                                .and_then(|manager| {
-                                    manager
-                                        .shared()
-                                        .infos
-                                        .lock()
-                                        .ok()
-                                        .map(|infos| crate::secret::live_conversations(&infos))
-                                })
-                                .unwrap_or_default()
-                                .into_iter()
-                                .collect();
-                            let body = match crate::secret::deliver(&config, &request, &live) {
-                                Ok(written) => {
-                                    canterlot_proto::worker::v1::record_body::Body::SecretDelivered(
-                                        crate::secret::delivered_fact(&request, &written),
-                                    )
-                                }
-                                Err(failure) => {
-                                    tracing::warn!(
-                                        kind = "secret_file_failed",
-                                        reason = failure.code(),
-                                        "secret file was not written"
-                                    );
-                                    canterlot_proto::worker::v1::record_body::Body::SecretFailed(
-                                        crate::secret::failed_fact(&request, failure),
-                                    )
-                                }
-                            };
-                            self.store.call(move |slot| {
-                                store_mut(slot)?.append_cj_fact(body)?;
-                                Ok(())
-                            })
-                            .await?;
-                            dirty = true;
-                        }
-                        Some(control_down::Msg::CjAck(ack)) => {
-                            if ack.journal_id != journal_id { return Err(WorkerError::Protocol); }
-                            store_ack = Some(store_ack.unwrap_or(0).max(ack.up_to_seq));
-                            next_seq = next_seq.max(ack.up_to_seq.saturating_add(1));
-                            while pending_batches.front().is_some_and(|p| ack.up_to_seq >= p.seq) { pending_batches.pop_front(); }
-                            if ack.up_to_seq > received_ack {
-                                received_ack = ack.up_to_seq;
-                                for pending in &mut pending_batches { pending.deadline = None; pending.retried = false; }
-                                if let Some(head) = pending_batches.front_mut() { head.reset(self.config.timers.range_ack); }
-                                range_outbound = None;
-                            }
-                            if ready_batch.as_ref().is_some_and(|(m, _)| batch_first(m) < next_seq) {
-                                ready_batch = None;
-                            }
-                            dirty = true;
-                            tracing::debug!(up_to_seq = ack.up_to_seq, "journal acknowledged");
-                        }
-                        Some(control_down::Msg::HeartbeatAck(ack)) => {
-                            if pending_heartbeat.as_ref().is_some_and(|p| ack.seq == p.seq) {
-                                #[cfg(feature = "fault-injection")]
-                                self.probe.ack(ack.seq);
-                                pending_heartbeat = None;
-                                heartbeat_outbound = None;
-                                // Повтор ждёт следующего подтверждённого пульса, чтобы
-                                // занятый профиль не задерживал остановку и другие команды.
-                                native_retry_due |= native_go_enabled;
-                                tracing::debug!(seq = ack.seq, "heartbeat acknowledged");
-                            }
-                        }
-                        // Каталог исполнения: только на согласованном соединении
-                        // после сверки, в точной форме и через актор живого
-                        // исполнения. Срок отсчитывается от приёма запроса.
-                        Some(control_down::Msg::RequestSessionCatalog(request)) => {
-                            let catalog_enabled = match request.harness.as_str() {
-                                "codex" => session_catalog_enabled,
-                                "pi" => session_catalog_pi_enabled,
-                                "opencode" => session_catalog_opencode_enabled,
-                                _ => false,
-                            };
-                            if !catalog_enabled || !reconciled {
-                                // Старый хаб или ещё не сверенное соединение:
-                                // возможность не согласована, молча мимо.
-                            } else if !valid_session_catalog_request(&request) {
-                                tracing::debug!(
-                                    kind = "session_catalog_dropped",
-                                    "malformed session catalog request dropped"
-                                );
-                            } else if catalog_operations.len() + catalog_outbound.len()
-                                >= MAX_SESSION_CATALOGS_PER_MACHINE
-                            {
-                                // Предел машины покрывает и ожидания, и готовые,
-                                // ещё не отправленные ответы: лишнее получает
-                                // отказ, не занимая успешный слот.
-                                let deadline =
-                                    crate::exec::session_catalog_deadline(SESSION_CATALOG_WAIT);
-                                push_catalog_outbound(
-                                    &mut catalog_outbound,
-                                    None,
-                                    deadline,
-                                    crate::adapter::session_catalog_refusal(
-                                        request,
-                                        SessionCatalogStatus::Busy,
-                                    ),
-                                );
-                            } else {
-                                let deadline =
-                                    crate::exec::session_catalog_deadline(SESSION_CATALOG_WAIT);
-                                // Привязка снимается синхронно здесь, до любого
-                                // ленивого будущего: замена соединения после
-                                // приёма не должна достать запрос новому.
-                                if let Some(binding) = manager.session_catalog_binding(&request) {
-                                    let future = {
-                                        let request = request.clone();
-                                        async move {
-                                            let reply = manager
-                                                .request_session_catalog(
-                                                    request, binding, deadline,
-                                                )
-                                                .await;
-                                            (binding, deadline, reply)
-                                        }
-                                    };
-                                    if !push_session_catalog(
-                                        &mut catalog_operations,
-                                        Box::pin(future),
-                                    ) {
-                                        tracing::debug!(
-                                            kind = "session_catalog_dropped",
-                                            "session catalog operation limit reached"
-                                        );
-                                    }
-                                } else if Instant::now() < deadline {
-                                    push_catalog_outbound(
-                                        &mut catalog_outbound,
-                                        None,
-                                        deadline,
-                                        crate::adapter::session_catalog_refusal(
-                                            request,
-                                            SessionCatalogStatus::Unavailable,
-                                        ),
-                                    );
-                                }
-                            }
-                        }
-                        _ => return Err(WorkerError::Protocol),
-                    }
+                    inbound::Inbound {
+                        config: &self.config,
+                        store: &self.store,
+                        limits_cache: &self.limits_cache,
+                        catalogs: &self.catalogs,
+                        manager,
+                        #[cfg(feature = "fault-injection")]
+                        probe: &self.probe,
+                        #[cfg(feature = "fault-injection")]
+                        tx: &tx,
+                        #[cfg(all(test, feature = "test-seams"))]
+                        storing: operation.is_some(),
+                        #[cfg(all(test, feature = "test-seams"))]
+                        executing: execution_operation.is_some(),
+                        readiness_tx: &readiness_tx,
+                        native_hub_link: &native_hub_link,
+                        native_probe_enabled,
+                        pilot,
+                        polls: &mut polls,
+                        go_poll_lane: &mut go_poll_lane,
+                        legacy_go_gate: &legacy_go_gate,
+                        legacy_go_uncertain,
+                        legacy_blocks_account: &legacy_blocks_account,
+                        legacy_opencode_account: &legacy_opencode_account,
+                        #[cfg(feature = "test-seams")]
+                        legacy_go_status_watch: &legacy_go_status_watch,
+                        connection_id: &hello.connection_id,
+                        go_drain_enabled,
+                        go_suppression_enabled,
+                        shutdown_enabled,
+                        shutdown_requested: &mut shutdown_requested,
+                        inspected: &mut inspected,
+                        shutdown_fence: &mut shutdown_fence,
+                        pending_go_drain: &mut pending_go_drain,
+                        suggest_enabled,
+                        histories_enabled,
+                        owner_enabled,
+                        write_enabled,
+                        mcp_enabled,
+                        opencode_catalog_enabled,
+                        opencode_login_enabled,
+                        mcp_config_enabled,
+                        probe_enabled,
+                        precheck_enabled,
+                        secret_enabled,
+                        suggest_next: &mut suggest_next,
+                        histories_next: &mut histories_next,
+                        owner_next: &mut owner_next,
+                        mcp_next: &mut mcp_next,
+                        precheck_next: &mut precheck_next,
+                        owner_write_next: &mut owner_write_next,
+                        project_next: &mut project_next,
+                        mcp_config_queue: &mut mcp_config_queue,
+                        mcp_config_outbound: &mut mcp_config_outbound,
+                        login: &login,
+                        probe_queue: &mut probe_queue,
+                        precheck_running: precheck_operation.is_some(),
+                        owner_write_outbound: &mut owner_write_outbound,
+                        project_outbound: &mut project_outbound,
+                        opencode_outbound: &mut opencode_outbound,
+                        login_outbound: &mut login_outbound,
+                        probe_outbound: &mut probe_outbound,
+                        precheck_outbound: &mut precheck_outbound,
+                        commands: &mut commands,
+                        runners_bridge: runners_bridge.as_deref(),
+                        dirty: &mut dirty,
+                        journal_id: &journal_id,
+                        store_ack: &mut store_ack,
+                        next_seq: &mut next_seq,
+                        pending_batches: &mut pending_batches,
+                        received_ack: &mut received_ack,
+                        range_outbound: &mut range_outbound,
+                        ready_batch: &mut ready_batch,
+                        pending_heartbeat: &mut pending_heartbeat,
+                        heartbeat_outbound: &mut heartbeat_outbound,
+                        native_retry_due: &mut native_retry_due,
+                        native_go_enabled,
+                        session_catalog_enabled,
+                        session_catalog_pi_enabled,
+                        session_catalog_opencode_enabled,
+                        reconciled,
+                        catalog_operations: &mut catalog_operations,
+                        catalog_outbound: &mut catalog_outbound,
+                    }.handle(
+                        message,
+                        #[cfg(feature = "test-seams")]
+                        &mut audit,
+                    ).await?;
                 }
                 result = async { operation.as_mut().unwrap().await }, if operation.is_some() => {
                     operation = None;
