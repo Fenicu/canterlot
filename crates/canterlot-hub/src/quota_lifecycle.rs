@@ -1302,13 +1302,25 @@ pub(crate) async fn recover_unused_pair_in_tx(
         .await?;
     // При обычной регистрации свидетельство может отсутствовать. Здесь
     // нулевой результат INSERT SELECT требует отката всей транзакции.
-    let pinned:bool=sqlx::query_scalar(
-        "select exists(select from go_current_managed_named_sources s
-          join go_confirmed_source_pins p using(owner_id,account,restore_generation,machine_id,
-              profile_id,binding_revision,account_revision,declaration_lineage,activation_epoch,confirmation_id)
-          where s.owner_id=$1 and s.account=$2 and s.confirmation_id=$3)"
-    ).bind(owner).bind(account).bind(confirmation).fetch_one(&mut *conn).await?;
-    if !pinned {
+    let pinned = sqlx::query(
+        "update go_confirmed_source_pins p set recovery_rollback_at=$4, recovery_trial_id=t.id
+           from go_current_managed_named_sources s join go_usage_snapshots t
+             on t.owner_id=s.owner_id and t.account=s.account and t.attempt=$5 and t.poll_kind='trial'
+          where s.owner_id=$1 and s.account=$2 and s.confirmation_id=$3
+            and (p.owner_id,p.account,p.restore_generation,p.machine_id,p.profile_id,p.binding_revision,
+                 p.account_revision,p.declaration_lineage,p.activation_epoch,p.confirmation_id)
+              = (s.owner_id,s.account,s.restore_generation,s.machine_id,s.profile_id,s.binding_revision,
+                 s.account_revision,s.declaration_lineage,s.activation_epoch,s.confirmation_id)
+            and p.recovery_trial_id is null"
+    )
+    .bind(owner)
+    .bind(account)
+    .bind(confirmation)
+    .bind(expected.lifecycle_updated_at)
+    .bind(sample.attempt as i64)
+    .execute(&mut *conn)
+    .await?;
+    if pinned.rows_affected() != 1 {
         return Err(QuotaLifecycleError::ConfirmationStale("recovery_evidence"));
     }
     if !crate::go_native_approval::retire_recovered_generation(

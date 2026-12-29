@@ -141,6 +141,14 @@ async fn recover_unused_pair_from_old_schema_by_owner_http(pool: PgPool) -> Resu
     .fetch_one(&pool)
     .await?;
     assert!(activated);
+    let audit: bool = sqlx::query_scalar(
+        "select exists(select from go_confirmed_source_pins p join go_usage_snapshots s
+           on p.recovery_trial_id=s.id and p.account=s.account
+           where p.recovery_rollback_at<s.hub_started_at and s.poll_kind='trial' and s.attempt=9)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(audit);
     denied_before_approval(&pool, &owner).await?;
     Ok(())
 }
@@ -470,7 +478,7 @@ async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: Pg
     let measured = inventory(&owner).await;
     exhausted(&measured);
     assert_eq!(history(&pool).await?, (3, 2, 2, 1));
-    delivery::selected(&hub, &owner, link, &[(B, "pi")]).await?;
+    Box::pin(delivery::selected(&hub, &owner, link, &[(B, "pi")])).await?;
     let independent: bool = sqlx::query_scalar(
         "select not exists(select from quota_turn_assignments where account='main')
         and not exists(select from quota_pair_lifecycle where account='main')

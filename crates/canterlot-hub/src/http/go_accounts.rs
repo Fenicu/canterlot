@@ -316,6 +316,7 @@ async fn put_native_pair(
     let actor = o.owner_id;
     let registry = s.registry.clone();
     let restore = s.installation.restore_generation;
+    let limits = s.limits.clone();
     let request = body.clone();
     idempotency::run_with_transaction(
         &s.pool,
@@ -326,7 +327,7 @@ async fn put_native_pair(
         None,
         move |tx| {
             Box::pin(async move {
-                if !owner::decide_in_tx(tx, &registry, actor, restore, &body)
+                if !owner::decide_in_tx(tx, &registry, actor, restore, &limits, &body)
                     .await
                     .map_err(|ApprovalError::Db(error)| ApiError::from(error))?
                 {

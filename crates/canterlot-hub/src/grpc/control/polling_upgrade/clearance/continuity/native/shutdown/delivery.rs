@@ -38,16 +38,6 @@ async fn post(owner: &TestClient, path: &str, body: Value) -> Value {
 
 // Подключаем настоящую приватную очередь к тому же Control, который
 // объявил обе привязки и получил замеры. Ответы журналов даёт стенд.
-pub(super) async fn both(hub: &HubGrpc, owner: &TestClient, link: Link) -> Result {
-    selected(
-        hub,
-        owner,
-        link,
-        &[("main", "opencode"), ("secondary", "pi")],
-    )
-    .await
-}
-
 pub(super) async fn selected(
     hub: &HubGrpc,
     owner: &TestClient,

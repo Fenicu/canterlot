@@ -887,6 +887,54 @@ async fn preview_in_tx(
     Ok(Some(Preview { binding }))
 }
 
+/// Для восстановленной пары первый именованный замер нужен до одобрения.
+/// Другие подтверждения, в том числе на схеме до 0246, не меняют условий.
+async fn recovery_measured(
+    conn: &mut PgConnection,
+    binding: &PairBinding,
+    limits: &crate::config::LimitsConfig,
+) -> Result<bool, sqlx::Error> {
+    let owner = binding.owner;
+    let account = &binding.pins.usage_source;
+    let recovered: bool = sqlx::query_scalar(
+        "select exists(select from quota_pair_lifecycle l join go_confirmed_source_pins p
+          using (owner_id,account,activation_epoch,confirmation_id)
+          where l.owner_id=$1 and l.account=$2 and l.mode='named'
+            and to_jsonb(p)->>'recovery_trial_id' is not null)",
+    )
+    .bind(owner)
+    .bind(account)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !recovered {
+        return Ok(true);
+    }
+    let now = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *conn)
+        .await?;
+    let Ok(current) = crate::quota_lifecycle::current_go_snapshot_in_tx(
+        conn,
+        owner,
+        account,
+        now,
+        crate::quota_lifecycle::snapshot_max_age(limits),
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    Ok(current.state.outstanding.is_none()
+        && current.snapshot.connection_id == binding.control
+        && snapshot_matches_binding(&current, binding.scope(), binding)
+        && crate::go_usage::has_current_named_provenance_in_tx(
+            conn,
+            owner,
+            account,
+            current.snapshot.attempt,
+        )
+        .await?)
+}
+
 /// Зафиксировать явное решение владельца по представленной паре.
 pub async fn confirm(
     pool: &PgPool,
@@ -896,7 +944,15 @@ pub async fn confirm(
     request_id: Uuid,
 ) -> Result<Outcome, ApprovalError> {
     let mut tx = crate::db::begin(pool).await?;
-    let result = confirm_in_tx(&mut tx, registry, owner, preview, request_id).await?;
+    let result = confirm_in_tx(
+        &mut tx,
+        registry,
+        owner,
+        preview,
+        request_id,
+        &crate::config::LimitsConfig::default(),
+    )
+    .await?;
     if result != Outcome::Rejected {
         tx.commit().await?;
     }
@@ -909,6 +965,7 @@ async fn confirm_in_tx(
     owner: Uuid,
     preview: &Preview,
     request_id: Uuid,
+    limits: &crate::config::LimitsConfig,
 ) -> Result<Outcome, ApprovalError> {
     if owner.is_nil()
         || request_id.is_nil()
@@ -948,6 +1005,9 @@ async fn confirm_in_tx(
     }
 
     crate::go_usage::lock_poll_pair_in_tx(tx, owner, &preview.binding.pins.usage_source).await?;
+    if !recovery_measured(tx, &preview.binding, limits).await? {
+        return Ok(Outcome::Rejected);
+    }
     let attempt_floor =
         match crate::go_usage::load_poll_state_in_tx(tx, owner, &preview.binding.pins.usage_source)
             .await?
