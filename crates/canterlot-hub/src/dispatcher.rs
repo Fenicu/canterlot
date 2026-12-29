@@ -1,4 +1,7 @@
+use futures_util::{FutureExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use sqlx::PgPool;
+use std::collections::{HashSet, VecDeque};
+use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Notify, broadcast, mpsc, watch};
@@ -177,12 +180,12 @@ pub async fn run_with_limits_and_authority(
     authority: Arc<dyn crate::go_named::NamedAuthority>,
     shutdown: watch::Receiver<bool>,
 ) {
-    // Вне перезапуска остаются приёмник и уже снятое с него пробуждение.
+    // Вне перезапуска остаются приёмник, снятые пробуждения и незавершённые выдачи.
     // Обход очереди ввода не увидит разговор только с новыми настройками.
-    let inbox = tokio::sync::Mutex::new((rx, None));
+    let inbox = tokio::sync::Mutex::new((rx, Work::default()));
     let due = Notify::new();
     crate::singleton::local(&pool, "dispatcher", shutdown.clone(), |_| async {
-        let (rx, pending) = &mut *inbox.lock().await;
+        let (rx, work) = &mut *inbox.lock().await;
         // Отложенные запуски могут ждать строку провайдера отдельно от выдачи.
         tokio::join!(
             restarts(&pool, timers.dispatch_sweep, shutdown.clone(), &due),
@@ -190,7 +193,7 @@ pub async fn run_with_limits_and_authority(
                 pool: &pool,
                 registry: registry.clone(),
                 rx,
-                pending,
+                work,
                 timers: timers.clone(),
                 stale_after: limits.stale_after,
                 authority: authority.clone(),
@@ -237,7 +240,7 @@ struct Deliveries<'a> {
     pool: &'a PgPool,
     registry: Registry,
     rx: &'a mut mpsc::Receiver<Uuid>,
-    pending: &'a mut Option<Uuid>,
+    work: &'a mut Work,
     timers: HubTimers,
     stale_after: Duration,
     authority: Arc<dyn crate::go_named::NamedAuthority>,
@@ -245,12 +248,44 @@ struct Deliveries<'a> {
     due: &'a Notify,
 }
 
+// Оставляем соединения для квитанций и остальных служб. Когда очередь
+// заполнена, следующие сигналы ждут в канале и в одном результате обхода.
+const PARALLEL: usize = 4;
+const CAPACITY: usize = 32;
+
+type Delivery = BoxFuture<'static, (Uuid, std::thread::Result<()>)>;
+
+#[derive(Default)]
+struct Work {
+    pending: VecDeque<Uuid>,
+    active: HashSet<Uuid>,
+    running: FuturesUnordered<Delivery>,
+}
+
+impl Work {
+    fn wake(&mut self, chat: Uuid) {
+        // Сигнал во время выдачи может прийти уже после чтения состояния.
+        // Оставляем один повтор на его месте в очереди.
+        if !self.pending.contains(&chat) {
+            self.pending.push_back(chat);
+        }
+    }
+
+    fn next_ready(&mut self) -> Option<Uuid> {
+        let index = self
+            .pending
+            .iter()
+            .position(|id| !self.active.contains(id))?;
+        self.pending.remove(index)
+    }
+}
+
 async fn deliveries(input: Deliveries<'_>) {
     let Deliveries {
         pool,
         registry,
         rx,
-        pending,
+        work,
         timers,
         stale_after,
         authority,
@@ -260,51 +295,67 @@ async fn deliveries(input: Deliveries<'_>) {
     let mut changes = registry.subscribe_changes();
     let mut sweep = tokio::time::interval(timers.dispatch_sweep);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        if let Some(conversation) = *pending {
-            due.notify_one();
-            tokio::select! {
-                biased;
-                _ = wait_for_shutdown(&mut shutdown) => break,
-                _ = dispatch(pool, &registry, conversation, stale_after, &authority) => {},
+    // Обход не должен задерживать приём сигнала или завершение соседней выдачи.
+    let scans = async_stream::stream! {
+        loop {
+            let machine = tokio::select! {
+                change = changes.recv() => match change {
+                    Ok((machine, Availability::Available)) => Some(machine),
+                    Err(broadcast::error::RecvError::Lagged(_)) => None,
+                    _ => continue,
+                },
+                _ = sweep.tick() => None,
+            };
+            if machine.is_none()
+                && let Err(error) =
+                    crate::delivery::receipts::expire_steers(pool, timers.steer_outcome).await
+            {
+                report_steer_expiry_error(&error);
             }
-            *pending = None;
-            continue;
+            if let Ok(conversations) = queued_conversations(pool, machine).await {
+                #[cfg(test)]
+                crate::background::tests::checkpoint("dispatch_scan");
+                for chat in conversations {
+                    yield chat;
+                }
+            }
         }
-        let machine = tokio::select! {
-            biased;
+    };
+    tokio::pin!(scans);
+    while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
+        while work.active.len() < PARALLEL
+            && let Some(chat) = work.next_ready()
+        {
+            work.active.insert(chat);
+            let pool = pool.clone();
+            let registry = registry.clone();
+            let authority = authority.clone();
+            work.running.push(Box::pin(async move {
+                let delivery = dispatch(&pool, &registry, chat, stale_after, &authority);
+                (chat, AssertUnwindSafe(delivery).catch_unwind().await)
+            }));
+        }
+        let room = work.pending.len() + work.active.len() < CAPACITY;
+        tokio::select! {
             _ = wait_for_shutdown(&mut shutdown) => break,
-            conversation = rx.recv(), if !rx.is_closed() || !rx.is_empty() => {
-                *pending = conversation;
+            Some((chat, result)) = work.running.next(), if !work.running.is_empty() => {
+                work.active.remove(&chat);
+                if let Err(panic) = result {
+                    // Возвращаем сигнал до передачи сбоя надзору. Остальные
+                    // запросы продолжатся с места остановки без второго захвата.
+                    work.wake(chat);
+                    std::panic::resume_unwind(panic);
+                }
+                #[cfg(test)]
+                crate::background::tests::checkpoint("dispatch_finished");
+            },
+            Some(chat) = rx.recv(), if room && (!rx.is_closed() || !rx.is_empty()) => {
+                work.wake(chat);
+                due.notify_one();
                 #[cfg(test)]
                 crate::background::tests::checkpoint("dispatch_received");
-                continue;
             },
-            change = changes.recv() => match change {
-                Ok((machine, Availability::Available)) => Some(machine),
-                Err(broadcast::error::RecvError::Lagged(_)) => None,
-                _ => continue,
-            },
-            _ = sweep.tick() => None,
-        };
-        tokio::select! {
-            biased;
-            _ = wait_for_shutdown(&mut shutdown) => break,
-            _ = async {
-                if machine.is_none()
-                    && let Err(error) =
-                        crate::delivery::receipts::expire_steers(pool, timers.steer_outcome).await
-                {
-                    report_steer_expiry_error(&error);
-                }
-                if let Ok(conversations) = queued_conversations(pool, machine).await {
-                    #[cfg(test)]
-                    crate::background::tests::checkpoint("dispatch_scan");
-                    for conversation in conversations {
-                        dispatch(pool, &registry, conversation, stale_after, &authority).await;
-                    }
-                }
-            } => {},
+            Some(chat) = scans.next(), if room => work.wake(chat),
         }
     }
 }
@@ -334,6 +385,8 @@ async fn dispatch(
     stale_after: Duration,
     authority: &Arc<dyn crate::go_named::NamedAuthority>,
 ) {
+    #[cfg(test)]
+    crate::background::tests::checkpoint("dispatch_start");
     // Без ожидающего ввода и неприменённых настроек выдача ничего не изменит.
     // Не занимаем очередь этим запуском: иначе чтение квоты под очередью задержит
     // журнальные квитанции, пока внешняя блокировка держит таблицу пар.

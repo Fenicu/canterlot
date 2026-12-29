@@ -134,10 +134,7 @@ async fn measure(pool: PgPool, wake: Wake, contended: bool) {
     };
     running(&pool, &a).await;
     running(&pool, &b).await;
-    let timers = HubTimers {
-        dispatch_sweep: Duration::from_secs(3600),
-        ..Default::default()
-    };
+    let timers = slow_sweep();
     let registry = Registry::new(timers.clone());
     let connect = || testkit::fake_session(&registry, a.machine_id, &["pilot_v1"], true);
     let mut session = (wake != Wake::Available).then(connect);
@@ -261,4 +258,175 @@ async fn blocked_periodic() {
 #[tokio::test]
 async fn blocked_available() {
     measure(testkit::db().await, Wake::Available, true).await;
+}
+
+fn slow_sweep() -> HubTimers {
+    HubTimers {
+        dispatch_sweep: Duration::from_secs(3600),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn busy_chat_gets_one_fresh_gate_after_a_burst_and_channel_close() {
+    let pool = testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    running(&pool, &seed).await;
+    let registry = Registry::new(slow_sweep());
+    let (dispatcher, rx) = Dispatcher::channel();
+    let (stop, stopped) = watch::channel(false);
+    let mut scans = arm("dispatch_scan", 0);
+    let mut received = arm("dispatch_received", 0);
+    let started = arm("dispatch_start", 0);
+    let mut finished = arm("dispatch_finished", 0);
+    let task = tokio::spawn(run(
+        pool.clone(),
+        registry.clone(),
+        rx,
+        slow_sweep(),
+        stopped,
+    ));
+    reached(&mut scans, 1).await;
+    let first = enqueue(&pool, &seed).await;
+    let second = enqueue(&pool, &seed).await;
+    let gate = lock(&pool, seed.conversation_id).await;
+    dispatcher.trigger(seed.conversation_id);
+    let pair = blocked(&pool, &[gate.pid]).await;
+
+    // Первая выдача уже запомнила недоступную машину. Только повтор с новой
+    // проверкой может выдать голову. Канал закрывается с непрочитанным хвостом.
+    let _session = testkit::fake_session(&registry, seed.machine_id, &["pilot_v1"], true);
+    for _ in 0..100 {
+        dispatcher.trigger(seed.conversation_id);
+    }
+    drop(dispatcher);
+    reached(&mut received, 101).await;
+    reached(&mut scans, 2).await;
+    assert_eq!(*started.borrow(), 1);
+    assert_eq!(waiter(&pool, &[gate.pid]).await, Some(pair));
+    gate.tx.rollback().await.unwrap();
+    reached(&mut finished, 2).await;
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert_eq!(*started.borrow(), 2);
+    assert_eq!(state(&pool, first).await, SENT);
+    assert_eq!(state(&pool, second).await, "queued/held/0/dispatching/f/f");
+}
+
+async fn settings(pool: &PgPool) -> Uuid {
+    let seed = testkit::seed(pool).await;
+    sqlx::query("update conversations set pending_settings='{\"model\":\"removed\"}' where id=$1")
+        .bind(seed.conversation_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    seed.conversation_id
+}
+
+async fn pending(pool: &PgPool, chat: Uuid) -> bool {
+    sqlx::query_scalar("select pending_settings <> '{}' from conversations where id=$1")
+        .bind(chat)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn recover(pool: PgPool, point: &'static str) {
+    let a = settings(&pool).await;
+    let b = settings(&pool).await;
+    let gate = lock(&pool, a).await;
+    let (dispatcher, rx) = Dispatcher::channel();
+    let (stop, stopped) = watch::channel(false);
+    let mut attempts = arm("dispatcher", 0);
+    let mut finished = arm("dispatch_finished", 0);
+    let starts = arm("dispatch_start", 0);
+    let task = tokio::spawn(run(
+        pool.clone(),
+        Registry::new(slow_sweep()),
+        rx,
+        slow_sweep(),
+        stopped,
+    ));
+    dispatcher.trigger(a);
+    let pair = blocked(&pool, &[gate.pid]).await;
+    let _fault = arm(point, 1);
+    dispatcher.trigger(b);
+    reached(&mut attempts, 2).await;
+    reached(&mut finished, 1).await;
+    assert!(!pending(&pool, b).await);
+    assert!(pending(&pool, a).await);
+    assert_eq!(waiter(&pool, &[gate.pid]).await, Some(pair));
+    if point == "dispatch_received" {
+        assert_eq!(*starts.borrow(), 2);
+    }
+    gate.tx.rollback().await.unwrap();
+    reached(&mut finished, 2).await;
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert!(!pending(&pool, a).await);
+    assert_eq!(*attempts.borrow(), 2);
+}
+
+#[tokio::test]
+async fn settings_and_inflight_sibling_survive_receive_panic() {
+    recover(testkit::db().await, "dispatch_received").await;
+}
+
+#[tokio::test]
+async fn settings_and_inflight_sibling_survive_dispatch_panic() {
+    recover(testkit::db().await, "dispatch_start").await;
+}
+
+#[tokio::test]
+async fn saturation_backpressures_then_serves_tail_and_shutdown_cancels_waiters() {
+    let pool = testkit::db().await;
+    let service = PgPool::connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let mut locks = Vec::new();
+    let (dispatcher, rx) = Dispatcher::channel();
+    let (stop, stopped) = watch::channel(false);
+    let mut received = arm("dispatch_received", 0);
+    let started = arm("dispatch_start", 0);
+    let mut finished = arm("dispatch_finished", 0);
+    for _ in 0..PARALLEL {
+        let chat = settings(&pool).await;
+        locks.push((chat, lock(&pool, chat).await));
+        dispatcher.trigger(chat);
+    }
+    for _ in PARALLEL..CAPACITY {
+        dispatcher.trigger(Uuid::now_v7());
+    }
+    let tail = settings(&pool).await;
+    dispatcher.trigger(tail);
+    let task = tokio::spawn(run(
+        service.clone(),
+        Registry::new(slow_sweep()),
+        rx,
+        slow_sweep(),
+        stopped,
+    ));
+    reached(&mut received, CAPACITY).await;
+    for (_, gate) in &locks {
+        blocked(&pool, &[gate.pid]).await;
+    }
+    assert_eq!(*started.borrow(), PARALLEL);
+    assert_eq!(*received.borrow(), CAPACITY);
+    let (head, gate) = locks.pop().unwrap();
+    gate.tx.rollback().await.unwrap();
+    reached(&mut finished, CAPACITY + 1 - locks.len()).await;
+    assert!(!pending(&pool, head).await);
+    assert!(!pending(&pool, tail).await);
+    stop.send(true).unwrap();
+    timeout(LIMIT, task).await.unwrap().unwrap();
+    // Отмена не должна оставлять выдачу, способную дописать настройки после остановки.
+    let mut remaining = Vec::new();
+    for (chat, gate) in locks {
+        remaining.push(chat);
+        gate.tx.rollback().await.unwrap();
+    }
+    timeout(LIMIT, service.close()).await.unwrap();
+    for chat in remaining {
+        assert!(pending(&pool, chat).await);
+    }
 }
