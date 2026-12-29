@@ -116,6 +116,10 @@
 		data-compacting={compacting ? 'true' : undefined}
 		aria-expanded={open}
 		aria-label={label.startsWith('Контекст') ? label : `Контекст: ${label}`}
+		onmousedown={(event) => {
+			// После касания фокус раскрывает поле до click, и кнопка уезжает из-под пальца.
+			if (event.currentTarget.closest('[data-compact-phone]')) event.preventDefault();
+		}}
 		onclick={toggle}
 	>
 		{#if remaining !== null}

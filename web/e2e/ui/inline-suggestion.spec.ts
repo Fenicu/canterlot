@@ -422,6 +422,39 @@ test('контекст Pi при открытии и возврате показ
 test.describe('Сенсорный ввод', () => {
   test.use({ hasTouch: true });
 
+  test('сжатие Pi в свёрнутом поле после возобновления без замера и подсказки', async ({ page }) => {
+    const boot = await contextChat(page);
+    const execution = { execution_id: boot.api.id(), generation: 2, state: 'running' };
+    boot.api.details.get(boot.id)!.execution = execution;
+    boot.api.inlineSuggestions.clear();
+    const posts: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && /\/(compact|inputs)$/.test(request.url())) posts.push(request.url());
+    });
+    const snapshot = page.waitForResponse(`**/conversations/${boot.id}/snapshot`);
+    await page.goto(`/c/${boot.id}`);
+    expect((await (await snapshot).json()).data.detail.execution).toEqual(execution);
+    await waitSubscribed(boot);
+    await expect(page.locator('.feed')).toContainText('Сохранённый ответ.');
+    await expect(page.locator('[data-composer]')).toHaveAttribute('data-compact-phone', '');
+    await expect(page.locator('[data-suggestion-accept]')).toHaveCount(0);
+    const indicator = page.getByRole('button', { name: /^Контекст:/ });
+    await expect(indicator).toHaveAccessibleName('Контекст: Сжать');
+    await indicator.tap();
+    await expect(indicator).toHaveAttribute('aria-expanded', 'true');
+    await expect(page.locator('[data-details]')).toContainText('Расход контекста неизвестен');
+    await page.getByRole('button', { name: 'Сжать контекст' }).tap();
+    expect(posts).toHaveLength(0);
+    await page.getByRole('button', { name: 'Точно сжать?' }).tap();
+    await expect(indicator).toHaveAttribute('data-compacting', 'true');
+    boot.api.pushCompaction(boot.id, { trigger: 'manual', ok: true });
+    boot.api.pushContext(boot.id, 11_000, 272_000);
+    boot.hub.flush();
+    await expect(indicator).toHaveAccessibleName('Контекст: ост. 96%');
+    await expect(page.getByRole('textbox', { name: 'Сообщение' })).toHaveValue('');
+    expect(posts).toEqual([expect.stringContaining(`/conversations/${boot.id}/compact`)]);
+  });
+
   for (const eventsFirst of [true, false]) {
     test(`ответ на сжатие Pi приходит ${eventsFirst ? 'после' : 'до'} событий сжатия`, async ({ page }) => {
       const boot = await contextChat(page);
