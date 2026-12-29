@@ -5748,6 +5748,7 @@ fn install_attached_actor(
 #[cfg(test)]
 mod tests {
     mod cleanup;
+    mod file_dispatch;
     mod publication;
     mod native_input_control;
     mod native_input_readiness;
