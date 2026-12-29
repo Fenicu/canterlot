@@ -400,9 +400,10 @@ async fn recovered_activation_refuses_restored_managed_pi(pool: PgPool) -> Resul
         &AccountIntent::Explicit(B.into()),
         None,
     )?;
-    let ctx = crate::go_owner::named_context(&mut tx, &hub.registry, SOURCE, hub.limits.stale_after)
-        .await?
-        .with_turn(Some(turn));
+    let ctx =
+        crate::go_owner::named_context(&mut tx, &hub.registry, SOURCE, hub.limits.stale_after)
+            .await?
+            .with_turn(Some(turn));
     let now = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&mut *tx)
         .await?;
