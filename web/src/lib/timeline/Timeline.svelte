@@ -100,6 +100,7 @@
   let host = $state<HTMLDivElement | null>(null);
   let controller = $state<ScrollController | null>(null);
   let range = $state({ start: 0, end: 0, padTop: 0, padBottom: 0 });
+  let mountingHeight = $state(0);
   let phase = $state<'idle' | 'streaming' | 'done' | 'error'>('idle');
   // Страница истории в пути или ещё встаёт на место в DOM.
   let page = $state<{ navigation: number; older: boolean } | null>(null);
@@ -374,6 +375,13 @@
       next = { ...next, start: lastInput, padTop: ix.offset(lastInput) };
     }
     if (range.start === next.start && range.end === next.end && range.padTop === next.padTop && range.padBottom === next.padBottom) return;
+    // При возврате к низу распорка уже уменьшилась, а текст в соседних
+    // карточках ещё не вставлен. Замер пузыря в этот момент поджимает
+    // scrollTop, и под действующим жестом это выглядит как уход вверх.
+    if (controller?.pinned && (next.padTop < range.padTop || next.padBottom < range.padBottom)) {
+      mountingHeight = ix.total();
+      void tick().then(() => { mountingHeight = 0; });
+    }
     range = next;
   }
 
@@ -1172,7 +1180,7 @@
     data-rows={windowRows.length}
     data-renders="0"
   >
-    <div class="flow">
+    <div class="flow" style:min-height={mountingHeight ? `${mountingHeight}px` : undefined}>
     <div class="sentinel" use:sentinel></div>
     <div class="pad" style:height={`${range.padTop}px`} use:spacer></div>
     {#each windowRows as row (row.key)}
