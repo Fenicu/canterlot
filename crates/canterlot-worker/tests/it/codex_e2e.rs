@@ -144,7 +144,7 @@ def todo_roundtrip(enabled):
         params = dict(threadId=thread, turnId=turn, item=item)
         frame('item/started', **params)
         reply = send('tools/call', dict(name=item['tool'], arguments=item['arguments'],
-                     _meta=dict(threadId=thread, callId=item['id'])), n)
+                     _meta=dict(threadId=thread, sessionId='thread-mini', callId=item['id'])), n)
         assert ('error' in reply) == reject
         if cancel:
             send('notifications/cancelled', dict(requestId=n))
@@ -154,8 +154,30 @@ def todo_roundtrip(enabled):
     def complete(params):
         frame('item/completed', **params)
         frame('item/completed', **params)
-    first = write(3, [dict(content='one', status='in_progress')], reject=not enabled)
+    # Codex 0.180.0: id запроса relay и callId элемента app-server различаются.
+    raw = {"jsonrpc":"2.0", "id":73, "method":"tools/call", "params":{
+        "name":"todo_write", "arguments":{"todos":[{"content":"one","status":"in_progress"}]},
+        "_meta":{"threadId":"thread-mini", "sessionId":"thread-mini", "callId":"call_first",
+                 "x-codex-turn-metadata":{"turn_id":"turn-1","codex_version":"0.180.0"}}}}
+    args = raw['params']['arguments']
+    meta = raw['params']['_meta']
     if enabled:
+        missing = dict(name='todo_write', arguments=args)
+        stale = dict(meta, **{'x-codex-turn-metadata':{'turn_id':'old'}})
+        for rid, params in [('call_first', missing), (71, dict(missing, _meta=stale)),
+                            (72, dict(missing, arguments=dict(args, _meta=meta)))]:
+            assert send('tools/call', params, rid).get('error', {}).get('code') == -32602, rid
+        assert 'result' in send('ping', {}, 74)
+    item = dict(type='mcpToolCall', id='call_first', server='canterlot', tool='todo_write',
+                status='inProgress', arguments=args)
+    first = dict(threadId='thread-mini', turnId='turn-1', item=item)
+    frame('item/started', **first)
+    sock.sendall((json.dumps(raw)+'\n').encode())
+    reply = json.loads(reader.readline())
+    assert reply['id'] == 73 and ('result' in reply) == enabled
+    item.update(status='completed' if enabled else 'failed', result=reply.get('result'))
+    if enabled:
+        complete(dict(first, item=dict(item, id='73', status='failed')))
         complete(write(4, first['item']['arguments']['todos'], thread='child', reject=True))
         failed = dict(first['item'], status='failed')
         complete(dict(first, threadId='child', item=failed))

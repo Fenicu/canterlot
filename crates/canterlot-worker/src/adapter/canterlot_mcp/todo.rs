@@ -67,11 +67,11 @@ pub(super) fn parse(arguments: &Value) -> Option<Vec<TodoItem>> {
     (serde_json::to_vec(arguments).ok()?.len() <= MAX_BYTES).then_some(items)
 }
 
-/// Соединение relay общее для нескольких вызовов. Только app-server знает ход,
+/// Соединение relay общее для нескольких вызовов. Только app-server подтверждает ход,
 /// поэтому до его успешного завершения вызова список остаётся у брокера.
 #[derive(Default)]
 pub(super) struct Calls {
-    thread: Option<String>,
+    active: Option<(String, String)>,
     retired: u64,
     pending: Vec<Pending>,
 }
@@ -85,13 +85,13 @@ struct Pending {
 }
 
 impl Calls {
-    pub fn begin(&mut self, thread: &str) {
+    pub fn begin(&mut self, thread: &str, turn: &str) {
         self.pending.clear();
-        self.thread = Some(thread.to_owned());
+        self.active = Some((thread.to_owned(), turn.to_owned()));
     }
 
     pub fn end(&mut self) {
-        self.thread = None;
+        self.active = None;
         self.pending.clear();
     }
 
@@ -107,7 +107,11 @@ impl Calls {
         meta: &Value,
         items: Vec<TodoItem>,
     ) -> Option<String> {
+        let (active_thread, active_turn) = self.active.as_ref()?;
         let thread = meta.get("threadId")?.as_str()?;
+        // Служебный заголовок хода необязателен. Если он задаёт ход,
+        // противоречие отсекаем ещё до ответа relay.
+        let turn = meta.pointer("/x-codex-turn-metadata/turn_id");
         let call = meta.get("callId")?.as_str()?;
         let valid_rpc = rpc_id.is_i64()
             || rpc_id.is_u64()
@@ -117,7 +121,8 @@ impl Calls {
         if !valid_rpc
             || conn <= self.retired
             || thread.is_empty()
-            || self.thread.as_deref() != Some(thread)
+            || thread != active_thread
+            || turn.is_some_and(|id| id.as_str() != Some(active_turn.as_str()))
             || call.is_empty()
             || call.len() > 1024
             || self.pending.len() >= MAX_PENDING
@@ -202,11 +207,12 @@ mod tests {
     fn only_a_matching_success_consumes_a_list_once() {
         let mut calls = Calls::default();
         assert!(stage(&mut calls, 1, "a").is_none());
-        calls.begin("main");
+        calls.begin("main", "turn");
         for meta in [
             json!({}),
             json!({"threadId":"child","callId":"a"}),
             json!({"threadId":"main","callId":null}),
+            json!({"threadId":"main","callId":"a","x-codex-turn-metadata":{"turn_id":"old"}}),
         ] {
             assert!(calls.stage(1, &json!(1), &meta, vec![]).is_none());
         }
@@ -233,7 +239,7 @@ mod tests {
     #[test]
     fn later_success_supersedes_older_writes_but_failure_does_not() {
         let mut calls = Calls::default();
-        calls.begin("main");
+        calls.begin("main", "turn");
         let first = stage(&mut calls, 1, "a").unwrap();
         let second = stage(&mut calls, 2, "b").unwrap();
         let mut third = stage(&mut calls, 3, "c").unwrap();
@@ -247,10 +253,10 @@ mod tests {
     #[test]
     fn retired_receipt_does_not_consume_a_reused_call_id() {
         let mut calls = Calls::default();
-        calls.begin("main");
+        calls.begin("main", "turn");
         let old = stage(&mut calls, 1, "a").unwrap();
         calls.retire(1);
-        calls.begin("main");
+        calls.begin("main", "turn");
         let current = stage(&mut calls, 2, "a").unwrap();
         assert!(calls.finish(&old).is_none());
         assert!(calls.finish(&current).is_some());
@@ -259,7 +265,7 @@ mod tests {
     #[test]
     fn cancellation_and_restart_do_not_cross_connections_or_turns() {
         let mut calls = Calls::default();
-        calls.begin("main");
+        calls.begin("main", "turn");
         let first = stage(&mut calls, 1, "a").unwrap();
         let other = stage(&mut calls, 2, "b").unwrap();
         calls.cancel(1, Some(&json!(1)));
@@ -270,10 +276,10 @@ mod tests {
         assert!(calls.finish(&disconnected).is_none());
         let late = stage(&mut calls, 1, "a").unwrap();
         calls.end();
-        calls.begin("main");
+        calls.begin("main", "turn");
         assert!(calls.finish(&late).is_none());
         calls.retire(2);
-        calls.begin("main");
+        calls.begin("main", "turn");
         assert!(stage(&mut calls, 1, "a").is_none());
         assert!(stage(&mut calls, 3, "a").is_some());
     }

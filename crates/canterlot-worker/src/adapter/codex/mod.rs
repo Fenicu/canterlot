@@ -1182,7 +1182,7 @@ impl CodexAdapter {
                 .and_then(Value::as_str)
         {
             self.started_items.remove(id);
-            // У relay нет номера хода. Порядок относительно turn/plan/updated
+            // Порядок относительно turn/plan/updated
             // задаёт только поток app-server, а право на запись даёт брокер.
             if mcp::is_todo(&params["item"])
                 && params["item"]["environmentId"].is_null()
@@ -3397,7 +3397,7 @@ impl CodexAdapter {
         self.contradicted_pending_command = None;
         self.clear_multiple_choice_turn();
         if let (Some(broker), Some(effective)) = (&self.broker, &self.effective) {
-            broker.begin_todo_turn(&effective.thread_id);
+            broker.begin_todo_turn(&effective.thread_id, turn_id);
         }
         if let Some(translator) = self.translator.as_mut() {
             translator.begin_turn(turn_id, command_id);

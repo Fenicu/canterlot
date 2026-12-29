@@ -483,8 +483,12 @@ impl Broker {
         self.gate.lock().expect("mcp gate").live.is_some()
     }
 
-    pub(crate) fn begin_todo_turn(&self, thread: &str) {
-        self.gate.lock().expect("mcp gate").todos.begin(thread);
+    pub(crate) fn begin_todo_turn(&self, thread: &str, turn: &str) {
+        self.gate
+            .lock()
+            .expect("mcp gate")
+            .todos
+            .begin(thread, turn);
     }
 
     pub(crate) fn end_todo_turn(&self) {
