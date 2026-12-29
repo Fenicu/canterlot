@@ -769,3 +769,25 @@ mod tests {
         assert_eq!(attempt_of(&reply).unwrap().code, "");
     }
 }
+
+#[cfg(all(test, feature = "fault-injection"))]
+impl Login {
+    // Без процесса и сети. Тест управляет моментом появления исхода у подписчиков.
+    pub(crate) fn begin_test_attempt(&self, id: &str) -> watch::Receiver<bool> {
+        let (cancel, rx) = watch::channel(false);
+        let mut shared = self.shared.lock().unwrap();
+        assert!(shared.running.is_none());
+        shared.attempts += 1;
+        shared.running = Some(Running {
+            request_id: id.into(),
+            cancel,
+            finished: Arc::default(),
+        });
+        rx
+    }
+
+    pub(crate) fn complete_test_attempt(&self, id: &str) {
+        self.publish(id, LoginState::complete("synthetic".into()));
+        self.finish(id);
+    }
+}

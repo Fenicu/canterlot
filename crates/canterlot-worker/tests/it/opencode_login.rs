@@ -712,3 +712,26 @@ async fn a_new_request_cancels_the_running_attempt() {
         .count();
     assert_eq!(boots, 2, "each attempt opens its own server");
 }
+
+#[tokio::test]
+async fn duplicate_finished_login_replays_the_result_without_another_server() {
+    let fake = Fake::new(script(
+        device_attempt(),
+        vec![status("complete", "")],
+        "Synthetic",
+    ));
+    let root = tempfile::TempDir::new().unwrap();
+    let login = holder();
+    let id = "request-1";
+    let updates = run(&fake, root.path(), login.clone(), id).await;
+    let result = updates.last().unwrap();
+    assert_eq!(result.state, "complete");
+    fake.wait_gone().await;
+    let repeated = login.request(id, config(&fake), root.path().to_path_buf());
+    assert!(matches!(repeated, Started::Running(Some(ref prior)) if prior == result));
+    assert_eq!(last(&login), *result);
+    assert_eq!(
+        fake.entries().iter().filter(|e| e["boot"] == true).count(),
+        1
+    );
+}
