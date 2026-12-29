@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Полный гейт перед выпуском. Заменяет частный /tmp/gate/run.sh и гоняет веб
 # ровно один раз:
+#   Сначала проверяет оба lock-файла по опубликованным предупреждениям OSV.
 #   1. npm ci в web/ — один раз на весь прогон;
 #   2. scripts/check.sh --all --no-web — версия, fmt, clippy, nextest, речь;
 #   3. scripts/check-web.sh — вся веб-половина (статические проверки, vitest,
@@ -250,7 +251,7 @@ runner_result_reason() {
     elif [[ "$(runner_state "$state" seams)" != 0 ]]; then
         printf 'state.tsv: на раннере были включены тестовые швы (или seams не записан)\n'
     else
-        for key in npm_ci_exit check_exit stress_exit deploy_exit web_exit; do
+        for key in advisories_exit npm_ci_exit check_exit stress_exit deploy_exit web_exit; do
             value=$(runner_state "$state" "$key")
             if [[ "$value" != 0 && ! ("$key" == deploy_exit && "$value" == skipped) \
                 && ! ("$key" == stress_exit && "$value" == skipped) ]]; then
@@ -272,7 +273,7 @@ write_runner_attestation() {
         printf 'started=%s\n' "$3"
         printf 'finished=%s\n' "$4"
         printf 'duration_s=%s\n' "$5"
-        for key in npm_ci check stress deploy web; do
+        for key in advisories npm_ci check stress deploy web; do
             printf '%s_exit=%s\n' "$key" "$(runner_state "$state" "${key}_exit")"
             printf '%s_duration_s=%s\n' "$key" "$(runner_state "$state" "${key}_duration_s")"
         done
@@ -782,7 +783,7 @@ prev_pass=""
 archive_previous_pass() {
     local n=1 f
     while [[ -e "$log_dir/pass-$n" ]]; do n=$((n + 1)); done
-    for f in npm-ci.log check.log stress.log deploy.log release-build.log web.log result.txt failures.txt state.tsv deploy; do
+    for f in advisories.log npm-ci.log check.log stress.log deploy.log release-build.log web.log result.txt failures.txt state.tsv deploy; do
         [[ -e "$log_dir/$f" ]] || continue
         [[ -n "$prev_pass" ]] || { prev_pass=pass-$n; mkdir -p "$log_dir/$prev_pass"; }
         cp -a "$log_dir/$f" "$log_dir/$prev_pass/$f"
@@ -851,6 +852,7 @@ run_gate_step_cmd() {
             bash -c "$cmd" gate "$@"
     else
         case "$kind" in
+            advisories) python3 -I scripts/gate/advisories.py ;;
             npm) (cd web && npm ci --no-audit --no-fund) ;;
             check)
                 if [[ "$mode" == tests ]]; then
@@ -1102,6 +1104,24 @@ step_failure_kind() {
     fi
 }
 
+# Исключения действуют до даты пересмотра по UTC. Старое состояние без
+# результата или результат другого дня нельзя переиспользовать.
+advisories_day=${started_at%%T*}
+if ((rerun)) && [[ "$(state_values "$prev" advisories_exit)" == 0 &&
+                  "$(state_values "$prev" advisories_day)" == "$advisories_day" ]]; then
+    advisories_status=0
+    advisories_s=$(state_value "$prev" advisories_duration_s)
+    printf '\n==> OSV: переиспользован прошедший шаг\n'
+else
+    printf '\n==> OSV (Cargo.lock, web/package-lock.json)\n'
+    s=$SECONDS
+    advisories_status=0
+    run_gate_step advisories "" full >"$log_dir/advisories.log" 2>&1 || advisories_status=$?
+    advisories_s=$((SECONDS - s))
+    cat "$log_dir/advisories.log"
+    printf '    OSV: %ds, код %s\n' "$advisories_s" "$advisories_status"
+fi
+
 # --- npm ci: один раз, дальше check-web.sh видит свежий node_modules ---
 if [[ "$npm_action" != skip ]]; then
     printf '\n==> npm ci\n'
@@ -1230,6 +1250,10 @@ state_add completed 1
 mode_name=full
 ((rerun)) && mode_name=rerun
 state_add mode "$mode_name"
+state_add advisories_exit "$advisories_status"
+state_add advisories_duration_s "$advisories_s"
+state_add advisories_day "$advisories_day"
+state_add advisories_failed "$(step_failure_kind "$advisories_status")"
 state_add npm_ci_exit "$npm_status"
 state_add npm_ci_duration_s "$npm_s"
 state_add npm_ci_failed "$(step_failure_kind "$npm_status")"
@@ -1274,9 +1298,9 @@ mapfile -t stress_summary < <(grep -E 'Summary \[' "$log_dir/stress.log" 2>/dev/
 mapfile -t failed_rust < <(grep -hE '^ +FAIL \[' "$log_dir/check.log" "$log_dir/stress.log" 2>/dev/null | head || true)
 
 {
-    printf '%s npm=%s check=%s %ss stress=%s %ss deploy=%s %ss web=%s %ss release_build=%s %ss\n' \
+    printf '%s npm=%s check=%s %ss stress=%s %ss deploy=%s %ss web=%s %ss release_build=%s %ss advisories=%s %ss\n' \
         "$short" "$npm_status" "$check_status" "$check_s" "$stress_exit" "$stress_s" \
-        "$deploy_exit" "$deploy_s" "$web_status" "$web_s" "$release_build_exit" "$release_build_s"
+        "$deploy_exit" "$deploy_s" "$web_status" "$web_s" "$release_build_exit" "$release_build_s" "$advisories_status" "$advisories_s"
     ((${#rust_summary[@]})) && printf '%s\n' "${rust_summary[@]}"
     ((${#stress_summary[@]})) && printf '%s\n' "${stress_summary[@]}"
     ((${#failed_rust[@]})) && printf '%s\n' "${failed_rust[@]}"
@@ -1298,7 +1322,7 @@ fi
 total_s=$((SECONDS - started))
 printf 'гейт %s за %ds\n' "$short" "$total_s"
 
-if ((npm_status != 0 || check_status != 0 || web_status != 0)) \
+if ((advisories_status != 0 || npm_status != 0 || check_status != 0 || web_status != 0)) \
     || [[ "$stress_exit" != 0 && "$stress_exit" != skipped ]] \
     || [[ "$deploy_exit" != 0 && "$deploy_exit" != skipped ]] \
     || [[ "$release_build_exit" != 0 && "$release_build_exit" != skipped ]]; then
@@ -1356,6 +1380,8 @@ tmp="$attestation.tmp.$$"
     printf 'started=%s\n' "$started_at"
     printf 'finished=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     printf 'duration_s=%s\n' "$total_s"
+    printf 'advisories_exit=%s\n' "$advisories_status"
+    printf 'advisories_duration_s=%s\n' "$advisories_s"
     printf 'npm_ci_exit=%s\n' "$npm_status"
     printf 'npm_ci_duration_s=%s\n' "$npm_s"
     printf 'check_exit=%s\n' "$check_status"
