@@ -284,9 +284,9 @@ async fn ninth_catalog_request_is_refused_without_displacing_eight_replies_or_bl
 }
 
 #[tokio::test]
-async fn ack_for_local_but_unsent_records_cannot_advance_the_cursor() {
-    // Пакет содержит не больше 256 записей. Окно из восьми пакетов
-    // не вместит весь журнал до первого подтверждения.
+async fn cumulative_ack_after_reconnect_covers_previous_unacknowledged_window() {
+    // Весь журнал ушёл первым соединением. Прежняя запись хаба
+    // завершилась уже после нового Hello.
     let (mut hub, store) = ProtocolHub::start(Behavior {
         range_ack: false,
         ..Default::default()
@@ -295,45 +295,122 @@ async fn ack_for_local_but_unsent_records_cannot_advance_the_cursor() {
     hub.config.timers.range_ack = Duration::from_secs(10);
     hub.config.timers.heartbeat_ack = Duration::from_secs(3);
     let path = hub.config.data_dir.clone();
-    let store = seed_backlog(store, &path, 2049, 0);
+    let store = seed_backlog(store, &path, 2048, 0);
     let (stop, mut state, join) = start(hub.config.clone(), store);
-    let journal_id = loop {
-        if let Observed::Control(message) = hub.event().await
-            && let Some(Up::CjRecords(batch)) = message.msg
-        {
-            assert_eq!(batch.records[0].seq, 1);
-            break batch.journal_id;
-        }
-    };
-    send(
-        &hub,
-        Down::CjAck(JournalRangeAck {
-            journal_id,
-            up_to_seq: 2049,
-        }),
-    )
-    .await;
-    timeout(Duration::from_secs(5), async {
-        loop {
-            match *state.borrow_and_update() {
-                SessionState::Live => panic!("unsent records accepted"),
-                SessionState::Backoff { last_error } => {
-                    assert_eq!(last_error, ErrorKind::Protocol);
+    let mut previous = None;
+    for replay in [false, true] {
+        let control = loop {
+            if let Observed::Hello(hello, _) = hub.event().await
+                && hello.stream_kind == StreamKind::Control as i32
+            {
+                break hello;
+            }
+        };
+        assert_ne!(previous.as_ref(), Some(&control.connection_id));
+        previous = Some(control.connection_id);
+        let journal_id = loop {
+            if let Observed::Control(message) = hub.event().await
+                && let Some(Up::CjRecords(batch)) = message.msg
+            {
+                assert_eq!(batch.records[0].seq, 1);
+                break batch.journal_id;
+            }
+        };
+        assert_eq!(journal_id, control.cj_journal_id);
+        if replay {
+            send(
+                &hub,
+                Down::CjAck(JournalRangeAck {
+                    journal_id,
+                    up_to_seq: 2048,
+                }),
+            )
+            .await;
+        } else {
+            loop {
+                if let Observed::Control(message) = hub.event().await
+                    && let Some(Up::CjRecords(batch)) = message.msg
+                    && batch.records.last().unwrap().seq == 2048
+                {
                     break;
                 }
-                _ => {}
             }
-            state.changed().await.unwrap();
+            hub.fail(tonic::Status::unavailable("reconnect")).await;
         }
-    })
-    .await
-    .expect("invalid ACK must fail before store mutation");
+    }
+    live_without_backoff(&mut state).await;
     stop_worker(stop, join).await;
     let cursor = WorkerStore::open(&path).unwrap().cj_cursor().unwrap();
     assert_eq!(
         (cursor.last_seq, cursor.acked_seq_known_to_worker),
-        (2049, 0)
+        (2048, 2048)
     );
+}
+
+#[derive(Clone, Default)]
+struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for Logs {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Logs {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let sink = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .with_env_filter("canterlot_worker::session=debug")
+                .with_writer(move || sink.clone())
+                .finish(),
+        )
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
+}
+
+#[tokio::test]
+async fn impossible_ack_never_reaches_the_shipping_cursor_or_store() {
+    for up_to_seq in [1, u64::MAX] {
+        let logs = Logs::default();
+        let _capture = logs.capture();
+        let (hub, hello, stop, mut state, join) = connected().await;
+        send(
+            &hub,
+            Down::CjAck(JournalRangeAck {
+                journal_id: hello.cj_journal_id,
+                up_to_seq,
+            }),
+        )
+        .await;
+        wait_state(
+            &mut state,
+            SessionState::Backoff {
+                last_error: ErrorKind::Protocol,
+            },
+        )
+        .await;
+        stop_worker(stop, join).await;
+        let cursor = WorkerStore::open(&hub.config.data_dir)
+            .unwrap()
+            .cj_cursor()
+            .unwrap();
+        assert_eq!((cursor.last_seq, cursor.acked_seq_known_to_worker), (0, 0));
+        let log = logs.text();
+        assert!(log.contains("Protocol"));
+        assert!(
+            !log.contains("journal acknowledged"),
+            "impossible ACK applied to shipping state"
+        );
+    }
 }
 
 #[derive(Default)]
