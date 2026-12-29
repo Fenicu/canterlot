@@ -27,10 +27,11 @@ pub(super) async fn lock_before_pair(
 
 async fn prior_work(
     conn: &mut PgConnection,
-    owner: Uuid,
-    account: &str,
-    profile: Uuid,
+    sample: &go_usage::PublishedSnapshot,
 ) -> Result<bool, sqlx::Error> {
+    let owner = sample.owner_id;
+    let account = &sample.pair.account;
+    let profile = sample.profile_id;
     let used:bool = sqlx::query_scalar(
         "select exists(select from go_chat_bindings where owner_id=$1 and (account=$2 or profile_id=$3))
           or exists(select from quota_turn_assignments where owner_id=$1 and (account=$2 or completion_profile_id=$3))
@@ -81,11 +82,86 @@ async fn prior_work(
     .bind(owner)
     .fetch_all(&mut *conn)
     .await?;
-    Ok(
-        quota_lifecycle::legacy_go_idle_blocker_in_tx(conn, owner, &chats, &[], false)
-            .await?
-            .is_some(),
+    match quota_lifecycle::legacy_go_idle_blocker_in_tx(conn, owner, &chats, &[], false).await? {
+        None => Ok(false),
+        Some("command_in_flight" | "input_in_flight") => {
+            Ok(!only_unrelated_opencode_inputs(conn, sample, &chats).await?)
+        }
+        Some(_) => Ok(true),
+    }
+}
+
+// Только для первой связи Pi. Поколение каталога остаётся даже после
+// удаления объявления. Любой след OpenCode у этой пары исключает послабление.
+// Живые и возвращаемые исполнения проверены выше независимо от харнесса.
+async fn only_unrelated_opencode_inputs(
+    conn: &mut PgConnection,
+    sample: &go_usage::PublishedSnapshot,
+    chats: &[Uuid],
+) -> Result<bool, sqlx::Error> {
+    let pi_only: bool = sqlx::query_scalar(
+        "select exists(select from go_native_pair_generations
+             where owner_id=$1 and machine_id=$3 and usage_source=$2 and harness='pi'
+               and state='ready' and generation=1)
+           and (select count(*)=1 and bool_and(g.machine_id=$3 and g.harness='pi')
+                  from go_catalog_generations g join machines m on m.id=g.machine_id
+                 where m.owner_id=$1 and g.account=$2)
+           and not exists(select from go_launch_declarations d join machines m on m.id=d.machine_id
+                 where m.owner_id=$1 and d.account=$2 and (d.harness<>'pi' or d.machine_id<>$3))",
     )
+    .bind(sample.owner_id)
+    .bind(&sample.pair.account)
+    .bind(sample.machine_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if !pi_only {
+        return Ok(false);
+    }
+    // До появления источника старый ввод не мог расходовать его квоту.
+    // После этой границы допустима лишь очередь без единой попытки выдачи.
+    // Учитываем и команду без ввода, и ввод с чужой командой. NULL не даёт допуска.
+    sqlx::query_scalar(
+        "with boundary as (
+           select least(r.updated_at, min(s.hub_started_at)) as first_seen
+             from go_account_revisions r join go_usage_snapshots s on s.account=r.account
+            where s.owner_id=$1 and r.account=$2 and r.machine_id=$3 and r.revision=1
+            group by r.updated_at
+         ), pending as (
+           select id from commands where conversation_id=any($4) and
+             (delivery_state<>'completed' or last_status in ('transmission_started','acceptance_undetermined'))
+           union
+           select command_id from inputs where conversation_id=any($4) and
+             state in ('queued','dispatched','on_machine','transmitting','acceptance_unconfirmed')
+         )
+         select count(*)>0 and bool_and((
+            c.harness='opencode' and h.account='owner' and h.provider='opencode'
+            and c.owner_id=$1 and c.machine_id=d.machine_id and d.kind='deliver_input'
+            and i.owner_id=c.owner_id and i.conversation_id=c.id
+            and not exists(select from quota_dispatch_assignments a where a.command_id=d.id
+                  and (a.physical_account<>'owner' or a.harness<>'opencode' or a.owner_id<>$1
+                    or a.machine_id<>c.machine_id or a.conversation_id<>c.id
+                    or (a.target_kind='pair' and (a.subscription<>'opencode' or a.account<>'owner'))))
+            and ((d.delivery_state='held' and i.state='queued' and d.dispatch_attempt=0
+                  and d.dispatch_claimed_at is null and d.stored_at is null and d.machine_stored_at_ms is null
+                  and d.last_status is null and d.last_status_rank=0 and d.result is null
+                  and d.completed_at is null and i.transmitted_machine_ms is null and i.agent_confirmed_at is null)
+              or (d.created_at<first_seen and i.received_at<first_seen and d.last_status_rank=3
+                  and (d.stored_at is null or d.stored_at<first_seen)
+                  and (d.dispatch_claimed_at is null or d.dispatch_claimed_at<first_seen)
+                  and ((d.delivery_state='held' and i.state='queued' and d.dispatch_attempt=1
+                        and d.last_status='withdrawn' and i.transmitted_machine_ms is null
+                        and i.agent_confirmed_at is null and d.completed_at is null)
+                    or (d.delivery_state='completed' and d.last_status='acceptance_undetermined'
+                        and i.state='acceptance_unconfirmed' and d.completed_at<first_seen
+                        and d.completed_at>=d.created_at and d.dispatch_attempt>0))))
+         ) is true)
+           from pending p cross join boundary
+           left join commands d on d.id=p.id
+           left join inputs i on i.command_id=d.id
+           left join conversations c on c.id=d.conversation_id
+           left join machine_harnesses h on h.machine_id=c.machine_id and h.harness=c.harness"
+    ).bind(sample.owner_id).bind(&sample.pair.account).bind(sample.machine_id).bind(chats)
+     .fetch_one(conn).await
 }
 
 pub(super) async fn evidence(
@@ -146,7 +222,7 @@ pub(super) async fn evidence(
            and not exists(select from go_account_revisions other join machines m on m.id=other.machine_id
                where m.owner_id=$1 and other.account=$2 and other.machine_id<>$3)
            and not exists(select from go_profile_sources other join machines m on m.id=other.machine_id
-               where m.owner_id=$1 and other.account<>$2 and other.profile_id=s.profile_id)"
+               where m.owner_id=$1 and other.account<>$2 and (other.profile_id=s.profile_id or other.binding_revision=s.binding_revision))"
     ).bind(owner).bind(account).bind(sample.machine_id).bind(restore)
      .bind(sample.attempt as i64).bind(rollback).fetch_optional(&mut *conn).await?;
     let Some((lineage, trial_id)) =
@@ -200,6 +276,9 @@ pub(super) async fn evidence(
             "Есть свидетельство другой активации",
         )));
     }
+    // Первая проба старого соединения могла опередить объявление. Без
+    // ревизии она не доказывает непрерывность и не входит в число старых
+    // замеров. Выше уже проверена более поздняя полная проба нового канала.
     // Сверяем всю цепочку, включая промежуточные пробы и замеры после
     // отката. Ревизия 1 исключает возврат к тем же UUID после замены.
     let (before,consistent,ids):(i64,bool,Vec<Uuid>)=sqlx::query_as(
@@ -208,13 +287,20 @@ pub(super) async fn evidence(
            and p.restore_generation=$7 and p.completion_boundary=0 and p.hub_started_at<=p.hub_received_at
            and p.activation_epoch is null and p.confirmation_id is null
            and ((p.poll_kind is null and p.source_revision is null and p.hub_received_at<m.installed_on)
-                or (p.poll_kind is not distinct from 'trial' and p.source_revision is not distinct from 1
-                    and p.hub_started_at>$3))),
+                or (p.poll_kind is not distinct from 'trial' and p.hub_started_at>$3
+                    and (p.source_revision is not distinct from 1
+                      or (p.source_revision is null and p.attempt<$8 and p.hub_received_at<$9
+                          and p.connection_id<>$10 and p.connection_id<>'00000000-0000-0000-0000-000000000000'
+                          and not exists(select from go_usage_snapshots prev
+                            where prev.owner_id=p.owner_id and prev.account=p.account
+                              and prev.connection_id=p.connection_id and prev.attempt<p.attempt)))))),
           array_agg(p.id order by p.attempt)
          from go_usage_snapshots p cross join _sqlx_migrations m
-         where m.version=215 and p.owner_id=$1 and (p.account=$2 or p.profile_id=$5)"
+         where m.version=215 and p.owner_id=$1 and (p.account=$2 or p.profile_id=$5 or p.binding_revision=$6)"
     ).bind(owner).bind(account).bind(rollback).bind(sample.machine_id).bind(sample.profile_id)
-    .bind(sample.binding_revision).bind(restore).fetch_one(&mut *conn).await?;
+    .bind(sample.binding_revision).bind(restore)
+    .bind(sample.attempt as i64).bind(sample.hub_started_at).bind(sample.connection_id)
+    .fetch_one(&mut *conn).await?;
     if !consistent {
         return Ok(Err(Blocker::new(
             "recovery_history_conflict",
@@ -227,7 +313,7 @@ pub(super) async fn evidence(
             "Недостаточно замеров исходного профиля до отката",
         )));
     }
-    if prior_work(conn, owner, account, sample.profile_id).await? {
+    if prior_work(conn, sample).await? {
         return Ok(Err(Blocker::new(
             "recovery_work",
             "Есть следы использования, прежнего допуска или незавершённой работы",

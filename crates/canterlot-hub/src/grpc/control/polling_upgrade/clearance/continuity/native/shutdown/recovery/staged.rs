@@ -21,10 +21,10 @@ async fn old_inputs(pool: &PgPool) -> Result {
         sqlx::query(
             "with t as (select now()-make_interval(mins=>$3) as at), c as (
              insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,dispatch_attempt,
-                last_status,created_at,stored_at,completed_at)
+                last_status,last_status_rank,created_at,stored_at,completed_at)
              select gen_random_uuid(),$1,$2,'deliver_input','{}',
                case when $4='acceptance_undetermined' then 'completed' else 'held' end,
-               $5,nullif($4,'queued'),at,case when $5>0 then at end,
+               $5,nullif($4,'queued'),case when $5>0 then 3 else 0 end,at,case when $5>0 then at end,
                case when $4='acceptance_undetermined' then at end from t returning id,created_at)
              insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,
                   received_at,committed_at)
@@ -211,5 +211,92 @@ async fn unrelated_legacy_inputs_preserved_but_mixed_scope_blocks(pool: PgPool) 
     .await?;
     blocked(&preview(&owner, "recovery").await, "recovery_work");
     confirm(&owner, &view, "mixed", true, 409).await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn incomplete_trial_never_proves_current_or_changed_source(pool: PgPool) -> Result {
+    let (_hub, _scheduler, owner, _dir, _link) = setup(&pool, true, false).await?;
+    let view = preview(&owner, "recovery").await;
+    assert_eq!(view["blockers"], json!([]));
+    sqlx::raw_sql(
+        "create table trials_before as select * from go_usage_snapshots where account='secondary'",
+    )
+    .execute(&pool)
+    .await?;
+    for (change, code) in [
+        (
+            "update go_usage_snapshots set source_revision=null where account='secondary' and attempt=11",
+            "recovery_trial",
+        ),
+        (
+            "update go_usage_snapshots set connection_id=(select connection_id from trials_before where attempt=11) where account='secondary' and attempt=9",
+            "recovery_history_conflict",
+        ),
+        (
+            "update go_usage_snapshots set connection_id=(select connection_id from trials_before where attempt=9) where account='secondary' and attempt=10",
+            "recovery_history_conflict",
+        ),
+        (
+            "update go_usage_snapshots set profile_id=gen_random_uuid() where account='secondary' and attempt=9",
+            "recovery_history_conflict",
+        ),
+        (
+            "update go_usage_snapshots set completion_boundary=1 where account='secondary' and attempt=10",
+            "recovery_history_conflict",
+        ),
+        (
+            "update go_usage_snapshots set restore_generation=gen_random_uuid() where account='secondary' and attempt=10",
+            "recovery_history_conflict",
+        ),
+        (
+            "update go_usage_snapshots set account='alternate' where account='secondary' and attempt=9",
+            "recovery_history_conflict",
+        ),
+    ] {
+        sqlx::raw_sql(change).execute(&pool).await?;
+        blocked(&preview(&owner, "recovery").await, code);
+        confirm(&owner, &view, &Uuid::now_v7().to_string(), true, 409).await;
+        sqlx::raw_sql(
+            "update go_usage_snapshots s set account=b.account,profile_id=b.profile_id,
+          restore_generation=b.restore_generation,connection_id=b.connection_id,
+          source_revision=b.source_revision,completion_boundary=b.completion_boundary
+          from trials_before b where s.id=b.id",
+        )
+        .execute(&pool)
+        .await?;
+    }
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn recent_uncertain_opencode_and_possible_dispatch_block_recovery(pool: PgPool) -> Result {
+    let (_hub, _scheduler, owner, _dir, _link) = setup(&pool, false, true).await?;
+    let view = preview(&owner, "recovery").await;
+    assert_eq!(view["blockers"], json!([]));
+    sqlx::raw_sql("create table before_commands as select * from commands")
+        .execute(&pool)
+        .await?;
+    for change in [
+        "update commands set completed_at=now() where last_status='acceptance_undetermined'",
+        "update commands set dispatch_attempt=1 where dispatch_attempt=0",
+        "update commands set stored_at=now() where last_status='withdrawn'",
+        "update commands set dispatch_claimed_at=now() where dispatch_attempt=0",
+    ] {
+        sqlx::raw_sql(change).execute(&pool).await?;
+        blocked(&preview(&owner, "recovery").await, "recovery_work");
+        confirm(&owner, &view, &Uuid::now_v7().to_string(), true, 409).await;
+        sqlx::raw_sql("update commands c set completed_at=b.completed_at,dispatch_attempt=b.dispatch_attempt,
+           stored_at=b.stored_at,dispatch_claimed_at=b.dispatch_claimed_at from before_commands b where c.id=b.id").execute(&pool).await?;
+    }
+    sqlx::query(
+        "insert into go_purged_paid_workload(owner_id,subscription,account,unresolved_paid)
+        values($1,'opencode','secondary',1)",
+    )
+    .bind(OWNER)
+    .execute(&pool)
+    .await?;
+    blocked(&preview(&owner, "recovery").await, "recovery_work");
+    confirm(&owner, &view, "unclaimed", true, 409).await;
     Ok(())
 }
