@@ -3168,6 +3168,7 @@ impl Supervisor {
                 .map(|dir| dir.join(".cli-versions.json"))
         }));
         adapter.set_multiple_choice_scope(self.spec.conversation_id, multiple_choice_scope(&start));
+        adapter.set_todo_capability(start.todo_v1 && start.canterlot_mcp != "side");
         adapter.set_fork_at(start.fork_at_v1);
         adapter.set_source_workdir(
             (!start.source_workdir.is_empty()).then(|| PathBuf::from(&start.source_workdir)),

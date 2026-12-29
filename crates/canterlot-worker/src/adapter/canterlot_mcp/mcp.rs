@@ -53,12 +53,13 @@ pub fn log_initialize(msg: &Value) {
     );
 }
 
-/// Набор инструментов MCP: Claude — approve и лимиты, Codex — только лимиты,
+/// Набор инструментов MCP: Claude — с approve, Codex — со списком задач при todo_v1,
 /// боковой чат — только мост разрешений и вопросов.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolSet {
     ApproveAndLimits,
     LimitsOnly,
+    Codex,
     /// Боковой чат: ни сессий, ни пресетов, ни share_file, ни лимитов. У Claude
     /// здесь `approve` (мост разрешений и вопросов, нужен `--permission-prompt-tool`),
     /// у остальных провайдеров список пуст.
@@ -114,6 +115,12 @@ pub const CODEX_SERVER_INSTRUCTIONS: &str = "canterlot is the control plane that
      Use session_interrupt to stop a turn and session_stop to stop the process of a session you started; both keep the worktree.\n\
      Harnesses or models outside the owner's list need approval: session_spawn answers pending_approval and the outcome arrives as a message.";
 
+static CODEX_TODO_INSTRUCTIONS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    format!(
+        "{CODEX_SERVER_INSTRUCTIONS}\nFor multi-step work, use todo_write at the start and whenever progress changes. Send the whole user-visible checklist, keeping completed steps. Never invent work or replace steps with transient internal actions. Use plan_* separately for technical coordination. Only the main thread may write the checklist."
+    )
+});
+
 /// Имена инструментов у OpenCode идут с именем сервера: `<сервер>_<инструмент>`.
 pub const OPENCODE_SERVER_INSTRUCTIONS: &str = "canterlot is the control plane that supervises this coding session.\n\
      The owner drives it from their phone; permission prompts and questions from this CLI reach the owner automatically and may take minutes.\n\
@@ -134,8 +141,9 @@ pub fn instructions() -> &'static str {
     SERVER_INSTRUCTIONS
 }
 
-fn server_instructions(provider: &str) -> &'static str {
+pub(crate) fn server_instructions(tool_set: ToolSet, provider: &str) -> &'static str {
     match provider {
+        "codex" if tool_set == ToolSet::Codex => &CODEX_TODO_INSTRUCTIONS,
         "codex" => CODEX_SERVER_INSTRUCTIONS,
         "opencode" => OPENCODE_SERVER_INSTRUCTIONS,
         _ => SERVER_INSTRUCTIONS,
@@ -1298,6 +1306,10 @@ pub fn agent_tool_text(tool: &str, result: &crate::adapter::AgentCallResult) -> 
 #[derive(Debug, PartialEq)]
 pub enum McpAction {
     Reply(Value),
+    Todo {
+        rpc_id: Value,
+        items: Vec<crate::adapter::TodoItem>,
+    },
     ToolCall {
         kind: ToolKind,
         rpc_id: Value,
@@ -1419,10 +1431,13 @@ fn tools_list(tool_set: ToolSet, provider: &str) -> Value {
             }
             json!({"tools": tools})
         }
-        ToolSet::LimitsOnly => {
+        ToolSet::LimitsOnly | ToolSet::Codex => {
             let mut tool = limits.as_object().cloned().unwrap_or_default();
             tool.insert("annotations".to_owned(), json!({"readOnlyHint": true}));
             let mut tools = vec![Value::Object(tool), share];
+            if tool_set == ToolSet::Codex && provider == "codex" {
+                tools.push(super::todo::tool());
+            }
             tools.append(&mut presets);
             json!({"tools": tools})
         }
@@ -1475,7 +1490,7 @@ pub fn handle_rpc_with_provider(msg: &Value, tool_set: ToolSet, provider: &str) 
                     "protocolVersion": version,
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": SERVER_NAME, "version": env!("CARGO_PKG_VERSION")},
-                    "instructions": server_instructions(provider),
+                    "instructions": server_instructions(tool_set, provider),
                 }),
             )
         }
@@ -1486,6 +1501,12 @@ pub fn handle_rpc_with_provider(msg: &Value, tool_set: ToolSet, provider: &str) 
                 .pointer("/params/name")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
+            if name == "todo_write" && tool_set == ToolSet::Codex && provider == "codex" {
+                let Some(items) = super::todo::parse(&msg["params"]["arguments"]) else {
+                    return error(&id, -32602, "invalid todo_write checklist");
+                };
+                return McpAction::Todo { rpc_id: id, items };
+            }
             let arguments = msg
                 .pointer("/params/arguments")
                 .cloned()
@@ -1506,9 +1527,14 @@ pub fn handle_rpc_with_provider(msg: &Value, tool_set: ToolSet, provider: &str) 
                         ToolKind::Permission
                     }
                 }
-                ("canterlot_limits", ToolSet::ApproveAndLimits)
-                | ("canterlot_limits", ToolSet::LimitsOnly) => ToolKind::Limits,
-                ("share_file", ToolSet::ApproveAndLimits) | ("share_file", ToolSet::LimitsOnly) => {
+                (
+                    "canterlot_limits",
+                    ToolSet::ApproveAndLimits | ToolSet::LimitsOnly | ToolSet::Codex,
+                ) => ToolKind::Limits,
+                (
+                    "share_file",
+                    ToolSet::ApproveAndLimits | ToolSet::LimitsOnly | ToolSet::Codex,
+                ) => {
                     if let Err(detail) = check_arguments(&share_input_schema(), &arguments) {
                         return error(&id, -32602, &argument_error("share_file", &detail));
                     }
@@ -2434,6 +2460,7 @@ mod tests {
         for tool_set in [
             ToolSet::ApproveAndLimits,
             ToolSet::LimitsOnly,
+            ToolSet::Codex,
             ToolSet::Side,
         ] {
             for provider in ["claude", "codex", "opencode", "pi"] {

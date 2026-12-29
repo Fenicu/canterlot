@@ -218,7 +218,7 @@ struct OpenBlock {
     turn_id: String,
     /// Блок доказан как финальный текст основного ответа при открытии.
     trusted_text: bool,
-    private_sound: bool,
+    private_mcp: bool,
 }
 
 struct ReasoningState {
@@ -900,7 +900,7 @@ impl Translator {
                     thread_id: thread_id.to_owned(),
                     turn_id: turn_id.to_owned(),
                     trusted_text,
-                    private_sound: false,
+                    private_mcp: false,
                 },
             );
             // Блок откроется на первой дельте, но ход уже думает: это признак жизни.
@@ -969,7 +969,7 @@ impl Translator {
                         thread_id: thread_id.to_owned(),
                         turn_id: turn_id.to_owned(),
                         trusted_text,
-                        private_sound: false,
+                        private_mcp: false,
                     },
                 );
                 out.push(self.started(
@@ -1033,7 +1033,7 @@ impl Translator {
                         thread_id: thread_id.to_owned(),
                         turn_id: turn_id.to_owned(),
                         trusted_text,
-                        private_sound: false,
+                        private_mcp: false,
                     },
                 );
                 return out;
@@ -1093,7 +1093,7 @@ impl Translator {
                         thread_id: thread_id.to_owned(),
                         turn_id: turn_id.to_owned(),
                         trusted_text,
-                        private_sound: false,
+                        private_mcp: false,
                     },
                 );
                 return out;
@@ -1198,7 +1198,7 @@ impl Translator {
                 thread_id: thread_id.to_owned(),
                 turn_id: turn_id.to_owned(),
                 trusted_text,
-                private_sound: item_type == "mcpToolCall" && sound_call(item),
+                private_mcp: item_type == "mcpToolCall" && private_mcp_call(item),
             },
         );
         out
@@ -1433,7 +1433,7 @@ impl Translator {
                 }));
             }
             "mcpToolCall" => {
-                let private = block.private_sound || sound_call(item);
+                let private = block.private_mcp || private_mcp_call(item);
                 let text = if private {
                     match item.get("status").and_then(Value::as_str) {
                         Some("completed") => "completed",
@@ -1843,11 +1843,7 @@ impl Translator {
             .get("itemId")
             .and_then(Value::as_str)
             .unwrap_or_default();
-        if self
-            .open
-            .get(item_id)
-            .is_none_or(|block| block.private_sound)
-        {
+        if self.open.get(item_id).is_none_or(|block| block.private_mcp) {
             return vec![Translated::Ignored];
         }
         let message = params
@@ -2525,7 +2521,11 @@ fn file_diff(item: &Value, workdir: Option<&Path>) -> String {
 
 // В аргументах и ответах Sound бывают подписанные ссылки и состояние генерации.
 // В ленту попадают статус вызова и только явно переданные через share_file файлы.
-fn sound_call(item: &Value) -> bool {
+// Список задач и отклонённый ввод не дублируем в тексте вызова.
+fn private_mcp_call(item: &Value) -> bool {
+    if super::mcp::is_todo(item) {
+        return true;
+    }
     item.get("server").and_then(Value::as_str) == Some("codex_apps")
         && item
             .get("tool")
@@ -2541,7 +2541,7 @@ fn mcp_summary(item: &Value) -> (String, String) {
             .unwrap_or_default(),
         item.get("tool").and_then(Value::as_str).unwrap_or_default()
     );
-    if sound_call(item) {
+    if private_mcp_call(item) {
         return (name, String::new());
     }
     let summary = item

@@ -2,6 +2,7 @@
 
 pub mod broker;
 pub mod mcp;
+mod todo;
 
 pub use broker::{Broker, BrokerEvent, RELAY_SECRET_ENV, relay_hello};
 pub use mcp::{
