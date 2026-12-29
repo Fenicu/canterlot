@@ -75,7 +75,7 @@ import {
   type InlineSuggestionView,
 } from "#lib/composer/inlineSuggestion.js";
 import { isMainAgent } from "#lib/timeline/present.js";
-import { trackAutoResumeQueue } from "#lib/screens/chat/controls.js";
+import { compactScope, trackAutoResumeQueue } from "#lib/screens/chat/controls.js";
 
 export interface HistoryBlock {
   kind: "block";
@@ -586,7 +586,9 @@ export class ChatStore {
     this.compactRequested ||
       ((this.phase as { phase?: string } | null)?.phase === "context_maintenance" &&
         !this.#phaseSettled) ||
-      this.timeline.entries.some((entry) => entry.kind === "compaction" && entry.compaction.ok === null),
+      this.timeline.entries.some((entry) =>
+        entry.kind === "compaction" && entry.compaction.ok === null && this.#currentEpisode(entry.compaction.id),
+      ),
   );
   /** Последнее прерывание хода; после начала нового хода запись снимается, это уже прошлый ход. */
   interrupt = $state<Record<string, unknown> | null>(null);
@@ -745,6 +747,8 @@ export class ChatStore {
   #compactTimer: (() => void) | null = null;
   /** Курсор ленты в момент запроса: эпизод этого сжатия встанет после него. */
   #compactAfter: string | null = null;
+  #compactExecution?: string;
+  readonly #episodeExecutions = new SvelteMap<string, string | null>();
   /** Последнее известное состояние эпизода сжатия: переживает смену окна и защищает итог от устаревших страниц. */
   readonly #compactions = new SvelteMap<string, { compaction: CompactionModel; seq: string }>();
   /** Запрошенная проекция блока: ревизия и длина текста; повтор того же не шлётся. */
@@ -894,6 +898,7 @@ export class ChatStore {
     this.#liveArrived.clear();
     this.#liveTouched.clear();
     this.#compactions.clear();
+    this.#episodeExecutions.clear();
     this.attachments.clear();
     this.requests.items.clear();
     this.secretRequests.clear();
@@ -1662,11 +1667,12 @@ export class ChatStore {
     // тоже двигают курсор, поэтому сверяем именно начало эпизода сжатия.
     if (after !== null) {
       for (const { compaction, seq } of this.#compactions.values()) {
-        if (compaction.trigger === "manual" && cmpSeq(seq, after) > 0) return;
+        if (compaction.trigger === "manual" && this.#currentEpisode(compaction.id) && cmpSeq(seq, after) > 0) return;
       }
     }
     this.compactRequested = true;
     this.#compactAfter = after;
+    this.#compactExecution = this.execution?.execution_id;
     this.#compactTimer?.();
     this.#compactTimer = this.#later(() => {
       this.#compactTimer = null;
@@ -1674,10 +1680,17 @@ export class ChatStore {
     }, COMPACT_REQUEST_TTL_MS);
   }
 
+  #currentEpisode(id: string): boolean {
+    // История без события не указывает исполнение. Для неё остаётся проверка по курсору.
+    return !this.#episodeExecutions.has(id) ||
+      this.#episodeExecutions.get(id) === (this.execution?.execution_id ?? null);
+  }
+
   #settleCompactRequest(): void {
     this.#compactTimer?.();
     this.#compactTimer = null;
     this.#compactAfter = null;
+    this.#compactExecution = undefined;
     this.compactRequested = false;
   }
 
@@ -1697,9 +1710,11 @@ export class ChatStore {
     if (!this.compactRequested) return;
     const after = this.#compactAfter;
     const episode = items.some(
-      (item) => item.kind === "compaction" && (after === null || cmpSeq(item.created_seq, after) > 0),
+      (item) => item.kind === "compaction" && item.trigger === "manual" && this.#currentEpisode(item.id) &&
+        (after === null || cmpSeq(item.created_seq, after) > 0),
     );
-    if (episode || (this.execution !== null && !executionLive(this.execution)))
+    if (episode || this.#compactExecution !== this.execution?.execution_id ||
+        (this.execution !== null && !executionLive(this.execution)))
       this.#settleCompactRequest();
   }
 
@@ -1820,7 +1835,18 @@ export class ChatStore {
   }
 
   #applyBatch(batch: AppliedEvent[]): void {
-    for (const item of batch) this.#take(item.event);
+    for (const { event } of batch) {
+      if (event.kind === "compaction_started" || event.kind === "compaction_finished") {
+        // Страница задерживает строку, но не исход команды. К моменту повтора
+        // пачки могло смениться исполнение или уйти ещё один запрос сжатия.
+        const { id, trigger } = event.payload;
+        if (event.execution_id || !this.#episodeExecutions.has(id))
+          this.#episodeExecutions.set(id, event.execution_id ?? this.execution?.execution_id ?? null);
+        // Без номера исполнения событие не подтверждает ключ конкретного запуска.
+        if (trigger === "manual") intents.forget(compactScope(this.id, event.execution_id));
+      }
+      this.#take(event);
+    }
   }
 
   #take(event: HubEvent): void {
@@ -1858,6 +1884,12 @@ export class ChatStore {
   }
 
   #apply(event: HubEvent): void {
+    // Индикатор уступает место самой строке. Ответ HTTP мог прийти уже во время удержания.
+    if (this.compactRequested &&
+        (event.kind === "compaction_started" || event.kind === "compaction_finished") &&
+        event.payload.trigger === "manual" && this.#currentEpisode(event.payload.id) &&
+        (this.#compactAfter === null || cmpSeq(event.scope_seq, this.#compactAfter) > 0))
+      this.#settleCompactRequest();
     this.#dispatch(event);
     this.#markLive(event);
   }
@@ -1999,8 +2031,6 @@ export class ChatStore {
         return;
       case "compaction_finished":
         if (event.kind === "compaction_finished") {
-          this.#settleCompactRequest();
-          intents.forget(`compact:${this.id}`);
           const id = event.payload.id;
           const existing = this.timeline.entries.find(
             (entry) => entry.kind === "compaction" && entry.compaction.id === id,
@@ -2012,6 +2042,7 @@ export class ChatStore {
             // Фаза context_maintenance, стоявшая до этого финиша, уже исполнена; новая
             // фаза придёт отдельным phase_changed и снова включит ожидание.
             if (
+              this.#currentEpisode(id) &&
               (this.phase as { phase?: string } | null)?.phase === "context_maintenance" &&
               (this.#phaseSeq === null || cmpSeq(this.#phaseSeq, event.scope_seq) <= 0)
             ) {
@@ -2051,11 +2082,7 @@ export class ChatStore {
         return;
       case "compaction_started":
         if (event.kind === "compaction_started") {
-          // Дальше идёт сама строка эпизода.
-          this.#settleCompactRequest();
-          this.#revokeLive();
-          // Исход «Сжать» виден: следующее нажатие — новое намерение, а не повтор с прежним ключом.
-          intents.forget(`compact:${this.id}`);
+          if (this.#currentEpisode(event.payload.id)) this.#revokeLive();
           const id = event.payload.id;
           const key = `compaction:${id}`;
           const existing = this.timeline.entries.find(
@@ -2218,7 +2245,8 @@ export class ChatStore {
               else if (newExecution) d.go_confirmed = false;
             }
             // Исполнение кончилось: просьба о сжатии уже не исполнится.
-            if (!executionLive(this.execution)) this.#settleCompactRequest();
+            if (!executionLive(this.execution) || this.#compactExecution !== this.execution.execution_id)
+              this.#settleCompactRequest();
             // Исход «Стоп» и «Продолжить» виден в потоке: потерянный ответ повторять незачем.
             intents.forget(`stop:${this.id}:`);
             intents.forget(`resume:${this.id}:`);
