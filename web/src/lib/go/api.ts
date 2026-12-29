@@ -1,4 +1,5 @@
 import { ApiError, http, type HttpResponse, type RequestOptions } from '#lib/api/http.js';
+import { GO_BASE } from './accounts.js';
 import type {
   GoAccountPermissionsBody,
   GoAccountPermissionsView,
@@ -12,14 +13,10 @@ import type {
   GoTurnCostView,
 } from './types.js';
 
-const GO_BASE = '/api/v1/go-accounts';
+export { getGoAccounts } from './accounts.js';
 
 function encodedAccount(account: string): string {
   return encodeURIComponent(account);
-}
-
-export function getGoAccounts(opts?: RequestOptions): Promise<HttpResponse<GoAccountsView>> {
-  return http('GET', GO_BASE, undefined, opts);
 }
 
 export function putGoLegacyDecision(body: GoLegacyDecision, key: string): Promise<HttpResponse<void>> {

@@ -1,6 +1,6 @@
-import { getGoAccounts } from "#lib/go/api.js";
+import { getGoAccounts } from "#lib/go/accounts.js";
 import { makeView, trialAccount } from "../go/fixtures.js";
-vi.mock("#lib/go/api.js", () => ({ getGoAccounts: vi.fn().mockResolvedValue({ data: { accounts: [] } }) }));
+vi.mock("#lib/go/accounts.js", () => ({ getGoAccounts: vi.fn().mockResolvedValue({ data: { accounts: [] } }) }));
 import { afterEach, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import { limitsHistory } from "#lib/api/client.js";

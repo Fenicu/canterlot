@@ -1,6 +1,6 @@
 import type { ListStore } from '#lib/stores/list.svelte.js';
 import { ticker } from '#lib/ticker.svelte.js';
-import { getGoAccounts } from './api.js';
+import { getGoAccounts } from './accounts.js';
 import { goControlsEnabled } from './release.js';
 import type { GoAccountView } from './types.js';
 

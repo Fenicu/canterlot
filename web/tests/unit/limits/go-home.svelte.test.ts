@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest';
 import { flushSync, mount, tick, unmount } from 'svelte';
-import { getGoAccounts } from '#lib/go/api.js';
+import { getGoAccounts } from '#lib/go/accounts.js';
 import MainLimits from '#lib/limits/MainLimits.svelte';
 import { DEFAULT_DISPLAY } from '#lib/limits/registry.js';
 import { limitDisplay } from '#lib/limits/store.svelte.js';
@@ -8,7 +8,7 @@ import { DEFAULT_LIMIT_THRESHOLDS, type ProviderLimits } from '#lib/stores/limit
 import type { LimitsHistoryChange, ListStore } from '#lib/stores/list.svelte.js';
 import { makeView, trialAccount } from '../go/fixtures.js';
 
-vi.mock('#lib/go/api.js', () => ({ getGoAccounts: vi.fn() }));
+vi.mock('#lib/go/accounts.js', () => ({ getGoAccounts: vi.fn() }));
 vi.mock('#lib/stores/providerBilling.svelte.js', () => ({ providerBilling: { view: null }, refreshProviderBilling: vi.fn() }));
 vi.mock('#lib/limits/store.svelte.js', async () => ({
   ...await vi.importActual('#lib/limits/store.svelte.js'), loadLimitDisplay: vi.fn()
