@@ -828,7 +828,7 @@ mod tests {
     /// Печать живёт в файле, а не только в памяти прошлого запуска: после рестарта
     /// объявление потерянного журнала снова помечает его запечатанным, иначе сессия
     /// приняла бы больший курсор хаба за расхождение и уронила воркер.
-    async fn omitted_snapshot(previous: u64, explicit: Option<u64>) {
+    async fn omitted_snapshot(previous: u64, explicit: Option<u64>, partial: bool) {
         use crate::{exec::ExecutionManager, session_store::StoreThread, store::WorkerStore};
         use canterlot_journal::{JournalId, JournalOptions};
 
@@ -892,6 +892,11 @@ mod tests {
         // успел передать пакет. При перепривязке Data очищает этот канал.
         assert_eq!(relay.try_recv().unwrap().records.last().unwrap().seq, end);
         assert!(relay.try_recv().is_err());
+        if partial {
+            // Отправитель Data может разделить пакет наблюдателя.
+            watcher.on_ack(previous + 1).await.unwrap();
+            assert!(!watcher.done && watcher.outbox.is_empty());
+        }
         let mut snapshot = snapshot;
         if let Some(committed) = explicit {
             snapshot.insert(journal_id, committed);
@@ -902,7 +907,10 @@ mod tests {
             assert!(!watcher.done, "unacknowledged journal released");
             assert_eq!(watcher.outbox.len(), 1);
             let resumed = watcher.outbox.pop_front().unwrap();
-            assert_eq!(resumed.records[0].seq, explicit.unwrap_or(previous) + 1);
+            assert_eq!(
+                resumed.records[0].seq,
+                explicit.unwrap_or(previous + u64::from(partial)) + 1
+            );
             assert_eq!(resumed.records.last().unwrap().seq, end);
             watcher.on_ack(previous).await.unwrap();
             assert!(!watcher.done && watcher.outbox.is_empty());
@@ -931,18 +939,23 @@ mod tests {
 
     #[tokio::test]
     async fn omitted_lost_cursor_replays_first_queued_batch() {
-        omitted_snapshot(0, None).await;
+        omitted_snapshot(0, None, false).await;
     }
 
     #[tokio::test]
     async fn omitted_lost_cursor_preserves_the_previous_ack() {
-        omitted_snapshot(MAX_SJ_BATCH_RECORDS as u64, None).await;
+        omitted_snapshot(MAX_SJ_BATCH_RECORDS as u64, None, false).await;
+    }
+
+    #[tokio::test]
+    async fn omitted_lost_cursor_preserves_partial_batch_ack() {
+        omitted_snapshot(0, None, true).await;
     }
 
     #[tokio::test]
     async fn explicit_lost_cursor_controls_partial_replay_and_release() {
-        omitted_snapshot(0, Some(1)).await;
-        omitted_snapshot(0, Some(2)).await;
+        omitted_snapshot(0, Some(1), false).await;
+        omitted_snapshot(0, Some(2), false).await;
     }
 
     #[tokio::test]
