@@ -150,19 +150,30 @@ def todo_roundtrip(enabled):
             send('notifications/cancelled', dict(requestId=n))
             send('ping', {}, 100)
         item.update(status='failed' if fail or reject else 'completed', result=reply.get('result'))
+        return params
+    def complete(params):
         frame('item/completed', **params)
         frame('item/completed', **params)
-    write(3, [dict(content='one', status='in_progress')], reject=not enabled)
+    first = write(3, [dict(content='one', status='in_progress')], reject=not enabled)
     if enabled:
-        write(4, [], thread='child', reject=True)
-        write(5, [], turn='old')
-        write(6, [], cancel=True)
-        write(7, [], fail=True)
-        write(8, [dict(content='CANARY', status='unknown')], reject=True)
+        complete(write(4, first['item']['arguments']['todos'], thread='child', reject=True))
+        failed = dict(first['item'], status='failed')
+        complete(dict(first, threadId='child', item=failed))
+        for field in [dict(server='other'), dict(tool='other'), dict(environmentId='foreign')]:
+            complete(dict(first, item=dict(failed, **field)))
+        complete(first)
+        complete(write(5, [], turn='old'))
+        complete(write(6, [], cancel=True))
+        complete(write(7, [], fail=True))
+        complete(write(8, [dict(content='CANARY', status='unknown')], reject=True))
         frame('turn/plan/updated', threadId='thread-mini', turnId='turn-1',
               plan=[dict(step='native', status='pending')])
-        write(9, [dict(content='one', status='completed'), dict(content='two', status='cancelled')])
-        write(10, [])
+        late = write(9, [dict(content='old', status='pending')])
+        complete(write(10, [dict(content='one', status='completed'), dict(content='two', status='cancelled')]))
+        complete(late)
+        complete(write(11, []))
+    else:
+        complete(first)
     # До конца хода соединение живо, как у relay.
     return sock, reader
 def out(w):
@@ -1013,7 +1024,11 @@ async fn codex_checklist_roundtrip_on_start_and_resume_needs_todo_capability() {
                     );
                 }
                 AdapterEvent::AgentCall { .. } => panic!("local tool reached the hub"),
-                AdapterEvent::BlockFinal { text, .. } => assert!(!text.contains("CANARY")),
+                AdapterEvent::BlockFinal { text, .. } => {
+                    assert!(!text.contains("CANARY"));
+                    assert!(!text.contains("Checklist validated"));
+                    assert!(!text.contains("todos"));
+                }
                 _ => {}
             }
         }

@@ -2,13 +2,13 @@
 
 use crate::adapter::{TodoItem, TodoStatus};
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
 const MAX_ITEMS: usize = 256;
 const MAX_TEXT: usize = 4096;
 const MAX_BYTES: usize = 262_144;
 // До подтверждения app-server держим не более 4 МиБ текста за исполнение.
 const MAX_PENDING: usize = 16;
+const RECEIPT_PREFIX: &str = "Checklist validated, pending Codex completion. Reference ";
 
 pub(super) fn tool() -> Value {
     json!({
@@ -73,10 +73,11 @@ pub(super) fn parse(arguments: &Value) -> Option<Vec<TodoItem>> {
 pub(super) struct Calls {
     thread: Option<String>,
     retired: u64,
-    pending: HashMap<String, Pending>,
+    pending: Vec<Pending>,
 }
 
 struct Pending {
+    call: String,
     conn: u64,
     rpc_id: Value,
     receipt: String,
@@ -120,41 +121,47 @@ impl Calls {
             || call.is_empty()
             || call.len() > 1024
             || self.pending.len() >= MAX_PENDING
-            || self.pending.contains_key(call)
             || self
                 .pending
-                .values()
-                .any(|p| p.conn == conn && p.rpc_id == *rpc_id)
+                .iter()
+                .any(|p| p.call == call || (p.conn == conn && p.rpc_id == *rpc_id))
         {
             return None;
         }
-        let receipt = format!(
-            "Checklist validated, pending Codex completion. Reference {}",
-            uuid::Uuid::now_v7()
-        );
-        self.pending.insert(
-            call.to_owned(),
-            Pending {
-                conn,
-                rpc_id: rpc_id.clone(),
-                receipt: receipt.clone(),
-                items,
-            },
-        );
+        let receipt = format!("{RECEIPT_PREFIX}{}", uuid::Uuid::now_v7());
+        self.pending.push(Pending {
+            call: call.to_owned(),
+            conn,
+            rpc_id: rpc_id.clone(),
+            receipt: receipt.clone(),
+            items,
+        });
         Some(receipt)
     }
 
     pub fn cancel(&mut self, conn: u64, rpc_id: Option<&Value>) {
         self.pending
-            .retain(|_, p| p.conn != conn || rpc_id.is_some_and(|id| *id != p.rpc_id));
+            .retain(|p| p.conn != conn || rpc_id.is_some_and(|id| *id != p.rpc_id));
     }
 
     pub fn finish(&mut self, item: &Value) -> Option<Vec<TodoItem>> {
-        let pending = self.pending.remove(item.get("id")?.as_str()?)?;
+        let call = item.get("id")?.as_str()?;
+        let index = self.pending.iter().position(|p| p.call == call)?;
+        // После переподключения повтор старой квитанции с тем же callId
+        // не должен погасить новый вызов.
+        if let Some(text) = item
+            .pointer("/result/content/0/text")
+            .and_then(Value::as_str)
+            && text.starts_with(RECEIPT_PREFIX)
+            && text != self.pending[index].receipt
+        {
+            return None;
+        }
+        let pending = self.pending.remove(index);
         let [part] = item.pointer("/result/content")?.as_array()?.as_slice() else {
             return None;
         };
-        (item["status"] == "completed"
+        let valid = item["status"] == "completed"
             && item["error"].is_null()
             && matches!(
                 item["result"].get("isError"),
@@ -162,8 +169,14 @@ impl Calls {
             )
             && part["type"] == "text"
             && part["text"].as_str() == Some(pending.receipt.as_str())
-            && parse(&item["arguments"])? == pending.items)
-            .then_some(pending.items)
+            && parse(&item["arguments"])? == pending.items;
+        if !valid {
+            return None;
+        }
+        // Успех полной замены вытесняет все более ранние незавершённые
+        // записи в порядке приёма брокером. Отказ вытеснять их не должен.
+        self.pending.drain(..index);
+        Some(pending.items)
     }
 }
 
@@ -215,6 +228,32 @@ mod tests {
             parse(&item["arguments"]).unwrap()
         );
         assert!(calls.finish(&item).is_none());
+    }
+
+    #[test]
+    fn later_success_supersedes_older_writes_but_failure_does_not() {
+        let mut calls = Calls::default();
+        calls.begin("main");
+        let first = stage(&mut calls, 1, "a").unwrap();
+        let second = stage(&mut calls, 2, "b").unwrap();
+        let mut third = stage(&mut calls, 3, "c").unwrap();
+        third["result"] = Value::Null;
+        assert!(calls.finish(&third).is_none());
+        assert!(calls.finish(&second).is_some());
+        assert!(calls.finish(&first).is_none());
+        assert!(calls.pending.is_empty());
+    }
+
+    #[test]
+    fn retired_receipt_does_not_consume_a_reused_call_id() {
+        let mut calls = Calls::default();
+        calls.begin("main");
+        let old = stage(&mut calls, 1, "a").unwrap();
+        calls.retire(1);
+        calls.begin("main");
+        let current = stage(&mut calls, 2, "a").unwrap();
+        assert!(calls.finish(&old).is_none());
+        assert!(calls.finish(&current).is_some());
     }
 
     #[test]

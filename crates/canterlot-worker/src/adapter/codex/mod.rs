@@ -1185,6 +1185,7 @@ impl CodexAdapter {
             // У relay нет номера хода. Порядок относительно turn/plan/updated
             // задаёт только поток app-server, а право на запись даёт брокер.
             if mcp::is_todo(&params["item"])
+                && params["item"]["environmentId"].is_null()
                 && self
                     .effective
                     .as_ref()
