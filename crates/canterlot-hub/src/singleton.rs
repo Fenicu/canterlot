@@ -44,10 +44,12 @@ impl Singleton {
     }
 }
 
+use futures_util::FutureExt;
 use sqlx::PgPool;
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
+    panic::AssertUnwindSafe,
     sync::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicBool, Ordering},
@@ -55,6 +57,9 @@ use std::{
     time::Duration,
 };
 use tokio::sync::watch;
+use tokio_util::{sync::CancellationToken, task::TaskTracker};
+
+use crate::dispatcher::wait_for_shutdown;
 
 type HealthMap = HashMap<String, BTreeMap<&'static str, Arc<AtomicBool>>>;
 static HEALTH: OnceLock<Mutex<HealthMap>> = OnceLock::new();
@@ -106,6 +111,53 @@ impl Default for Backoff {
     }
 }
 
+/// Задачи одного захода службы. У каждой попытки свой сигнал остановки.
+/// Короткая задача завершается штатно, паника будит родителя. Отменённую
+/// работу восстанавливают из базы по обычным правилам захвата и аренды.
+#[derive(Clone, Default)]
+pub(crate) struct Children {
+    tracker: TaskTracker,
+    stop: CancellationToken,
+    failed: CancellationToken,
+}
+
+impl Children {
+    pub fn spawn(&self, name: &'static str, work: impl Future<Output = ()> + Send + 'static) {
+        let stop = self.stop.clone();
+        self.track(name, async move {
+            tokio::select! { biased;
+                _ = stop.cancelled() => {},
+                _ = work => {},
+            }
+        });
+    }
+
+    /// После передачи команды отмена должна успеть записать неопределённый исход.
+    pub fn track(&self, name: &'static str, work: impl Future<Output = ()> + Send + 'static) {
+        let failed = self.failed.clone();
+        self.tracker.spawn(async move {
+            if AssertUnwindSafe(work).catch_unwind().await.is_err() {
+                tracing::error!(
+                    kind = "service_child_panic",
+                    child = name,
+                    "background task panicked"
+                );
+                failed.cancel();
+            }
+        });
+    }
+
+    pub fn stop_token(&self) -> CancellationToken {
+        self.stop.child_token()
+    }
+
+    async fn drain(&self) {
+        self.stop.cancel();
+        self.tracker.close();
+        self.tracker.wait().await;
+    }
+}
+
 pub(crate) async fn supervise<F, Fut>(
     pool: &PgPool,
     service: &'static str,
@@ -122,93 +174,191 @@ pub(crate) async fn supervise_with<F, Fut>(
     pool: &PgPool,
     service: &'static str,
     pauses: Backoff,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     mut work: F,
 ) where
     F: FnMut() -> Fut,
     Fut: Future<Output = ()>,
 {
+    run(pool, service, Mode::Leader, pauses, shutdown, |_| work()).await;
+}
+
+pub(crate) enum Mode {
+    Leader,
+    Local,
+}
+
+pub(crate) async fn local(
+    pool: &PgPool,
+    service: &'static str,
+    shutdown: watch::Receiver<bool>,
+    work: impl AsyncFnMut(Children),
+) {
+    run(
+        pool,
+        service,
+        Mode::Local,
+        Backoff::default(),
+        shutdown,
+        work,
+    )
+    .await;
+}
+
+enum Start {
+    Shutdown,
+    Passive,
+    Unavailable,
+    Active(Option<Box<Singleton>>),
+}
+
+/// Захват и остановка могут совпасть. Завершившийся захват нельзя бросать:
+/// замок отпустит только закрытие соединения.
+async fn acquire(
+    pool: &PgPool,
+    service: &'static str,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Start {
+    let options = pool.connect_options();
+    let mut acquire = Box::pin(tokio::time::timeout(
+        Duration::from_secs(10),
+        Singleton::acquire(&options, service),
+    ));
+    let result = tokio::select! {biased;
+        _ = wait_for_shutdown(shutdown) => match (&mut acquire).now_or_never() {
+            Some(done) => done,
+            None => return Start::Shutdown,
+        },
+        done = &mut acquire => done,
+    };
+    match result {
+        Ok(Ok(Some(lock))) => return Start::Active(Some(Box::new(lock))),
+        Ok(Ok(None)) => return Start::Passive,
+        Ok(Err(error)) => {
+            tracing::warn!(kind="singleton_acquire_failed",service,error=%crate::dberr::describe(&error),"singleton unavailable")
+        }
+        Err(_) => tracing::warn!(
+            kind = "singleton_acquire_timeout",
+            service,
+            "singleton unavailable"
+        ),
+    }
+    Start::Unavailable
+}
+
+async fn monitor(
+    mut lock: Option<&mut Singleton>,
+    shutdown: &mut watch::Receiver<bool>,
+    children: &Children,
+    work: impl Future<Output = ()>,
+) -> &'static str {
+    let attempt = AssertUnwindSafe(work).catch_unwind();
+    tokio::pin!(attempt);
+    let mut check = tokio::time::interval(Duration::from_secs(1));
+    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {biased;
+            // Локальные службы сами заканчивают начатый проход при остановке.
+            _ = wait_for_shutdown(shutdown), if lock.is_some() => return "shutdown",
+            _ = children.failed.cancelled() => return "service_child_failed",
+            _ = check.tick(), if lock.is_some() => {
+                if let Some(lock) = lock.as_mut() {
+                    let held = tokio::select! {biased;
+                        _ = wait_for_shutdown(shutdown) => return "shutdown",
+                        held = lock.still_held() => held,
+                    };
+                    if !held {
+                        return "singleton_lost";
+                    }
+                }
+            },
+            result = &mut attempt => return match result {
+                Err(_) => "service_panic",
+                Ok(()) => "service_work_ended",
+            },
+        }
+    }
+}
+
+pub(crate) async fn run(
+    pool: &PgPool,
+    service: &'static str,
+    mode: Mode,
+    pauses: Backoff,
+    mut shutdown: watch::Receiver<bool>,
+    mut work: impl AsyncFnMut(Children),
+) {
     let health = Health(Arc::new(AtomicBool::new(false)));
-    HEALTH
-        .get_or_init(Default::default)
-        .lock()
+    let map = HEALTH.get_or_init(Default::default);
+    let key = pool_key(pool);
+    map.lock()
         .unwrap_or_else(|e| e.into_inner())
-        .entry(pool_key(pool))
+        .entry(key.clone())
         .or_default()
         .insert(service, health.0.clone());
-    let options = pool.connect_options();
+    let failures = crate::notify::ServiceFailures::default();
     let mut backoff = pauses.initial;
-    loop {
-        // Захват и остановка гоняют: завершившийся одновременно с ней захват
-        // нельзя бросать — замок отпустит только закрытие соединения.
-        let mut acquire = Box::pin(tokio::time::timeout(
-            Duration::from_secs(10),
-            Singleton::acquire(&options, service),
-        ));
-        let acquired = tokio::select! {biased;
-            _=crate::dispatcher::wait_for_shutdown(&mut shutdown)=>{
-                match futures_util::FutureExt::now_or_never(&mut acquire) {
-                    Some(done) => done,
-                    None => return,
-                }
-            }
-            done=&mut acquire=>done,
+    while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
+        let acquired = match mode {
+            Mode::Leader => acquire(pool, service, &mut shutdown).await,
+            Mode::Local => Start::Active(None),
         };
         match acquired {
-            Ok(Ok(Some(mut singleton))) => {
+            Start::Shutdown => break,
+            Start::Passive => {
+                // Второй хаб штатно ждёт освобождения замка.
                 health.0.store(true, Ordering::Release);
-                let acquired_at = tokio::time::Instant::now();
-                let ended = {
+                failures.reset();
+            }
+            Start::Active(mut lock) => {
+                let children = Children::default();
+                let _abort = children.stop.clone().drop_guard();
+                let started = tokio::time::Instant::now();
+                health.0.store(true, Ordering::Release);
+                let ended = monitor(lock.as_deref_mut(), &mut shutdown, &children, async {
                     #[cfg(test)]
                     crate::background::tests::checkpoint(service);
-                    let work = work();
-                    tokio::pin!(work);
-                    let mut check = tokio::time::interval(Duration::from_secs(1));
-                    check.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    loop {
-                        tokio::select! {biased;
-                            _=crate::dispatcher::wait_for_shutdown(&mut shutdown)=>break "shutdown",
-                            _=check.tick()=>{
-                                let held=tokio::select! {biased;
-                                    _=crate::dispatcher::wait_for_shutdown(&mut shutdown)=>break "shutdown",
-                                    held=singleton.still_held()=>held,
-                                };
-                                if !held {break "singleton_lost";}
-                            },
-                            _=&mut work=>break "singleton_work_ended",
-                        }
-                    }
-                };
-                let healthy = acquired_at.elapsed() >= Duration::from_secs(60);
+                    work(children.clone()).await;
+                })
+                .await;
                 health.0.store(false, Ordering::Release);
-                let _ = tokio::time::timeout(Duration::from_secs(1), singleton.release()).await;
-                if ended == "shutdown" {
-                    return;
+                let healthy = started.elapsed() >= Duration::from_secs(60);
+                children.drain().await;
+                if let Some(lock) = lock {
+                    let _ = tokio::time::timeout(Duration::from_secs(1), lock.release()).await;
+                }
+                if ended == "shutdown" || *shutdown.borrow() || shutdown.has_changed().is_err() {
+                    break;
                 }
                 if healthy {
+                    failures.reset();
                     backoff = pauses.initial;
                 }
-                tracing::warn!(kind = ended, service, "singleton work suspended");
+                tracing::error!(kind = ended, service, "background service suspended");
+                failures.record(pool, service).await;
             }
-            Ok(Ok(None)) => health.0.store(true, Ordering::Release),
-            Ok(Err(error)) => {
+            Start::Unavailable => {
                 health.0.store(false, Ordering::Release);
-                tracing::warn!(kind="singleton_acquire_failed",service,error=%crate::dberr::describe(&error),"singleton unavailable");
-            }
-            Err(_) => {
-                health.0.store(false, Ordering::Release);
-                tracing::warn!(
-                    kind = "singleton_acquire_timeout",
-                    service,
-                    "singleton unavailable"
-                );
+                failures.record(pool, service).await;
             }
         }
         tokio::select! {biased;
-            _=crate::dispatcher::wait_for_shutdown(&mut shutdown)=>return,
-            _=tokio::time::sleep(backoff)=>{},
+            _ = wait_for_shutdown(&mut shutdown) => break,
+            _ = tokio::time::sleep(backoff) => {},
         }
         backoff = backoff.saturating_mul(2).min(pauses.max);
+    }
+    // Штатная остановка снимает регистрацию, аварийный drop оставляет красный флаг.
+    let mut map = map.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(entries) = map.get_mut(&key)
+        && entries
+            .get(service)
+            .is_some_and(|flag| Arc::ptr_eq(flag, &health.0))
+    {
+        entries.remove(service);
+        if entries.is_empty() {
+            map.remove(&key);
+        }
     }
 }
 

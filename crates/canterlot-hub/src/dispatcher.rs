@@ -177,28 +177,29 @@ pub async fn run_with_limits_and_authority(
     authority: Arc<dyn crate::go_named::NamedAuthority>,
     shutdown: watch::Receiver<bool>,
 ) {
-    if *shutdown.borrow() {
-        return;
-    }
-    // Отложенные запуски ждут строку провайдера, поэтому идут своим шагом: занятая не
-    // задерживает доставку остальным разговорам.
-    #[cfg(test)]
-    crate::background::tests::checkpoint("dispatcher");
+    // Вне перезапуска остаются приёмник и уже снятое с него пробуждение.
+    // Обход очереди ввода не увидит разговор только с новыми настройками.
+    let mut rx = rx;
+    let mut pending = None;
     let due = Notify::new();
-    let period = timers.dispatch_sweep;
-    tokio::join!(
-        restarts(&pool, period, shutdown.clone(), &due),
-        deliveries(Deliveries {
-            pool: &pool,
-            registry,
-            rx,
-            timers,
-            stale_after: limits.stale_after,
-            authority,
-            shutdown,
-            due: &due,
-        }),
-    );
+    crate::singleton::local(&pool, "dispatcher", shutdown.clone(), async |_| {
+        // Отложенные запуски могут ждать строку провайдера отдельно от выдачи.
+        tokio::join!(
+            restarts(&pool, timers.dispatch_sweep, shutdown.clone(), &due),
+            deliveries(Deliveries {
+                pool: &pool,
+                registry: registry.clone(),
+                rx: &mut rx,
+                pending: &mut pending,
+                timers: timers.clone(),
+                stale_after: limits.stale_after,
+                authority: authority.clone(),
+                shutdown: shutdown.clone(),
+                due: &due,
+            }),
+        );
+    })
+    .await;
 }
 
 async fn restarts(
@@ -235,7 +236,8 @@ async fn restarts(
 struct Deliveries<'a> {
     pool: &'a PgPool,
     registry: Registry,
-    rx: mpsc::Receiver<Uuid>,
+    rx: &'a mut mpsc::Receiver<Uuid>,
+    pending: &'a mut Option<Uuid>,
     timers: HubTimers,
     stale_after: Duration,
     authority: Arc<dyn crate::go_named::NamedAuthority>,
@@ -247,7 +249,8 @@ async fn deliveries(input: Deliveries<'_>) {
     let Deliveries {
         pool,
         registry,
-        mut rx,
+        rx,
+        pending,
         timers,
         stale_after,
         authority,
@@ -258,21 +261,23 @@ async fn deliveries(input: Deliveries<'_>) {
     let mut sweep = tokio::time::interval(timers.dispatch_sweep);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if let Some(conversation) = *pending {
+            due.notify_one();
+            tokio::select! {
+                biased;
+                _ = wait_for_shutdown(&mut shutdown) => break,
+                _ = dispatch(pool, &registry, conversation, stale_after, &authority) => {},
+            }
+            *pending = None;
+            continue;
+        }
         let machine = tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown) => break,
             conversation = rx.recv(), if !rx.is_closed() || !rx.is_empty() => {
-                if let Some(conversation) = conversation {
-                    // Конец исполнения мог отложить запуск.
-                    #[cfg(test)]
-                    crate::background::tests::checkpoint("dispatch_received");
-                    due.notify_one();
-                    tokio::select! {
-                        biased;
-                        _ = wait_for_shutdown(&mut shutdown) => break,
-                        _ = dispatch(pool, &registry, conversation, stale_after, &authority) => {},
-                    }
-                }
+                *pending = conversation;
+                #[cfg(test)]
+                crate::background::tests::checkpoint("dispatch_received");
                 continue;
             },
             change = changes.recv() => match change {

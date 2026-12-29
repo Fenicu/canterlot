@@ -367,47 +367,49 @@ impl GoUsageScheduler {
         if *stopped.borrow() {
             return;
         }
-        #[cfg(test)]
-        crate::background::tests::checkpoint("go_usage_poll");
         let mut demand = subscribe_poll_demand();
-        let mut tick = tokio::time::interval(self.config.tick);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        if self.config.startup_invalidate
-            && let Err(error) = self.startup_invalidate(Utc::now()).await
-        {
-            tracing::warn!(
-                kind = "go_usage_scheduler_database",
-                error = %crate::dberr::describe(&error),
-                "go usage startup invalidation failed"
-            );
-        }
-        if *stopped.borrow() {
-            return;
-        }
-        loop {
-            tokio::select! {
-                biased;
-                changed = stopped.changed() => {
-                    if changed.is_err() || *stopped.borrow() {
-                        return;
-                    }
-                }
-                _ = demand.changed() => {}
-                _ = tick.tick() => {}
+        let mut invalidate = self.config.startup_invalidate;
+        crate::singleton::local(&self.pool, "go_usage_poll", stopped.clone(), async |_| {
+            let mut tick = tokio::time::interval(self.config.tick);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            if std::mem::take(&mut invalidate)
+                && let Err(error) = self.startup_invalidate(Utc::now()).await
+            {
+                tracing::warn!(
+                    kind = "go_usage_scheduler_database",
+                    error = %crate::dberr::describe(&error),
+                    "go usage startup invalidation failed"
+                );
             }
             if *stopped.borrow() {
                 return;
             }
-            if let Err(error) = self.run_pass(Utc::now(), true).await {
-                tracing::warn!(
-                    kind = "go_usage_scheduler_database",
-                    error = %crate::dberr::describe(&error),
-                    "go usage scheduler pass failed"
-                );
+            loop {
+                tokio::select! {
+                    biased;
+                    changed = stopped.changed() => {
+                        if changed.is_err() || *stopped.borrow() {
+                            return;
+                        }
+                    }
+                    _ = demand.changed() => {}
+                    _ = tick.tick() => {}
+                }
+                if *stopped.borrow() {
+                    return;
+                }
+                if let Err(error) = self.run_pass(Utc::now(), true).await {
+                    tracing::warn!(
+                        kind = "go_usage_scheduler_database",
+                        error = %crate::dberr::describe(&error),
+                        "go usage scheduler pass failed"
+                    );
+                }
+                #[cfg(test)]
+                crate::background::tests::checkpoint("poll_pass");
             }
-            #[cfg(test)]
-            crate::background::tests::checkpoint("poll_pass");
-        }
+        })
+        .await;
     }
 }
 

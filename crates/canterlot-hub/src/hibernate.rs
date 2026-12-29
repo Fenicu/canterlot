@@ -643,21 +643,21 @@ pub async fn run(
     startup_grace: Duration,
     mut stopped: tokio::sync::watch::Receiver<bool>,
 ) {
-    #[cfg(test)]
-    crate::background::tests::checkpoint("hibernate");
     let grace = StartupGrace::new(Instant::now(), startup_grace);
-    let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(10)));
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = ticker.tick() => {
-                if let Err(error) = sweep_at(&pool, &presence, &grace, Instant::now()).await {
-                    tracing::warn!(error = %crate::dberr::describe(&error), "hibernate sweep failed");
+    crate::singleton::local(&pool, "hibernate", stopped.clone(), async |_| {
+        let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(10)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if let Err(error) = sweep_at(&pool, &presence, &grace, Instant::now()).await {
+                        tracing::warn!(error = %crate::dberr::describe(&error), "hibernate sweep failed");
+                    }
                 }
+                _ = crate::dispatcher::wait_for_shutdown(&mut stopped) => break,
             }
-            _ = stopped.changed() => break,
         }
-    }
+    }).await;
 }
 
 #[cfg(test)]

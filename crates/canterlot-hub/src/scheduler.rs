@@ -598,6 +598,7 @@ fn submit_failure(error: &SubmitError) -> (&'static str, bool) {
 
 #[derive(Clone)]
 pub struct Scheduler {
+    pub(crate) children: crate::singleton::Children,
     pool: PgPool,
     dispatcher: Dispatcher,
     service: Arc<Service>,
@@ -645,6 +646,7 @@ impl Scheduler {
         });
         services.insert(key, Arc::downgrade(&service));
         Self {
+            children: Default::default(),
             pool,
             dispatcher,
             service,
@@ -774,7 +776,7 @@ impl Scheduler {
                     let cache = self.probes.clone();
                     let pool = self.pool.clone();
                     let job_id = job.id;
-                    tokio::spawn(async move {
+                    self.children.spawn("schedule_probe", async move {
                         let result = crate::session_tools::probe::ask(
                             &registry,
                             request.machine_id,
@@ -850,10 +852,7 @@ impl Scheduler {
             if claimed_run.run.state == crate::schedules::RunState::Missed {
                 continue;
             }
-            let scheduler = self.clone();
-            tokio::spawn(async move {
-                crate::schedules::admission::admit(&scheduler, claimed_run).await;
-            });
+            self.start_admission(claimed_run);
         }
         // Возврат брошенных заявок: погибшая приёмка или перезапуск хаба
         // между commit'ами. `claimed` идут на повторный приём, оборванные
@@ -865,10 +864,7 @@ impl Scheduler {
         )
         .await?;
         for claimed_run in recovered {
-            let scheduler = self.clone();
-            tokio::spawn(async move {
-                crate::schedules::admission::admit(&scheduler, claimed_run).await;
-            });
+            self.start_admission(claimed_run);
         }
         let mut report = TickReport::default();
         loop {
@@ -1812,25 +1808,45 @@ impl Scheduler {
         tokio::select! {_=self.service.notify.notified()=>{},_=tokio::time::sleep(until)=>{}}
     }
 
+    fn start_admission(&self, claimed: crate::schedules::ClaimedRun) {
+        let scheduler = self.clone();
+        self.children.spawn("schedule_admission", async move {
+            crate::schedules::admission::admit(&scheduler, claimed).await;
+        });
+    }
+
     pub async fn run(self, shutdown: watch::Receiver<bool>) {
         // Стартовое восстановление — только под синглтоном и только для строк
         // старше аренды (C): второй хаб не кладёт живую предпроверку первого,
         // а поздние записи активной приёмки условны (A) и призрак не воскреснет.
-        crate::singleton::supervise(&self.pool, "scheduler", shutdown, || async {
-            if let Err(e) = self.recover_schedules_at_startup().await {
-                log_error(&e);
-            }
-            loop {
-                let next = match self.tick(Utc::now()).await {
-                    Ok(r) => r.next_due,
-                    Err(e) => {
-                        log_error(&e);
-                        None
-                    }
+        crate::singleton::run(
+            &self.pool,
+            "scheduler",
+            crate::singleton::Mode::Leader,
+            Default::default(),
+            shutdown,
+            async |children| {
+                // Отменённая проба не должна оставаться занятой в следующем заходе.
+                let leader = Self {
+                    children,
+                    probes: Default::default(),
+                    ..self.clone()
                 };
-                self.wait_for_due(next, Utc::now()).await;
-            }
-        })
+                if let Err(e) = leader.recover_schedules_at_startup().await {
+                    log_error(&e);
+                }
+                loop {
+                    let next = match leader.tick(Utc::now()).await {
+                        Ok(r) => r.next_due,
+                        Err(e) => {
+                            log_error(&e);
+                            None
+                        }
+                    };
+                    leader.wait_for_due(next, Utc::now()).await;
+                }
+            },
+        )
         .await;
     }
 
@@ -1843,10 +1859,7 @@ impl Scheduler {
         )
         .await?;
         for claimed_run in recovered {
-            let scheduler = self.clone();
-            tokio::spawn(async move {
-                crate::schedules::admission::admit(&scheduler, claimed_run).await;
-            });
+            self.start_admission(claimed_run);
         }
         Ok(())
     }

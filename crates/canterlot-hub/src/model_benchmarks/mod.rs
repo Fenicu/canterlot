@@ -480,8 +480,9 @@ impl Handle {
         match answer.await {
             Ok(Ok(status)) => RefreshOutcome::Done(status),
             Ok(Err(refusal)) => RefreshOutcome::Refused(refusal),
-            // Служба остановилась между запросом и ответом.
-            Err(_) => RefreshOutcome::Refused(RefreshRefusal::Disabled),
+            // Запрос уже принят, но попытка прервалась. Ключ и канал
+            // остаются действующими, повторять внешний запрос нельзя.
+            Err(_) => RefreshOutcome::Refused(RefreshRefusal::Unavailable),
         }
     }
 }
@@ -697,29 +698,28 @@ pub async fn run(
     let Some(key) = config.key.clone() else {
         return;
     };
-    let client = match client() {
-        Ok(client) => client,
-        Err(_) => {
-            tracing::warn!(
-                kind = "model_benchmarks_client_error",
-                "model benchmarks client unavailable"
-            );
-            return;
-        }
-    };
-    let interval = Duration::from_secs(config.refresh_hours.max(1) * 3600);
+    let interval = Duration::from_secs(config.refresh_hours.max(1).saturating_mul(3600));
     let url = config.url.clone();
     let refresh = std::sync::Arc::new(Mutex::new(Some(refresh)));
     let work_shutdown = shutdown.clone();
     let work_pool = pool.clone();
     crate::singleton::supervise(&pool, "model_benchmarks", shutdown, move || {
         let pool = work_pool.clone();
-        let client = client.clone();
         let key = key.clone();
         let url = url.clone();
         let refresh = refresh.clone();
         let mut shutdown = work_shutdown.clone();
         async move {
+            let client = match client() {
+                Ok(client) => client,
+                Err(_) => {
+                    tracing::warn!(
+                        kind = "model_benchmarks_client_error",
+                        "model benchmarks client unavailable"
+                    );
+                    return;
+                }
+            };
             loop {
                 if *shutdown.borrow() {
                     return;

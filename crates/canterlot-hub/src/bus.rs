@@ -51,7 +51,10 @@ impl EventBus {
         let mut bus = Self::local();
         let notices = bus.clone();
         bus.listener = Some(Arc::new(Mutex::new(Some(tokio::spawn(async move {
-            listen(pool, notices, shutdown).await;
+            crate::singleton::local(&pool, "event_bus", shutdown.clone(), async |_| {
+                listen(pool.clone(), notices.clone(), shutdown.clone()).await;
+            })
+            .await;
         })))));
         bus
     }
@@ -88,13 +91,18 @@ impl EventBus {
     }
 
     pub async fn join(&self) {
+        let _ = self.join_listener().await;
+    }
+
+    pub(crate) async fn join_listener(&self) -> Result<(), tokio::task::JoinError> {
         let task = self
             .listener
             .as_ref()
             .and_then(|listener| listener.lock().unwrap_or_else(|e| e.into_inner()).take());
         if let Some(task) = task {
-            let _ = task.await;
+            task.await?;
         }
+        Ok(())
     }
 
     #[cfg(feature = "fault-injection")]
@@ -164,8 +172,9 @@ pub async fn wait_visible(
 }
 
 async fn listen(pool: PgPool, bus: EventBus, mut shutdown: watch::Receiver<bool>) {
-    #[cfg(test)]
-    crate::background::tests::checkpoint("event_bus");
+    let _ready = std::mem::DropGuard::new(bus.ready.clone(), |ready| {
+        ready.store(false, Ordering::SeqCst);
+    });
     let mut backoff = Duration::from_millis(100);
     loop {
         if *shutdown.borrow() {

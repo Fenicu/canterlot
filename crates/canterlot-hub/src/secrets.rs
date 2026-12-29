@@ -1493,32 +1493,37 @@ pub async fn run(
     mut stopped: tokio::sync::watch::Receiver<bool>,
     ready: Option<tokio::sync::watch::Sender<bool>>,
 ) {
-    #[cfg(test)]
-    crate::background::tests::checkpoint("secret_requests");
-    if let Err(error) = recover_after_restart(&pool, &registry).await {
-        tracing::error!(
-            kind = "secret_recovery_error",
-            error = %crate::dberr::describe(&error),
-            "secret requests recovery failed"
-        );
-    }
-    tick_logged(&pool, &registry).await;
-    if let Some(ready) = ready {
-        let _ = ready.send(true);
-    }
-    let period = Duration::from_secs(60);
-    let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            changed = stopped.changed() => {
-                if changed.is_err() || *stopped.borrow_and_update() {
-                    return;
-                }
-            }
-            _ = ticker.tick() => tick_logged(&pool, &registry).await,
+    let mut startup = true;
+    let mut ready = ready;
+    crate::singleton::local(&pool, "secret_requests", stopped.clone(), async |_| {
+        if std::mem::take(&mut startup)
+            && let Err(error) = recover_after_restart(&pool, &registry).await
+        {
+            tracing::error!(
+                kind = "secret_recovery_error",
+                error = %crate::dberr::describe(&error),
+                "secret requests recovery failed"
+            );
         }
-    }
+        tick_logged(&pool, &registry).await;
+        if let Some(ready) = ready.take() {
+            let _ = ready.send(true);
+        }
+        let period = Duration::from_secs(60);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                changed = stopped.changed() => {
+                    if changed.is_err() || *stopped.borrow_and_update() {
+                        return;
+                    }
+                }
+                _ = ticker.tick() => tick_logged(&pool, &registry).await,
+            }
+        }
+    })
+    .await;
 }
 
 async fn tick_logged(pool: &PgPool, registry: &Registry) {

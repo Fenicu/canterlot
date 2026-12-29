@@ -48,7 +48,7 @@ pub struct BackgroundDeps {
     pub go_usage_poll: Option<crate::go_usage::GoUsageBackground>,
 }
 
-/// Фоновая служба, завершившаяся паникой.
+/// Аварийно остановился сам надзор за службой. Сбои отдельных попыток он обрабатывает внутри.
 #[derive(Debug, PartialEq, Eq)]
 pub struct ServiceFailed(pub &'static str);
 
@@ -269,7 +269,9 @@ impl Background {
                 failed = Some(ServiceFailed(name));
             }
         }
-        self.bus.join().await;
+        if self.bus.join_listener().await.is_err() && failed.is_none() {
+            failed = Some(ServiceFailed("event_bus_task_error"));
+        }
         failed.map_or(Ok(()), Err)
     }
 }

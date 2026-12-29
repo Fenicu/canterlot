@@ -428,24 +428,22 @@ pub async fn run(
     registry: Registry,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
 ) {
-    #[cfg(test)]
-    crate::background::tests::checkpoint("opencode_login");
-    let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            _ = tick.tick() => {
-                let now = Utc::now();
-                expire_due(&pool, &registry, now).await;
-                if let Err(error) = close_aged_episodes(&pool, now).await {
-                    tracing::warn!(kind = "opencode_login_database", error = %crate::dberr::describe(&error), "auth episode age close failed");
+    crate::singleton::local(&pool, "opencode_login", shutdown.clone(), async |_| {
+        let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = tick.tick() => {
+                    let now = Utc::now();
+                    expire_due(&pool, &registry, now).await;
+                    if let Err(error) = close_aged_episodes(&pool, now).await {
+                        tracing::warn!(kind = "opencode_login_database", error = %crate::dberr::describe(&error), "auth episode age close failed");
+                    }
                 }
-            }
-            _ = shutdown.changed() => {
-                if *shutdown.borrow() { return; }
+                _ = crate::dispatcher::wait_for_shutdown(&mut shutdown) => return,
             }
         }
-    }
+    }).await;
 }
 
 /// Начать попытку или вернуть текущую. Возвращает `request_id`, если воркеру надо

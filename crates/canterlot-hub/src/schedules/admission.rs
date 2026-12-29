@@ -2084,7 +2084,7 @@ async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
             limits: std::sync::Arc::new(runtime.limits.clone()),
             release: runtime.registry.schedule_release,
             restore: launch.control.scope().restore,
-            shutdown: tokio_util::sync::CancellationToken::new(),
+            shutdown: scheduler.children.stop_token(),
         };
         let notices = crate::bus::EventBus::local().subscribe();
         let now = Utc::now();
@@ -2105,9 +2105,11 @@ async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
         })
         .await?;
         let enqueued = !context.registry.is_shutting_down() && ticket.enqueue().is_ok();
-        tokio::spawn(async move {
-            launch.submit(&context, notices, enqueued).await;
-        });
+        scheduler
+            .children
+            .track("schedule_native_input", async move {
+                launch.submit(&context, notices, enqueued).await;
+            });
         return Ok(AdmitOk);
     }
     let placed = match go::place_new(

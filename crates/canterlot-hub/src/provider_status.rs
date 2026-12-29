@@ -821,24 +821,24 @@ pub async fn poll_once(
 
 /// Фоновый опрос под advisory lock: второй хаб не опрашивает.
 pub async fn run(pool: PgPool, config: ProviderStatusConfig, shutdown: watch::Receiver<bool>) {
-    let client = match client() {
-        Ok(client) => client,
-        Err(_) => {
-            tracing::warn!(
-                kind = "provider_status_client_error",
-                "provider status client unavailable"
-            );
-            return;
-        }
-    };
     let pages = config.pages();
     let interval = config.interval.max(ProviderStatusConfig::MIN_INTERVAL);
     let supervisor = pool.clone();
     crate::singleton::supervise(&supervisor, "provider_status", shutdown, move || {
         let pool = pool.clone();
-        let client = client.clone();
         let pages = pages.clone();
         async move {
+            let client = match client() {
+                Ok(client) => client,
+                Err(_) => {
+                    tracing::warn!(
+                        kind = "provider_status_client_error",
+                        "provider status client unavailable"
+                    );
+                    return;
+                }
+            };
+
             let mut tick = tokio::time::interval(interval);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {

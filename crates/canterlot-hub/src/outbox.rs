@@ -18,7 +18,6 @@ use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool, Row, postgres::PgListener};
 use tokio::{
     sync::{broadcast, mpsc, watch},
-    task::JoinSet,
     time::Instant,
 };
 use uuid::Uuid;
@@ -2149,45 +2148,47 @@ pub async fn run_with_limits_and_authority(
     timers: HubTimers,
     limits: crate::config::LimitsConfig,
     authority: Arc<dyn crate::go_named::NamedAuthority>,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
 ) {
-    if *shutdown.borrow() {
-        return;
-    }
-    #[cfg(test)]
-    crate::background::tests::checkpoint("outbox");
-    let mut changes = registry.subscribe_changes();
     let restarts = Arc::new(Mutex::new(HashMap::new()));
-    let context = SenderContext {
-        pool: pool.clone(),
-        registry,
-        timers: timers.clone(),
-        shutdown: shutdown.clone(),
-        restarts,
-        stale_after: limits.stale_after,
-        authority,
-    };
+    crate::singleton::local(&pool, "outbox", shutdown.clone(), async |children| {
+        run_senders(SenderContext {
+            pool: pool.clone(),
+            registry: registry.clone(),
+            timers: timers.clone(),
+            shutdown: shutdown.clone(),
+            restarts: restarts.clone(),
+            stale_after: limits.stale_after,
+            authority: authority.clone(),
+            children,
+        })
+        .await;
+    })
+    .await;
+}
+
+async fn run_senders(context: SenderContext) {
+    let mut shutdown = context.shutdown.clone();
+    let mut changes = context.registry.subscribe_changes();
+    let pool = context.pool.clone();
+    let timers = &context.timers;
     let mut sweep = tokio::time::interval(timers.dispatch_sweep);
     sweep.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut listener: Option<PgListener> = None;
     let mut workers: HashMap<Uuid, mpsc::Sender<()>> = HashMap::new();
-    let mut tasks = JoinSet::new();
     loop {
         tokio::select! {
             biased;
             _ = wait_for_shutdown(&mut shutdown) => break,
-            Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                if result.is_err() { eprintln!("outbox_machine_task_error"); }
-            },
             change = changes.recv() => match change {
-                Ok((machine, Availability::Available)) => wake_machine(machine, &context, &mut workers, &mut tasks),
+                Ok((machine, Availability::Available)) => wake_machine(machine, &context, &mut workers),
                 Err(broadcast::error::RecvError::Lagged(_)) => { sweep.reset_immediately(); },
                 _ => {},
             },
             notification = async { listener.as_mut().expect("listener").recv().await }, if listener.is_some() => {
                 match notification {
                     Ok(notification) => if let Ok(machine) = Uuid::parse_str(notification.payload()) {
-                        wake_machine(machine, &context, &mut workers, &mut tasks);
+                        wake_machine(machine, &context, &mut workers);
                     },
                     Err(_) => { listener = None; eprintln!("outbox_listener_error"); },
                 }
@@ -2205,7 +2206,7 @@ pub async fn run_with_limits_and_authority(
                         }
                         if let Ok(machines) = sqlx::query_scalar::<_, Uuid>("select distinct machine_id from commands where delivery_state = 'pending'").fetch_all(&pool).await {
                             for machine in machines {
-                                wake_machine(machine, &context, &mut workers, &mut tasks);
+                                wake_machine(machine, &context, &mut workers);
                             }
                         }
                         workers.retain(|_, worker| !worker.is_closed());
@@ -2214,8 +2215,6 @@ pub async fn run_with_limits_and_authority(
             },
         }
     }
-    tasks.abort_all();
-    while tasks.join_next().await.is_some() {}
 }
 
 async fn listen(pool: &PgPool) -> Result<PgListener, sqlx::Error> {
@@ -2228,6 +2227,7 @@ type RestartKey = (Uuid, Uuid, i32);
 
 #[derive(Clone)]
 struct SenderContext {
+    children: crate::singleton::Children,
     pool: PgPool,
     registry: Registry,
     timers: HubTimers,
@@ -2244,12 +2244,13 @@ fn wake_machine(
     machine: Uuid,
     context: &SenderContext,
     workers: &mut HashMap<Uuid, mpsc::Sender<()>>,
-    tasks: &mut JoinSet<()>,
 ) {
     if workers.get(&machine).is_none_or(mpsc::Sender::is_closed) {
         let (tx, rx) = mpsc::channel(1);
         workers.insert(machine, tx);
-        tasks.spawn(run_machine(context.clone(), machine, rx));
+        context
+            .children
+            .spawn("outbox_machine", run_machine(context.clone(), machine, rx));
     }
     let _ = workers[&machine].try_send(());
 }
@@ -2264,6 +2265,7 @@ struct Sent {
 /// транспорт может быть жив, пока управляющий цикл воркера завис. Проба не
 /// задерживает обычный повтор команды, а её тишина разрывает сеанс.
 fn spawn_app_probe(
+    children: &crate::singleton::Children,
     registry: &Registry,
     machine: Uuid,
     connection: Uuid,
@@ -2280,7 +2282,7 @@ fn spawn_app_probe(
         "application liveness probe sent"
     );
     let registry = registry.clone();
-    tokio::spawn(async move {
+    children.spawn("outbox_app_probe", async move {
         let reply = registry.app_probe(machine, wait).await;
         drop(reservation);
         match reply {
@@ -2328,6 +2330,7 @@ fn spawn_app_probe(
 
 async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Receiver<()>) {
     let SenderContext {
+        children,
         pool,
         registry,
         timers,
@@ -2444,6 +2447,7 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
                 }
                 let resent = item.resent;
                 spawn_app_probe(
+                    &children,
                     &registry,
                     machine,
                     connection,
