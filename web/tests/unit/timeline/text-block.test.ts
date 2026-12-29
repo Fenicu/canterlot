@@ -228,6 +228,66 @@ describe("TextBlock", () => {
     unmount(view);
   });
 
+  it.each([
+    ["forward", "Alpha beta ", 0, 5],
+    ["backwards", "Alpha beta ", 5, 0],
+    ["indented", "  Alpha beta  ", 5, 0],
+  ] as const)("keeps the selected word when finishing plain prose (%s)", (key, text, anchor, focus) => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const block = new BlockModel(key, "text");
+    block.text = text;
+    const view = mount(TextBlock, { target, props: { block } });
+    flushSync();
+    const paragraph = target.querySelector("p")!;
+    const node = paragraph.firstChild!;
+    expect(node.textContent).toBe(text);
+    const start = text.indexOf("Alpha");
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(node, start + anchor, node, start + focus);
+    expect(selection.toString()).toBe("Alpha");
+
+    block.state = "final";
+    flushSync();
+    frames.advance(200);
+    expect.soft(selection.toString()).toBe("Alpha");
+    expect.soft([selection.anchorOffset, selection.focusOffset]).toEqual([anchor, focus]);
+    expect.soft(target.querySelector("p")).toBe(paragraph);
+    expect.soft(paragraph.firstChild).toBe(node);
+    expectFullMarkdown(target, block.text);
+    unmount(view);
+  });
+
+  it.each(["same", "correction", "syntax", "neighbour", "removed"])("matches only the unchanged repeated paragraph (%s)", scenario => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const block = new BlockModel(scenario, "text");
+    const prefix = "Alpha beta\n\n";
+    block.text = prefix + "Alpha beta ";
+    const view = mount(TextBlock, { target, props: { block } });
+    flushSync();
+    const [first, last] = target.querySelectorAll("p");
+    const node = last!.firstChild!;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(node, 5, node, 0);
+    if (scenario === "removed") block.text = "Alpha beta";
+    if (scenario === "neighbour") block.text = "Gamma beta\n\nAlpha beta ";
+    if (scenario === "correction") block.text = prefix + "Gamma beta";
+    if (scenario === "syntax") block.text = prefix + "**Alpha** beta";
+    block.state = "final";
+    flushSync();
+    frames.advance(200);
+    if (scenario !== "neighbour") expect(target.querySelector("p")).toBe(first);
+    const kept = scenario !== "correction" && scenario !== "removed";
+    expect.soft(selection.toString()).toBe(kept ? "Alpha" : "");
+    if (kept) {
+      expect.soft(last!.contains(selection.anchorNode)).toBe(true);
+      expect.soft(selection.anchorOffset).toBe(5);
+    }
+    expectFullMarkdown(target, block.text);
+    unmount(view);
+  });
+
   it("keeps_a_scrolled_fence_when_it_moves_from_tail_to_closed_chunk_to_final", () => {
     const target = document.createElement("div");
     document.body.appendChild(target);
@@ -323,6 +383,7 @@ describe("TextBlock", () => {
     ["list", "- одно\n\n  продолжение\n\n- другое", ""],
     ["fence", "текст\n\n```text\n<a> & **слово**", ""],
     ["escaped", "до\n\n<img src=x> & \\*текст\\*", ""],
+    ["consumed plain tail", "Alpha beta ", "Alpha beta&#32;\n\nAlpha beta"],
     ["correction", "абзац\n\n**старый**", "абзац\n\n*новый*"],
   ])("final_dom_matches_full_markdown_%s", (key, draft, corrected) => {
     const target = document.createElement("div");
