@@ -1,10 +1,11 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { goto } from '$app/navigation';
   import { resolve } from '$app/paths';
   import { page } from '$app/state';
   import { browserRuntime } from '#lib/app/browser.js';
   import type { Runtime } from '#lib/app/runtime.js';
-  import { deleteSchedule, pauseSchedule, resumeSchedule, scheduleRuns } from '#lib/api/client.js';
+  import { scheduleRuns } from '#lib/api/client.js';
   import Button from '#lib/ui/Button.svelte';
   import EmptyMark from '#lib/ui/EmptyMark.svelte';
   import { SchedulesStore } from '#lib/stores/schedules.svelte.js';
@@ -16,7 +17,7 @@
   let runtime = $state<Runtime | null>(null);
   let last = $state<Record<string, ScheduleRun | undefined>>({});
   let notice = $state('');
-  let busy = $state('');
+  const busy = $derived(store.busy);
   let confirming = $state('');
 
   // Имена сессий для строки цели; пока список не пришёл, подпись не выдумывает название.
@@ -34,7 +35,7 @@
       runtime = value;
       store.open(value.connection);
     });
-    return () => { alive = false; store.close(); };
+    return () => { alive = false; runtime = null; store.close(); };
   });
 
   async function loadLast() {
@@ -59,30 +60,25 @@
   // не ушёл или не удался, значение в списке не менялось, и вернуть флажок на место может только код.
   async function toggle(item: Schedule, input: HTMLInputElement) {
     if (busy) { input.checked = item.enabled; return; }
-    busy = item.id; notice = '';
-    try {
-      const next = item.enabled
-        ? (await pauseSchedule(item.id, crypto.randomUUID())).data
-        : (await resumeSchedule(item.id, crypto.randomUUID())).data;
-      await store.load();
-      if (!next.enabled && view === item.id) notice = 'Расписание поставлено на паузу';
-    } catch {
-      input.checked = item.enabled;
-      notice = 'Не удалось изменить расписание. Повторите при восстановлении связи';
-    } finally { busy = ''; }
+    notice = '';
+    const message = await store.change(item, 'toggle');
+    const current = store.items.find(row => row.id === item.id);
+    input.checked = current?.enabled ?? item.enabled;
+    if (!view && !edit) notice = message;
   }
 
   async function remove(item: Schedule) {
     if (busy) return;
-    busy = item.id; notice = '';
-    try {
-      await deleteSchedule(item.id, crypto.randomUUID());
-      confirming = '';
-      await store.load();
-      if (view === item.id || edit === item.id) location.assign(href());
-    } catch {
-      notice = 'Не удалось удалить расписание. Повторите при восстановлении связи';
-    } finally { busy = ''; }
+    notice = '';
+    const message = await store.change(item, 'delete');
+    confirming = '';
+    if (!view && !edit) notice = message;
+  }
+
+  function removed(id: string, message: string) {
+    if (!runtime || view !== id || edit) return;
+    notice = message;
+    void goto(resolve('/settings?c=schedules'));
   }
 </script>
 
@@ -93,7 +89,9 @@
     {:else}<p>Открываю форму…</p>{/if}
   {:else if view && selected}
     {#if runtime}
-      <ScheduleDetail schedule={selected} {store} {sessions} back={() => location.assign(href())} edit={() => location.assign(href(`&edit=${encodeURIComponent(selected.id)}`))} removed={() => { void store.load(); location.assign(href()); }} />
+      {#key selected.id}
+        <ScheduleDetail schedule={selected} {store} {sessions} back={() => location.assign(href())} edit={() => location.assign(href(`&edit=${encodeURIComponent(selected.id)}`))} {removed} />
+      {/key}
     {:else}<p>Открываю расписание…</p>{/if}
   {:else}
     <div class="head">
@@ -142,7 +140,7 @@
             <p>Удалить расписание вместе с историей запусков?</p>
             <div class="confirm-actions">
               <Button onclick={() => confirming = ''}>Отмена</Button>
-              <Button variant="primary" {...(busy === item.id ? { disabled: true as const, reason: 'Удаляю…' } : { disabled: false as const })} onclick={() => void remove(item)}>Удалить</Button>
+              <Button variant="primary" {...(busy !== '' ? { disabled: true as const, reason: 'Удаляю…' } : { disabled: false as const })} onclick={() => void remove(item)}>Удалить</Button>
             </div>
           </div>
         {:else}

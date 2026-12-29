@@ -82,14 +82,14 @@ describe('settings/schedule switch', () => {
     expect(first!.checked).toBe(false);
     pause.reject(new Error('offline'));
 
-    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain('Не удалось изменить расписание'));
+    await vi.waitFor(() => expect(document.querySelector('[role="alert"]')?.textContent).toContain('Ответ хаба не получен. Результат неизвестен'));
     // Расписание осталось включённым, и выключатель не должен показывать обратное.
     expect(first!.checked).toBe(true);
     expect(first!.disabled).toBe(false);
   });
 
   it('does not let a second switch flip while a request is in flight', async () => {
-    const pause = deferred<{ data: { enabled: boolean } }>();
+    const pause = deferred<{ data: ReturnType<typeof schedule> }>();
     api.pauseSchedule.mockReturnValue(pause.promise);
     const [first, second] = await show();
 
@@ -101,7 +101,7 @@ describe('settings/schedule switch', () => {
     expect(api.pauseSchedule).toHaveBeenCalledTimes(1);
 
     api.listSchedules.mockResolvedValue({ data: [schedule('a', 'Разбор коммитов', false), schedule('b', 'Ночной отчёт', true)] });
-    pause.resolve({ data: { enabled: false } });
+    pause.resolve({ data: { ...schedule('a', 'Разбор коммитов', false), revision: 2 } });
     await vi.waitFor(() => expect(second!.disabled).toBe(false));
     expect(first!.checked).toBe(false);
     expect(second!.checked).toBe(true);

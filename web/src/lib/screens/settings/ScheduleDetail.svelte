@@ -1,6 +1,6 @@
 <script lang="ts">
   import { resolve } from '$app/paths';
-  import { deleteSchedule, pauseSchedule, resumeSchedule, runSchedule, scheduleRuns } from '#lib/api/client.js';
+  import { runSchedule, scheduleRuns } from '#lib/api/client.js';
   import { fmt } from '#lib/format/ru.js';
   import { reasonText } from '#lib/routing/reasons.js';
   import type { SchedulesStore } from '#lib/stores/schedules.svelte.js';
@@ -17,7 +17,7 @@
     store: SchedulesStore;
     back: () => void;
     edit: () => void;
-    removed: () => void;
+    removed: (id: string, message: string) => void;
   } = $props();
 
   let runs = $state<ScheduleRun[]>([]);
@@ -56,27 +56,19 @@
     } finally { busy = ''; }
   }
 
-  async function toggle() {
-    if (busy) return;
-    busy = 'toggle'; notice = '';
-    try {
-      const next = schedule.enabled
-        ? (await pauseSchedule(schedule.id, crypto.randomUUID())).data
-        : (await resumeSchedule(schedule.id, crypto.randomUUID())).data;
-      notice = next.enabled ? 'Расписание возобновлено' : 'Расписание поставлено на паузу';
-      await store.load();
-    } catch { notice = 'Не удалось изменить расписание. Повторите при восстановлении связи'; }
-    finally { busy = ''; }
-  }
-
-  async function remove() {
-    if (busy) return;
-    busy = 'delete'; notice = '';
-    try {
-      await deleteSchedule(schedule.id, crypto.randomUUID());
-      removed();
-    } catch { notice = 'Не удалось удалить расписание. Повторите при восстановлении связи'; }
-    finally { busy = ''; }
+  async function change(action: 'toggle' | 'delete') {
+    if (busy || store.busy) return;
+    const item = schedule;
+    busy = action;
+    notice = '';
+    const message = await store.change(item, action);
+    busy = '';
+    confirming = false;
+    if (!store.items.some(row => row.id === item.id)) removed(item.id, message);
+    else if (message) notice = message;
+    else if (action === 'toggle' && schedule.revision === item.revision + 1) {
+      notice = schedule.enabled ? 'Расписание возобновлено' : 'Расписание поставлено на паузу';
+    }
   }
 
   const last = $derived(runs[0]);
@@ -105,13 +97,14 @@
       <span>Последний запуск</span><span data-tone={outcome.tone}>{outcome.word}</span>
     {/if}
   </div>
+  {#if store.error}<p class="error" role="alert">{store.error}<Button onclick={() => void store.load()}>Повторить</Button></p>{/if}
   {#if error}<p class="error" role="alert">{error}<Button onclick={() => void loadRuns()}>Повторить</Button></p>{/if}
   {#if notice}<p role="status">{notice}</p>{/if}
 
   <div class="actions">
     <Button variant="primary" {...(busy === 'run' ? { disabled: true as const, reason: 'Отправляю запрос…' } : { disabled: false as const })} onclick={() => void runNow(false)}>Запустить сейчас</Button>
     <Button {...(busy === 'run' ? { disabled: true as const, reason: 'Отправляю запрос…' } : { disabled: false as const })} onclick={() => void runNow(true)}>Запустить в любом случае</Button>
-    <Button {...(busy === 'toggle' ? { disabled: true as const, reason: 'Изменяю…' } : { disabled: false as const })} onclick={() => void toggle()}>{schedule.enabled ? 'Поставить на паузу' : 'Возобновить'}</Button>
+    <Button {...(busy || store.busy ? { disabled: true as const, reason: 'Изменяю…' } : { disabled: false as const })} onclick={() => void change('toggle')}>{schedule.enabled ? 'Поставить на паузу' : 'Возобновить'}</Button>
   </div>
   <p class="note">«Запустить в любом случае» пропускает предпроверку, проверки лимитов и пересечений; об этом останется запись в истории</p>
 
@@ -158,7 +151,7 @@
       <p role="alert">Удалить расписание вместе с историей запусков?</p>
       <div class="delete-actions">
         <Button onclick={() => confirming = false}>Отмена</Button>
-        <Button {...(busy === 'delete' ? { disabled: true as const, reason: 'Удаляю…' } : { disabled: false as const })} onclick={() => void remove()}>Удалить</Button>
+        <Button {...(busy || store.busy ? { disabled: true as const, reason: 'Удаляю…' } : { disabled: false as const })} onclick={() => void change('delete')}>Удалить</Button>
       </div>
     {:else}
       <Button onclick={() => confirming = true}>Удалить расписание</Button>

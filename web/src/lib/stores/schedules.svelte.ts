@@ -1,7 +1,10 @@
 // Живое состояние экрана расписаний: список и уведомление об изменениях обновлений хаба.
 // Подписка на область `schedules` нужна только для того, чтобы перечитать список и историю:
 // отдельного снимка у расписаний нет, поэтому курсор берём из GET /api/v1/events.
-import { eventsRange, listSchedules } from "#lib/api/client.js";
+import { SvelteMap } from "svelte/reactivity";
+import { ApiError, AuthRequired } from "#lib/api/http.js";
+import { errorText } from "#lib/api/errors.js";
+import { deleteSchedule, eventsRange, listSchedules, pauseSchedule, resumeSchedule } from "#lib/api/client.js";
 import type { AppliedEvent, RangeResult, ScopeApplier } from "#lib/sync/scope.js";
 import type { components } from "#lib/api/generated/openapi.js";
 
@@ -31,11 +34,48 @@ export class SchedulesStore {
   /** Растёт на каждое событие расписания: экраны истории перечитывают журнал по этому признаку. */
   version = $state(0);
   error = $state("");
+  busy = $state("");
   #sub: Subscription | null = null;
   /** Номер последнего начатого чтения списка. */
   #reads = 0;
   /** Номер чтения, чей ответ сейчас показан. */
   #shown = 0;
+
+  async change(item: Schedule, action: "toggle" | "delete"): Promise<string> {
+    if (this.busy) return "";
+    this.busy = item.id;
+    const request = action === "delete" ? deleteSchedule : item.enabled ? pauseSchedule : resumeSchedule;
+    try {
+      const { data } = await request(item.id, { base_revision: item.revision }, crypto.randomUUID());
+      this.#confirm(item, action === "delete" ? null : data);
+      await this.load();
+      return "";
+    } catch (error) {
+      if (error instanceof AuthRequired) return error.message;
+      if (error instanceof ApiError) {
+        if (error.code === "not_found") {
+          this.#confirm(item, null);
+          await this.load();
+          return "Расписание не найдено";
+        }
+        if (error.code === "schedule_revision_conflict") await this.load();
+        return errorText(error, "Хаб отклонил запрос");
+      }
+      return "Ответ хаба не получен. Результат неизвестен. Обновите список расписаний";
+    } finally {
+      this.busy = "";
+    }
+  }
+
+  #confirm(item: Schedule, next: Schedule | null): void {
+    const current = this.items.find(row => row.id === item.id);
+    if (!current || current.revision > item.revision) return;
+    // Чтение, начатое до подтверждения, не должно отменять его при сбое обновления.
+    this.#shown = ++this.#reads;
+    this.items = next
+      ? this.items.map(row => row.id === item.id ? next : row)
+      : this.items.filter(row => row.id !== item.id);
+  }
 
   async load(): Promise<void> {
     const read = ++this.#reads;
@@ -55,7 +95,11 @@ export class SchedulesStore {
   #show(read: number, items: Schedule[]): void {
     if (read < this.#shown) return;
     this.#shown = read;
-    this.items = items;
+    const previous = new SvelteMap(this.items.map(item => [item.id, item]));
+    this.items = items.map(item => {
+      const current = previous.get(item.id);
+      return current && current.revision > item.revision ? current : item;
+    });
     this.error = "";
   }
 

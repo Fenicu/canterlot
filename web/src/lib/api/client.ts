@@ -2258,39 +2258,42 @@ export function patchSchedule(
 
 export function deleteSchedule(
   scheduleId: string,
+  body: Body<operations["delete__api_v1_schedules__id_"]>,
   key: string,
   opts?: RequestOptions,
 ): Promise<HttpResponse<Ok<operations["delete__api_v1_schedules__id_"]>>> {
   return http(
     "DELETE",
     `/api/v1/schedules/${id(scheduleId)}`,
-    undefined,
+    body,
     keyed(key, opts),
   );
 }
 
 export function pauseSchedule(
   scheduleId: string,
+  body: Body<operations["post__api_v1_schedules__id__pause"]>,
   key: string,
   opts?: RequestOptions,
 ): Promise<HttpResponse<Ok<operations["post__api_v1_schedules__id__pause"]>>> {
   return http(
     "POST",
     `/api/v1/schedules/${id(scheduleId)}/pause`,
-    undefined,
+    body,
     keyed(key, opts),
   );
 }
 
 export function resumeSchedule(
   scheduleId: string,
+  body: Body<operations["post__api_v1_schedules__id__resume"]>,
   key: string,
   opts?: RequestOptions,
 ): Promise<HttpResponse<Ok<operations["post__api_v1_schedules__id__resume"]>>> {
   return http(
     "POST",
     `/api/v1/schedules/${id(scheduleId)}/resume`,
-    undefined,
+    body,
     keyed(key, opts),
   );
 }
