@@ -316,7 +316,97 @@ describe('settings/compose update release notice', () => {
 			show({ updates: next, api, storage });
 			await vi.advanceTimersByTimeAsync(0);
 			expect(api.apply).not.toHaveBeenCalled();
+			return storage;
 		}
+
+		async function refuseC(mode: 'explicit' | 'lost' | 'deleted') {
+			const storage = await open();
+			api.apply.mockRejectedValueOnce(mode === 'lost' ? offline : new ApiError(409, 'low_disk', '', 'browser', 'never', ''));
+			api.request.mockImplementation(async request_id => {
+				if (request_id === id) return linked;
+				if (mode === 'deleted' || request_id !== requestId(owner, api.apply.mock.calls[0]![1])) throw missing;
+				return { request_id, version: '1.4.0', state: 'refused', reserved_run_id: 'reserve',
+					requested_at: now, observed_at: now, elapsed_source: 'unknown' };
+			});
+			confirm();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(api.apply).toHaveBeenCalledOnce();
+			const key = api.apply.mock.calls[0]![1];
+			expect(key).not.toBe(oldKey);
+			expect(document.body.textContent).toContain('Хаб отклонил заявку');
+			await unmount(instance!);
+			instance = undefined;
+			return { storage, key };
+		}
+
+		it.each(['explicit', 'lost', 'deleted'] as const)('rechecks B and refused C before a fresh retry (%s)', async mode => {
+			const { storage, key } = await refuseC(mode);
+			const address = requestId(owner, key);
+			api.request.mockClear();
+			show({ updates: next, api, storage });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(api.request).toHaveBeenCalledExactlyOnceWith(address);
+			expect(document.body.textContent).toContain(mode === 'lost' ? 'Причина недоступна' : 'Не хватает места');
+			expect(document.body.textContent).toContain('Автоматический откат запрещён');
+			expect(document.body.textContent).toContain('Обновить вручную');
+			expect(button('Продолжить')).toBeUndefined();
+			button('Обновить установку')!.click();
+			flushSync();
+			expect(document.body.textContent).toContain('Обновление прервёт 2 сессии');
+			expect(api.apply).toHaveBeenCalledOnce();
+			api.version.mockClear();
+			api.request.mockClear();
+			button('Продолжить')!.click();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(api.apply).toHaveBeenCalledTimes(2);
+			expect(api.version.mock.invocationCallOrder[0]).toBeLessThan(api.apply.mock.invocationCallOrder[1]!);
+			expect(api.request.mock.calls[0]).toEqual([address]);
+			expect(api.request.mock.invocationCallOrder[0]).toBeLessThan(api.apply.mock.invocationCallOrder[1]!);
+			expect(api.apply.mock.calls[1]![0]).toBe('1.4.0');
+			expect([oldKey, key]).not.toContain(api.apply.mock.calls[1]![1]);
+		});
+
+		it('keeps a conflict observed in another tab while retrying refused C', async () => {
+			const { storage } = await refuseC('explicit');
+			show({ updates: next, api, storage });
+			await vi.advanceTimersByTimeAsync(0);
+			const slot = PENDING_KEY + '.' + owner;
+			const saved = JSON.parse(storage.getItem(slot)!);
+			saved.receipt.phase = 'conflict';
+			storage.setItem(slot, JSON.stringify(saved));
+			confirm();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(api.apply).toHaveBeenCalledOnce();
+			expect(button('Обновить установку')).toBeUndefined();
+			expect(document.body.textContent).toContain('расходятся');
+		});
+
+		it.each(['ambiguous', 'pending', 'dispatching', 'reserved', 'run', 'last', 'current', 'version',
+			'identity', 'config', 'stale', 'missing', 'same request', 'same reservation'])(
+			'blocks conflicting proof for refused C during final consent and refresh (%s)', async fault => {
+				const { storage, key } = await refuseC('lost');
+				show({ updates: next, api, storage });
+				await vi.advanceTimersByTimeAsync(0);
+				const request_id = requestId(owner, key);
+				const refused = { request_id, version: '1.4.0', state: 'refused', reserved_run_id: 'reserve',
+					requested_at: now, observed_at: now, elapsed_source: 'unknown' };
+				if (fault === 'missing') api.request.mockRejectedValue(missing);
+				else if (fault === 'config') api.version.mockResolvedValue(last.from);
+				else if (fault === 'stale') api.get.mockResolvedValue({ ...next, updater: { available: true, last, revision: 7 } });
+				else if (fault === 'same request') api.get.mockResolvedValue({ ...next, updater: { available: true, last: { ...last, request_id } } });
+				else if (fault === 'same reservation') api.request.mockResolvedValue({ ...refused, reserved_run_id: last.id });
+				else if (fault === 'identity') api.request.mockResolvedValue({ ...refused, request_id: id });
+				else if (fault === 'version') api.request.mockResolvedValue({ ...refused, version: last.target });
+				else if (fault === 'run') api.request.mockResolvedValue({ ...refused, run_id: last.id });
+				else if (fault === 'last' || fault === 'current') api.request.mockResolvedValue({ ...refused, [fault]: last });
+				else api.request.mockResolvedValue({ ...refused, state: fault });
+				confirm();
+				await vi.advanceTimersByTimeAsync(0);
+				expect(api.apply).toHaveBeenCalledOnce();
+				expect(button('Обновить установку')).toBeUndefined();
+				expect(document.querySelector('[data-update-command]')).toBeNull();
+			}
+		);
 
 		it.each([true, false])('keeps failure history and requires a fresh key for C (linked=%s)', async link => {
 			await open(link);

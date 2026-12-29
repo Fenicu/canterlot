@@ -8,7 +8,7 @@
   import { scheduleRuns } from '#lib/api/client.js';
   import Button from '#lib/ui/Button.svelte';
   import EmptyMark from '#lib/ui/EmptyMark.svelte';
-  import { SchedulesStore } from '#lib/stores/schedules.svelte.js';
+  import { deletionTarget, SchedulesStore } from '#lib/stores/schedules.svelte.js';
   import ScheduleEditor from './ScheduleEditor.svelte';
   import ScheduleDetail from './ScheduleDetail.svelte';
   import { cronHuman, fireTime, outcomeWord, scheduleGoDisplay, targetLabel, type ScheduleRun, type Schedule } from './schedules.js';
@@ -70,7 +70,7 @@
   async function remove(item: Schedule) {
     if (busy) return;
     notice = '';
-    const message = await store.change(item, 'delete');
+    const message = await store.change(item, 'delete', confirming);
     confirming = '';
     if (!view && !edit) notice = message;
   }
@@ -135,7 +135,7 @@
             <a class="open" href={href(`&view=${encodeURIComponent(item.id)}`)}>Открыть</a>
           </div>
         </div>
-        {#if confirming === item.id}
+        {#if confirming === deletionTarget(item)}
           <div class="confirm" role="group" aria-label={`Удалить ${item.name}`}>
             <p>Удалить расписание вместе с историей запусков?</p>
             <div class="confirm-actions">
@@ -144,7 +144,7 @@
             </div>
           </div>
         {:else}
-          <button type="button" class="danger-link" onclick={() => confirming = item.id}>Удалить расписание</button>
+          <button type="button" class="danger-link" onclick={() => confirming = deletionTarget(item)}>Удалить расписание</button>
         {/if}
       {/each}
     </div>

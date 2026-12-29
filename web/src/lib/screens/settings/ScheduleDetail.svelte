@@ -3,7 +3,7 @@
   import { runSchedule, scheduleRuns } from '#lib/api/client.js';
   import { fmt } from '#lib/format/ru.js';
   import { reasonText } from '#lib/routing/reasons.js';
-  import type { SchedulesStore } from '#lib/stores/schedules.svelte.js';
+  import { deletionTarget, type SchedulesStore } from '#lib/stores/schedules.svelte.js';
   import TextBlock from '#lib/timeline/TextBlock.svelte';
   import Button from '#lib/ui/Button.svelte';
   import {
@@ -24,7 +24,7 @@
   let error = $state('');
   let notice = $state('');
   let busy = $state('');
-  let confirming = $state(false);
+  let confirming = $state('');
   let runKey = crypto.randomUUID();
 
   async function loadRuns() {
@@ -61,9 +61,9 @@
     const item = schedule;
     busy = action;
     notice = '';
-    const message = await store.change(item, action);
+    const message = await store.change(item, action, confirming);
     busy = '';
-    confirming = false;
+    confirming = '';
     if (!store.items.some(row => row.id === item.id)) removed(item.id, message);
     else if (message) notice = message;
     else if (action === 'toggle' && schedule.revision === item.revision + 1) {
@@ -147,14 +147,14 @@
   </div>
 
   <div class="delete">
-    {#if confirming}
+    {#if confirming === deletionTarget(schedule)}
       <p role="alert">Удалить расписание вместе с историей запусков?</p>
       <div class="delete-actions">
-        <Button onclick={() => confirming = false}>Отмена</Button>
+        <Button onclick={() => confirming = ''}>Отмена</Button>
         <Button {...(busy || store.busy ? { disabled: true as const, reason: 'Удаляю…' } : { disabled: false as const })} onclick={() => void change('delete')}>Удалить</Button>
       </div>
     {:else}
-      <Button onclick={() => confirming = true}>Удалить расписание</Button>
+      <Button onclick={() => confirming = deletionTarget(schedule)}>Удалить расписание</Button>
     {/if}
   </div>
   <p class="note">Сессии, которые расписание уже создало, останутся</p>
