@@ -4347,7 +4347,12 @@ impl Worker {
                     })
                 }));
             }
-            if owner_write_operation.is_none()
+            #[cfg(feature = "fault-injection")]
+            let files_ready = !self.probe.file_operations_held();
+            #[cfg(not(feature = "fault-injection"))]
+            let files_ready = true;
+            if files_ready
+                && owner_write_operation.is_none()
                 && owner_write_outbound.len() < MAX_PENDING_INSTRUCTIONS
                 && let Some(request) = owner_write_next.pop_front()
             {
@@ -4397,7 +4402,8 @@ impl Worker {
                     })
                 }));
             }
-            if project_operation.is_none()
+            if files_ready
+                && project_operation.is_none()
                 && project_outbound.len() < MAX_PENDING_INSTRUCTIONS
                 && let Some(request) = project_next.pop_front()
             {
@@ -4564,7 +4570,8 @@ impl Worker {
                     })
                 }));
             }
-            if probe_operation.is_none()
+            if files_ready
+                && probe_operation.is_none()
                 && probe_outbound.len() < MAX_PENDING_INSTRUCTIONS
                 && let Some(request) = probe_queue.start_next()
             {

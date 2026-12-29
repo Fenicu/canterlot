@@ -771,3 +771,134 @@ async fn mcp_overflow_preserves_completed_reply_and_correlates_busy() {
     .expect("MCP reply lost");
     stop_worker(stop, join).await;
 }
+
+#[tokio::test]
+async fn zero_sj_ack_cannot_register_a_foreign_journal_or_the_cj() {
+    for use_cj in [false, true] {
+        let (mut hub, control, stop, mut state, join) = connected().await;
+        let journal_id = if use_cj {
+            control.cj_journal_id
+        } else {
+            Uuid::now_v7().to_string()
+        };
+        hub.send_data(DataDown {
+            msg: Some(data_down::Msg::SjAck(JournalRangeAck {
+                journal_id,
+                up_to_seq: 0,
+            })),
+        })
+        .await;
+        let hello = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Observed::Hello(hello, _) = hub.event().await {
+                    break hello;
+                }
+            }
+        })
+        .await
+        .expect("foreign zero ACK must reset data");
+        assert_eq!(hello.stream_kind, StreamKind::Data as i32);
+        assert_eq!(hello.connection_id, control.connection_id);
+        wait_state(&mut state, SessionState::Live).await;
+        assert_eq!(command_receipt(&mut hub).await, 1);
+        stop_worker(stop, join).await;
+    }
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn full_file_queues_refuse_only_the_excess_requests_and_keep_control_live() {
+    use canterlot_proto::worker::v1::{
+        ProbePath, ProjectInstructionsRequest, WriteOwnerInstructions, path_probe,
+    };
+    use canterlot_worker::{fault_injection::SessionProbe, machine::probe::MAX_CONCURRENT_PROBES};
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["instructions_write_v1".into(), "path_probe_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    let probe = SessionProbe::default();
+    probe.hold_file_operations(true);
+    let worker = Worker::new(hub.config.clone(), store).with_session_probe(probe.clone());
+    let (stop, mut state, join) = start_worker(worker, hub.config.data_dir.join("runtime"));
+    wait_state(&mut state, SessionState::Live).await;
+    for _ in 0..2 {
+        assert!(matches!(hub.event().await, Observed::Hello(..)));
+    }
+    // Неизвестный вид, пустая операция и пустой путь исключают доступ к файлам.
+    let mut pending = std::collections::HashSet::new();
+    let mut refused = std::collections::HashSet::new();
+    for (kind, count) in [
+        ("owner", 8),
+        ("project", 8),
+        ("probe", MAX_CONCURRENT_PROBES),
+    ] {
+        for i in 0..=count {
+            let request_id = Uuid::now_v7().to_string();
+            let set = if i == count {
+                &mut refused
+            } else {
+                &mut pending
+            };
+            assert!(set.insert((kind, request_id.clone())));
+            let request = match kind {
+                "owner" => Down::WriteOwner(WriteOwnerInstructions {
+                    request_id,
+                    kind: "unknown".into(),
+                    ..Default::default()
+                }),
+                "project" => Down::ProjectInstructions(ProjectInstructionsRequest {
+                    request_id,
+                    ..Default::default()
+                }),
+                _ => Down::ProbePath(ProbePath {
+                    request_id,
+                    ..Default::default()
+                }),
+            };
+            send(&hub, request).await;
+        }
+    }
+    for (busy, waiting) in [(true, refused), (false, pending)] {
+        if !busy {
+            probe.hold_file_operations(false);
+        }
+        let mut waiting = waiting;
+        timeout(Duration::from_secs(5), async {
+            while !waiting.is_empty() {
+                let Observed::Control(message) = hub.event().await else {
+                    panic!("unexpected reconnect")
+                };
+                let (kind, id) = match message.msg {
+                    Some(Up::Heartbeat(_)) => continue,
+                    Some(Up::OwnerWrite(reply)) => {
+                        assert!(!reply.ok && reply.path.is_empty());
+                        assert_eq!(reply.code, if busy { "busy" } else { "invalid" });
+                        ("owner", reply.request_id)
+                    }
+                    Some(Up::ProjectInstructions(reply)) => {
+                        assert!(reply.files.is_empty() && reply.root.is_empty());
+                        assert_eq!(reply.code, if busy { "busy" } else { "invalid" });
+                        ("project", reply.request_id)
+                    }
+                    Some(Up::PathProbe(reply)) => {
+                        match reply.outcome {
+                            Some(path_probe::Outcome::Error(error)) if busy => {
+                                assert_eq!(error.reason, "busy")
+                            }
+                            Some(path_probe::Outcome::NotAllowed(_)) if !busy => {}
+                            _ => panic!("unexpected probe result"),
+                        }
+                        ("probe", reply.request_id)
+                    }
+                    _ => panic!("unexpected control reply"),
+                };
+                assert!(waiting.remove(&(kind, id)));
+            }
+        })
+        .await
+        .expect("missing correlated file reply");
+        assert_eq!(command_receipt(&mut hub).await, if busy { 1 } else { 2 });
+    }
+    stop_worker(stop, join).await;
+}
