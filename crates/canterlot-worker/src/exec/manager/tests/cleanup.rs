@@ -302,3 +302,50 @@ async fn cleanup_rechecks_released_ownership_after_inspection() {
     manager.shutdown().await;
     thread.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn released_socket_is_retried_without_an_executions_parent() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = fixture(root.path());
+    fs::remove_file(dir.join("spec.toml")).unwrap();
+    fs::remove_dir(&dir).unwrap();
+    fs::remove_dir(dir.parent().unwrap()).unwrap();
+    let socket = PathBuf::from(&owner.ipc_socket);
+    let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    store.ownership_mut().unwrap().append(owner).unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert!(socket.exists());
+    drop(listener);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert!(!socket.exists());
+    assert!(!dir.parent().unwrap().exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn replaced_socket_is_not_unlinked_after_the_probe() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = fixture(root.path());
+    let socket = PathBuf::from(&owner.ipc_socket);
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    store.ownership_mut().unwrap().append(owner).unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    let path = socket.clone();
+    *BEFORE_RECHECK.lock().unwrap() = Some(Arc::new(move |_| {
+        let path = path.clone();
+        Box::pin(async move {
+            fs::rename(&path, path.with_extension("old")).unwrap();
+            drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        })
+    }));
+    cleanup_released(&manager.shared).await.unwrap();
+    *BEFORE_RECHECK.lock().unwrap() = None;
+    assert!(socket.exists());
+    assert!(dir.exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
