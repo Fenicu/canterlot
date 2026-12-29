@@ -10,6 +10,9 @@ use std::{
 
 use uuid::Uuid;
 
+mod staging;
+pub(super) use staging::{Roots, stage_paths};
+
 /// Каталог исполнения, оставшийся от прерванного запуска.
 pub(crate) struct StaleExecution {
     pub id: Uuid,
@@ -274,12 +277,12 @@ pub(crate) fn lock_build(target: &Path) -> Option<BuildLocks> {
     use rustix::fs::{FlockOperation, flock};
     let mut held = Vec::new();
     for profile in profiles(target) {
+        let dir = crate::machine::nofollow::open_dir(&profile).ok()?;
         for name in [".cargo-lock", ".cargo-build-lock", ".cargo-artifact-lock"] {
-            let path = profile.join(name);
-            let file = match fs::OpenOptions::new().read(true).open(&path) {
-                Ok(file) => file,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(_) => return None,
+            let file = match crate::machine::nofollow::open_file(&dir, name) {
+                Ok(file) if file.metadata().ok()?.is_file() => file,
+                Err(rustix::io::Errno::NOENT) => continue,
+                _ => return None,
             };
             if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
                 return None;
@@ -536,11 +539,22 @@ pub(crate) fn stage_build(
     grade: Grade,
     trash_root: &Path,
 ) -> io::Result<Option<PathBuf>> {
-    stage_paths(worktree, &build_paths(worktree, grade), trash_root)
+    Ok(
+        stage_paths(worktree, &build_paths(worktree, grade), trash_root)?
+            .map(|batch| batch.path(trash_root)),
+    )
+}
+
+#[cfg(test)]
+fn build_paths(worktree: &Path, grade: Grade) -> Vec<staging::Planned> {
+    let Ok(roots) = Roots::open(worktree) else {
+        return Vec::new();
+    };
+    plan_build(worktree, grade, roots)
 }
 
 /// Поиск по отпечаткам и сборкам может обойти тысячи файлов.
-pub(super) fn build_paths(worktree: &Path, grade: Grade) -> Vec<PathBuf> {
+pub(super) fn plan_build(worktree: &Path, grade: Grade, roots: Roots) -> Vec<staging::Planned> {
     let Some(target) = direct_dir(worktree, "target") else {
         return Vec::new();
     };
@@ -575,45 +589,15 @@ pub(super) fn build_paths(worktree: &Path, grade: Grade) -> Vec<PathBuf> {
             }
         }
     }
-    doomed
-}
-
-pub(super) fn stage_paths(
-    worktree: &Path,
-    doomed: &[PathBuf],
-    trash_root: &Path,
-) -> io::Result<Option<PathBuf>> {
-    let Some(target) = direct_dir(worktree, "target") else {
-        return Ok(None);
-    };
-    // Каталог мог измениться между перечислением и переименованием: без подписи
-    // это не кэш cargo, а обычный каталог репозитория.
-    if !crate::machine::hotspots::is_cargo_target(&target) {
-        return Ok(None);
-    }
-    if doomed.is_empty() {
-        return Ok(None);
-    }
-    fs::create_dir_all(trash_root)?;
-    let batch = trash_root.join(Uuid::now_v7().to_string());
-    fs::create_dir(&batch)?;
-    for (index, path) in doomed.iter().enumerate() {
-        let name = path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        match fs::rename(path, batch.join(format!("{index}-{name}"))) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(Some(batch))
+    staging::plan(roots, doomed)
 }
 
 /// Удаляет содержимое корзины, включая остатки прерванных уборок.
 pub(crate) fn purge_trash(trash_root: &Path) -> io::Result<()> {
-    let Ok(entries) = fs::read_dir(trash_root) else {
+    let Ok(trash) = crate::machine::nofollow::open_dir(trash_root) else {
+        return Ok(());
+    };
+    let Ok(entries) = fs::read_dir(staging::anchored(&trash)) else {
         return Ok(());
     };
     for entry in entries.flatten() {
@@ -903,6 +887,23 @@ mod tests {
         std::os::unix::fs::symlink(&outside, target.join("debug")).unwrap();
         let _ = super::stage_paths(&tree, &plan, &root.path().join("trash"));
         assert!(outside.join("incremental").exists());
+    }
+
+    #[test]
+    fn cache_plan_rechecks_an_inner_entry_in_the_same_parent() {
+        let root = tempfile::tempdir().unwrap();
+        let tree = root.path().join("tree");
+        let target = tree.join("target");
+        let path = target.join("debug/incremental");
+        fs::create_dir_all(&path).unwrap();
+        cargo_tag(&target);
+        let plan = super::build_paths(&tree, Grade::Idle);
+        assert!(!plan.is_empty());
+        fs::rename(&path, path.with_file_name("original")).unwrap();
+        fs::create_dir(&path).unwrap();
+        fs::write(path.join("sentinel"), "keep").unwrap();
+        let _ = super::stage_paths(&tree, &plan, &root.path().join("trash"));
+        assert_eq!(fs::read(path.join("sentinel")).unwrap(), b"keep");
     }
 
     #[test]

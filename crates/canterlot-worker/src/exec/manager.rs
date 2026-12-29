@@ -553,6 +553,7 @@ pub(super) async fn gc_worktrees(shared: &Shared) -> Result<(), ExecError> {
         let path = candidate.path.clone();
         let plan = tokio::task::spawn_blocking(move || {
             let target = path.join("target");
+            let roots = maintenance::Roots::open(&path).ok()?;
             let locks = maintenance::lock_build(&target)?;
             let idle = maintenance::build_newest(&target)
                 .and_then(|newest| SystemTime::now().duration_since(newest).ok())
@@ -561,7 +562,7 @@ pub(super) async fn gc_worktrees(shared: &Shared) -> Result<(), ExecError> {
             {
                 return None;
             }
-            Some((locks, maintenance::build_paths(&path, grade)))
+            Some((locks, maintenance::plan_build(&path, grade, roots)))
         })
         .await
         .map_err(|_| ExecError::Shutdown)?;
@@ -599,7 +600,7 @@ pub(super) async fn gc_worktrees(shared: &Shared) -> Result<(), ExecError> {
         }
         drop(locks);
         for batch in batches {
-            let removed = tokio::task::spawn_blocking(move || fs::remove_dir_all(batch))
+            let removed = tokio::task::spawn_blocking(move || batch.purge())
                 .await
                 .map_err(|_| ExecError::Shutdown)?;
             if let Err(error) = removed
