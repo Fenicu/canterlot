@@ -501,6 +501,7 @@ async fn saturated_listener_cannot_stall_cleanup_or_store() {
     let (mut store, owner, dir) = fixture(root.path());
     let path = PathBuf::from(&owner.ipc_socket);
     let listener = std::os::unix::net::UnixListener::bind(&path).unwrap();
+    rustix::net::listen(&listener, 1).unwrap();
     let mut clients = Vec::new();
     loop {
         match timeout(Duration::from_secs(1), UnixStream::connect(&path)).await {
@@ -509,7 +510,7 @@ async fn saturated_listener_cannot_stall_cleanup_or_store() {
             Err(_) => break,
             Ok(Err(e)) => panic!("unexpected connect error: {e}"),
         }
-        assert!(clients.len() < 1024);
+        assert!(clients.len() < 8);
     }
     store.ownership_mut().unwrap().append(owner).unwrap();
     let thread = StoreThread::new(store);
