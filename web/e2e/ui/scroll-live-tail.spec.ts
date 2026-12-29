@@ -152,7 +152,8 @@ async function returnToBottom(
   testInfo: import('@playwright/test').TestInfo,
   feed: import('@playwright/test').Locator,
   away: () => Promise<void>,
-  back: () => Promise<void>
+  back: () => Promise<void>,
+  touch = false
 ): Promise<void> {
   const notes: string[] = [];
   const mark = async (): Promise<number> => page.evaluate(() => performance.now());
@@ -191,7 +192,7 @@ async function returnToBottom(
   expect(up.pinned, 'подъём отжимает ленту от низа').toBe(false);
   expect(up.height - up.view - up.top, 'за хвостом есть запас').toBeGreaterThan(800);
 
-  await page.evaluate(() => {
+  await page.evaluate((touch) => {
     const el = document.querySelector('.feed') as HTMLElement;
     const samples: Array<{ t: number; top: number; height: number; view: number; pinned: boolean }> = [];
     const events: Array<{ t: number; top: number }> = [];
@@ -199,13 +200,26 @@ async function returnToBottom(
     (window as unknown as { __samples: unknown[] }).__samples = samples;
     (window as unknown as { __events: unknown[] }).__events = events;
     (window as unknown as { __sampler: number }).__sampler = window.setInterval(push, 50);
-    el.addEventListener('scroll', () => events.push({ t: Math.round(performance.now()), top: el.scrollTop }), { passive: true });
+    const record = () => events.push({ t: Math.round(performance.now()), top: el.scrollTop });
+    const listen = () => el.addEventListener('scroll', record, { passive: true });
+    if (touch) {
+      // До первого касания ещё идёт инерция подъёма. Берём начало до обработчика
+      // ленты, чтобы учесть и первый сдвиг, даже если он сразу направлен вверх.
+      el.addEventListener('touchstart', () => {
+        record();
+        listen();
+      }, { capture: true, once: true, passive: true });
+    } else listen();
     push();
-  });
+  }, touch);
 
   const downStart = await mark();
   for (let i = 0; i < 8; i += 1) await back();
-  const downEnd = await mark();
+  // Граница по числу записей отделяет жест от прыжка даже при совпадении времён.
+  const downEnd = await page.evaluate(() => ({
+    t: performance.now(),
+    count: (window as unknown as { __events: unknown[] }).__events.length
+  }));
   await feed.evaluate((el) => {
     el.scrollTop = el.scrollHeight;
   });
@@ -221,7 +235,12 @@ async function returnToBottom(
   const down = samples.filter((s) => s.t >= downStart - 60 && s.t <= endMark);
   const minGap = Math.min(...down.map(gap));
   const finalGap = gap(samples[samples.length - 1]!);
-  const downEvents = events.filter((e) => e.t >= downStart - 60 && e.t <= downEnd);
+  const downEvents = touch ? events.slice(0, downEnd.count) : events.filter((e) => e.t >= downStart - 60 && e.t <= downEnd.t);
+  if (touch) {
+    expect(downEvents.length, 'началось первое касание для возврата').toBeGreaterThan(0);
+    expect(downEvents.length, 'после касания лента прокрутилась').toBeGreaterThan(1);
+    notes.push(`touchstart t=${downEvents[0]!.t} top=${downEvents[0]!.top} firstTop=${downEvents[1]!.top} scrollEvents=${downEvents.length - 1}`);
+  }
   let eventAgainst = 0;
   let eventMaxAgainst = 0;
   for (let i = 1; i < downEvents.length; i += 1) {
@@ -256,7 +275,7 @@ test('возврат к идущему хвосту касанием: низ д�
       await swipe(page, 'up', 1100);
       await page.waitForTimeout(300);
     };
-    await returnToBottom(page, testInfo, live.feed, away, back);
+    await returnToBottom(page, testInfo, live.feed, away, back, true);
   } finally {
     live.stop();
   }
