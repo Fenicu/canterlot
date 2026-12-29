@@ -61,6 +61,9 @@ function observe(r: Receipt, id: string, run: RunView): Receipt {
 }
 
 export function addressed(r: Receipt, id: string, response: ApplyState): Receipt {
+	// Отказ допускает повторную отправку на хабе. Новое чтение проверяем
+	// отдельно, чтобы временное расхождение не затёрло исходный ответ.
+	if (r.phase === 'refused') return r;
 	const conflict: Receipt = { ...r, phase: 'conflict' };
 	if (response.request_id !== id || response.version !== r.version || r.phase === 'conflict') return conflict;
 	const { state, run_id, current, last } = response;
@@ -74,7 +77,7 @@ export function addressed(r: Receipt, id: string, response: ApplyState): Receipt
 	}
 	if (run_id || current || last) return conflict;
 	if (state === 'refused') return r.runId ? conflict : { ...r, phase: 'refused' };
-	if (r.runId || r.phase === 'refused') return r;
+	if (r.runId) return r;
 	if (state === 'reserved' || state === 'dispatching' || state === 'pending' || state === 'ambiguous') {
 		return { ...r, phase: state };
 	}
@@ -108,32 +111,49 @@ export function expectedVersion(run?: RunView): string | undefined {
 	if (run.outcome === 'restored') return run.from;
 }
 
+function sameRun(run: RunView, other?: RunView | null): boolean {
+	return other?.id === run.id && other.revision === run.revision
+		&& other.target === run.target && other.from === run.from && other.state === run.state
+		&& other.outcome === run.outcome && other.error_code === run.error_code
+		&& other.request_id === run.request_id && !!other.sticky_no_restore === !!run.sticky_no_restore;
+}
+
+function matchesInstallation(view: UpdatesView, run: RunView): boolean {
+	const { updater } = view;
+	return !updater.current && runSettled(run) && (updater.revision == null || updater.revision === run.revision)
+		&& sameRun(run, runOf(view)) && (!updater.last || sameRun(run, updater.last));
+}
+
+// Даже безопасный прошлый ход не доказывает, что хаб не передаёт заявку снова.
+// Старый хаб мог удалить запись, тогда нужен явный отказ из ответа POST.
+export function verifiedRefusal(
+	view: UpdatesView | null, data: Evidence, version: string, address: ApplyState | null, id?: string
+): boolean {
+	const { installation: run, receipt } = data;
+	if (!view || !version || version !== view.current || !id || receipt?.phase !== 'refused' ||
+		receipt.runId || receipt.run || run?.request_id === id) return false;
+	if (run && (!matchesInstallation(view, run) ||
+		(run.outcome === 'done' && compareVersions(version, run.target) < 0) ||
+		(run.outcome === 'restored' && version !== run.from))) return false;
+	if (!address) return !!receipt.reason && refusals.has(receipt.reason);
+	return address.state === 'refused' && address.request_id === id && address.version === receipt.version &&
+		address.run_id == null && !address.current && !address.last && address.revision == null &&
+		(!run || address.reserved_run_id !== run.id);
+}
+
 // После ручного запуска хаба запись обновлялки не меняется. Файлы установки
 // проверит сама обновлялка при новой заявке, их версия браузеру неизвестна.
 export function historicalRun(
 	view: UpdatesView | null, data: Evidence, version: string, address: ApplyState | null, id?: string
 ): boolean {
 	const { installation: run, receipt } = data;
-	if (view?.updater.available !== true || view.updater.current || !run || !runSettled(run) ||
-		(view.updater.revision != null && view.updater.revision !== run.revision) ||
+	if (view?.updater.available !== true || !run || !matchesInstallation(view, run) ||
 		!version || version !== view.current || !isUpdateNewer(view)) return false;
-	const same = (other?: RunView | null) => other?.id === run.id && other.revision === run.revision
-		&& other.target === run.target && other.from === run.from && other.state === run.state
-		&& other.outcome === run.outcome && other.error_code === run.error_code
-		&& other.request_id === run.request_id && !!other.sticky_no_restore === !!run.sticky_no_restore;
-	if (!same(runOf(view)) || (view.updater.last && !same(view.updater.last))) return false;
 	if (receipt?.phase === 'refused') {
-		// После отказа до запуска остаётся прежний ход установки. Старый хаб
-		// может удалить запись заявки, тогда нужен явный отказ из ответа POST.
-		if (!id || receipt.runId || receipt.run || run.request_id === id) return false;
-		if (address) {
-			if (address.state !== 'refused' || address.request_id !== id || address.version !== receipt.version ||
-				address.run_id != null || address.current || address.last || address.revision != null ||
-				address.reserved_run_id === run.id) return false;
-		} else if (!receipt.reason || !refusals.has(receipt.reason)) return false;
-	} else if (receipt && (receipt.phase !== 'confirmed' || !same(receipt.run) ||
+		if (!verifiedRefusal(view, data, version, address, id)) return false;
+	} else if (receipt && (receipt.phase !== 'confirmed' || !sameRun(run, receipt.run) ||
 		address?.state !== 'confirmed' || address.run_id !== receipt.runId || address.current ||
-		!same(address.last))) return false;
+		!sameRun(run, address.last))) return false;
 	if (run.state === 'failed') {
 		return run.error_code === 'init_failed' && !!run.sticky_no_restore && version === run.target;
 	}

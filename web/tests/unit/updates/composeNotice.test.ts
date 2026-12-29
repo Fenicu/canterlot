@@ -5,7 +5,7 @@ import { ApiError, NetworkError } from '#lib/api/http.js';
 import { retireOwner } from '#lib/storage/owner.js';
 import ComposeUpdate from '#lib/screens/settings/ComposeUpdate.svelte';
 import { PENDING_KEY, requestId, type PendingStorage } from '#lib/updates/pendingApply.js';
-import type { HubReleaseApi } from '#lib/updates/updatesStore.js';
+import type { ApplyState, HubReleaseApi } from '#lib/updates/updatesStore.js';
 
 type UpdatesView = components['schemas']['UpdatesView'];
 
@@ -319,11 +319,11 @@ describe('settings/compose update release notice', () => {
 			return storage;
 		}
 
-		async function refuseC(mode: 'explicit' | 'lost' | 'deleted') {
+		async function refuseC(mode: 'explicit' | 'lost' | 'deleted', previous: ApplyState = linked) {
 			const storage = await open();
 			api.apply.mockRejectedValueOnce(mode === 'lost' ? offline : new ApiError(409, 'low_disk', '', 'browser', 'never', ''));
 			api.request.mockImplementation(async request_id => {
-				if (request_id === id) return linked;
+				if (request_id === id) return previous;
 				if (mode === 'deleted' || request_id !== requestId(owner, api.apply.mock.calls[0]![1])) throw missing;
 				return { request_id, version: '1.4.0', state: 'refused', reserved_run_id: 'reserve',
 					requested_at: now, observed_at: now, elapsed_source: 'unknown' };
@@ -338,6 +338,73 @@ describe('settings/compose update release notice', () => {
 			instance = undefined;
 			return { storage, key };
 		}
+
+		const done = { ...last, state: 'done', outcome: 'done', sticky_no_restore: false, error_code: null };
+		const completed = { ...next, current: '1.3.1', updater: { available: true, last: done } };
+
+		async function refusedAfterDone(current = completed.current) {
+			const snapshot = { ...completed, current };
+			api.get.mockResolvedValue(snapshot);
+			api.version.mockResolvedValue(current);
+			const previous = { ...linked, last: done };
+			api.request.mockResolvedValue(previous);
+			const { storage, key } = await refuseC('explicit', previous);
+			const refused = { request_id: requestId(owner, key), version: '1.4.0', state: 'refused',
+				reserved_run_id: 'reserve', requested_at: now, observed_at: now, elapsed_source: 'unknown' };
+			return { snapshot, storage, key, refused };
+		}
+
+		it.each(['dispatching', 'reserved', 'pending', 'ambiguous', 'revision', 'config', 'stale',
+			'reservation', 'request', 'empty', 'wrong id', 'wrong version'])(
+			'withholds retry after completed B and explicit refusal of C until fresh proof (%s)', async fault => {
+				const { snapshot, storage, key, refused } = await refusedAfterDone();
+				if (fault === 'config') api.version.mockResolvedValue(last.from);
+				else if (fault === 'stale') api.get.mockResolvedValue({ ...snapshot, updater: { ...snapshot.updater, revision: 7 } });
+				else if (fault === 'empty') api.get.mockResolvedValue({ ...snapshot, updater: { available: true } });
+				else if (fault === 'request') api.get.mockResolvedValue({ ...snapshot,
+					updater: { available: true, last: { ...done, request_id: refused.request_id } } });
+				else if (fault === 'reservation') api.request.mockResolvedValue({ ...refused, reserved_run_id: done.id });
+				else if (fault === 'revision') api.request.mockResolvedValue({ ...refused, revision: 8 });
+				else if (fault === 'wrong id') api.request.mockResolvedValue({ ...refused, request_id: id });
+				else if (fault === 'wrong version') api.request.mockResolvedValue({ ...refused, version: last.target });
+				else api.request.mockResolvedValue({ ...refused, state: fault });
+				show({ updates: snapshot, api, storage });
+				expect.soft(button('Обновить установку')).toBeUndefined();
+				await vi.advanceTimersByTimeAsync(0);
+				if (button('Обновить установку')) confirm();
+				await vi.advanceTimersByTimeAsync(0);
+				expect.soft(api.apply).toHaveBeenCalledOnce();
+				expect.soft(button('Обновить установку')).toBeUndefined();
+				expect.soft(document.querySelector('[data-update-command]')).toBeNull();
+
+				api.get.mockResolvedValue(snapshot);
+				api.version.mockResolvedValue(snapshot.current);
+				api.request.mockResolvedValue(refused);
+				button('Проверить состояние')!.click();
+				await vi.advanceTimersByTimeAsync(0);
+				expect(button('Продолжить')).toBeUndefined();
+				expect(button('Обновить установку')).toBeDefined();
+				confirm();
+				await vi.advanceTimersByTimeAsync(0);
+				expect(api.apply).toHaveBeenCalledTimes(2);
+				expect(api.apply.mock.calls[1]![1]).not.toBe(key);
+			}
+		);
+
+		it.each(['1.3.0', '1.3.1'])('rechecks a refused request in an open dialog after completed B at %s', async current => {
+			const { snapshot, storage, refused } = await refusedAfterDone(current);
+			show({ updates: snapshot, api, storage });
+			await vi.advanceTimersByTimeAsync(0);
+			button('Обновить установку')!.click();
+			flushSync();
+			api.request.mockClear().mockResolvedValue({ ...refused, state: 'dispatching' });
+			button('Продолжить')!.click();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(api.request.mock.calls[0]).toEqual([refused.request_id]);
+			expect(api.apply).toHaveBeenCalledOnce();
+			expect(button('Продолжить')).toBeUndefined();
+			expect(button('Обновить установку')).toBeUndefined();
+		});
 
 		it.each(['explicit', 'lost', 'deleted'] as const)('rechecks B and refused C before a fresh retry (%s)', async mode => {
 			const { storage, key } = await refuseC(mode);
@@ -466,8 +533,7 @@ describe('settings/compose update release notice', () => {
 		);
 
 		it('distinguishes a later manual version from the historical completed target', async () => {
-			const done = { ...last, state: 'done', outcome: 'done', sticky_no_restore: false, error_code: null };
-			api.get.mockResolvedValue({ ...next, current: '1.3.1', updater: { available: true, last: done } });
+			api.get.mockResolvedValue(completed);
 			api.version.mockResolvedValue('1.3.1');
 			api.request.mockResolvedValue({ ...linked, last: done });
 			await open();
