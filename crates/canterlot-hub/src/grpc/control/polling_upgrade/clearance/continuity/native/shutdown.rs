@@ -2,6 +2,7 @@
 use super::*;
 
 mod delivery;
+mod recovery;
 mod restart;
 
 async fn denied_before_approval(pool: &PgPool, owner: &TestClient) -> Result {
