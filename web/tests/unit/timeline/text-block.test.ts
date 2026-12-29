@@ -258,7 +258,7 @@ describe("TextBlock", () => {
     unmount(view);
   });
 
-  it.each(["same", "correction", "syntax", "neighbour", "removed"])("matches only the unchanged repeated paragraph (%s)", scenario => {
+  it.each(["same", "correction", "syntax", "syntax and more", "neighbour", "removed"])("matches only the unchanged repeated paragraph (%s)", scenario => {
     const target = document.createElement("div");
     document.body.appendChild(target);
     const block = new BlockModel(scenario, "text");
@@ -274,6 +274,7 @@ describe("TextBlock", () => {
     if (scenario === "neighbour") block.text = "Gamma beta\n\nAlpha beta ";
     if (scenario === "correction") block.text = prefix + "Gamma beta";
     if (scenario === "syntax") block.text = prefix + "**Alpha** beta";
+    if (scenario === "syntax and more") block.text = prefix + "**Alpha** beta\n\nGamma";
     block.state = "final";
     flushSync();
     frames.advance(200);
@@ -287,6 +288,55 @@ describe("TextBlock", () => {
     expectFullMarkdown(target, block.text);
     unmount(view);
   });
+
+  for (const phase of ["delta", "final"]) {
+    it.each([
+      ["repeat forward", "Alpha beta", "Alpha beta ", "Alpha beta ", 0, 5],
+      ["repeat backwards", "Alpha beta", "Alpha beta ", "Alpha beta ", 5, 0],
+      ["unique", "Other", "Alpha beta ", "Alpha beta ", 0, 5],
+      ["inline", "Alpha beta", "**Alpha** beta ", "**Alpha** beta ", 5, 0],
+      ["corrected", "Alpha beta", "Alpha beta ", "Delta beta", 5, 0],
+    ] as const)(`keeps only unchanged paragraphs when more content arrives via ${phase} (%s)`, (key, first, before, after, anchor, focus) => {
+      document.documentElement.style.setProperty("--motion-scale", "0");
+      const target = document.createElement("div");
+      document.body.appendChild(target);
+      const block = new BlockModel(key, "text");
+      block.text = first + "\n\n" + before;
+      const view = mount(TextBlock, { target, props: { block } });
+      flushSync();
+      const p = target.querySelectorAll("p")[1]!;
+      const node = (p.querySelector("strong") ?? p).firstChild!;
+      const selection = document.getSelection()!;
+      selection.setBaseAndExtent(node, anchor, node, focus);
+      expect(selection.toString()).toBe("Alpha");
+
+      block.text = first + "\n\n" + after + "\n\nGamma";
+      if (key === "corrected") block.text += "\n\nAlpha beta";
+      if (phase === "final") block.state = "final";
+      flushSync();
+      frames.advance(200);
+      expect(target.querySelectorAll("p")[2]?.textContent).toBe("Gamma");
+      if (key === "corrected") {
+        expect.soft(node.isConnected).toBe(false);
+        expect.soft(selection.toString()).toBe("");
+      } else {
+        expect.soft(target.querySelectorAll("p")[1]).toBe(p);
+        expect.soft((p.querySelector("strong") ?? p).firstChild).toBe(node);
+        expect.soft(selection.anchorNode).toBe(node);
+        expect.soft(selection.focusNode).toBe(node);
+        expect.soft([selection.anchorOffset, selection.focusOffset]).toEqual([anchor, focus]);
+        expect.soft(selection.toString()).toBe("Alpha");
+      }
+      if (phase === "delta") {
+        block.state = "final";
+        flushSync();
+        frames.advance(200);
+        expect.soft(selection.toString()).toBe(key === "corrected" ? "" : "Alpha");
+      }
+      expectFullMarkdown(target, block.text);
+      unmount(view);
+    });
+  }
 
   it("keeps_a_scrolled_fence_when_it_moves_from_tail_to_closed_chunk_to_final", () => {
     const target = document.createElement("div");

@@ -1,7 +1,7 @@
 import { ApiError } from '#lib/api/http.js';
 import { onOwnerRetired } from '#lib/storage/owner.js';
 import { browserStorage, compact, newReceipt, PENDING_KEY, readEvidence, requestId, type Evidence, type PendingStorage, type Receipt } from './pendingApply.js';
-import { accepted, addressed, dangerous, decision, expectedVersion, historicalRun, mergeLocal, reconcile, refusal } from './reconcile.js';
+import { accepted, addressed, dangerous, decision, expectedVersion, historicalRun, mergeLocal, reconcile, refusal, verifiedRefusal } from './reconcile.js';
 import { runActive, runSettled, type ApplyState, type HubReleaseApi, type UpdatesView } from './updatesStore.js';
 
 const unsafe = 'Не удалось сохранить заявку или согласовать вкладки. Запуск с телефона недоступен. Проверьте состояние установки.';
@@ -74,6 +74,7 @@ export class UpdateFlow {
 			const { data, legacy } = this.#read();
 			this.legacy = !!legacy;
 			this.data = reconcile(data, this.view, this.#id(data.receipt));
+			if (this.data.receipt?.phase === 'refused') this.unverified = true;
 			if (!navigator.locks) this.warning = unsafe;
 			return legacy;
 		} catch {
@@ -181,7 +182,7 @@ export class UpdateFlow {
 			const view = general.status === 'fulfilled' ? general.value : null;
 			const response = lookup.status === 'fulfilled' ? lookup.value : null;
 			let disconnected = !view || lookup.status === 'rejected';
-			const unverified = !!candidate && candidate.phase !== 'refused' &&
+			const uncertain = !!candidate && candidate.phase !== 'refused' &&
 				(!response || (!!candidate.runId && response.state !== 'confirmed'));
 			const applyRead = (stored: Evidence): Evidence => {
 				let data = stored;
@@ -195,7 +196,7 @@ export class UpdateFlow {
 			};
 			const observed = applyRead(this.data);
 			let version = '';
-			if (runSettled(observed.receipt?.run ?? null) || runSettled(observed.installation ?? null)) {
+			if (observed.receipt?.phase === 'refused' || runSettled(observed.receipt?.run ?? null) || runSettled(observed.installation ?? null)) {
 				try { version = await this.api.version(); } catch { disconnected = true; }
 			}
 			if (epoch !== this.#epoch) return;
@@ -216,6 +217,10 @@ export class UpdateFlow {
 				this.#address = response;
 				this.legacy = !!legacy && next.legacyId !== requestId(this.owner, legacy.idempotency_key);
 				this.disconnected = disconnected;
+				const replaced = compact(observed) !== compact(next);
+				const unverified = next.receipt?.phase === 'refused'
+					? replaced || !verifiedRefusal(view, next, version, response, id)
+					: uncertain;
 				this.unverified = unverified;
 				if (view) {
 					this.view = view;
@@ -223,7 +228,6 @@ export class UpdateFlow {
 				}
 				// Если другая вкладка увидела новый итог за время чтения config,
 				// эту версию к нему не привязываем.
-				const replaced = compact(observed) !== compact(next);
 				this.version = disconnected || unverified || replaced ? '' : version;
 				if (replaced) this.#again = true;
 				if (this.version) this.onversion?.(this.version);
@@ -263,9 +267,10 @@ export class UpdateFlow {
 				let version = '';
 				let address: ApplyState | null = null;
 				const prior = this.historical;
+				const retry = this.receipt?.phase === 'refused';
 				const id = this.#id(this.receipt);
 				try {
-					if (prior) {
+					if (prior || retry) {
 						[version, address] = await Promise.all([this.api.version(), this.#lookup(id)]);
 					}
 					view = await this.api.get();
@@ -279,6 +284,7 @@ export class UpdateFlow {
 				const historical = prior && historicalRun(view, data, version, address, id);
 				this.view = view;
 				this.onview?.(view);
+				if (retry && !verifiedRefusal(view, data, version, address, id)) this.unverified = true;
 				if (saved.legacy || this.offer !== preview || decision(view, data, historical) !== preview ||
 					compact(saved.data) !== compact(this.data) || (prior && compact(data) !== compact(saved.data))) {
 					this.error = changed;
@@ -319,6 +325,7 @@ export class UpdateFlow {
 				if (!this.#stopped) {
 					this.#epoch++;
 					this.data = next;
+					if (receipt.phase === 'refused') this.unverified = true;
 				}
 				saved.save(next);
 			});

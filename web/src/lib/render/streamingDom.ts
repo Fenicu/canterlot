@@ -71,7 +71,7 @@ function trimPlainEdges(plain: HTMLParagraphElement): void {
 
 function reconcile(
   host: Element, first: ChildNode | null, fragment?: Element,
-  whole?: { plain: HTMLParagraphElement | null }
+  tail?: { plain: HTMLParagraphElement | null; whole?: boolean }
 ): void {
   let cursor = first;
   function discard(): void {
@@ -80,14 +80,21 @@ function reconcile(
     extra.remove();
   }
   // В финале вставка и удаление могут компенсировать друг друга по числу блоков.
-  const align = whole && first && fragment;
-  let plain = whole?.plain;
-  // Каретка идёт отдельным элементом и в число абзацев не входит.
-  const sameCount = align && plain &&
-    align.childElementCount === host.childElementCount - (plain.nextElementSibling ? 1 : 0);
+  const align = tail?.whole && first && fragment;
+  const plain = tail?.plain;
+  // В дельте хвост закрывается первым блоком нового фрагмента. В финале
+  // сверяем его на прежнем месте, даже если за ним уже появились абзацы.
+  // Каретка идёт отдельным элементом и в число блоков не входит.
+  const slot = align && plain
+    ? align.children[host.childElementCount - (plain.nextElementSibling ? 2 : 1)]
+    : first === plain ? fragment?.firstElementChild : null;
+  const keep = plain && slot instanceof HTMLParagraphElement && plain.textContent.trim() === slot.textContent;
+  if (keep) trimPlainEdges(plain);
   const blocks = new Map<string, Element[]>();
   if (align) {
     for (const node of Array.from(host.children).reverse()) {
+      // Не отдаём этот узел соседнему одинаковому абзацу.
+      if (keep && node === plain) continue;
       const key = blockKey(node);
       if (!blocks.has(key)) blocks.set(key, []);
       blocks.get(key)!.push(node);
@@ -95,15 +102,8 @@ function reconcile(
   }
   for (const child of Array.from(fragment?.childNodes ?? [])) {
     if (align && (cursor instanceof Element || child instanceof Element)) {
-      let match = child instanceof Element ? blocks.get(blockKey(child))?.pop() : undefined;
-      // Не ищем похожие слова по всему ответу: только последний абзац
-      // вместо сырого хвоста и только при совпадении всего текста без краёв.
-      if (plain && child === align.lastElementChild && child instanceof HTMLParagraphElement &&
-          (sameCount || !match) && plain.textContent.trim() === child.textContent) {
-        trimPlainEdges(plain);
-        match = plain;
-      }
-      if (match === plain) plain = null;
+      const match = keep && child === slot ? plain
+        : child instanceof Element ? blocks.get(blockKey(child))?.pop() : undefined;
       if (match?.parentNode === host) {
         while (cursor !== match) discard();
       } else {
@@ -173,14 +173,14 @@ export function streamingDom(host: HTMLElement, initial: View) {
     const count = animate ? newWords : 0;
     if (source !== undefined) {
       const html = markRevealWords(chunks[0]!.html, count);
-      reconcile(host, host.firstChild, parse(html), { plain: previousPlain });
+      reconcile(host, host.firstChild, parse(html), { plain: previousPlain, whole: true });
       decorateQuotes(host, blockquoteSources(source));
       stopHighlight = highlightWithin(host);
       return;
     }
     if (closed < chunks.length) {
       const html = chunks.slice(closed).map(chunk => chunk.html).join('');
-      reconcile(host, first, parse(html));
+      reconcile(host, first, parse(html), { plain: previousPlain });
       boundary = host.lastChild;
       closed = chunks.length;
     }
@@ -193,7 +193,7 @@ export function streamingDom(host: HTMLElement, initial: View) {
       host.append(plain);
     } else if (tail.html) {
       const html = markRevealWords(tail.html, count);
-      reconcile(host, start, parse(streaming ? caretInTail(html) : html));
+      reconcile(host, start, parse(streaming ? caretInTail(html) : html), { plain: previousPlain });
       return;
     } else {
       reconcile(host, start);
