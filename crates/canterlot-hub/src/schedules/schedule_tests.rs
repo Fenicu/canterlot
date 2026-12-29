@@ -3522,3 +3522,69 @@ async fn sweep_progress_side() -> TestResult {
 async fn sweep_progress_both() -> TestResult {
     sweep_progress(true, true).await
 }
+
+#[cfg(feature = "testkit")]
+async fn supervised_admission(crash: bool) -> TestResult {
+    use crate::background::tests::{arm, reached};
+
+    let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
+    let id = create(
+        &f,
+        ScheduleTarget::ExistingSession {
+            conversation_id: f.seed.conversation_id,
+        },
+        ScheduleGoIntent::Absent,
+        false,
+    )
+    .await?;
+    sqlx::query("update schedules set next_fire_at=$2 where id=$1")
+        .bind(id)
+        .bind(at(0))
+        .execute(&f.pool)
+        .await?;
+    let _gate = (!crash).then(|| fault::arm_guarded_stall(id));
+    let mut entry = arm("scheduler", 0);
+    let mut admission = arm("admission", usize::from(crash));
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(f.scheduler.clone().run(stopped));
+    reached(&mut admission, 1).await;
+    let run_id: Uuid = sqlx::query_scalar("select id from schedule_runs where schedule_id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await?;
+    if crash {
+        reached(&mut entry, 2).await;
+        assert!(!is_admitting(&run_id));
+        // Только истёкшая аренда допускает нового владельца заявки.
+        sqlx::query("update schedule_runs set lease_at=now()-interval '1 hour' where id=$1")
+            .bind(run_id)
+            .execute(&f.pool)
+            .await?;
+        f.scheduler.notify();
+        reached(&mut admission, 2).await;
+        wait_state(&f.pool, run_id, "started").await;
+    } else {
+        assert!(is_admitting(&run_id));
+    }
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await??;
+    assert!(!is_admitting(&run_id), "orphan admission after stop");
+    let inputs: i64 = sqlx::query_scalar("select count(*) from inputs where conversation_id=$1")
+        .bind(f.seed.conversation_id)
+        .fetch_one(&f.pool)
+        .await?;
+    assert_eq!(inputs, i64::from(crash));
+    Ok(())
+}
+
+#[cfg(feature = "testkit")]
+#[tokio::test]
+async fn supervised_admission_recovers_lease_after_child_panic() -> TestResult {
+    supervised_admission(true).await
+}
+
+#[cfg(feature = "testkit")]
+#[tokio::test]
+async fn supervised_admission_drops_guard_before_stop_returns() -> TestResult {
+    supervised_admission(false).await
+}

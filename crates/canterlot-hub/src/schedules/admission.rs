@@ -75,6 +75,8 @@ pub async fn admit(scheduler: &Scheduler, claimed: ClaimedRun) {
     // Точка управляемой остановки тестов: заявка есть, приёмка ещё не начата.
     super::fault::stall(claimed.schedule.id).await;
     let _guard = super::AdmittingGuard::insert(claimed.run.id);
+    #[cfg(test)]
+    crate::background::tests::checkpoint("admission");
     // Точка управляемой остановки тестов: сторож взят, dispatch ещё не начат.
     super::fault::stall_guarded(claimed.schedule.id).await;
     let run = claimed.run;

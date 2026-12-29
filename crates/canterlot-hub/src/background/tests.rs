@@ -268,7 +268,7 @@ async fn manual_request_survives_receiver_restart() {
     task.await.unwrap();
 }
 
-async fn settings_wake(point: &'static str) {
+async fn settings_wake(point: &'static str, failures: usize) {
     let pool = testkit::db().await;
     let seed = testkit::seed(&pool).await;
     let (dispatcher, rx) = dispatcher::Dispatcher::channel();
@@ -277,7 +277,7 @@ async fn settings_wake(point: &'static str) {
         dispatch_sweep: Duration::from_secs(3600),
         ..Default::default()
     };
-    let mut failure = arm(point, 1);
+    let mut failure = arm(point, failures);
     let change = || {
         sqlx::query(
             "update conversations set pending_settings='{\"model\":\"removed\"}' where id=$1",
@@ -319,13 +319,18 @@ async fn settings_wake(point: &'static str) {
 }
 
 #[tokio::test]
+async fn dispatcher_settings_control() {
+    settings_wake("dispatch_received", 0).await;
+}
+
+#[tokio::test]
 async fn dispatcher_recovers_before_receive() {
-    settings_wake("dispatcher").await;
+    settings_wake("dispatcher", 1).await;
 }
 
 #[tokio::test]
 async fn dispatcher_recovers_after_receive() {
-    settings_wake("dispatch_received").await;
+    settings_wake("dispatch_received", 1).await;
 }
 
 async fn outbox_handoff(point: &'static str, failures: usize) {
@@ -340,6 +345,12 @@ async fn outbox_handoff(point: &'static str, failures: usize) {
     crate::executions::start(&pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
         .await
         .unwrap();
+    let expected: (Uuid, i32) =
+        sqlx::query_as("select id,dispatch_attempt from commands where conversation_id=$1")
+            .bind(seed.conversation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
     let timers = HubTimers {
         dispatch_sweep: Duration::from_secs(3600),
         command_stored_receipt: Duration::from_secs(60),
@@ -369,6 +380,8 @@ async fn outbox_handoff(point: &'static str, failures: usize) {
         let Some(control_down::Msg::Command(command)) = frame.msg else {
             panic!("expected command");
         };
+        assert_eq!(command.command_id, expected.0.to_string());
+        assert_eq!(i32::try_from(command.dispatch_attempt).unwrap(), expected.1);
         let fact = CommandStored {
             machine_time_ms: 0,
             command_id: command.command_id,
@@ -412,7 +425,7 @@ async fn outbox_handoff(point: &'static str, failures: usize) {
     .fetch_all(&pool)
     .await
     .unwrap();
-    assert_eq!(rows, [("stored_on_machine".to_owned(), 1)]);
+    assert_eq!(rows, [("stored_on_machine".to_owned(), expected.1)]);
     stop.send(true).unwrap();
     task.await.unwrap();
     assert!(commands.try_recv().is_err());
