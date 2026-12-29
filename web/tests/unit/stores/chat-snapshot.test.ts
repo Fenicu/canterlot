@@ -1387,6 +1387,73 @@ describe("место чтения после переподключения", ()
     return { chat, requests, pages, deliver, delta, live };
   }
 
+  const finish = ev("compaction_finished", { id: "episode", trigger: "auto", ok: true }, "21");
+  const next = ev("compaction_started", { id: "next", trigger: "auto" }, "22");
+
+  it("фоновое уточнение сжатия не отменяет восстановление места по задержанному снимку", async () => {
+    const { chat, requests, pages, deliver, delta, live } = reconnect();
+    const placed = read(chat);
+    apply(chat, finish);
+    await deliver();
+    expect(requests).toEqual([{}, { around: "20", limit: 80 }]);
+    delta(2);
+    pages[0]!.resolve({ items: [blockItem(21)] });
+    await pages[0]!.promise;
+    expect(chat.deltaSerial).toBe(0);
+    pages[1]!.resolve({ items: [blockItem(20)], next_after: "20" });
+    await chat.restoring;
+    expect(placed).toEqual([{ key: chat.timeline.entries[0]!.key, seq: "20", offset: -73 }]);
+    expect(chat.blocks.has(blockItem(21).id)).toBe(false);
+    expect(chat.blocks.get(live.id)?.text).toBe("a2");
+  });
+
+  it("уточнение сжатия во время поиска внутри окна не превращает его в переход вниз", async () => {
+    const { chat, requests, pages, deliver, delta, live } = reconnect();
+    const placed = read(chat);
+    await chat.focusAt(blockItem(19).id, "19");
+    const navigation = chat.navigation;
+    apply(chat, finish);
+    await deliver();
+    expect(chat.navigation).toBe(navigation);
+    expect(chat.timeline.oldestSeq()).toBe("19");
+    expect(chat.timeline.tailDetached).toBe(true);
+    delta(2);
+    expect(chat.blocks.get(live.id)?.text).toBe("a2");
+    pages[0]!.resolve({ items: [blockItem(21)] });
+    await pages[0]!.promise;
+    expect(chat.timeline.oldestSeq()).toBe("19");
+    expect(requests).toEqual([{}]);
+    expect(placed).toEqual([]);
+  });
+
+  it("после поиска отложенный финиш сжатия не меняет цель и не теряет следующий старт", async () => {
+    const { chat, requests, pages } = pendingHistory();
+    const search = chat.focusAt("target", "5");
+    const navigation = chat.navigation;
+    apply(chat, finish, next);
+    pages[0]!.resolve({ items: [blockItem(5), blockItem(20)] });
+    await search;
+    expect(requests).toEqual([{ around: "5", limit: 80 }, {}]);
+    expect(chat.navigation).toBe(navigation);
+    const keys = () => chat.timeline.entries.map((entry) => entry.key);
+    expect(keys()).not.toContain("compaction:next");
+    // Выдача страницы и применение отложенной пачки — разные события.
+    const replayed = Promise.withResolvers<void>();
+    const upsert = chat.timeline.upsert.bind(chat.timeline);
+    chat.timeline.upsert = (entry) => {
+      upsert(entry);
+      if (entry.key === "compaction:next") replayed.resolve();
+    };
+    pages[1]!.resolve({ items: [blockItem(20), {
+      kind: "compaction", id: "episode", trigger: "auto", ok: true,
+      created_seq: "21", created_at: "2026-10-28T12:00:00.000Z",
+    }], next_before: "20" });
+    await replayed.promise;
+    expect(chat.navigation).toBe(navigation);
+    expect(chat.timeline.oldestSeq()).toBe("5");
+    expect(keys().slice(-2)).toEqual(["compaction:episode", "compaction:next"]);
+  });
+
   for (const snapshotFirst of [true, false]) {
     const order = snapshotFirst ? "снимок первым" : "снимок последним";
     it(`сохраняет одноразовый переход за край окна и продолжение ответа, ${order}`, async () => {

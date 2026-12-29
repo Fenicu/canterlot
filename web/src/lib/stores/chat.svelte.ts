@@ -713,8 +713,10 @@ export class ChatStore {
 
   #destination: "search" | "tail" | null = null;
   #tailReady?: () => void;
+  #compactionRefresh?: symbol;
 
   beginNavigation(destination: "search" | "tail" | null = null): number {
+    this.#compactionRefresh = undefined;
     this.#tailReady?.();
     this.#tailReady = undefined;
     this.#destination = destination;
@@ -1531,6 +1533,33 @@ export class ChatStore {
     return { entries, nextBefore: page.next_before ?? null };
   }
 
+  // Финиш может прийти без старта. История уточняет место и время эпизода,
+  // но фоновый ответ не должен заменять окно поиска или уводить читателя вниз.
+  async #refreshCompaction(id: string): Promise<void> {
+    const refresh = Symbol();
+    this.#compactionRefresh = refresh;
+    const navigation = this.navigation;
+    this.#holds += 1;
+    try {
+      const costClock = this.#costClock;
+      const page = await this.deps.api.history(this.id, {});
+      if (this.#compactionRefresh !== refresh || this.timeline.tailDetached) return;
+      this.#takeRunCosts(page.runs, costClock);
+      const item = page.items.find((item) => item.kind === "compaction" && item.id === id);
+      if (!item) return;
+      const [row] = this.#entriesFrom([item], false);
+      if (!row || !this.timeline.entries.some((entry) => entry.key === row.key)) return;
+      // При изменении номера строку нужно заново поставить в порядке ленты.
+      this.timeline.remove(row.key);
+      this.timeline.upsert(row);
+    } finally {
+      if (this.#compactionRefresh === refresh) {
+        this.#compactionRefresh = undefined;
+        this.#release(navigation);
+      }
+    }
+  }
+
   async reloadTail(): Promise<void> {
     const navigation = this.beginNavigation("tail");
     // Снимок тоже приносит хвост. Его достаточно для доводки вниз,
@@ -1856,8 +1885,9 @@ export class ChatStore {
 
   #flushHeld(): void {
     const events = this.#held.splice(0);
-    for (const event of events) this.#apply(event);
-    this.#noteTurn();
+    // Финиш сжатия может начать новый запрос посреди пачки. Остальные
+    // события должны дождаться его так же, как при обычной доставке.
+    for (const event of events) this.#take(event);
   }
 
   /** Начался новый ход: прерывание прошлого хода больше не его итог. */
@@ -2006,9 +2036,7 @@ export class ChatStore {
                 compaction: merged.compaction,
               });
             }
-            // Тихая строка уже в истории: подтягиваем хвост, переживает перезагрузку.
-            // Оторванное окно получит её со страницей: перечитанный хвост увёл бы владельца из чтения.
-            if (!this.timeline.tailDetached) this.reloadTail().catch(() => undefined);
+            if (!this.timeline.tailDetached) this.#refreshCompaction(id).catch(() => undefined);
           } else if (existing?.kind === "compaction") {
             this.#rememberCompaction(base, existing.seq);
           }
@@ -2935,6 +2963,10 @@ export class ChatStore {
     if (!destination) {
       this.#holds = 0;
       this.beginNavigation();
+    } else if (this.#compactionRefresh) {
+      // Снимок заменяет и фоновый запрос, но поиск может ещё ждать свою страницу.
+      this.#compactionRefresh = undefined;
+      this.#holds -= 1;
     }
     this.#liveArrived.clear();
     this.#liveTouched.clear();
