@@ -24,14 +24,18 @@ pub(super) fn committed(
 ) -> Result<HashMap<Uuid, u64>, WorkerError> {
     let mut committed = HashMap::new();
     for cursor in &hello.cursors {
+        // Общий Hello описывает оба потока. Подтверждать CJ можно только
+        // в Control, здесь его номер не даёт права принимать SjAck.
+        if cursor.journal_id == hello.cj_journal_id {
+            continue;
+        }
         let id = Uuid::parse_str(&cursor.journal_id).map_err(|_| WorkerError::Protocol)?;
         let seq = accepted
             .committed
             .iter()
             .find(|c| c.journal_id == cursor.journal_id)
             .map_or(0, |c| c.committed_seq);
-        if cursor.journal_id != hello.cj_journal_id
-            && !sealed.contains(&id)
+        if !sealed.contains(&id)
             && (seq > cursor.last_seq
                 || seq < cursor.acked_seq_known_to_worker
                 || cursor.first_stored_seq > seq.saturating_add(1))
@@ -292,7 +296,10 @@ async fn ship(
                 };
                 let Some(data_down::Msg::SjAck(ack)) = message.msg else { return Err(failure("data_frame", WorkerError::Protocol)); };
                 let journal = Uuid::parse_str(&ack.journal_id).map_err(|_| failure("sj_ack_journal", WorkerError::Protocol))?;
-                if ack.up_to_seq > sent.get(&journal).copied().unwrap_or(0) { return Err(failure("sj_ack_range", WorkerError::Protocol)); }
+                let Some(&last_sent) = sent.get(&journal) else {
+                    return Err(failure("sj_ack_unknown", WorkerError::Protocol));
+                };
+                if ack.up_to_seq > last_sent { return Err(failure("sj_ack_range", WorkerError::Protocol)); }
                 let previous = acknowledged.entry(journal).or_default();
                 if ack.up_to_seq > *previous {
                     *previous = ack.up_to_seq;
