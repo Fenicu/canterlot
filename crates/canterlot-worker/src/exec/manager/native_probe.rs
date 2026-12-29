@@ -670,6 +670,8 @@ impl Actor {
         if original.baseline.as_ref().is_some_and(|b| b.data.is_some())
             && original.reply_to.capacity() == 0
         {
+            #[cfg(feature = "fault-injection")]
+            original.trace(NativeReadinessStage::ReplyNoSpareSlot);
             return;
         }
         #[cfg(feature = "fault-injection")]

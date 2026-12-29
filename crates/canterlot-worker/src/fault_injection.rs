@@ -27,6 +27,7 @@ pub enum NativeReadinessStage {
     IpcNotSent,
     ReplyMatched,
     ReplyBackpressured,
+    ReplyNoSpareSlot,
     ReplyControlClosed,
     ReplyQueued,
 }
@@ -177,7 +178,10 @@ impl NativeReadinessStage {
     fn is_publication(self) -> bool {
         matches!(
             self,
-            Self::ReplyBackpressured | Self::ReplyControlClosed | Self::ReplyQueued
+            Self::ReplyBackpressured
+                | Self::ReplyNoSpareSlot
+                | Self::ReplyControlClosed
+                | Self::ReplyQueued
         )
     }
 }
