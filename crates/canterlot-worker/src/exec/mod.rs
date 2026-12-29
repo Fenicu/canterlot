@@ -39,6 +39,7 @@ use crate::{
     supervisor::ipc::IpcError,
 };
 
+mod file_queue;
 mod group;
 mod ipc_caps;
 mod lost;
@@ -53,7 +54,6 @@ pub(crate) use manager::{install_paired_actor, install_probe_test_actor};
 mod procfs;
 pub(crate) mod retired;
 mod spawn;
-mod worktree_queue;
 
 use manager::{Msg, Start};
 
@@ -556,8 +556,7 @@ pub(crate) struct Shared {
     /// Ожидания каталога исполнения: ключ — `request_id`, значение — исполнение.
     pub session_catalogs: Mutex<HashMap<String, PendingSessionCatalog>>,
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
-    worktrees: Mutex<worktree_queue::Queue>,
-    forget_jobs: Mutex<HashSet<String>>,
+    file_queue: Mutex<file_queue::Queue>,
     pub secret_slot: Arc<tokio::sync::Semaphore>,
     pub(crate) file_slots: Arc<tokio::sync::Semaphore>,
     pub runtime_dir: Option<PathBuf>,
@@ -1888,8 +1887,7 @@ impl ExecutionManager {
                 actors: Mutex::default(),
                 session_catalogs: Mutex::default(),
                 tasks: Mutex::default(),
-                worktrees: Mutex::default(),
-                forget_jobs: Mutex::default(),
+                file_queue: Mutex::default(),
                 secret_slot: Arc::new(tokio::sync::Semaphore::new(1)),
                 file_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 runtime_dir,
@@ -2897,7 +2895,7 @@ impl ExecutionManager {
         if let Kind::StartExecution(start) = kind {
             let start = start.clone();
             let permit = if start.worktree.is_some() {
-                let Some(permit) = self.shared.reserve_worktree(&command).await? else {
+                let Some(permit) = self.shared.reserve_file_slot(&command).await? else {
                     return Ok(());
                 };
                 Some(permit)
@@ -3240,52 +3238,15 @@ impl ExecutionManager {
         )
     }
 
-    /// Отзыв остаётся в порядке команд и доставок. Удаление рабочей копии
-    /// при занятых слотах не задерживает следующие команды сеанса.
+    /// Отзыв остаётся в порядке команд и доставок. Остальные операции
+    /// при занятых слотах не задерживают следующие команды сеанса.
     async fn file_command(&self, command: Command) -> Result<(), ExecError> {
         if let Some(Kind::RevokeSecret(request)) = &command.kind {
             return manager::revoke_secret(&self.shared, &command, request).await;
         }
-        if matches!(command.kind, Some(Kind::RemoveWorktree(_))) {
-            if let Some(permit) = self.shared.reserve_worktree(&command).await? {
-                self.shared.launch_removal(&command, permit);
-            }
-            return Ok(());
+        if let Some(permit) = self.shared.reserve_file_slot(&command).await? {
+            self.shared.launch_removal(&command, permit);
         }
-        let shared = self.shared.clone();
-        let permit = shared
-            .file_slots
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| ExecError::Shutdown)?;
-        let key = command.command_id.clone();
-        if !shared
-            .forget_jobs
-            .lock()
-            .expect("forget jobs lock")
-            .insert(key.clone())
-        {
-            return Ok(());
-        }
-        let task = tokio::spawn(async move {
-            let _permit = permit;
-            let result = match &command.kind {
-                Some(Kind::ForgetConversation(request)) => {
-                    manager::forget_conversation(&shared, &command, request).await
-                }
-                _ => unreachable!(),
-            };
-            if let Err(error) = result {
-                tracing::warn!(error_kind = ?std::mem::discriminant(&error), "file operation failed");
-            }
-            shared
-                .forget_jobs
-                .lock()
-                .expect("forget jobs lock")
-                .remove(&key);
-        });
-        self.shared.track_task(task);
         Ok(())
     }
 

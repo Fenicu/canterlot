@@ -14,7 +14,7 @@ pub(super) struct Queue {
 }
 
 impl Shared {
-    pub(super) async fn reserve_worktree(
+    pub(super) async fn reserve_file_slot(
         self: &Arc<Self>,
         command: &Command,
     ) -> Result<Option<OwnedSemaphorePermit>, ExecError> {
@@ -35,18 +35,18 @@ impl Shared {
         let Some(seq) = seq else {
             return Ok(None);
         };
-        let mut queue = self.worktrees.lock().expect("worktree queue lock");
+        let mut queue = self.file_queue.lock().expect("file queue lock");
         if let Some((first, last)) = &mut queue.pending {
             *first = (*first).min(seq);
             *last = (*last).max(seq);
         } else {
             queue.pending = Some((seq, seq));
-            self.track_task(tokio::spawn(self.clone().drain_worktrees()));
+            self.track_task(tokio::spawn(self.clone().drain_file_queue()));
         }
         Ok(None)
     }
 
-    async fn drain_worktrees(self: Arc<Self>) {
+    async fn drain_file_queue(self: Arc<Self>) {
         let mut shutdown = self.shutdown.clone();
         loop {
             let permit = tokio::select! {
@@ -62,15 +62,15 @@ impl Shared {
                 return;
             }
             let (seq, last) = {
-                let mut queue = self.worktrees.lock().expect("worktree queue lock");
-                let (seq, end) = queue.pending.take().expect("pending worktree range");
+                let mut queue = self.file_queue.lock().expect("file queue lock");
+                let (seq, end) = queue.pending.take().expect("pending file command range");
                 if seq < end {
                     queue.pending = Some((seq + 1, end));
                 }
                 (seq, seq == end)
             };
-            if let Err(error) = self.dispatch_worktree(seq, permit).await {
-                tracing::warn!(error_kind = ?std::mem::discriminant(&error), "worktree dispatch failed");
+            if let Err(error) = self.dispatch_file_command(seq, permit).await {
+                tracing::warn!(error_kind = ?std::mem::discriminant(&error), "file dispatch failed");
             }
             if last {
                 return;
@@ -89,7 +89,7 @@ impl Shared {
             return;
         };
         let mut attempt = command.dispatch_attempt;
-        let mut queue = self.worktrees.lock().expect("worktree queue lock");
+        let mut queue = self.file_queue.lock().expect("file queue lock");
         if let Some(active) = queue.removals.get_mut(&id) {
             *active = (*active).max(attempt);
             return;
@@ -111,15 +111,18 @@ impl Shared {
                         Some(Kind::RemoveWorktree(request)) => {
                             manager::remove_worktree(&shared, &command, request).await
                         }
+                        Some(Kind::ForgetConversation(request)) => {
+                            manager::forget_conversation(&shared, &command, request).await
+                        }
                         _ => Ok(()),
                     },
                     Ok(None) => Ok(()),
                     Err(error) => Err(error.into()),
                 };
                 if let Err(error) = result {
-                    tracing::warn!(error_kind = ?std::mem::discriminant(&error), "worktree removal failed");
+                    tracing::warn!(error_kind = ?std::mem::discriminant(&error), "file operation failed");
                 }
-                let mut queue = shared.worktrees.lock().expect("worktree queue lock");
+                let mut queue = shared.file_queue.lock().expect("file queue lock");
                 let latest = queue.removals[&id];
                 if latest == attempt || *shared.shutdown.borrow() {
                     queue.removals.remove(&id);
@@ -130,7 +133,7 @@ impl Shared {
         }));
     }
 
-    async fn dispatch_worktree(
+    async fn dispatch_file_command(
         self: &Arc<Self>,
         seq: u64,
         permit: OwnedSemaphorePermit,
@@ -143,7 +146,9 @@ impl Shared {
             return Ok(());
         };
         match &command.kind {
-            Some(Kind::RemoveWorktree(_)) => self.launch_removal(&command, permit),
+            Some(Kind::RemoveWorktree(_) | Kind::ForgetConversation(_)) => {
+                self.launch_removal(&command, permit);
+            }
             Some(Kind::StartExecution(start)) if start.worktree.is_some() => {
                 let start = start.clone();
                 ExecutionManager::start(self, command, start, Some(permit)).await?;
