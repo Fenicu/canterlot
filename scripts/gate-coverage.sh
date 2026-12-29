@@ -181,7 +181,7 @@ printf 'Состав гейта:\n'
 printf '  версия, fmt, clippy, nextest, речь, эта сверка      %s\n' "$check"
 printf '  статические проверки, vitest, сборки, vitest.build  %s\n' "$web_check"
 printf '  --no-web снимает только веб-этап, Rust и речь целы: да\n'
-printf '  один npm ci, check.sh --all --no-web, профиль stress, наборы выката, check-web.sh: да\n'
+printf '  OSV, один npm ci, check.sh --all --no-web, профиль stress, наборы выката, check-web.sh: да\n'
 printf '  контейнерный путь (gate-remote.sh, runner-gate.sh) = scripts/gate.sh, наборы выката включены: да\n'
 printf '  быстрый путь (fast-job.sh, runner-fast.sh) = check.sh --fast в .fast-out без аттестации: да\n'
 printf 'Итог: состав гейта на месте\n'

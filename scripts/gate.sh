@@ -228,6 +228,11 @@ runner_interrupted() {
 }
 
 # Значение ключа в state.tsv раннера (первое вхождение).
+# Для кода шага важна единственность записи. Первое совпадение может
+# скрыть второй, неуспешный результат того же шага.
+unique_state_value() {
+    awk -F '\t' -v k="$2" '$1==k{n++;v=$2} END{if(n==1)print v}' "$1"
+}
 runner_state() { awk -F '\t' -v k="$2" '$1==k{print $2;exit}' "$1"; }
 
 # Причина, по которой собранный результат гейта раннера не доказывает коммит <sha>; пустой
@@ -252,7 +257,7 @@ runner_result_reason() {
         printf 'state.tsv: на раннере были включены тестовые швы (или seams не записан)\n'
     else
         for key in advisories_exit npm_ci_exit check_exit stress_exit deploy_exit web_exit; do
-            value=$(runner_state "$state" "$key")
+            value=$(unique_state_value "$state" "$key")
             if [[ "$value" != 0 && ! ("$key" == deploy_exit && "$value" == skipped) \
                 && ! ("$key" == stress_exit && "$value" == skipped) ]]; then
                 printf '%s=%s\n' "$key" "${value:-нет}"
@@ -1107,8 +1112,8 @@ step_failure_kind() {
 # Исключения действуют до даты пересмотра по UTC. Старое состояние без
 # результата или результат другого дня нельзя переиспользовать.
 advisories_day=${started_at%%T*}
-if ((rerun)) && [[ "$(state_values "$prev" advisories_exit)" == 0 &&
-                  "$(state_values "$prev" advisories_day)" == "$advisories_day" ]]; then
+if ((rerun)) && [[ "$(unique_state_value "$prev" advisories_exit)" == 0 &&
+                  "$(unique_state_value "$prev" advisories_day)" == "$advisories_day" ]]; then
     advisories_status=0
     advisories_s=$(state_value "$prev" advisories_duration_s)
     printf '\n==> OSV: переиспользован прошедший шаг\n'
