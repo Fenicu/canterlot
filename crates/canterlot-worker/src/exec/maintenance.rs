@@ -551,21 +551,24 @@ fn has_heavy_executable(out: &Path) -> bool {
     })
 }
 
-/// Переименовывает убираемое в новый каталог корзины и возвращает его. Переименование
-/// мгновенно, долгое удаление идёт потом, вне потока хранилища. Пустой результат —
-/// убирать нечего.
+#[cfg(test)]
 pub(crate) fn stage_build(
     worktree: &Path,
     grade: Grade,
     trash_root: &Path,
 ) -> io::Result<Option<PathBuf>> {
+    stage_paths(worktree, &build_paths(worktree, grade), trash_root)
+}
+
+/// Поиск по отпечаткам и сборкам может обойти тысячи файлов.
+pub(super) fn build_paths(worktree: &Path, grade: Grade) -> Vec<PathBuf> {
     let Some(target) = direct_dir(worktree, "target") else {
-        return Ok(None);
+        return Vec::new();
     };
     // Каталог мог измениться между перечислением и переименованием: без подписи
     // это не кэш cargo, а обычный каталог репозитория.
     if !crate::machine::hotspots::is_cargo_target(&target) {
-        return Ok(None);
+        return Vec::new();
     }
     let mut doomed = Vec::new();
     match grade {
@@ -592,6 +595,22 @@ pub(crate) fn stage_build(
                 doomed.extend(stale_build_units(&profile.join("build")));
             }
         }
+    }
+    doomed
+}
+
+pub(super) fn stage_paths(
+    worktree: &Path,
+    doomed: &[PathBuf],
+    trash_root: &Path,
+) -> io::Result<Option<PathBuf>> {
+    let Some(target) = direct_dir(worktree, "target") else {
+        return Ok(None);
+    };
+    // Каталог мог измениться между перечислением и переименованием: без подписи
+    // это не кэш cargo, а обычный каталог репозитория.
+    if !crate::machine::hotspots::is_cargo_target(&target) {
+        return Ok(None);
     }
     if doomed.is_empty() {
         return Ok(None);

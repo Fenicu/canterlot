@@ -3,6 +3,13 @@
 use super::*;
 use control_down::Msg as Down;
 
+/// Значение не попадает в inbox команд. Общая очередь сохраняет порядок с
+/// отзывом и ограничивает число ожидающих сообщений на соединение.
+pub(super) enum PendingControl {
+    Command(Box<Command>),
+    Secret(SecretDeliver),
+}
+
 pub(super) struct Inbound<'a, 'session> {
     pub(super) ignored_frames: &'a mut u64,
     pub(super) config: &'a WorkerConfig,
@@ -67,7 +74,7 @@ pub(super) struct Inbound<'a, 'session> {
     pub(super) login_outbound: &'a mut VecDeque<ControlUp>,
     pub(super) probe_outbound: &'a mut VecDeque<ControlUp>,
     pub(super) precheck_outbound: &'a mut VecDeque<ControlUp>,
-    pub(super) commands: &'a mut VecDeque<Command>,
+    pub(super) commands: &'a mut VecDeque<PendingControl>,
     pub(super) runners_bridge: Option<&'a crate::carrier::bridge::ControlBridge>,
     pub(super) dirty: &'a mut bool,
     pub(super) journal_id: &'a str,
@@ -417,7 +424,8 @@ impl Inbound<'_, '_> {
             Some(Down::Command(command)) => {
                 #[cfg(feature = "test-seams")]
                 audit.command();
-                self.commands.push_back(command);
+                self.commands
+                    .push_back(PendingControl::Command(Box::new(command)));
             }
             Some(Down::RunnersAssigned(list)) if self.runners_bridge.is_some() => {
                 self.runners_bridge.unwrap().on_assigned(list);
@@ -435,42 +443,7 @@ impl Inbound<'_, '_> {
                 self.runners_bridge.unwrap().on_refused(refused);
             }
             Some(Down::SecretDeliver(request)) if self.secret_enabled => {
-                // Запись файла коротка и не держит пульс: значение живёт
-                // только в этом сообщении и в файле.
-                let config = self.config.secrets.clone();
-                let live: std::collections::HashSet<Uuid> = self
-                    .manager
-                    .shared()
-                    .infos
-                    .lock()
-                    .ok()
-                    .map(|infos| crate::secret::live_conversations(&infos))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect();
-                let body = match crate::secret::deliver(&config, &request, &live) {
-                    Ok(written) => canterlot_proto::worker::v1::record_body::Body::SecretDelivered(
-                        crate::secret::delivered_fact(&request, &written),
-                    ),
-                    Err(failure) => {
-                        tracing::warn!(
-                            kind = "secret_file_failed",
-                            reason = failure.code(),
-                            "secret file was not written"
-                        );
-                        canterlot_proto::worker::v1::record_body::Body::SecretFailed(
-                            crate::secret::failed_fact(&request, failure),
-                        )
-                    }
-                };
-                self.store
-                    .call(move |slot| {
-                        store_mut(slot)?.append_cj_fact(body)?;
-                        Ok(())
-                    })
-                    .await
-                    .map_err(at("secret_fact_store"))?;
-                *self.dirty = true;
+                self.commands.push_back(PendingControl::Secret(request));
             }
             Some(Down::CjAck(ack)) => {
                 if ack.journal_id != self.journal_id {

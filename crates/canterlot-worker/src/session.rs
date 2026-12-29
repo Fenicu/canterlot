@@ -2574,6 +2574,7 @@ impl Worker {
         let _lag_observer = self.systemd_watchdog.start_lag_observer();
         loop {
             self.systemd_watchdog.ping();
+            self.systemd_watchdog.phase("connect");
             self.metrics_epoch = self.metrics_epoch.wrapping_add(1);
             if *shutdown.borrow() {
                 self.transition(SessionState::Disconnected);
@@ -2597,6 +2598,7 @@ impl Worker {
             // Пинг сразу после попытки: до следующего цикла впереди может быть
             // длинная пауза переподключения.
             self.systemd_watchdog.ping();
+            self.systemd_watchdog.phase("disconnect");
             // Зависший сбор метрик не держит переподключение: задача остаётся в полёте
             // одна, а её результат из прошлой эпохи будет отброшен при завершении.
             self.manager.as_ref().unwrap().set_attachment_source(None);
@@ -4210,6 +4212,7 @@ impl Worker {
         let mut native_retry_due = false;
         loop {
             self.systemd_watchdog.ping();
+            self.systemd_watchdog.phase("control_prepare");
             if !legacy_go_gate.allows_legacy("opencode") || legacy_go_uncertain.is_some() {
                 polls.retain(|(provider, _)| provider != "opencode");
                 legacy_limits_outbound = None;
@@ -4724,12 +4727,33 @@ impl Worker {
                         })),
                     ));
                 } else if execution_operation.is_none()
+                    && replay.is_empty()
+                    && matches!(commands.front(), Some(inbound::PendingControl::Secret(_)))
+                {
+                    let Some(inbound::PendingControl::Secret(request)) = commands.pop_front()
+                    else {
+                        unreachable!()
+                    };
+                    let config = self.config.secrets.clone();
+                    let shared = manager.shared();
+                    execution_operation = Some(Box::pin(async move {
+                        crate::secret::publish(&shared, config, request)
+                            .await
+                            .map_err(at("secret_fact_store"))?;
+                        Ok(None)
+                    }));
+                } else if execution_operation.is_none()
                     && named_go_outcomes.len() < 32
                     && native_go_outcomes.len() < 32
                     && let Some((command, replayed)) = replay
                         .pop_front()
                         .map(|command| (command, true))
-                        .or_else(|| commands.pop_front().map(|command| (command, false)))
+                        .or_else(|| {
+                            commands.pop_front().map(|pending| match pending {
+                                inbound::PendingControl::Command(command) => (*command, false),
+                                inbound::PendingControl::Secret(_) => unreachable!(),
+                            })
+                        })
                 {
                     let native_dispatch = native_hub_link.dispatch.clone();
                     operation = Some((
@@ -4845,6 +4869,7 @@ impl Worker {
             let audit_busy = audit.busy();
             #[cfg(not(feature = "test-seams"))]
             let audit_busy = false;
+            self.systemd_watchdog.phase("control_select");
             tokio::select! {
                 () = async {
                     #[cfg(feature = "test-seams")]
@@ -4859,6 +4884,7 @@ impl Worker {
                     machine_dirty = true;
                 }
                 message = inbound.message(), if commands.len() < 32 => {
+                    self.systemd_watchdog.phase("control_receive");
                     let message = message.map_err(hub_error("control_receive"))?.ok_or_else(|| failure("control_eof", WorkerError::Transport))?;
                     inbound::Inbound {
                         ignored_frames: &mut ignored_frames,
@@ -4952,6 +4978,7 @@ impl Worker {
                     ).await?;
                 }
                 result = async { operation.as_mut().unwrap().1.as_mut().await }, if operation.is_some() => {
+                    self.systemd_watchdog.phase("store_reply");
                     let (site, _) = operation.take().unwrap();
                     match result.map_err(at(site))? {
                         StoreReply::Command(command, accept, replayed) => {
@@ -5018,6 +5045,7 @@ impl Worker {
                     }
                 }
                 result = async { execution_operation.as_mut().unwrap().await }, if execution_operation.is_some() => {
+                    self.systemd_watchdog.phase("execution_reply");
                     execution_operation = None;
                     if let Some((outcome, command_id, dispatch_attempt, named_managed)) = result?
                         && named_go_enabled
@@ -5050,6 +5078,7 @@ impl Worker {
                     }
                     tx.reserve().await
                 }, if can_send => {
+                    self.systemd_watchdog.phase("control_send");
                     let permit = permit.map_err(|_| failure("control_send", WorkerError::Transport))?;
                     let mut machine_lane = false;
                     let selected: Option<ControlUp>;
@@ -5300,6 +5329,7 @@ impl Worker {
                     }
                 }
                 _ = sleep_until(heartbeat_deadline) => {
+                    self.systemd_watchdog.phase("heartbeat");
                     dirty = true;
                     if let Some(pending) = &mut pending_heartbeat {
                         heartbeat_outbound = Some(pending.resend(self.config.timers.heartbeat_ack).map_err(at("heartbeat_ack_timeout"))?);

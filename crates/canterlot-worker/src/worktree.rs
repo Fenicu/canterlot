@@ -16,6 +16,29 @@ use std::{
 use canterlot_proto::worker::v1::{RemoveWorktree, WorktreeSpec};
 use tokio::{process::Command, time::timeout};
 
+/// Обход, сравнение и удаление частичной копии, откат подготовки и fsync
+/// выполняются на одном потоке пула. Слот уже занят в менеджере. При остановке
+/// не бросаем блокирующую задачу: дожидаемся текущего системного вызова и
+/// отменяем будущую операцию git вместе с её группой процессов.
+pub(crate) async fn run<T: Send + 'static>(
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    operation: impl Future<Output = T> + Send + 'static,
+) -> Option<T> {
+    let runtime = tokio::runtime::Handle::current();
+    tokio::task::spawn_blocking(move || {
+        runtime.block_on(async move {
+            tokio::select! {
+                biased;
+                _ = shutdown.wait_for(|stop| *stop) => None,
+                result = operation => Some(result),
+            }
+        })
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
 /// Общий срок одной операции: медленная распаковка не должна держать запуск бесконечно.
 pub const DEADLINE: Duration = Duration::from_secs(120);
 const ROLLBACK_DEADLINE: Duration = Duration::from_secs(30);

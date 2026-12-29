@@ -530,66 +530,82 @@ pub(super) async fn gc_worktrees(shared: &Shared) -> Result<(), ExecError> {
     .await
     .map_err(|_| ExecError::Shutdown)??;
     for candidate in candidates {
+        if *shared.shutdown.borrow() {
+            break;
+        }
         before_recheck(&candidate.conversation_id).await;
-        let conversation_id = candidate.conversation_id.clone();
-        let path = candidate.path.clone();
-        let trash = trash.clone();
-        let staged = shared
+        let conversation = candidate.conversation_id.clone();
+        let live = shared
             .store
             .call(move |slot| {
-                let store = open(slot)?;
-                let live = store
+                Ok(open(slot)?
                     .ownership()
                     .unreleased()
                     .iter()
-                    .any(|record| record.conversation_id == conversation_id);
-                let (grade, age) = if live {
-                    (maintenance::Grade::Idle, ages.idle)
-                } else {
-                    (maintenance::Grade::Released, ages.released)
-                };
-                let target = path.join("target");
-                let idle = maintenance::build_newest(&target)
-                    .and_then(|newest| SystemTime::now().duration_since(newest).ok())
-                    .is_some_and(|elapsed| elapsed > age);
-                if !idle {
-                    return Ok(None);
-                }
-                // Замки cargo держатся до конца переименования: новая сборка ждёт их.
-                let Some(locks) = maintenance::lock_build(&target) else {
-                    return Ok(None);
-                };
-                if maintenance::target_in_use(&target, Path::new("/proc"), std::process::id()) {
-                    return Ok(None);
-                }
-                let staged = match maintenance::stage_build(&path, grade, &trash) {
-                    Ok(staged) => staged,
-                    Err(error) => {
-                        tracing::warn!(
-                            path = %path.display(),
-                            reason = %error,
-                            "worktree build staging failed"
-                        );
-                        return Ok(None);
-                    }
-                };
-                drop(locks);
-                Ok(staged)
+                    .any(|record| record.conversation_id == conversation))
             })
             .await?;
-        if let Some(batch) = staged {
-            let path = batch.clone();
-            let removed = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(&batch))
+        let (grade, age) = if live {
+            (maintenance::Grade::Idle, ages.idle)
+        } else {
+            (maintenance::Grade::Released, ages.released)
+        };
+        let path = candidate.path.clone();
+        let plan = tokio::task::spawn_blocking(move || {
+            let target = path.join("target");
+            let locks = maintenance::lock_build(&target)?;
+            let idle = maintenance::build_newest(&target)
+                .and_then(|newest| SystemTime::now().duration_since(newest).ok())
+                .is_some_and(|elapsed| elapsed > age);
+            if !idle || maintenance::target_in_use(&target, Path::new("/proc"), std::process::id())
+            {
+                return None;
+            }
+            Some((locks, maintenance::build_paths(&path, grade)))
+        })
+        .await
+        .map_err(|_| ExecError::Shutdown)?;
+        let Some((locks, paths)) = plan else { continue };
+        let mut batches = Vec::new();
+        // В хранилище остаётся только повторная проверка назначения и короткая
+        // серия переименований. Замки cargo держим до последнего переноса.
+        for chunk in paths.chunks(32) {
+            let path = candidate.path.clone();
+            let conversation = candidate.conversation_id.clone();
+            let trash = trash.clone();
+            let chunk = chunk.to_vec();
+            let staged = shared
+                .store
+                .call(move |slot| {
+                    let current = open(slot)?
+                        .ownership()
+                        .unreleased()
+                        .iter()
+                        .any(|r| r.conversation_id == conversation);
+                    if current != live {
+                        return Ok(None);
+                    }
+                    match maintenance::stage_paths(&path, &chunk, &trash) {
+                        Ok(batch) => Ok(batch),
+                        Err(error) => {
+                            tracing::warn!(reason=%error,"worktree build staging failed");
+                            Ok(None)
+                        }
+                    }
+                })
+                .await?;
+            let Some(batch) = staged else { break };
+            batches.push(batch);
+        }
+        drop(locks);
+        for batch in batches {
+            let removed = tokio::task::spawn_blocking(move || fs::remove_dir_all(batch))
                 .await
                 .map_err(|_| ExecError::Shutdown)?;
             if let Err(error) = removed
-                && error.kind() != std::io::ErrorKind::NotFound
+                && error.kind() != io::ErrorKind::NotFound
             {
-                tracing::warn!(
-                    path = %path.display(),
-                    reason = %error,
-                    "gc trash batch removal failed"
-                );
+                tracing::warn!(reason=%error,"gc trash batch removal failed");
             }
         }
     }
@@ -1055,15 +1071,29 @@ pub(super) async fn validate_with_roots(
 /// Удаление файла секрета до названного поколения не привязано к исполнению:
 /// команда гасится вместе с фактом, а подтверждение выдаётся только проверкой.
 pub(super) async fn revoke_secret(
-    shared: &Shared,
+    shared: &Arc<Shared>,
     command: &Command,
     request: &canterlot_proto::worker::v1::RevokeSecret,
 ) -> Result<(), ExecError> {
+    let terminal = terminal_self(command);
+    let config = shared.secrets.get().cloned();
+    let request = request.clone();
+    crate::secret::ordered(shared, terminal, move |_| {
+        revoke_fact(config.as_ref(), &request)
+    })
+    .await?;
+    Ok(())
+}
+
+fn revoke_fact(
+    config: Option<&crate::config::SecretConfig>,
+    request: &canterlot_proto::worker::v1::RevokeSecret,
+) -> Body {
     let request_id = Uuid::parse_str(&request.request_id).ok();
     let conversation_id = Uuid::parse_str(&request.conversation_id).ok();
     // Без установленной конфигурации не трогаем файлы: молчаливый переход к
     // каталогу по умолчанию удалял бы не тот файл.
-    let body = match (shared.secrets.get(), request_id, conversation_id) {
+    match (config, request_id, conversation_id) {
         (Some(config), Some(request_id), Some(conversation_id)) => {
             match crate::secret::revoke(
                 config,
@@ -1099,8 +1129,7 @@ pub(super) async fn revoke_secret(
             request.up_to,
             "invalid",
         )),
-    };
-    shared.cj(vec![body], terminal_self(command)).await
+    }
 }
 
 /// Записи тредов Codex удалённого разговора убираются вне исполнения: итог идёт фактом в CJ,
@@ -1215,7 +1244,14 @@ pub(super) async fn remove_worktree(
     .await
     .map_err(|_| ExecError::Shutdown)?;
     let done = match source {
-        Some(source) => crate::worktree::remove(&root, &source, request).await,
+        Some(source) => {
+            let request = request.clone();
+            crate::worktree::run(shared.shutdown.clone(), async move {
+                crate::worktree::remove(&root, &source, &request).await
+            })
+            .await
+            .ok_or(ExecError::Shutdown)?
+        }
         None => crate::worktree::Removed::failed("source_not_allowed"),
     };
     shared
@@ -2597,8 +2633,23 @@ impl Actor {
             }
         }
         if let (Some(spec), Some(source)) = (&start.worktree, &source) {
-            // Подготовка идёт в акторе: медленная распаковка не задерживает остальные команды.
-            if let Err(reason) = crate::worktree::prepare(&workdir, source, spec).await {
+            let permit = self
+                .shared
+                .file_slots
+                .clone()
+                .acquire_owned()
+                .await
+                .map_err(|_| ExecError::Shutdown)?;
+            let (target, source, spec) = (workdir.clone(), source.clone(), spec.clone());
+            let Some(result) = crate::worktree::run(self.shutdown.clone(), async move {
+                let _permit = permit;
+                crate::worktree::prepare(&target, &source, &spec).await
+            })
+            .await
+            else {
+                return Ok(false);
+            };
+            if let Err(reason) = result {
                 return self.spawn_failed(&command, false, reason).await;
             }
             self.drain_mailbox();

@@ -557,6 +557,8 @@ pub(crate) struct Shared {
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Уборки рабочих копий в работе: повтор той же команды не запускает вторую.
     pub worktree_jobs: Mutex<HashSet<String>>,
+    pub secret_slot: Arc<tokio::sync::Semaphore>,
+    file_slots: Arc<tokio::sync::Semaphore>,
     pub runtime_dir: Option<PathBuf>,
     cleanup: mpsc::Sender<Uuid>,
     cleanup_rx: Mutex<Option<mpsc::Receiver<Uuid>>>,
@@ -1882,6 +1884,8 @@ impl ExecutionManager {
                 session_catalogs: Mutex::default(),
                 tasks: Mutex::default(),
                 worktree_jobs: Mutex::default(),
+                secret_slot: Arc::new(tokio::sync::Semaphore::new(1)),
+                file_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 runtime_dir,
                 cleanup,
                 cleanup_rx: Mutex::new(Some(cleanup_rx)),
@@ -2638,6 +2642,7 @@ impl ExecutionManager {
             .store
             .call(|store| Ok(open(store)?.stored_commands()?))
             .await?;
+        let mut files = Vec::new();
         let mut closed_go = HashSet::new();
         for command in commands {
             if (lost::go_operation(&command)
@@ -2690,11 +2695,8 @@ impl ExecutionManager {
             ) {
                 continue;
             }
-            if matches!(
-                command.kind,
-                Some(Kind::RemoveWorktree(_) | Kind::RevokeSecret(_) | Kind::ForgetConversation(_))
-            ) {
-                self.route(command).await?;
+            if Self::is_file_command(&command) {
+                files.push(command);
                 continue;
             }
             let Ok(id) = Uuid::parse_str(&command.execution_id) else {
@@ -2717,6 +2719,10 @@ impl ExecutionManager {
             }
         }
         self.shared.remember_cj_states(states);
+        drop(_route);
+        for command in files {
+            self.file_command(command).await?;
+        }
         Ok(attached)
     }
 
@@ -2796,7 +2802,12 @@ impl ExecutionManager {
                 reason: "unsupported_command",
             });
         }
-        self.route(command).await?;
+        if Self::is_file_command(&command) {
+            drop(_route);
+            self.file_command(command).await?;
+        } else {
+            self.route(command).await?;
+        }
         Ok(if named {
             outcome
         } else {
@@ -2879,21 +2890,6 @@ impl ExecutionManager {
             }
             let start = start.clone();
             return self.start(command, start).await;
-        }
-        if let Kind::RemoveWorktree(request) = kind {
-            let request = request.clone();
-            self.remove_worktree(command, request);
-            return Ok(());
-        }
-        if let Kind::RevokeSecret(request) = kind {
-            let request = request.clone();
-            self.revoke_secret(command, request);
-            return Ok(());
-        }
-        if let Kind::ForgetConversation(request) = kind {
-            let request = request.clone();
-            self.forget_conversation(command, request);
-            return Ok(());
         }
         // Команда остаётся в хранилище неподтверждённой: сеанс доиграет её после перезапуска.
         if matches!(kind, Kind::StartInPlaceJob(_))
@@ -3186,63 +3182,48 @@ impl ExecutionManager {
         Ok(())
     }
 
-    /// Вне актора исполнения: у уборки его нет. Остановка менеджера обрывает её, команда
-    /// остаётся непогашенной и доигрывается при следующем старте.
-    /// Отзыв секрета: файл удаляется в отдельной задаче, факт и гашение — в ней же.
-    fn revoke_secret(&self, command: Command, request: canterlot_proto::worker::v1::RevokeSecret) {
-        let shared = self.shared.clone();
-        tokio::spawn(async move {
-            if let Err(error) = manager::revoke_secret(&shared, &command, &request).await {
-                tracing::warn!(
-                    error_kind = ?std::mem::discriminant(&error),
-                    "secret revocation failed"
-                );
-            }
-        });
+    fn is_file_command(command: &Command) -> bool {
+        matches!(
+            command.kind,
+            Some(Kind::RemoveWorktree(_) | Kind::RevokeSecret(_) | Kind::ForgetConversation(_))
+        )
     }
 
-    /// Забыть записи тредов удалённого разговора: отдельная задача, как у отзыва секрета.
-    /// Остановка менеджера обрывает её, команда остаётся непогашенной и доигрывается при старте.
-    fn forget_conversation(
-        &self,
-        command: Command,
-        request: canterlot_proto::worker::v1::ForgetConversation,
-    ) {
+    /// Отзыв остаётся в порядке команд и доставок. Долгие независимые работы
+    /// занимают слот до запуска задачи, очередь уже ограничена в сеансе.
+    async fn file_command(&self, command: Command) -> Result<(), ExecError> {
+        if let Some(Kind::RevokeSecret(request)) = &command.kind {
+            return manager::revoke_secret(&self.shared, &command, request).await;
+        }
         let shared = self.shared.clone();
-        tokio::spawn(async move {
-            if let Err(error) = manager::forget_conversation(&shared, &command, &request).await {
-                tracing::warn!(
-                    error_kind = ?std::mem::discriminant(&error),
-                    "conversation forget failed"
-                );
-            }
-        });
-    }
-
-    fn remove_worktree(
-        &self,
-        command: Command,
-        request: canterlot_proto::worker::v1::RemoveWorktree,
-    ) {
+        let permit = shared
+            .file_slots
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| ExecError::Shutdown)?;
         let key = command.command_id.clone();
-        if !self
-            .shared
+        if !shared
             .worktree_jobs
             .lock()
             .expect("worktree jobs lock")
             .insert(key.clone())
         {
-            return;
+            return Ok(());
         }
-        let shared = self.shared.clone();
-        let mut shutdown = shared.shutdown.clone();
         let task = tokio::spawn(async move {
-            let done = tokio::select! {
-                result = manager::remove_worktree(&shared, &command, &request) => Some(result),
-                _ = shutdown.wait_for(|stop| *stop) => None,
+            let _permit = permit;
+            let result = match &command.kind {
+                Some(Kind::RemoveWorktree(request)) => {
+                    manager::remove_worktree(&shared, &command, request).await
+                }
+                Some(Kind::ForgetConversation(request)) => {
+                    manager::forget_conversation(&shared, &command, request).await
+                }
+                _ => unreachable!(),
             };
-            if let Some(Err(error)) = done {
-                tracing::warn!(error_kind = ?std::mem::discriminant(&error), "worktree removal failed");
+            if let Err(error) = result {
+                tracing::warn!(error_kind = ?std::mem::discriminant(&error), "file operation failed");
             }
             shared
                 .worktree_jobs
@@ -3251,6 +3232,7 @@ impl ExecutionManager {
                 .remove(&key);
         });
         self.shared.track_task(task);
+        Ok(())
     }
 
     fn spawn_actor(&self, id: Uuid, start: Start) {
