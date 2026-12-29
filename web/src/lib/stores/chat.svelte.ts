@@ -40,6 +40,7 @@ import {
   LOCAL_SEQ,
   TimelineModel,
   nearestPosition,
+  isHistoryEntry,
   type ReadingPosition,
   cmpSeq,
   mergeCompactionModel,
@@ -3123,9 +3124,7 @@ export class ChatStore {
     const floor = floorOf(items);
     const before = page.next_before;
     // Локальные и секретные записи не подтверждают стык с хвостом хаба.
-    const window = this.timeline.entries.filter(
-      (entry) => entry.seq !== LOCAL_SEQ && entry.kind !== "secret_request",
-    );
+    const window = this.timeline.entries.filter(isHistoryEntry);
     const older = floor ? window.filter((entry) => cmpSeq(entry.seq, floor) < 0) : [];
     // Явный null исключает записи до снимка. У старой страницы без поля
     // сохраняем проверенный стык, но не склеиваем окна через пропуск.
@@ -3135,7 +3134,8 @@ export class ChatStore {
       (!snapshot || older.every(terminalEntry));
     // Отменённый за время отсутствия откат не должен метить новые страницы.
     if (snapshot && !keepOlder) this.rewinds.items.clear();
-    const separate = !keepOlder || older.length + items.length > this.timeline.maxLoaded;
+    const persistent = this.timeline.entries.length - window.length;
+    const separate = !keepOlder || persistent + older.length + items.length > this.timeline.maxLoaded;
     const outside = searching ? older.length > 0 : reading && floor && cmpSeq(reading.seq, floor) < 0;
     if (before && separate && outside) {
       // Снимок обновляет общие записи и состояние хода сразу. До успеха

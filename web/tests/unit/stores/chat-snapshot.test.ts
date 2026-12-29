@@ -521,6 +521,80 @@ describe("страница на границе окна", () => {
   });
 });
 
+describe("карточки на краях полной страницы", () => {
+  function withCards() {
+    const history = longHistory(3049);
+    const requests: Parameters<ChatApi["history"]>[1][] = [];
+    let offline = false;
+    const chat = chatOf({
+      history: async (id, query) => {
+        requests.push(query);
+        if (offline) throw new Error("offline");
+        return history(id, query);
+      },
+    });
+    snapshot(chat, { history: {
+      items: Array.from({ length: 3000 }, (_, i) => blockItem(50 + i)), next_before: "50",
+    } });
+    function card(seq: number) {
+      apply(chat, ev("secret_request_changed", {
+        id: `card-${seq}`, conversation_id: CONV, name: "Запрос", purpose: "Проверка",
+        state: "open", revision: 1, created_at: "2026-10-28T12:00:00.000Z", updated_at: "2026-10-28T12:00:00.000Z",
+      }, String(seq)));
+    }
+    function check(first: number, last: number, cards: number[], local = false) {
+      const entries = chat.timeline.entries;
+      const rows = entries.filter((entry) => entry.kind === "block");
+      expect(rows).toHaveLength(last - first + 1);
+      expect(rows.findIndex((entry, index) => Number(entry.seq) !== first + index)).toBe(-1);
+      expect(entries.filter((entry) => entry.kind === "secret_request").map((entry) => Number(entry.seq))).toEqual(cards);
+      expect(entries.filter((entry) => entry.seq === LOCAL_SEQ)).toHaveLength(local ? 1 : 0);
+      expect(new Set(entries.map((entry) => entry.key)).size).toBe(entries.length);
+      expect(entries).toHaveLength(3000);
+      expect(chat.blocks.size).toBe(rows.length);
+      expect(chat.timeline.hasOlder).toBe(first > 1);
+      expect(chat.timeline.tailDetached).toBe(last < 3049);
+    }
+    return { chat, requests, card, check, setOffline: (value: boolean) => { offline = value; } };
+  }
+
+  it("карточка 3050 после обрезки не заменяет последний номер истории при повторе", async () => {
+    const { chat, requests, card, check, setOffline } = withCards();
+    card(3050);
+    check(51, 3049, [3050]);
+    await chat.loadOlder();
+    expect(requests[0]).toEqual({ before: "51" });
+    const last = chat.timeline.entries.findLast((entry) => entry.kind === "block")!.seq;
+    setOffline(true);
+    await expect(chat.loadNewer()).rejects.toThrow("offline");
+    expect(requests[1]).toEqual({ after: last });
+    check(1, 2999, [3050]);
+    setOffline(false);
+    await chat.loadNewer();
+    expect(requests[2]).toEqual({ after: "2999" });
+    check(51, 3049, [3050]);
+  });
+
+  it("карточки до и внутри окна и местный ввод переживают обрезку с обеих сторон", async () => {
+    const { chat, requests, card, check, setOffline } = withCards();
+    card(0);
+    card(100);
+    chat.timeline.upsert({ kind: "input", key: "input:local", seq: LOCAL_SEQ, input: freshInput("local", "Текст", 0) });
+    setOffline(true);
+    await expect(chat.loadOlder()).rejects.toThrow("offline");
+    expect(requests[0]).toEqual({ before: "53" });
+    check(53, 3049, [0, 100], true);
+    setOffline(false);
+    await chat.loadOlder();
+    check(1, 2997, [0, 100], true);
+    await chat.loadNewer();
+    check(53, 3049, [0, 100], true);
+    await chat.loadOlder();
+    check(1, 2997, [0, 100], true);
+    expect(requests.slice(1)).toEqual([{ before: "53" }, { after: "2997" }, { before: "53" }]);
+  });
+});
+
 describe("лента дальше 3000 записей", () => {
   it("пока хвост оторван, очередь, активность, исполнение и ввод применяются сразу", async () => {
     const chat = chatOf({ history: longHistory(3300) });
