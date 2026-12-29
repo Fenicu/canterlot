@@ -558,6 +558,84 @@ describe("карточки на краях полной страницы", () =>
     return { chat, requests, card, check, setOffline: (value: boolean) => { offline = value; } };
   }
 
+  function crowdedWindow(firstState = "expired") {
+    const requests: Parameters<ChatApi["history"]>[1][] = [];
+    const chat = chatOf({
+      history: async (_id, query = {}) => {
+        requests.push(query);
+        const first = query.around ? 109 : query.before ? Number(query.before) - 4 : Number(query.after) + 1;
+        const last = first + (query.around ? 6 : 3);
+        return {
+          items: Array.from({ length: last - first + 1 }, (_, i) => blockItem(first + i)),
+          next_before: query.after ? null : String(first),
+          next_after: query.before || last === 121 ? null : String(last),
+        };
+      },
+    });
+    // Малое окно воспроизводит давление архива без тысяч отдельных событий.
+    Object.defineProperty(chat.timeline, "maxLoaded", { value: 12 });
+    function card(seq: number, state = "expired") {
+      apply(chat, ev("secret_request_changed", {
+        id: `card-${seq}`, conversation_id: CONV, name: "Запрос", purpose: "Проверка",
+        state, revision: 1, created_at: "2026-10-28T12:00:00.000Z", updated_at: "2026-10-28T12:00:00.000Z",
+      }, String(seq)));
+    }
+    card(1, "open");
+    card(2, "lost");
+    card(3, firstState);
+    for (let seq = 4; seq <= 10; seq++) card(seq);
+    chat.timeline.upsert({ kind: "input", key: "input:local", seq: LOCAL_SEQ, input: freshInput("local", "Текст", 0) });
+    function check(history: number[], cards: number[]) {
+      const entries = chat.timeline.entries;
+      expect(entries).toHaveLength(12);
+      expect(new Set(entries.map((entry) => entry.key)).size).toBe(12);
+      expect(entries.filter((entry) => entry.kind === "block").map((entry) => Number(entry.seq))).toEqual(history);
+      expect(entries.filter((entry) => entry.kind === "secret_request").map((entry) => Number(entry.seq)))
+        .toEqual([1, 2, ...cards]);
+      expect(entries.at(-1)?.key).toBe("input:local");
+      expect(chat.blocks.size).toBe(history.length);
+      expect(chat.secretRequests.get("card-3")?.state).toBe(firstState);
+    }
+    return { chat, requests, card, check };
+  }
+
+  it("архив карточек без истории ограничен, открытые запросы и местный ввод остаются", () => {
+    const { chat, card, check } = crowdedWindow();
+    for (let seq = 11; seq <= 15; seq++) card(seq, "declined");
+    check([], [7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    expect(chat.secretRequests.items.size).toBe(15);
+    expect(chat.timeline.oldestSeq()).toBeNull();
+    expect(chat.timeline.newestSeq()).toBeNull();
+    expect(chat.timeline.hasOlder).toBe(false);
+    expect(chat.timeline.tailDetached).toBe(false);
+  });
+
+  it("завершённые карточки уступают место той, которую ещё можно отозвать", async () => {
+    const { chat, check } = crowdedWindow("delivered");
+    await chat.focusAt(blockItem(111).id, "111");
+    check([109, 110, 111, 112, 113, 114, 115], [3, 10]);
+  });
+
+  it("архив уступает место цели поиска и соседним страницам в обе стороны", async () => {
+    const { chat, requests, check } = crowdedWindow();
+    await chat.focusAt(blockItem(111).id, "111");
+    expect(chat.timeline.entries.some((entry) => entry.seq === "111")).toBe(true);
+    check([109, 110, 111, 112, 113, 114, 115], [9, 10]);
+    await chat.loadOlder();
+    check([105, 106, 107, 108, 109, 110, 111, 112, 113], []);
+    await chat.loadNewer();
+    check([109, 110, 111, 112, 113, 114, 115, 116, 117], []);
+    await chat.loadNewer();
+    check([113, 114, 115, 116, 117, 118, 119, 120, 121], []);
+    expect(chat.timeline.tailDetached).toBe(false);
+    await chat.loadOlder();
+    check([109, 110, 111, 112, 113, 114, 115, 116, 117], []);
+    expect(chat.timeline.tailDetached).toBe(true);
+    expect(requests).toEqual([
+      { around: "111", limit: 80 }, { before: "109" }, { after: "113" }, { after: "117" }, { before: "113" },
+    ]);
+  });
+
   it("карточка 3050 после обрезки не заменяет последний номер истории при повторе", async () => {
     const { chat, requests, card, check, setOffline } = withCards();
     card(3050);

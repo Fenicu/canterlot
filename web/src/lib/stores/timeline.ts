@@ -1,7 +1,7 @@
 import type { BlockModel } from './blocks';
 import type { InputView } from './inputs';
 import type { RequestItem } from './requests.svelte';
-import type { SecretRequestView } from '#lib/requests/secretRequest.js';
+import { isSecretRequestDocked, type SecretRequestView } from '#lib/requests/secretRequest.js';
 import { untrack } from 'svelte';
 import type { ModelDirection } from '#lib/format/modelResolution.js';
 import type { RewindModel } from './rewinds.svelte';
@@ -166,6 +166,10 @@ export function nearestPosition(entries: TimelineEntry[], position: ReadingPosit
 	return nearest ? { key: nearest.key, seq: nearest.seq, offset: 0 } : null;
 }
 
+// Две страницы предельного размера хаба покрывают окно поиска вместе со снимком
+// и оставляют стык при подгрузке с любого края.
+const HISTORY_RESERVE = 2 * 200;
+
 export class TimelineModel {
 	reader?: {
 		capture(): ReadingPosition | null;
@@ -256,12 +260,25 @@ export class TimelineModel {
 			.sort((a, b) => cmpSeq(a.seq, b.seq));
 	}
 
-	// Карточки входят в размер окна, но при листании их нельзя вернуть с хаба.
-	// Обрезаем только историю и оставляем её край для следующей страницы.
+	// Старые карточки остаются в SecretRequestsModel. Когда они вытесняют даже
+	// соседние страницы, убираем из ленты сначала их, не трогая запросы у поля ввода.
 	#setWindow(entries: TimelineEntry[], end: 'oldest' | 'newest', replaced = false): void {
 		if (entries.length > this.maxLoaded) {
 			const history = entries.filter(isHistoryEntry);
-			const count = Math.min(entries.length - this.maxLoaded, history.length - 1);
+			let count = entries.length - this.maxLoaded;
+			const pressure = count - Math.max(0, history.length - HISTORY_RESERVE);
+			if (pressure > 0) {
+				const closed: TimelineEntry[] = [];
+				const active: TimelineEntry[] = [];
+				for (const entry of entries) {
+					if (entry.kind !== 'secret_request' || isSecretRequestDocked(entry.view)) continue;
+					if (['expired', 'declined', 'cancelled', 'revoked'].includes(entry.view.state)) closed.push(entry);
+					else active.push(entry);
+				}
+				const removed = new Set([...closed, ...active].slice(0, pressure));
+				entries = entries.filter((entry) => !removed.has(entry));
+				count -= removed.size;
+			}
 			if (count > 0) {
 				const removed = new Set(end === 'oldest' ? history.slice(0, count) : history.slice(-count));
 				entries = entries.filter((entry) => !removed.has(entry));
