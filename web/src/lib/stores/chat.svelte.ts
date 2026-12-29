@@ -334,7 +334,11 @@ function queueOrder(a: SpawnQueueItemView, b: SpawnQueueItemView): number {
   return a.created_at.localeCompare(b.created_at) || a.id.localeCompare(b.id);
 }
 
+// Метка относится к конкретному запросу и не приходит по сети.
+const snapshotNavigation = Symbol();
+
 export interface SnapshotData {
+  [snapshotNavigation]?: number;
   detail?: Record<string, unknown> | null;
   context?: { tokens: number; window_tokens?: number | null } | null;
   queue?: Partial<QueueSnapshot>;
@@ -698,7 +702,7 @@ export class ChatStore {
     readonly status: ScopeStatus;
     readonly cursor: string;
   } | null = null;
-  /** Сколько страниц хвоста сейчас в пути: пока их больше нуля, события ленты ждут. */
+  /** Сколько страниц истории сейчас в пути: пока их больше нуля, события ленты ждут. */
   #holds = 0;
   #held: HubEvent[] = [];
   /** Ожидание переполнилось: события потеряны, нужен новый снимок. */
@@ -707,7 +711,15 @@ export class ChatStore {
   navigation = $state(0);
   restoring = $state.raw<Promise<void> | null>(null);
 
-  beginNavigation(): number {
+  #destination: "search" | "tail" | null = null;
+  #tailReady?: () => void;
+  #compactionRefresh?: symbol;
+
+  beginNavigation(destination: "search" | "tail" | null = null): number {
+    this.#compactionRefresh = undefined;
+    this.#tailReady?.();
+    this.#tailReady = undefined;
+    this.#destination = destination;
     this.navigation += 1;
     this.restoring = null;
     // Устаревший запрос не должен задерживать события нового окна.
@@ -813,8 +825,9 @@ export class ChatStore {
     // Один получатель на хранилище: по нему соединение отличает своё отпущенное окно от чужого.
     return (this.#applier ??= {
       loadSnapshot: async () => {
+        const navigation = untrack(() => this.navigation);
         const snap = await this.deps.api.conversationSnapshot(this.id);
-        return { cursor: snap.cursor, data: snap.data };
+        return { cursor: snap.cursor, data: { ...snap.data, [snapshotNavigation]: navigation } };
       },
       applySnapshot: (data) => {
         this.#applySnapshot(data as SnapshotData);
@@ -1331,16 +1344,44 @@ export class ChatStore {
     }
   }
 
-  async loadOlder(): Promise<void> {
+  loadOlder(): Promise<void> {
+    return this.#loadPage("before");
+  }
+
+  loadNewer(): Promise<void> {
+    return this.#loadPage("after");
+  }
+
+  async #loadPage(dir: "before" | "after"): Promise<void> {
     const navigation = this.navigation;
-    const costClock = this.#costClock;
-    const page = await this.#historyBeyond("before", this.timeline.before ?? this.timeline.oldestSeq(), navigation);
-    // Прежнее окно заменили, пока страница была в пути: её место уже не здесь.
-    if (!page || navigation !== this.navigation) return;
-    this.#takeRunCosts(page.runs, costClock);
-    this.#ingest(page.items, "older");
-    this.timeline.before = page.next_before ?? null;
-    this.timeline.hasOlder = Boolean(page.next_before);
+    const version = this.timeline.windowVersion;
+    const edge = () => dir === "before"
+      ? this.timeline.before ?? this.timeline.oldestSeq()
+      : this.timeline.after ?? this.timeline.newestSeq();
+    const cursor = edge();
+    // На полном окне даже одна живая строка вытеснила бы запись на стыке.
+    this.#holds += 1;
+    try {
+      const costClock = this.#costClock;
+      const page = await this.#historyBeyond(dir, cursor, navigation);
+      // Поиск мог заменить окно, а встречная страница — обрезать его с нашего края.
+      if (!page || navigation !== this.navigation || version !== this.timeline.windowVersion || cursor !== edge()) return;
+      this.#takeRunCosts(page.runs, costClock);
+      if (dir === "before") {
+        this.#ingest(page.items, "older");
+        this.timeline.before = page.next_before ?? null;
+        this.timeline.hasOlder = Boolean(page.next_before);
+        return;
+      }
+      this.#ingest(page.items, "newer");
+      this.timeline.after = page.next_after ?? null;
+      if (page.next_after) return;
+      this.timeline.tailDetached = false;
+      this.timeline.newerCount = 0;
+      this.#placeSecretRequests();
+    } finally {
+      this.#release(navigation);
+    }
   }
 
   /** Список секретных запросов дополняет события: состояния и старые карточки живут и после перезагрузки. */
@@ -1385,7 +1426,7 @@ export class ChatStore {
    * а не всю историю между хвостом и ею. Лента заменяется этим окном.
    */
   async focusMessage(inputId: string, seq: string): Promise<void> {
-    const navigation = this.beginNavigation();
+    const navigation = this.beginNavigation("search");
     if (this.timeline.entries.some((entry) => entry.kind === "input" && entry.input.id === inputId))
       return;
     const at = seq || (await this.#seqOfOwnerMessage(inputId, navigation));
@@ -1432,7 +1473,7 @@ export class ChatStore {
    * Для вложенного блока место — его верхний предок, поэтому проверка окна по id лишь сокращает путь.
    */
   async focusAt(blockId: string, seq: string): Promise<void> {
-    const navigation = this.beginNavigation();
+    const navigation = this.beginNavigation("search");
     if (this.timeline.entries.some((entry) => entry.kind === "block" && entry.block.id === blockId))
       return;
     await this.#focusAround(seq, navigation);
@@ -1444,7 +1485,7 @@ export class ChatStore {
    * Отчёт исполнителя — его последний ответ, поэтому обычно хватает хвоста или пары страниц.
    */
   async focusBlock(blockId: string, maxPages = 10): Promise<void> {
-    const navigation = this.beginNavigation();
+    const navigation = this.beginNavigation("search");
     if (this.timeline.entries.some((entry) => entry.kind === "block" && entry.block.id === blockId))
       return;
     let before = this.timeline.before ?? this.timeline.oldestSeq() ?? undefined;
@@ -1492,36 +1533,49 @@ export class ChatStore {
     return { entries, nextBefore: page.next_before ?? null };
   }
 
-  async loadNewer(): Promise<void> {
+  // Финиш может прийти без старта. История уточняет место и время эпизода,
+  // но фоновый ответ не должен заменять окно поиска или уводить читателя вниз.
+  async #refreshCompaction(id: string): Promise<void> {
+    const refresh = Symbol();
+    this.#compactionRefresh = refresh;
     const navigation = this.navigation;
     this.#holds += 1;
     try {
       const costClock = this.#costClock;
-      const page = await this.#historyBeyond("after", this.timeline.after ?? this.timeline.newestSeq(), navigation);
-      if (!page || navigation !== this.navigation) return;
+      const page = await this.deps.api.history(this.id, {});
+      if (this.#compactionRefresh !== refresh || this.timeline.tailDetached) return;
       this.#takeRunCosts(page.runs, costClock);
-      this.#ingest(page.items, "newer");
-      this.timeline.after = page.next_after ?? null;
-      if (page.next_after) return;
-      this.timeline.tailDetached = false;
-      this.timeline.newerCount = 0;
-      this.#placeSecretRequests();
+      const item = page.items.find((item) => item.kind === "compaction" && item.id === id);
+      if (!item) return;
+      const [row] = this.#entriesFrom([item], false);
+      if (!row || !this.timeline.entries.some((entry) => entry.key === row.key)) return;
+      // При изменении номера строку нужно заново поставить в порядке ленты.
+      this.timeline.remove(row.key);
+      this.timeline.upsert(row);
     } finally {
-      this.#release(navigation);
+      if (this.#compactionRefresh === refresh) {
+        this.#compactionRefresh = undefined;
+        this.#release(navigation);
+      }
     }
   }
 
   async reloadTail(): Promise<void> {
-    const navigation = this.beginNavigation();
+    const navigation = this.beginNavigation("tail");
+    // Снимок тоже приносит хвост. Его достаточно для доводки вниз,
+    // даже если отдельная страница опоздает или вернётся с ошибкой.
+    const ready = Promise.withResolvers<void>();
+    this.#tailReady = ready.resolve;
     this.#holds += 1;
     try {
       const costClock = this.#costClock;
-      const page = await this.deps.api.history(this.id, {});
-      if (navigation !== this.navigation) return;
+      const page = await Promise.race([this.deps.api.history(this.id, {}), ready.promise]);
+      if (!page || navigation !== this.navigation || !this.#tailReady) return;
       this.#takeRunCosts(page.runs, costClock);
       this.#takeTail(page);
       this.#placeSecretRequests();
     } finally {
+      if (navigation === this.navigation) this.#tailReady = undefined;
       this.#release(navigation);
     }
   }
@@ -1781,8 +1835,8 @@ export class ChatStore {
       if (event.payload.conversation_id === this.id) this.jobs = event.payload.jobs;
       return;
     }
-    // Пока страница хвоста в пути, события ленты ждут её; остальное состояние живёт сразу.
-    // Оторванное окно ничего не держит: новые строки только считаются и придут страницами.
+    // Пока страница истории в пути, события ленты ждут её; остальное состояние живёт сразу.
+    // Между запросами оторванное окно ничего не держит: новые строки только считаются и придут страницами.
     if (this.#holds > 0 && SHAPING.has(event.kind)) {
       if (this.#lost) return;
       this.#held.push(event);
@@ -1831,8 +1885,9 @@ export class ChatStore {
 
   #flushHeld(): void {
     const events = this.#held.splice(0);
-    for (const event of events) this.#apply(event);
-    this.#noteTurn();
+    // Финиш сжатия может начать новый запрос посреди пачки. Остальные
+    // события должны дождаться его так же, как при обычной доставке.
+    for (const event of events) this.#take(event);
   }
 
   /** Начался новый ход: прерывание прошлого хода больше не его итог. */
@@ -1981,9 +2036,7 @@ export class ChatStore {
                 compaction: merged.compaction,
               });
             }
-            // Тихая строка уже в истории: подтягиваем хвост, переживает перезагрузку.
-            // Оторванное окно получит её со страницей: перечитанный хвост увёл бы владельца из чтения.
-            if (!this.timeline.tailDetached) this.reloadTail().catch(() => undefined);
+            if (!this.timeline.tailDetached) this.#refreshCompaction(id).catch(() => undefined);
           } else if (existing?.kind === "compaction") {
             this.#rememberCompaction(base, existing.seq);
           }
@@ -2902,9 +2955,19 @@ export class ChatStore {
 
   #applySnapshot(data: SnapshotData): void {
     // Снимок новее всего, что ждало страницу: повтор этих событий вернул бы старое.
-    const reading = this.timeline.reader?.capture();
-    this.#holds = 0;
-    this.beginNavigation();
+    // Снимок мог уйти до выбора цели. Доводка уже забрала одноразовую
+    // просьбу, а захват видимой строки сейчас вернул бы прежнее место.
+    const started = data[snapshotNavigation] ?? this.navigation;
+    const destination = started < this.navigation ? this.#destination : null;
+    const reading = destination ? null : this.timeline.reader?.capture();
+    if (!destination) {
+      this.#holds = 0;
+      this.beginNavigation();
+    } else if (this.#compactionRefresh) {
+      // Снимок заменяет и фоновый запрос, но поиск может ещё ждать свою страницу.
+      this.#compactionRefresh = undefined;
+      this.#holds -= 1;
+    }
     this.#liveArrived.clear();
     this.#liveTouched.clear();
     this.#held = [];
@@ -3024,7 +3087,11 @@ export class ChatStore {
     }
     this.#takeRunCosts(data.history?.runs);
     const items = data.history?.items ?? [];
-    this.#takeTail(data.history ?? { items }, true, reading);
+    this.#takeTail(data.history ?? { items }, true, reading, destination === "search");
+    if (destination === "tail") {
+      this.#tailReady?.();
+      this.#tailReady = undefined;
+    }
     if (data.queue?.queued) this.#adoptQueued(data.queue.queued);
     this.#dropLostsends(items, data.queue?.queued);
     this.#reconcileCompactRequest(items);
@@ -3042,7 +3109,7 @@ export class ChatStore {
     if (this.rewinding && this.rewinds.latest) this.todos.retireRevision(this.rewinds.latest.id);
   }
 
-  #takeTail(page: HistoryPage, snapshot = false, reading?: ReadingPosition | null): void {
+  #takeTail(page: HistoryPage, snapshot = false, reading?: ReadingPosition | null, searching = false): void {
     const { items } = page;
     const floor = floorOf(items);
     const before = page.next_before;
@@ -3059,12 +3126,15 @@ export class ChatStore {
       (!snapshot || older.every(terminalEntry));
     // Отменённый за время отсутствия откат не должен метить новые страницы.
     if (snapshot && !keepOlder) this.rewinds.items.clear();
-    if (reading && before && floor && cmpSeq(reading.seq, floor) < 0 &&
-        (!keepOlder || older.length + items.length > this.timeline.maxLoaded)) {
+    const separate = !keepOlder || older.length + items.length > this.timeline.maxLoaded;
+    const outside = searching ? older.length > 0 : reading && floor && cmpSeq(reading.seq, floor) < 0;
+    if (before && separate && outside) {
       // Снимок обновляет общие записи и состояние хода сразу. До успеха
       // around читаем прежнее окно отдельно, без склейки через пропуск.
       this.timeline.tailDetached = true;
       this.#entriesFrom(items, true);
+      // Поиск сам ставит окно и доводит его до цели, в том числе если ответ уже пришёл.
+      if (!reading) return;
       const navigation = this.navigation;
       this.restoring = this.#focusAround(reading.seq, navigation, reading)
         .catch(() => { /* Окно остаётся доступным для листания и возврата вниз. */ })
