@@ -110,6 +110,25 @@ describe("chat/ChatHeader", () => {
     expect(meta.title).toContain("Codex · GPT-6.1 Sol · workstation");
   });
 
+  it("keeps a single running mark and the full activity tooltip during reasoning", () => {
+    const target = show(chatWith({ activity: { state: "working", evidence: { phase: "reasoning" } } }));
+    const meta = target.querySelector<HTMLElement>('[data-role="header-meta"]')!;
+    expect(target.querySelector('.mark[data-state="running"]')?.textContent).toBe("Идёт ход");
+    expect(meta.title).toContain("Работает");
+    expect(plain(meta.querySelector(".subtitle")?.textContent)).toBe("Codex · GPT-6.1 Sol · workstation");
+  });
+
+  it.each([
+    [{ state: "working", evidence: { phase: "no_link" } }, "Нет связи с машиной"],
+    [{ state: "working", evidence: { phase: "context_maintenance" } }, "Сжимает контекст"],
+    [{ state: "idle", evidence: { background_work: 2 } }, "Ожидает сообщения"],
+    [{ state: "failed", evidence: { reason: "process_exited" } }, "Сбой"],
+  ] as const)("keeps the explicit header status for %s", (activity, expected) => {
+    const meta = show(chatWith({ activity })).querySelector<HTMLElement>('[data-role="header-meta"]')!;
+    expect(plain(meta.textContent)).toContain(expected);
+    expect(meta.querySelector(".meta-sep")).not.toBeNull();
+  });
+
   const aliasDetail = (direction: string) => ({
     harness: { id: "claude_code", title: "Claude Code", provider: "claude" },
     model: "opus",
