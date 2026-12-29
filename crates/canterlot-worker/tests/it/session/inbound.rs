@@ -143,3 +143,324 @@ async fn invalid_data_frames_reattach_only_data_and_keep_command_delivery() {
         stop_worker(stop, join).await;
     }
 }
+
+// У 1.80.0–1.80.2 одна схема. Хаб вправе не согласовать ни одной
+// возможности. На каждый вид сообщения открываем независимое соединение.
+macro_rules! unnegotiated {
+    ($($name:ident => $variant:ident),+ $(,)?) => {$(
+        #[tokio::test]
+        async fn $name() {
+            let (mut hub, _, stop, state, join) = connected().await;
+            send(&hub, Down::$variant(Default::default())).await;
+            assert_eq!(command_receipt(&mut hub).await, 1);
+            assert_eq!(*state.borrow(), SessionState::Live);
+            stop_worker(stop, join).await;
+        }
+    )+};
+}
+
+unnegotiated! {
+    no_poll => PollLimits,
+    no_snapshot => LimitsSnapshot,
+    no_workdirs => SuggestWorkdirs,
+    no_owner => ReadOwner,
+    no_histories => ListClaudeHistories,
+    no_probe => ProbePath,
+    no_secret => SecretDeliver,
+    no_precheck => SchedulePrecheck,
+    no_assignments => RunnersAssigned,
+    no_token => RunnerToken,
+    no_token_refusal => RunnerTokenRefused,
+    no_job_acceptance => OwnerJobAccepted,
+    no_job_refusal => OwnerJobRefused,
+    no_write => WriteOwner,
+    no_project => ProjectInstructions,
+    no_mcp => RequestMcpServers,
+    no_mcp_config => McpConfig,
+    no_catalog_setting => OpencodeCatalogSetting,
+    no_catalog => RequestOpencodeCatalog,
+    no_login => RequestOpencodeLogin,
+    no_cancel => CancelOpencodeLogin,
+    no_session_catalog => RequestSessionCatalog,
+    no_go_poll => GoUsagePoll,
+    no_suppression => GoLegacySuppression,
+    no_drain => GoLegacyDrain,
+    no_native_probe => GoNativeInputProbe,
+    no_native_delivery => GoNativeInputDelivery,
+    no_native_reconcile => GoNativeInputReconcileRequest,
+}
+
+#[tokio::test]
+async fn unsolicited_login_capability_cannot_enable_unoffered_login() {
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        unsolicited_capability: Some("opencode_login_v1".into()),
+        ..Default::default()
+    })
+    .await;
+    let (stop, mut state, join) = start(hub.config.clone(), store);
+    wait_state(&mut state, SessionState::Live).await;
+    let Observed::Hello(hello, _) = hub.event().await else {
+        panic!("missing hello")
+    };
+    assert!(
+        !hello
+            .optional_capabilities
+            .iter()
+            .any(|c| c == "opencode_login_v1")
+    );
+    assert!(matches!(hub.event().await, Observed::Hello(..)));
+    send(&hub, Down::RequestOpencodeLogin(Default::default())).await;
+    assert_eq!(command_receipt(&mut hub).await, 1);
+    stop_worker(stop, join).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn ninth_catalog_request_is_refused_without_displacing_eight_replies_or_blocking_cj() {
+    use canterlot_proto::worker::v1::RequestOpenCodeCatalog;
+    use canterlot_worker::fault_injection::SessionProbe;
+
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["opencode_catalog_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    let probe = SessionProbe::default();
+    probe.hold_catalog(true);
+    hub.config.timers.heartbeat_ack = Duration::from_secs(2);
+    let worker = Worker::new(hub.config.clone(), store).with_session_probe(probe.clone());
+    let (stop, mut state, join) = start_worker(worker, hub.config.data_dir.join("runtime"));
+    wait_state(&mut state, SessionState::Live).await;
+    for _ in 0..2 {
+        assert!(matches!(hub.event().await, Observed::Hello(..)));
+    }
+    let ids: Vec<_> = (0..9).map(|_| Uuid::now_v7().to_string()).collect();
+    for id in &ids {
+        send(
+            &hub,
+            Down::RequestOpencodeCatalog(RequestOpenCodeCatalog {
+                request_id: id.clone(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    }
+    assert_eq!(command_receipt(&mut hub).await, 1);
+    probe.hold_catalog(false);
+    timeout(Duration::from_secs(5), async {
+        for (index, id) in ids.iter().enumerate() {
+            loop {
+                match hub.event().await {
+                    Observed::Control(message) => match message.msg {
+                        Some(Up::Heartbeat(_)) => continue,
+                        Some(Up::OpencodeCatalog(reply)) => {
+                            assert_eq!(&reply.request_id, id);
+                            assert_eq!(
+                                reply.error,
+                                if index < 8 {
+                                    "not_configured"
+                                } else {
+                                    "catalog_unavailable"
+                                }
+                            );
+                            assert!(
+                                reply.models.is_empty()
+                                    && reply.providers.is_empty()
+                                    && reply.local.is_none()
+                            );
+                            break;
+                        }
+                        _ => panic!("unexpected reply"),
+                    },
+                    _ => panic!("unexpected stream event"),
+                }
+            }
+        }
+    })
+    .await
+    .expect("all nine catalog replies");
+    assert_eq!(command_receipt(&mut hub).await, 2);
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn ack_for_local_but_unsent_records_cannot_advance_the_cursor() {
+    // Пакет содержит не больше 256 записей. Окно из восьми пакетов
+    // не вместит весь журнал до первого подтверждения.
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        range_ack: false,
+        ..Default::default()
+    })
+    .await;
+    hub.config.timers.range_ack = Duration::from_secs(10);
+    hub.config.timers.heartbeat_ack = Duration::from_secs(3);
+    let path = hub.config.data_dir.clone();
+    let store = seed_backlog(store, &path, 2049, 0);
+    let (stop, mut state, join) = start(hub.config.clone(), store);
+    let journal_id = loop {
+        if let Observed::Control(message) = hub.event().await
+            && let Some(Up::CjRecords(batch)) = message.msg
+        {
+            assert_eq!(batch.records[0].seq, 1);
+            break batch.journal_id;
+        }
+    };
+    send(
+        &hub,
+        Down::CjAck(JournalRangeAck {
+            journal_id,
+            up_to_seq: 2049,
+        }),
+    )
+    .await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match *state.borrow_and_update() {
+                SessionState::Live => panic!("unsent records accepted"),
+                SessionState::Backoff { last_error } => {
+                    assert_eq!(last_error, ErrorKind::Protocol);
+                    break;
+                }
+                _ => {}
+            }
+            state.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("invalid ACK must fail before store mutation");
+    stop_worker(stop, join).await;
+    let cursor = WorkerStore::open(&path).unwrap().cj_cursor().unwrap();
+    assert_eq!(
+        (cursor.last_seq, cursor.acked_seq_known_to_worker),
+        (2049, 0)
+    );
+}
+
+#[derive(Default)]
+struct HeldPoll {
+    started: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl canterlot_worker::machine::limits::LimitsSource for HeldPoll {
+    async fn poll(&self, provider: &str) -> Vec<canterlot_proto::worker::v1::LimitObservation> {
+        assert_eq!(provider, "opencode");
+        self.started.notify_one();
+        self.release.notified().await;
+        Vec::new()
+    }
+
+    async fn poll_idle(&self, _: &str) -> Vec<canterlot_proto::worker::v1::LimitObservation> {
+        Vec::new()
+    }
+}
+
+#[tokio::test]
+async fn drain_ack_requires_current_scope_and_completed_poll() {
+    use canterlot_proto::worker::v1::{GoLegacyDrain, GoLegacySuppression, PollLimits};
+    use canterlot_worker::config::OpenCodeConfig;
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: [
+            "pilot_v1",
+            "go_usage_poll_v1",
+            "go_legacy_suppression_v1",
+            "go_legacy_suppression_ack_v1",
+        ]
+        .map(String::from)
+        .to_vec(),
+        ..Default::default()
+    })
+    .await;
+    let root = hub.config.data_dir.clone();
+    hub.config.opencode = Some(OpenCodeConfig {
+        executable: "/bin/false".into(),
+        data_root: Some(root.join("synthetic-data")),
+        owner_config: Some(root.join("synthetic-config")),
+        account: "owner".into(),
+        ..Default::default()
+    });
+    hub.config.timers.heartbeat_ack = Duration::from_secs(3);
+    hub.config.timers.range_ack = Duration::from_secs(3);
+    let source = std::sync::Arc::new(HeldPoll::default());
+    let worker = Worker::new(hub.config.clone(), store).with_limits_source(source.clone());
+    let (stop, mut state, join) = start_worker(worker, root.join("runtime"));
+    wait_state(&mut state, SessionState::Live).await;
+    let Observed::Hello(control, _) = hub.event().await else {
+        panic!("missing hello")
+    };
+    assert!(matches!(hub.event().await, Observed::Hello(..)));
+    send(
+        &hub,
+        Down::GoLegacySuppression(GoLegacySuppression {
+            account: "owner".into(),
+            suppressed: false,
+        }),
+    )
+    .await;
+    let valid = GoLegacyDrain {
+        account: "owner".into(),
+        connection_id: control.connection_id,
+        request_id: Uuid::now_v7().to_string(),
+        ..Default::default()
+    };
+    for invalid in [
+        GoLegacyDrain {
+            connection_id: Uuid::now_v7().to_string(),
+            ..valid.clone()
+        },
+        GoLegacyDrain {
+            account: "other".into(),
+            ..valid.clone()
+        },
+        GoLegacyDrain {
+            request_id: String::new(),
+            ..valid.clone()
+        },
+        GoLegacyDrain {
+            machine_shutdown: true,
+            ..valid.clone()
+        },
+    ] {
+        send(&hub, Down::GoLegacyDrain(invalid)).await;
+    }
+    send(
+        &hub,
+        Down::PollLimits(PollLimits {
+            provider: "opencode".into(),
+            account: "owner".into(),
+            owner_refresh: false,
+        }),
+    )
+    .await;
+    timeout(Duration::from_secs(5), source.started.notified())
+        .await
+        .expect("unrelated drain must not suppress polling");
+    for _ in 0..2 {
+        send(&hub, Down::GoLegacyDrain(valid.clone())).await;
+    }
+    let command = cancel_command();
+    let id = command.command_id.clone();
+    send(&hub, Down::Command(command)).await;
+    timeout(Duration::from_secs(5), async {
+        let mut released = false;
+        loop {
+            let Observed::Control(message) = hub.event().await else { panic!("unexpected reconnect") };
+            match message.msg {
+                Some(Up::GoLegacySuppressionAck(ack)) => {
+                    assert!(released, "premature drain ack");
+                    assert_eq!(ack.request, Some(valid));
+                    assert!(ack.worker_fence.is_empty());
+                    break;
+                }
+                Some(Up::CjRecords(batch)) => {
+                    assert!(matches!(batch.records[0].body.as_ref().and_then(|b| b.body.as_ref()), Some(Body::CommandStored(receipt)) if receipt.command_id == id));
+                    released = true;
+                    source.release.notify_one();
+                }
+                _ => {}
+            }
+        }
+    }).await.expect("ACK after quiescence");
+    stop_worker(stop, join).await;
+}

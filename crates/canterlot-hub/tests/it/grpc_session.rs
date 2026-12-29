@@ -2537,3 +2537,69 @@ async fn readiness_delivery_orders_raw_copies_stop_renewal_and_cancellation() {
         previous = Some(delivery);
     }
 }
+
+#[tokio::test]
+async fn control_for_180_worker_filters_unnegotiated_frames_before_handoff() {
+    use control_down::Msg as Down;
+    let pool = canterlot_hub::testkit::db().await;
+    let host = Host::start(pool, timers()).await;
+    // 1.80.x разрывает соединение на незнакомой просьбе. Имитируем
+    // запоздавшие сообщения, минуя проверку у их отправителей.
+    let (tx, mut control) = host
+        .control(readiness_hello(&host, &["path_probe_v1"]))
+        .await;
+    assert_eq!(accepted(&mut control).await.capabilities, ["path_probe_v1"]);
+    let sender = host
+        .registry
+        .command_sender(host.machine.machine_id)
+        .unwrap();
+    let probe = ProbePath {
+        request_id: Uuid::now_v7().to_string(),
+        path: "/srv/example".into(),
+        ..Default::default()
+    };
+    let command = Command {
+        command_id: Uuid::now_v7().to_string(),
+        kind: Some(command::Kind::CancelInput(CancelInput::default())),
+        ..Default::default()
+    };
+    for frame in [
+        Down::RequestOpencodeCatalog(RequestOpenCodeCatalog {
+            request_id: Uuid::now_v7().to_string(),
+            ..Default::default()
+        }),
+        Down::OpencodeCatalogSetting(Default::default()),
+        Down::PollLimits(Default::default()),
+        Down::LimitsSnapshot(Default::default()),
+        Down::SuggestWorkdirs(Default::default()),
+        Down::ReadOwner(Default::default()),
+        Down::ListClaudeHistories(Default::default()),
+        Down::SecretDeliver(Default::default()),
+        Down::SchedulePrecheck(Default::default()),
+        Down::RunnersAssigned(Default::default()),
+        Down::RunnerToken(Default::default()),
+        Down::RunnerTokenRefused(Default::default()),
+        Down::OwnerJobAccepted(Default::default()),
+        Down::OwnerJobRefused(Default::default()),
+        Down::WriteOwner(Default::default()),
+        Down::ProjectInstructions(Default::default()),
+        Down::RequestMcpServers(Default::default()),
+        Down::McpConfig(Default::default()),
+        Down::RequestOpencodeLogin(Default::default()),
+        Down::CancelOpencodeLogin(Default::default()),
+        Down::RequestSessionCatalog(Default::default()),
+        Down::GoUsagePoll(Default::default()),
+        Down::GoLegacySuppression(Default::default()),
+        Down::GoLegacyDrain(Default::default()),
+        Down::GoNativeInputProbe(Default::default()),
+        Down::GoNativeInputDelivery(Default::default()),
+        Down::GoNativeInputReconcileRequest(Default::default()),
+        Down::ProbePath(probe.clone()),
+        Down::Command(command.clone()),
+    ] {
+        send(&sender, ControlDown { msg: Some(frame) }).await;
+    }
+    assert!(matches!(next(&mut control).await.msg, Some(Down::ProbePath(seen)) if seen == probe));
+    assert!(matches!(next(&mut control).await.msg, Some(Down::Command(seen)) if seen == command));
+    heartbeat(&tx, &mut control, 1).await;
+}

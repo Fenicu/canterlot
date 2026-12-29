@@ -10,6 +10,7 @@ use canterlot_proto::worker::v1::{Command, JournalCursor};
 
 #[derive(Clone, Default)]
 pub struct SessionProbe {
+    hold_catalog: Arc<std::sync::atomic::AtomicBool>,
     sent: Arc<Mutex<std::collections::HashMap<u64, Instant>>>,
     sends: Arc<Mutex<Vec<Instant>>>,
     acks: Arc<Mutex<Vec<std::time::Duration>>>,
@@ -45,6 +46,15 @@ struct NativeReadinessState {
 }
 
 impl SessionProbe {
+    /// Удерживаем выдачу каталога независимо от размера буферов транспорта.
+    pub fn hold_catalog(&self, hold: bool) {
+        self.hold_catalog.store(hold, Ordering::SeqCst);
+    }
+
+    pub(crate) fn catalog_held(&self) -> bool {
+        self.hold_catalog.load(Ordering::SeqCst)
+    }
+
     pub fn hold_control_slot_for_next_native_probe(&self) {
         let mut trace = self.native_readiness.0.lock().unwrap();
         assert!(!trace.hold_next && trace.held.is_none());

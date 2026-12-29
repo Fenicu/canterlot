@@ -4726,6 +4726,10 @@ impl Worker {
                     !legacy_blocks_account(&request.account)
                 }
             });
+            #[cfg(feature = "fault-injection")]
+            let catalog_send = !self.probe.catalog_held();
+            #[cfg(not(feature = "fault-injection"))]
+            let catalog_send = true;
             let can_send = heartbeat_outbound.is_some()
                 || go_drain_ready
                 || legacy_go_account_outbound.is_some()
@@ -4739,7 +4743,7 @@ impl Worker {
                 || !owner_write_outbound.is_empty()
                 || !project_outbound.is_empty()
                 || mcp_outbound.is_some()
-                || !opencode_outbound.is_empty()
+                || (catalog_send && !opencode_outbound.is_empty())
                 || !login_outbound.is_empty()
                 || mcp_config_outbound.is_some()
                 || !probe_outbound.is_empty()
@@ -4994,7 +4998,7 @@ impl Worker {
                     else if let Some(message)=owner_write_outbound.pop_front() {selected=Some(message);}
                     else if let Some(message)=project_outbound.pop_front() {selected=Some(message);}
                     else if let Some(message)=mcp_outbound.take() {selected=Some(message);}
-                    else if let Some(message)=opencode_outbound.pop_front() {selected=Some(message);}
+                    else if catalog_send && let Some(message)=opencode_outbound.pop_front() {selected=Some(message);}
                     else if let Some(message)=login_outbound.pop_front() {selected=Some(message);}
                     else if let Some(message)=mcp_config_outbound.take() {selected=Some(message);}
                     else if let Some(message)=probe_outbound.pop_front() {selected=Some(message);}
