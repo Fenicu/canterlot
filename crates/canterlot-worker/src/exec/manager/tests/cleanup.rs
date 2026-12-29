@@ -428,7 +428,7 @@ async fn interrupted_purge_resumes_only_the_detached_tree() {
         .join("blocked");
     let spec = fs::read(dir.join("spec.toml")).unwrap();
     fs::create_dir(dir.join("blocked")).unwrap();
-    fs::set_permissions(dir.join("blocked"), fs::Permissions::from_mode(0)).unwrap();
+    fs::set_permissions(dir.join("blocked"), fs::Permissions::from_mode(0o000)).unwrap();
     store.ownership_mut().unwrap().append(owner).unwrap();
     let thread = StoreThread::new(store);
     let manager = gc_manager(root.path(), &thread);
