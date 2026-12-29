@@ -137,7 +137,37 @@ export function cmpSeq(a: string, b: string): number {
 	return 0;
 }
 
+/** Положение начала записи относительно верхнего края ленты, даже внутри общего ответа. */
+export interface ReadingPosition {
+	key: string;
+	seq: string;
+	offset: number;
+}
+
+export function nearestPosition(entries: TimelineEntry[], position: ReadingPosition): ReadingPosition | null {
+	let nearest: TimelineEntry | undefined;
+	let distance: bigint | undefined;
+	for (const entry of entries) {
+		if (isLocalEntry(entry) || entry.kind === 'secret_request') continue;
+		if (entry.key === position.key) return position;
+		const delta = BigInt(entry.seq) - BigInt(position.seq);
+		const gap = delta < 0n ? -delta : delta;
+		// При одинаковом расстоянии оставляем первую (старшую) запись окна.
+		if (distance === undefined || gap < distance) {
+			nearest = entry;
+			distance = gap;
+		}
+	}
+	return nearest ? { key: nearest.key, seq: nearest.seq, offset: 0 } : null;
+}
+
 export class TimelineModel {
+	reader?: {
+		capture(): ReadingPosition | null;
+		restore(position: ReadingPosition): void;
+	};
+	before: string | null = null;
+	after: string | null = null;
 	readonly maxLoaded = 3000;
 	#entries = rawCell<TimelineEntry[]>([]);
 	#hasOlder = rawCell(false);
@@ -178,7 +208,14 @@ export class TimelineModel {
 	get entries(): TimelineEntry[] {
 		return this.#entries.get();
 	}
-	clear(): void { this.#window += 1; this.#entries.set([]); this.hasOlder = false; this.tailDetached = false; this.newerCount = 0; }
+	clear(): void {
+		this.before = this.after = null;
+		this.#window += 1;
+		this.#entries.set([]);
+		this.hasOlder = false;
+		this.tailDetached = false;
+		this.newerCount = 0;
+	}
 
 	/** Окно собирается заново: ответы на страницы прежнего окна пора выбросить. */
 	get windowVersion(): number {
@@ -226,9 +263,11 @@ export class TimelineModel {
 			const trimmed = combined.length > this.maxLoaded;
 			if (trimmed) {
 				combined.splice(0, combined.length - this.maxLoaded);
+				this.before = null;
 				this.hasOlder = true;
 			}
 			this.#entries.set(combined);
+			this.after = null;
 			this.tailDetached = false;
 			this.newerCount = 0;
 			// Хвост заменён целиком: даже без обрезки окна блоки вне его больше не нужны.
@@ -241,9 +280,11 @@ export class TimelineModel {
 		if (trimmed) {
 			if (dir === 'newer') {
 				merged.splice(0, merged.length - this.maxLoaded);
+				this.before = null;
 				this.hasOlder = true;
 			} else {
 				merged.splice(this.maxLoaded);
+				this.after = null;
 				this.tailDetached = true;
 			}
 		}
@@ -254,12 +295,13 @@ export class TimelineModel {
 	trimNewestEnd(): void {
 		if (this.entries.length <= this.maxLoaded) return;
 		this.#entries.set(this.entries.slice(0, this.maxLoaded));
+		this.after = null;
 		this.tailDetached = true;
 		this.#onTrim();
 	}
 
 	/** Прыжок вдаль заменяет окно куском вокруг цели: между ним и хвостом остаётся дыра. */
-	replaceWindow(items: TimelineEntry[], hasOlder: boolean, tailDetached: boolean): void {
+	replaceWindow(items: TimelineEntry[], before?: string | null, after?: string | null): void {
 		this.#window += 1;
 		const locals = this.entries.filter(isLocalEntry);
 		const secrets = this.entries.filter((entry) => entry.kind === 'secret_request');
@@ -270,8 +312,10 @@ export class TimelineModel {
 		const merged = [...incoming, ...keptSecrets];
 		merged.sort((a, b) => cmpSeq(a.seq, b.seq));
 		this.#entries.set([...merged, ...keptLocals]);
-		this.hasOlder = hasOlder;
-		this.tailDetached = tailDetached;
+		this.before = before ?? null;
+		this.after = after ?? null;
+		this.hasOlder = Boolean(before);
+		this.tailDetached = Boolean(after);
 		this.newerCount = 0;
 		this.#onTrim();
 	}
@@ -314,6 +358,7 @@ export class TimelineModel {
 		const trimmed = without.length > this.maxLoaded;
 		if (trimmed) {
 			without.splice(0, without.length - this.maxLoaded);
+			this.before = null;
 			this.hasOlder = true;
 		}
 		this.#entries.set(without);

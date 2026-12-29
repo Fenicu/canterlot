@@ -11,7 +11,7 @@
   import type { BlockModel, BlockPage } from '#lib/stores/blocks.js';
   import type { ChatStore } from '#lib/stores/chat.svelte.js';
   import type { ConversationBookmarks } from '#lib/bookmarks/store.svelte.js';
-  import type { TimelineSource } from '#lib/stores/timeline.js';
+  import { isLocalEntry, type ReadingPosition, type TimelineSource } from '#lib/stores/timeline.js';
   import AnswerCard from '#lib/timeline/AnswerCard.svelte';
   import { provideLiveArrival } from '#lib/timeline/arrival.js';
   import { dilChatContext, type DilChatDetail } from '#lib/timeline/dilGate.js';
@@ -102,7 +102,11 @@
   let range = $state({ start: 0, end: 0, padTop: 0, padBottom: 0 });
   let phase = $state<'idle' | 'streaming' | 'done' | 'error'>('idle');
   // Страница истории в пути или ещё встаёт на место в DOM.
-  let loading = $state(false);
+  let page = $state<{ navigation: number; older: boolean } | null>(null);
+  const loading = $derived(page !== null && page.navigation === chat.navigation);
+  let failedOlder = $state<number | null>(null);
+  const olderError = $derived(failedOlder !== null && failedOlder === chat.navigation);
+  let placement: (ReadingPosition & { navigation: number }) | null = null;
   let placing = $state(0);
   const ix = new HeightIndex(rowEstimate);
   const known = new SvelteMap<string, number>();
@@ -132,10 +136,10 @@
   const OLDER_PAGE = 100;
   type JumpRequest = { inputId: string; seq: string; nonce: number; blockId?: string; reportId?: string };
   let highlightKey = $state<string | null>(null);
-  let jumpSerial = 0;
   // Прыжок в пути: окно вот-вот заменится окном вокруг цели. Страница истории для прежнего
   // окна была бы лишним запросом, а её вставка — рывком, поэтому края окна ждут постановки цели.
-  let jumping = 0;
+  let jump: number | null = null;
+  const jumping = () => jump !== null && jump === chat.navigation;
   let highlightTimer: ReturnType<typeof setTimeout> | null = null;
   const JUMP_HOLD_MS = 1300;
   // Во время прыжка окно монтирует только то, что нужно у цели: иначе первый кадр
@@ -194,8 +198,7 @@
     if (sends === seenSends) return;
     seenSends = sends;
     // Окно далеко от хвоста: к своему сообщению ведёт свежий хвост, а не низ окна.
-    if (!feed && untrack(() => chat.timeline.tailDetached)) void jumpToLatest();
-    else void tick().then(() => controller?.jumpToBottom());
+    untrack(() => void jumpToLatest());
   });
   // Владелец у самого низа настоящего хвоста видит последние записи: хаб снимает непрочитанное.
   let shown = $state(0);
@@ -351,6 +354,12 @@
     // когда оценки сменяются замерами, и окно, посчитанное от поджатого места, качалось бы
     // между двумя наборами строк, а высота ленты прыгала бы вместе с ним.
     if (controller?.pinned) top = Math.max(0, ix.total() - viewport);
+    // После замены окна сначала монтируем строку цели. Её точное место
+    // внутри общей карточки известно только после монтажа.
+    if (placement && placement.navigation === chat.navigation) {
+      const index = readingRow(list, placement.key);
+      if (index >= 0) top = ix.offset(index);
+    }
     let next = visibleRange(ix, top, viewport, viewport * overscan);
     if (next.end - next.start > 80) {
       const focus = ix.indexAt(top + viewport / 2);
@@ -360,7 +369,7 @@
     }
     // Высокий ответ вытесняет сообщение владельца за край окна: последний ввод держим в DOM,
     // иначе пузырь пропадает из ленты, пока владелец читает ответ под ним.
-    const lastInput = jumping || !controller?.pinned ? -1 : list.findLastIndex((row) => row.kind === 'input');
+    const lastInput = jumping() || !controller?.pinned ? -1 : list.findLastIndex((row) => row.kind === 'input');
     if (lastInput >= 0 && lastInput < next.start) {
       next = { ...next, start: lastInput, padTop: ix.offset(lastInput) };
     }
@@ -393,7 +402,9 @@
     hold();
     if (!closing) return;
     // Свёрнутое у самого низа возвращает окно к хвосту.
+    const navigation = chat.navigation;
     void tick().then(() => {
+      if (navigation !== chat.navigation) return;
       if (!host || host.scrollHeight - host.clientHeight - host.scrollTop > PIN_PX) return;
       held = null;
       controller?.jumpToBottom();
@@ -546,27 +557,89 @@
     return { destroy: () => io.disconnect() };
   }
 
-  async function pullOlder(): Promise<void> {
-    if (loading || !hasOlder || jumping > 0) return;
-    loading = true;
+  async function pullOlder(retry = false): Promise<void> {
+    if (loading || !hasOlder || jumping() || (!feed && chat.restoring) || (olderError && !retry)) return;
+    const navigation = chat.navigation;
+    // После резкого перехода к началу событие прокрутки могло видеть
+    // ещё прежние строки. К моменту повтора верх окна уже смонтирован.
+    if (retry) hold();
+    failedOlder = null;
+    page = { navigation, older: true };
     try { await (feed ? feed.loadOlder() : chat.loadOlder()); }
-    finally { loading = false; }
+    catch {
+      if (navigation === chat.navigation) failedOlder = navigation;
+    } finally {
+      if (navigation === chat.navigation) page = null;
+    }
   }
 
   async function pullNewer(): Promise<void> {
-    if (loading || feed || jumping > 0 || !chat.timeline.tailDetached) return;
-    loading = true;
+    if (loading || feed || jumping() || chat.restoring || !chat.timeline.tailDetached) return;
+    const navigation = chat.navigation;
+    page = { navigation, older: false };
     try { await chat.loadNewer(); }
     catch { /* следующая прокрутка вниз попробует снова */ }
-    finally { loading = false; }
+    finally { if (navigation === chat.navigation) page = null; }
   }
 
   async function jumpToLatest(): Promise<void> {
+    const reload = !feed && chat.timeline.tailDetached;
+    if (!reload) {
+      if (!feed) chat.beginNavigation?.();
+      held = null;
+      controller?.jumpToBottom();
+      return;
+    }
+    const pending = chat.reloadTail();
+    const navigation = chat.navigation;
+    jump = navigation;
+    try {
+      await pending;
+      await tick();
+      if (navigation !== chat.navigation || !host) return;
+      held = null;
+      controller?.jumpToBottom();
+    } catch { /* Повторный переход по кнопке перечитает хвост. */ }
+    finally { if (jump === navigation) jump = null; }
+  }
+
+  function captureReading(): ReadingPosition | null {
+    if (!host || controller?.pinned) return null;
+    const anchor = viewAnchor(host);
+    if (!anchor) return null;
+    const entry = entries.find((item) => item.key === anchor.key) ??
+      rows.find((row) => row.key === anchor.row)?.entries[0];
+    if (!entry || isLocalEntry(entry) || entry.kind === 'secret_request') return null;
+    const node = rowNode(host, entry.key) ?? rowNode(host, anchor.row);
+    if (!node) return null;
+    return { key: entry.key, seq: entry.seq, offset: node.getBoundingClientRect().top - host.getBoundingClientRect().top };
+  }
+
+  function readingRow(list: Row[], key: string): number {
+    const at = list.findIndex((row) => row.entries.some((entry) => entry.key === key));
+    if (at >= 0) return at;
+    const group = folded?.groupOf.get(key);
+    return group ? list.findIndex((row) => row.key === group) : -1;
+  }
+
+  function restoreReading(position: ReadingPosition): void {
+    const navigation = chat.navigation;
     held = null;
-    try { await chat.reloadTail(); }
-    catch { return; }
-    await tick();
-    controller?.jumpToBottom();
+    controller?.release();
+    placement = { ...position, navigation };
+    void tick().then(() => {
+      if (placement?.navigation !== navigation) return;
+      placement = null;
+      if (navigation !== chat.navigation || !host) return;
+      const row = rows[readingRow(rows, position.key)];
+      if (!row) return;
+      const node = rowNode(host, position.key) ?? rowNode(host, row.key);
+      if (!node) return;
+      const offset = row.kind === 'rewound' ? 0 : position.offset;
+      scrollTo(host.scrollTop + node.getBoundingClientRect().top - host.getBoundingClientRect().top - offset);
+      hold();
+      layout(rows, host.scrollTop, host.clientHeight || 1);
+    });
   }
 
   const nextFrame = (): Promise<void> =>
@@ -591,14 +664,26 @@
    * лента заменяется окном вокруг цели, а высоты строк доводят её до верха.
    */
   async function jumpTo(request: JumpRequest): Promise<void> {
-    const serial = ++jumpSerial;
-    jumping += 1;
+    const { blockId, reportId } = request;
+    let pending: Promise<void> | undefined;
+    if (reportId) chat.beginNavigation();
+    else if (blockId && request.seq) pending = chat.focusAt(blockId, request.seq);
+    else if (blockId) pending = chat.focusBlock(blockId);
+    else pending = chat.focusMessage(request.inputId, request.seq);
+    const serial = chat.navigation;
+    jump = serial;
     try {
+      await pending;
+      if (serial !== chat.navigation || !host) return;
       await placeJump(request, serial);
-    } finally {
-      jumping -= 1;
+    } catch { return; }
+    finally {
+      if (jump === serial) {
+        jump = null;
+        overscan = 1.5;
+      }
     }
-    if (jumping > 0 || serial !== jumpSerial || !host) return;
+    if (serial !== chat.navigation || !host) return;
     // Края, которых прыжок не дал коснуться, проверяются один раз уже на месте;
     // пришедшая страница держит цель там, где её поставил прыжок.
     pageAtEdges(true);
@@ -618,16 +703,6 @@
       return rows.findIndex((row) => row.entries.some((entry) => entry.seq === request.seq));
     };
     const targetIndex = (): number => (reportId ? rows.findIndex((row) => row.key === `routine:${reportId}`) : blockId ? blockIndex(blockId) : rowIndexOfInput(rows, request.inputId));
-    try {
-      if (reportId) {
-        // Карточка уже в окне ленты по времени создания: окно вокруг неё не заменяется.
-      } else if (blockId && request.seq) await chat.focusAt(blockId, request.seq);
-      else if (blockId) await chat.focusBlock(blockId);
-      else await chat.focusMessage(request.inputId, request.seq);
-    } catch {
-      if (serial === jumpSerial) overscan = 1.5;
-      return;
-    }
     // Цель внутри свёрнутого откаченного: без раскрытия её строки в ленте нет.
     // Вложенный блок строки не имеет: свёртку находит его место в ленте.
     const wanted =
@@ -636,17 +711,13 @@
       ) ?? entries.find((entry) => request.seq !== '' && entry.seq === request.seq);
     const group = wanted && folded?.groupOf.get(wanted.key);
     if (group) folds.show(group);
-    // Просьба могла прийти до монтажа ленты: держатель прокрутки появился позже и прижал её к низу.
-    held = null;
-    controller?.release();
-    if (serial !== jumpSerial || !host) return;
     // Кадр даёт измерить новые строки до того, как по их высотам считается место.
     await nextFrame();
-    if (serial !== jumpSerial || !host) return;
+    if (serial !== chat.navigation || !host) return;
     let target: Row | null = null;
     const viewport = host.clientHeight || 1;
     for (let pass = 0; pass < 8; pass++) {
-      if (serial !== jumpSerial || !host) return;
+      if (serial !== chat.navigation || !host) return;
       // Замена окна сжимает ленту, браузер прижимает scrollTop к низу, и держатель снова цепляется за хвост.
       controller?.release();
       const index = targetIndex();
@@ -672,22 +743,18 @@
       layout(rows, host.scrollTop, viewport);
       await nextFrame();
     }
-    if (!target || serial !== jumpSerial) {
-      if (serial === jumpSerial) overscan = 1.5;
-      return;
-    }
-    await markJump(target.key);
-    // Широкий запас вернётся при следующей прокрутке, а не отдельным рывком сразу после прыжка.
-    overscan = 1.5;
+    if (target && serial === chat.navigation) await markJump(target.key, serial);
   }
 
-  async function markJump(key: string): Promise<void> {
+  async function markJump(key: string, serial: number): Promise<void> {
     if (highlightTimer) clearTimeout(highlightTimer);
     highlightKey = null;
     await tick();
+    if (serial !== chat.navigation || !host) return;
     highlightKey = key;
     await tick();
-    if (host) rowNode(host, key)?.querySelector<HTMLElement>('.bubble')?.focus({ preventScroll: true });
+    if (serial !== chat.navigation || !host) return;
+    rowNode(host, key)?.querySelector<HTMLElement>('.bubble')?.focus({ preventScroll: true });
     // Подсветка живёт, пока гаснет; без движения она стоит ровным тоном столько же, сколько гасла бы.
     highlightTimer = setTimeout(() => {
       highlightKey = null;
@@ -786,7 +853,7 @@
   // Считаем только сдвиг содержимого. Между замерами палец мог уже
   // передвинуть ленту, даже если его scroll ещё не пришёл.
   function compensate(): void {
-    if (!held || !host || !controller || controller.pinned || jumping) return;
+    if (!held || !host || !controller || controller.pinned || jumping()) return;
     if (!host.contains(held.node)) {
       const entry = rowNode(host, held.key);
       if (!entry) {
@@ -925,7 +992,7 @@
     if (
       !displacementReady ||
       !controller.pinned ||
-      jumping > 0 ||
+      jumping() ||
       loading ||
       placing > 0 ||
       document.hidden
@@ -1022,6 +1089,10 @@
 
   onMount(() => {
     if (!host) return;
+    const owner = chat;
+    const timeline = owner.timeline;
+    const reader = { capture: captureReading, restore: restoreReading };
+    if (!feed && !laneRoot) timeline.reader = reader;
     const current = watch();
     current.observe(host);
     const scroller = host;
@@ -1070,6 +1141,10 @@
     };
     document.addEventListener('visibilitychange', onVisible);
     return () => {
+      if (timeline.reader === reader) {
+        timeline.reader = undefined;
+        owner.beginNavigation?.();
+      }
       document.removeEventListener('visibilitychange', onVisible);
       window.removeEventListener('resize', onResize);
       stopMotion();
@@ -1133,10 +1208,18 @@
     {/if}
     </div>
   </div>
-  {#if !feed && chat.timeline.tailDetached}
-    <button type="button" class="jump" onclick={() => void jumpToLatest()}>К последним сообщениям</button>
-  {:else if controller?.showJump}
-    <button type="button" class="jump" onclick={() => controller?.jumpToBottom()}>К новым сообщениям</button>
+  {#if loading && page?.older}
+    <div class="history-status" role="status">Загружаю историю…</div>
+  {:else if olderError}
+    <div class="history-status">
+      <span role="alert">Не удалось загрузить историю</span>
+      <button type="button" onclick={() => void pullOlder(true)}>Повторить загрузку</button>
+    </div>
+  {/if}
+  {#if controller && (!controller.pinned || (!feed && chat.timeline.tailDetached))}
+    <button type="button" class="jump" onclick={() => void jumpToLatest()}>
+      {controller.showJump && (feed || !chat.timeline.tailDetached) ? 'К новым сообщениям' : 'К последним сообщениям'}
+    </button>
   {/if}
   {#snippet feedRow(row: Row)}
     {@const first = row.entries[0]}
@@ -1225,5 +1308,7 @@
   .tail-measure .row { padding-top: var(--s3); }
   .day { margin: 0; padding-block: var(--s4) var(--s0); color: var(--muted); font-size: var(--fs-sm); text-align: center; }
   .aborted { margin: 0; padding-block: var(--s4) var(--s0); color: var(--warning); font-size: var(--fs-sm); text-align: center; }
+  .history-status { position: absolute; top: var(--s4); left: 50%; translate: -50%; width: max-content; max-width: 100%; padding: var(--s3) var(--s6); border-radius: var(--radius-card); background: var(--surface); color: var(--text); font-size: var(--fs-meta); text-align: center; }
+  .history-status button { display: block; margin-inline: auto; min-height: var(--target); padding-inline: var(--s6); color: var(--accent); }
   .jump { position: absolute; bottom: var(--s4); left: 50%; translate: -50%; min-height: var(--target); padding-inline: var(--s8); border-radius: var(--radius-pill); background: var(--accent); color: var(--accent-ink); font-size: var(--fs-meta); white-space: nowrap; }
 </style>
