@@ -687,6 +687,12 @@ async fn a_new_request_cancels_the_running_attempt() {
         login.request("request-2", config(&fake), root.path().to_path_buf()),
         Started::Started
     ));
+    // До первой уступки исполнителю одна задача ещё не завершена, вторая
+    // ждёт её остановки. Третья не должна вытеснять уже принятую замену.
+    assert!(!matches!(
+        login.request("request-3", config(&fake), root.path().to_path_buf()),
+        Started::Started
+    ));
     tokio::time::timeout(WAIT, async {
         loop {
             let update = connection.recv().await.expect("update");
