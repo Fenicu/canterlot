@@ -26346,6 +26346,9 @@
           },
           "preview_id": {
             "type": "string"
+          },
+          "same_subscription": {
+            "type": "boolean"
           }
         }
       },
@@ -26430,7 +26433,8 @@
         "type": "string",
         "enum": [
           "fresh",
-          "conversion"
+          "conversion",
+          "recovery"
         ]
       },
       "GoConversionPreviewBody": {

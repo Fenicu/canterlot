@@ -144,3 +144,97 @@ async fn recover_unused_pair_from_old_schema_by_owner_http(pool: PgPool) -> Resu
     denied_before_approval(&pool, &owner).await?;
     Ok(())
 }
+
+#[sqlx::test(migrations = false)]
+async fn recovery_rechecks_history_connection_and_source_under_locks(pool: PgPool) -> Result {
+    let (_hub, _scheduler, owner, _dir, _link) = upgraded(&pool).await?;
+    let before = preview(&owner, "recovery").await;
+    assert_eq!(before["blockers"], json!([]));
+    sqlx::raw_sql(
+        "create table original as select * from go_usage_snapshots where account='secondary';
+         create table initial_lifecycle as select * from quota_pair_lifecycle;",
+    )
+    .execute(&pool)
+    .await?;
+    for (change,code) in [
+        ("update go_usage_snapshots set profile_id=gen_random_uuid() where attempt=6", "recovery_history_conflict"),
+        ("update go_usage_snapshots set restore_generation=gen_random_uuid() where attempt=5","recovery_history_conflict"),
+        ("update go_usage_snapshots set binding_revision=gen_random_uuid() where attempt=6","recovery_history_conflict"),
+        ("update go_usage_snapshots set completion_boundary=1 where attempt=6","recovery_history_conflict"),
+        ("update go_usage_snapshots set poll_kind='named',source_revision=1,activation_epoch=gen_random_uuid(),confirmation_id=gen_random_uuid() where attempt=6","recovery_activation"),
+        ("update go_usage_snapshots set connection_id=gen_random_uuid() where poll_kind='trial'","recovery_trial"),
+        ("update go_usage_snapshots set source_revision=2 where poll_kind='trial'","recovery_trial"),
+        ("update go_usage_snapshots set poll_kind=null where poll_kind='trial'","recovery_trial"),
+        ("update quota_pair_lifecycle set updated_at=(select min(hub_received_at) from original)","recovery_history_missing"),
+        ("update quota_pair_lifecycle set origin='converted'","recovery_lifecycle"),
+        ("insert into quota_pair_legacy_scopes(owner_id,provider,account,machine_id,harness)
+          select owner_id,provider,account,source_machine_id,'pi' from original limit 1","recovery_legacy"),
+        ("insert into go_confirmed_source_pins(owner_id,restore_generation,account,machine_id,profile_id,
+          binding_revision,account_revision,declaration_lineage,activation_epoch,confirmation_id)
+          select owner_id,restore_generation,account,source_machine_id,gen_random_uuid(),binding_revision,
+            1,gen_random_uuid(),gen_random_uuid(),gen_random_uuid() from original limit 1","recovery_activation"),
+    ] {
+        sqlx::raw_sql(change).execute(&pool).await?;
+        blocked(&preview(&owner,"recovery").await,code);
+        confirm(&owner,&before,&Uuid::now_v7().to_string(),true,409).await;
+        sqlx::raw_sql(
+            "delete from go_confirmed_source_pins;
+             delete from quota_pair_legacy_scopes;
+             update quota_pair_lifecycle set origin=i.origin,updated_at=i.updated_at from initial_lifecycle i;
+             delete from go_usage_snapshots where account='secondary';
+             insert into go_usage_snapshots select * from original;"
+        ).execute(&pool).await?;
+    }
+    assert_eq!(preview(&owner, "recovery").await["blockers"], json!([]));
+    sqlx::query("update machine_harnesses set account='secondary' where machine_id=$1 and provider='opencode'")
+        .bind(LEGACY).execute(&pool).await?;
+    blocked(&preview(&owner, "recovery").await, "legacy_source_conflict");
+    confirm(&owner, &before, "old-route", true, 409).await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn recovery_rejects_competing_work_and_unconfirmed_input(pool: PgPool) -> Result {
+    let (_hub, _scheduler, owner, _dir, _link) = upgraded(&pool).await?;
+    let view = preview(&owner, "recovery").await;
+    assert_eq!(view["blockers"], json!([]));
+    let chat = testkit::seed_conversation(&pool, OWNER, SOURCE).await;
+    sqlx::query("update conversations set harness='pi',model=$2 where id=$1")
+        .bind(chat)
+        .bind(MODEL)
+        .execute(&pool)
+        .await?;
+    sqlx::query("insert into executions(id,conversation_id,generation,state) values(gen_random_uuid(),$1,1,'owner_lost')")
+        .bind(chat).execute(&pool).await?;
+    confirm(&owner, &view, "competing", true, 409).await;
+    blocked(&preview(&owner, "recovery").await, "recovery_work");
+    sqlx::query("update executions set state='stopped' where conversation_id=$1")
+        .bind(chat)
+        .execute(&pool)
+        .await?;
+    sqlx::query(
+        "with c as (insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,
+             last_status,last_status_rank,completed_at) values(gen_random_uuid(),$1,$2,'deliver_input','{}','completed','accepted',3,now()) returning id)
+         insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,state,command_id,received_at)
+          select gen_random_uuid(),$2,$3,1,'ambiguous','[]','acceptance_unconfirmed',id,now() from c"
+    ).bind(SOURCE).bind(chat).bind(OWNER).execute(&pool).await?;
+    blocked(&preview(&owner, "recovery").await, "recovery_work");
+    confirm(&owner, &view, "unconfirmed", true, 409).await;
+    assert_eq!(history(&pool).await?, (3, 1, 0, 0));
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn recovery_rolls_back_if_pin_insert_writes_nothing(pool: PgPool) -> Result {
+    let (_hub, _scheduler, owner, _dir, _link) = upgraded(&pool).await?;
+    let view = preview(&owner, "recovery").await;
+    assert_eq!(view["blockers"], json!([]));
+    sqlx::raw_sql("create function omit_pin() returns trigger language plpgsql as $$
+        begin return null; end; $$;
+        create trigger omit before insert on go_confirmed_source_pins for each row execute function omit_pin();")
+        .execute(&pool).await?;
+    confirm(&owner, &view, "omitted", true, 409).await;
+    assert_eq!(history(&pool).await?, (3, 1, 0, 0));
+    assert_eq!(preview(&owner, "recovery").await["blockers"], json!([]));
+    Ok(())
+}

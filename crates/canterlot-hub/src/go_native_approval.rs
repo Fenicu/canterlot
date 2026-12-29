@@ -546,7 +546,7 @@ async fn revoke_active_approvals(
     Ok(())
 }
 
-async fn lock_machine_in_tx(
+pub(crate) async fn lock_machine_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     machine_id: Uuid,
@@ -1202,6 +1202,21 @@ pub async fn disable(
     let disabled = disable_locked(&mut tx, scope.owner, scope.machine, &row).await?;
     tx.commit().await?;
     Ok(disabled)
+}
+
+/// Восстановление требует отдельного решения на новом поколении.
+/// Замки машины и поколения взяты до замка пары.
+pub(crate) async fn retire_recovered_generation(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    machine: Uuid,
+    account: &str,
+) -> Result<bool, ApprovalError> {
+    let rows = load_generations_for_update(conn, owner, machine).await?;
+    let Some(row) = rows.values().find(|r| r.usage_source == account) else {
+        return Ok(false);
+    };
+    disable_locked(conn, owner, machine, row).await
 }
 
 /// Вызывающий уже сверил цель под замками владельца, машины и поколения.

@@ -1269,6 +1269,73 @@ pub async fn confirm_fresh_named_pair_with_limits_in_tx(
     })
 }
 
+/// Только после повторной проверки истории и согласия под замками
+/// владельца, машины, старого опроса, поколения и пары.
+pub(crate) async fn recover_unused_pair_in_tx(
+    conn: &mut PgConnection,
+    sample: &go_usage::PublishedSnapshot,
+    expected: &PairConfirmationExpectation,
+    confirmation: Uuid,
+    now: DateTime<Utc>,
+    limits: &crate::config::LimitsConfig,
+) -> Result<(), QuotaLifecycleError> {
+    let owner = sample.owner_id;
+    let account = &sample.pair.account;
+    let changed = sqlx::query(
+        "update quota_pair_lifecycle set mode='named', converted_at=$3, updated_at=$3,
+            confirmation_id=$4, polling_machine_id=$5
+         where owner_id=$1 and provider='opencode' and account=$2 and mode='legacy'
+           and origin='fresh' and polling_machine_id is null and updated_at=$6",
+    )
+    .bind(owner)
+    .bind(account)
+    .bind(now)
+    .bind(confirmation)
+    .bind(sample.machine_id)
+    .bind(expected.lifecycle_updated_at)
+    .execute(&mut *conn)
+    .await?;
+    if changed.rows_affected() != 1 {
+        return Err(QuotaLifecycleError::ConfirmationStale("lifecycle"));
+    }
+    source_pair_evidence::record_confirmation_in_tx(conn, sample, confirmation, Some(expected))
+        .await?;
+    // При обычной регистрации свидетельство может отсутствовать. Здесь
+    // нулевой результат INSERT SELECT требует отката всей транзакции.
+    let pinned:bool=sqlx::query_scalar(
+        "select exists(select from go_current_managed_named_sources s
+          join go_confirmed_source_pins p using(owner_id,account,restore_generation,machine_id,
+              profile_id,binding_revision,account_revision,declaration_lineage,activation_epoch,confirmation_id)
+          where s.owner_id=$1 and s.account=$2 and s.confirmation_id=$3)"
+    ).bind(owner).bind(account).bind(confirmation).fetch_one(&mut *conn).await?;
+    if !pinned {
+        return Err(QuotaLifecycleError::ConfirmationStale("recovery_evidence"));
+    }
+    if !crate::go_native_approval::retire_recovered_generation(
+        conn,
+        owner,
+        sample.machine_id,
+        account,
+    )
+    .await
+    .map_err(|crate::go_native_approval::ApprovalError::Db(error)| error)?
+    {
+        return Err(QuotaLifecycleError::ConfirmationStale("recovery_catalog"));
+    }
+    crate::go_policy::retire_replaced_profile_permissions_in_tx(conn, owner, account, now).await?;
+    go_usage::publish_transition_snapshot_in_tx(
+        conn,
+        owner,
+        account,
+        sample,
+        limits,
+        now,
+        Uuid::now_v7(),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Факты бесплатного запрета именованной пары. Учётная запись читается только
 /// в своей области; активный legacy-запрет без однозначного закрепления за этой
 /// же парой закрывает путь до выяснения или истечения, но не размножается на
