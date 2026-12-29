@@ -1,17 +1,11 @@
 //! Откат на схеме до появления происхождения опросов и закреплений.
 use super::*;
 
+mod staged;
+
 const B: &str = "secondary";
 
-async fn upgraded(
-    pool: &PgPool,
-) -> Result<(
-    HubGrpc,
-    GoUsageScheduler,
-    TestClient,
-    tempfile::TempDir,
-    Link,
-)> {
+async fn seed_rollback(pool: &PgPool) -> Result {
     old_schema().run(pool).await?;
     seed(pool, false).await?;
     sqlx::raw_sql(
@@ -29,6 +23,19 @@ async fn upgraded(
          update quota_pair_lifecycle set mode='legacy',converted_at=null,confirmation_id=null,
             polling_machine_id=null,updated_at=clock_timestamp()-interval '10 minutes';"
     ).execute(pool).await?;
+    Ok(())
+}
+
+async fn upgraded(
+    pool: &PgPool,
+) -> Result<(
+    HubGrpc,
+    GoUsageScheduler,
+    TestClient,
+    tempfile::TempDir,
+    Link,
+)> {
+    seed_rollback(pool).await?;
     db::MIGRATOR.run(pool).await?;
     let (hub, scheduler, owner, dir) = setup_with_release(pool, ReleaseGates::RELEASE).await;
     let at: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp()")
@@ -402,7 +409,8 @@ fn pi_pair(view: &Value) -> &Value {
 
 #[sqlx::test(migrations = false)]
 async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: PgPool) -> Result {
-    let (hub, scheduler, owner, _dir, link) = upgraded(&pool).await?;
+    let (hub, scheduler, owner, _dir, link) = staged::setup(&pool, true, true).await?;
+    let prior = staged::preserved(&pool).await?;
     let stale = preview(&owner, "recovery").await;
     assert_eq!(stale["blockers"], json!([]));
     let catalog = hub
@@ -439,7 +447,7 @@ async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: Pg
     .fetch_one(&pool)
     .await?;
     assert_eq!(rights, (false, false, 1, 1));
-    assert_eq!(history(&pool).await?, (3, 2, 0, 1));
+    assert_eq!(history(&pool).await?, (3, 4, 0, 1));
     age_round(&pool).await?;
     scheduled(&hub, &scheduler, &mut link, &["main"]).await?;
     restart::retire(&hub, &owner, &link, "other", Uuid::now_v7()).await?;
@@ -477,7 +485,7 @@ async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: Pg
     scheduled(&hub, &scheduler, &mut link, &PAIRS).await?;
     let measured = inventory(&owner).await;
     exhausted(&measured);
-    assert_eq!(history(&pool).await?, (3, 2, 2, 1));
+    assert_eq!(history(&pool).await?, (3, 4, 2, 1));
     Box::pin(delivery::selected(&hub, &owner, link, &[(B, "pi")])).await?;
     let independent: bool = sqlx::query_scalar(
         "select not exists(select from quota_turn_assignments where account='main')
@@ -489,5 +497,6 @@ async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: Pg
     .fetch_one(&pool)
     .await?;
     assert!(independent);
+    assert_eq!(prior, staged::preserved(&pool).await?);
     Ok(())
 }
