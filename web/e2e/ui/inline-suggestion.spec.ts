@@ -2,7 +2,7 @@ import type { Page } from '@playwright/test';
 import { createHash } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { resolve } from 'node:path';
-import { FakeHub, FakeHubApi, seedConversation } from '../../testing/fake-hub';
+import { FakeHub, FakeHubApi, seedConversation, seedMachine } from '../../testing/fake-hub';
 import { installChatRoutes } from '../../testing/fake-hub/http-playwright';
 import { expect, resizeViewport, test } from './fixtures';
 
@@ -367,6 +367,104 @@ function liveEvents(
   boot.api.histories.set(boot.id, [...(boot.api.histories.get(boot.id) ?? []), historyBlock(blockId, text, command, turn.seq ?? '2', 3)]);
   boot.api.hub.flush();
 }
+
+async function contextChat(page: Page): Promise<Boot> {
+  const boot = await bootChat(page, { history: 'Сохранённый ответ.' });
+  const machine = boot.api.details.get(boot.id)!.machine as { id: string; name: string };
+  Object.assign(seedMachine(boot.api, {
+    ...machine,
+    harnesses: [{ id: 'pi', title: 'Pi', provider: 'pi', models: [], permission_modes: ['owner'] }],
+  }), { capabilities: ['compact_v1'] });
+  boot.hub.dictation.status = { available: true, reason: null, mode: 'gpu', engine: 'warm' };
+  return boot;
+}
+
+test('контекст Pi при открытии и возврате показывает новое окно до ввода', async ({ page }) => {
+  const boot = await contextChat(page);
+  const sent = watchSentInputs(page);
+  boot.api.pushContext(boot.id, 300_000, 500_000);
+  boot.hub.flush();
+  await page.goto(`/c/${boot.id}`);
+  const previous = page.getByRole('button', { name: 'Контекст: ост. 40%' });
+  await expect(previous).toBeVisible();
+  await waitSubscribed(boot);
+  const scope = `conversation:${boot.id}`;
+  const execution = boot.api.id();
+  const next = { execution_id: execution, generation: 2, state: 'running' };
+  boot.api.details.get(boot.id)!.execution = next;
+  boot.hub.append(scope, {
+    kind: 'execution_state_changed', conversation_id: boot.id, execution_id: execution,
+    payload: { generation: 2, state: 'running', outcome: null },
+  });
+  boot.hub.flush();
+  await expect(page.getByRole('button', { name: 'Контекст: Сжать' })).toBeVisible();
+  const measure = (owner: string, window: number) => boot.hub.append(scope, {
+    kind: 'context_changed', conversation_id: boot.id, execution_id: owner,
+    payload: { tokens: 300_000, window_tokens: window },
+  });
+  measure(execution, 272_000);
+  boot.hub.flush();
+  const indicator = page.getByRole('button', { name: 'Контекст: ост. 0%' });
+  await expect(indicator).toBeVisible();
+  await page.reload();
+  await expect(indicator).toBeVisible();
+  await waitSubscribed(boot);
+  measure(boot.execution, 500_000);
+  boot.api.pushCompaction(boot.id, { ok: false });
+  boot.hub.flush();
+  await expect(page.locator('.feed')).toContainText('Сжатие контекста не удалось');
+  await indicator.click();
+  await expect(page.locator('[data-details]')).toContainText('300 тыс. из 272 тыс. токенов');
+  await expect(page.getByRole('button', { name: 'Сжать контекст' })).toBeEnabled();
+  expect(sent).toHaveLength(0);
+});
+
+test.describe('Сенсорный ввод', () => {
+  test.use({ hasTouch: true });
+
+  test('телефон с подсказкой Pi позволяет сжать контекст без замера', async ({ page }) => {
+    const boot = await contextChat(page);
+    const sent = watchSentInputs(page);
+    const compact: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && request.url().endsWith('/compact')) compact.push(request.url());
+    });
+    await page.goto(`/c/${boot.id}`);
+    await waitSubscribed(boot);
+    const indicator = page.getByRole('button', { name: /^Контекст/ });
+    await expect(indicator).toBeVisible();
+    liveEvents(boot, 'Готово.\n\n⟦next: Продолжить работу.⟧', boot.api.id());
+    const field = await expectLivePlaceholder(page, /^Продолжить работу/);
+    const accept = page.locator('[data-suggestion-accept]');
+    for (const width of [360, 320]) {
+      await resizeViewport(page, { width, height: 740 });
+      await expect(accept).toBeVisible();
+      await expect(indicator).toBeVisible();
+      const box = (await indicator.boundingBox())!;
+      expect(box.width).toBeGreaterThanOrEqual(44);
+      expect(box.height).toBeGreaterThanOrEqual(44);
+      expect(box.x + box.width).toBeLessThanOrEqual((await accept.boundingBox())!.x);
+      expect(await page.locator('.capsule').evaluate((node) => node.scrollWidth - node.clientWidth)).toBeLessThanOrEqual(1);
+    }
+    await indicator.tap();
+    await page.getByRole('button', { name: 'Сжать контекст' }).tap();
+    expect(compact).toHaveLength(0);
+    await expect(accept).toBeVisible();
+    await page.getByRole('button', { name: 'Точно сжать?' }).tap();
+    await expect(indicator).toHaveAttribute('data-compacting', 'true');
+    boot.api.pushCompaction(boot.id, { trigger: 'manual', ok: true });
+    boot.api.pushContext(boot.id, null, null);
+    boot.api.pushContext(boot.id, 11_000, 272_000);
+    boot.hub.flush();
+    await expect(indicator).toHaveAccessibleName('Контекст: ост. 96%');
+    expect(compact).toHaveLength(1);
+    expect(sent).toHaveLength(0);
+    await expect(field).toHaveValue('');
+    // С началом сжатия предложение уходит в историю и больше не подставляется.
+    await expect(accept).toHaveCount(0);
+    await expect(page.locator('[data-next-suggestion]')).toContainText('Продолжить работу.');
+  });
+});
 
 const PHRASE = 'Проверить CRLF, эмодзи 🚀 и очень длинную фразу, чтобы хвост не прятался за краем панели поля ввода, а полный текст оставался доступным для чтения и прокрутки на узком телефоне без потери смысла и без скрытых знаков';
 const LIVE_TEXT = `Готово.\n\n⟦next: ${PHRASE}⟧`;

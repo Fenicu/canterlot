@@ -4,7 +4,7 @@
 	import Gauge from '#lib/ui/Gauge.svelte';
 	import { turnIsLive } from '#lib/composer/sendRules.js';
 	import { modelLabel } from '#lib/format/labels.js';
-	import { executionLive, type ChatStore } from '#lib/stores/chat.svelte.js';
+	import type { ChatStore } from '#lib/stores/chat.svelte.js';
 	import { compactSessionContext } from '#lib/screens/chat/controls.js';
 	import {
 		contextBadge,
@@ -16,7 +16,7 @@
 		type ContextTone
 	} from '#lib/timeline/compaction.js';
 
-	let { chat }: { chat: ChatStore } = $props();
+	let { chat, pi, supported }: { chat: ChatStore; pi: boolean; supported: boolean } = $props();
 	let open = $state(false);
 	let armed = $state(false);
 	let busy = $state(false);
@@ -26,30 +26,37 @@
 	const snapshot = $derived(chat.context);
 	const usedPercent = $derived(snapshot ? contextPercent(snapshot.tokens, snapshot.window) : null);
 	const remaining = $derived(snapshot ? contextRemaining(snapshot.tokens, snapshot.window) : null);
-	const compacting = $derived(chat.compacting);
+	const compacting = $derived(
+		chat.compacting || chat.queue.pause_reasons.some(
+			(reason) => (reason as { compaction?: string } | null)?.compaction === 'requested'
+		)
+	);
 	// Сжатие и есть ответ на полный контекст: пока оно идёт, тревожный цвет не нужен.
 	const tone: ContextTone = $derived(compacting ? 'accent' : contextTone(usedPercent));
 	const gaugeTone = $derived(tone === 'accent' ? 'normal' : tone);
-	const badge = $derived(snapshot ? contextBadge(snapshot.tokens, snapshot.window) : '');
+	const badge = $derived(snapshot ? contextBadge(snapshot.tokens, snapshot.window) : 'Сжать');
 	const label = $derived(compacting ? compactionRunningLine() : badge);
 	// Подпись режется по ширине ячейки: «Контекст: ост. 50%» → «ост. 50%» → «50%». Полный текст остаётся в aria-label.
 	const parts = $derived.by(() => {
 		const match = /^(Контекст: )?(ост\. )?(.*)$/.exec(label);
 		return { head: match?.[1] ?? '', mid: match?.[2] ?? '', tail: match?.[3] ?? label };
 	});
-	const details = $derived(snapshot ? contextDetails(snapshot.tokens, snapshot.window) : '');
+	const details = $derived(snapshot ? contextDetails(snapshot.tokens, snapshot.window) : 'Расход контекста неизвестен');
 	const model = $derived(
 		modelLabel((chat.detail as { model?: string } | null)?.model ?? '')
 	);
-	const turnLive = $derived(turnIsLive(chat.activity, chat.queue.run_slot));
-	const execLive = $derived(executionLive(chat.execution));
-	const disabledReason = $derived(
-		turnLive
-			? 'Сжатие доступно между ходами'
-			: !execLive
-				? 'Нет живого исполнения для сжатия'
-				: ''
-	);
+	const disabledReason = $derived.by(() => {
+		if (compacting) return 'Сжатие уже запрошено';
+		if (chat.execution?.state !== 'running') return 'Сжатие доступно в работающей сессии';
+		if (chat.queue.run_slot !== 'free' || turnIsLive(chat.activity, chat.queue.run_slot))
+			return 'Сжатие доступно между ходами';
+		if (pi && !supported) return 'Воркер не поддерживает сжатие';
+		const permission = (chat.settings?.effective as { permission_mode?: string } | null)?.permission_mode
+			?? chat.detail?.permission_mode;
+		if (permission === 'read_only') return 'Сессия открыта только для чтения';
+		if (chat.rewinding || chat.deleted) return 'Сжатие недоступно';
+		return '';
+	});
 
 	$effect(() => {
 		if (disabledReason) armed = false;
@@ -86,8 +93,10 @@
 		busy = true;
 		error = '';
 		try {
+			const execution = chat.execution?.execution_id;
 			await compactSessionContext(chat.id);
-			chat.noteCompactionRequested();
+			if (chat.execution?.execution_id === execution && chat.execution?.state === 'running' && !compacting)
+				chat.noteCompactionRequested();
 			open = false;
 		} catch (err) {
 			error = errorText(err, 'Сжать не удалось');
@@ -97,7 +106,7 @@
 	}
 </script>
 
-{#if snapshot}
+{#if snapshot || (pi && (compacting || !disabledReason))}
 	<span class="cell">
 	<button
 		type="button"
@@ -152,7 +161,8 @@
 	}
 	/* Резерв ячейки сам кнопке ширины не даёт: подпись «0%» сжимала её до 25 px при окне 288.
 	   В покое кнопка обязана быть целью касания целиком — у текста может не хватить ширины. */
-	:global(.composer[data-compact-phone]) .ctx {
+	:global(.composer[data-compact-phone]) .ctx,
+	:global(.capsule:has(.accept)) .ctx {
 		min-width: var(--target);
 	}
 	.ctx {
