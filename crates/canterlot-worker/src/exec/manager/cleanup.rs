@@ -83,6 +83,9 @@ async fn cleanup_one(
         Ok(None) => return Ok(()),
         Err(error) => return purge(id, Err(error)).await,
     };
+    let Ok(candidate) = candidate.probe().await else {
+        return Ok(());
+    };
     before_recheck(&record.execution_id).await;
     let state = shared.clone();
     let batch = shared
@@ -102,16 +105,37 @@ async fn cleanup_one(
     purge(id, batch).await
 }
 
+async fn probe(
+    shared: &Shared,
+    id: Uuid,
+    identity: (u64, u64),
+) -> Result<retired::Checked, ExecError> {
+    let runtime = shared.runtime_dir.clone();
+    let data = shared.data_dir().await?.clone();
+    let candidate = tokio::task::spawn_blocking(move || {
+        retired::Candidate::capture(&data, identity, runtime, id)
+    })
+    .await
+    .map_err(|_| ExecError::Shutdown)??;
+    Ok(candidate.probe().await?)
+}
+
 pub(in crate::exec) async fn sweep_runtime(shared: &Arc<Shared>) -> Result<(), ExecError> {
     cleanup_released(shared).await?;
     let data_dir = shared.data_dir().await?.clone();
     let runtime_dir = shared.runtime_dir.clone();
     let spawn_timeout = shared.config.spawn_timeout;
     maintenance::ensure_test_runtime_allowed(runtime_dir.as_deref())?;
-    let executions_dir = data_dir.join("executions");
+    let (identity, known) = shared
+        .store
+        .call(|slot| {
+            let store = open(slot)?;
+            Ok((store.data_identity, store.ownership().ids()))
+        })
+        .await?;
     let (executions, sockets) = tokio::task::spawn_blocking(move || {
-        let mut stale = maintenance::stale_executions(&data_dir, spawn_timeout, SystemTime::now())?;
-        stale.retain(|entry| entry.staged || procfs::find_supervisor(&entry.dir).is_none());
+        let stale = maintenance::stale_executions(&data_dir, spawn_timeout, SystemTime::now())?;
+
         Ok::<_, io::Error>((
             stale,
             maintenance::stale_sockets(&data_dir, runtime_dir.as_deref())?,
@@ -124,6 +148,17 @@ pub(in crate::exec) async fn sweep_runtime(shared: &Arc<Shared>) -> Result<(), E
             break;
         }
         let id = execution.id;
+        let checked = if execution.staged {
+            None
+        } else {
+            if known.contains(&id) || shared.actors.lock().expect("actors lock").contains_key(&id) {
+                continue;
+            }
+            let Ok(checked) = probe(shared, id, identity).await else {
+                continue;
+            };
+            Some(checked)
+        };
         before_recheck(&id.to_string()).await;
         let state = shared.clone();
         let batch = shared
@@ -140,7 +175,7 @@ pub(in crate::exec) async fn sweep_runtime(shared: &Arc<Shared>) -> Result<(), E
                     &execution,
                     store.data_dir(),
                     store.data_identity,
-                    state.runtime_dir.as_deref(),
+                    checked,
                     spawn_timeout,
                     SystemTime::now(),
                 ))
@@ -152,21 +187,35 @@ pub(in crate::exec) async fn sweep_runtime(shared: &Arc<Shared>) -> Result<(), E
         if *shared.shutdown.borrow() {
             break;
         }
+        if known.contains(&id) || shared.actors.lock().expect("actors lock").contains_key(&id) {
+            continue;
+        }
+        let Ok(checked) = probe(shared, id, identity).await else {
+            continue;
+        };
         before_recheck(&id.to_string()).await;
-        let executions_dir = executions_dir.clone();
         let state = shared.clone();
-        shared.store.call(move |slot| {
-            let store=open(slot)?;
-            let actors=state.actors.lock().expect("actors lock");
-            if actors.contains_key(&id) || store.ownership().get(id).is_some()
-                || store.ownership().unreleased().iter().any(|r| Path::new(&r.ipc_socket)==path) {
-                return Ok(());
-            }
-            if let Err(error)=maintenance::remove_stale_socket(id,state.runtime_dir.as_deref(),&executions_dir) {
-                tracing::warn!(execution_id=%id,error_kind=?error.kind(),"stale socket removal deferred");
-            }
-            Ok(())
-        }).await?;
+        let result = shared
+            .store
+            .call(move |slot| {
+                let store = open(slot)?;
+                let actors = state.actors.lock().expect("actors lock");
+                if actors.contains_key(&id)
+                    || store.ownership().get(id).is_some()
+                    || store
+                        .ownership()
+                        .unreleased()
+                        .iter()
+                        .any(|r| Path::new(&r.ipc_socket) == path)
+                {
+                    return Ok(Ok(()));
+                }
+                Ok(checked.remove_orphan(store.data_dir(), store.data_identity))
+            })
+            .await?;
+        if let Err(error) = result {
+            tracing::warn!(execution_id = %id, error_kind = ?error.kind(), "stale socket removal deferred");
+        }
     }
     Ok(())
 }
@@ -194,7 +243,11 @@ pub(super) async fn before_prepare(shared: &Arc<Shared>, id: Uuid) -> Result<(),
     else {
         return Ok(());
     };
-    let runtime = shared.runtime_dir.clone();
+    let identity = shared
+        .store
+        .call(|slot| Ok(open(slot)?.data_identity))
+        .await?;
+    let checked = probe(shared, id, identity).await?;
     shared
         .store
         .call(move |slot| {
@@ -202,18 +255,13 @@ pub(super) async fn before_prepare(shared: &Arc<Shared>, id: Uuid) -> Result<(),
             if store.ownership().get(id).is_some() {
                 return Err(WorkerError::Execution);
             }
-            Ok(
-                retired::root(store.data_dir(), store.data_identity).and_then(|root| {
-                    retired::stale(
-                        root,
-                        id,
-                        ino,
-                        runtime.as_deref(),
-                        Duration::ZERO,
-                        SystemTime::now(),
-                    )
-                }),
-            )
+            Ok(checked.stale(
+                store.data_dir(),
+                store.data_identity,
+                ino,
+                Duration::ZERO,
+                SystemTime::now(),
+            ))
         })
         .await??
         .ok_or(ExecError::Verify("preparation replaced"))?;

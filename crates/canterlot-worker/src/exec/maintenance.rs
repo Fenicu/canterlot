@@ -3,7 +3,7 @@
 
 use std::{
     fs, io,
-    os::unix::{fs::FileTypeExt, net::UnixStream},
+    os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
@@ -13,7 +13,6 @@ use uuid::Uuid;
 /// Каталог исполнения, оставшийся от прерванного запуска.
 pub(crate) struct StaleExecution {
     pub id: Uuid,
-    pub dir: PathBuf,
     pub inode: u64,
     pub staged: bool,
 }
@@ -57,7 +56,6 @@ pub(crate) fn stale_executions(
         if staged.is_some() || old {
             stale.push(StaleExecution {
                 id,
-                dir: entry.path(),
                 inode: entry.ino(),
                 staged: staged.is_some(),
             });
@@ -107,7 +105,7 @@ pub(super) fn stage_stale(
     execution: &StaleExecution,
     data: &Path,
     identity: (u64, u64),
-    runtime: Option<&Path>,
+    checked: Option<super::retired::Checked>,
     timeout: Duration,
     now: SystemTime,
 ) -> io::Result<Option<super::retired::Batch>> {
@@ -121,20 +119,9 @@ pub(super) fn stage_stale(
         }
         return super::retired::resume(root, name);
     }
-    super::retired::stale(root, execution.id, execution.inode, runtime, timeout, now)
-}
-
-pub(super) fn remove_stale_socket(
-    id: Uuid,
-    runtime: Option<&Path>,
-    executions: &Path,
-) -> io::Result<()> {
-    if fs::symlink_metadata(executions.join(id.to_string()))
-        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
-    {
-        super::retired::external_socket(runtime, id, true)?;
-    }
-    Ok(())
+    checked
+        .ok_or(io::ErrorKind::InvalidData)?
+        .stale(data, identity, execution.inode, timeout, now)
 }
 
 /// В тестовой сборке уборка не имеет права трогать общий каталог сокетов.
@@ -172,16 +159,6 @@ pub(super) fn socket_path(runtime_dir: Option<&Path>, executions: &Path, id: Uui
         || executions.join(id.to_string()).join("ipc.sock"),
         |runtime| runtime.join("canterlot").join(format!("{id}.sock")),
     )
-}
-
-pub(super) fn is_live_socket(path: &Path) -> bool {
-    match UnixStream::connect(path) {
-        Ok(_) => true,
-        Err(error) => !matches!(
-            error.kind(),
-            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-        ),
-    }
 }
 
 /// Рабочая копия со сборкой, которая не писала дольше наименьшего срока уборки.
@@ -675,8 +652,8 @@ mod tests {
 
     use super::{
         Grade, TRASH_DIR, build_candidates, ensure_test_runtime_allowed, lock_build, purge_trash,
-        remove_stale_socket, stage_build, stage_stale, stale_build_units, stale_executions,
-        stale_sockets, target_in_use, trash_root,
+        stage_build, stage_stale, stale_build_units, stale_executions, stale_sockets,
+        target_in_use, trash_root,
     };
 
     fn old(path: &Path) {
@@ -1441,8 +1418,8 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
     }
 
-    #[test]
-    fn sweep_removes_only_stale_runtime_state() {
+    #[tokio::test]
+    async fn sweep_removes_only_stale_runtime_state() {
         let root = tempfile::Builder::new()
             .prefix("cl-")
             .tempdir_in("/tmp")
@@ -1524,6 +1501,13 @@ mod tests {
         let records = [released, unreleased, released_dir_record];
         let executions_stale = stale_executions(&data, timeout, now).unwrap();
         let sockets_stale = stale_sockets(&data, Some(&runtime)).unwrap();
+        use std::os::unix::fs::MetadataExt;
+        let meta = fs::metadata(&data).unwrap();
+        let identity = (meta.dev(), meta.ino());
+        let capture = |id| {
+            crate::exec::retired::Candidate::capture(&data, identity, Some(runtime.clone()), id)
+                .unwrap()
+        };
         for execution in executions_stale {
             if records
                 .iter()
@@ -1531,16 +1515,12 @@ mod tests {
             {
                 continue;
             }
-            use std::os::unix::fs::MetadataExt;
-            let meta = fs::metadata(&data).unwrap();
-            if let Ok(Some(batch)) = stage_stale(
-                &execution,
-                &data,
-                (meta.dev(), meta.ino()),
-                Some(&runtime),
-                timeout,
-                now,
-            ) {
+            let Ok(checked) = capture(execution.id).probe().await else {
+                continue;
+            };
+            if let Some(batch) =
+                stage_stale(&execution, &data, identity, Some(checked), timeout, now).unwrap()
+            {
                 batch.purge().unwrap();
             }
         }
@@ -1552,7 +1532,9 @@ mod tests {
             if unreleased {
                 continue;
             }
-            let _ = remove_stale_socket(id, Some(&runtime), &executions);
+            if let Ok(checked) = capture(id).probe().await {
+                checked.remove_orphan(&data, identity).unwrap();
+            }
         }
 
         assert!(!socket(&sockets, stale_socket).exists());

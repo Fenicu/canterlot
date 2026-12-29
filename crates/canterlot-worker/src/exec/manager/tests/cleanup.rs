@@ -246,7 +246,13 @@ async fn detached_tree_survives_compaction_and_cleanup_never_retargets_its_old_n
     let candidate = Candidate::inspect(&data, identity, runtime, &owner)
         .unwrap()
         .unwrap();
-    let detached = candidate.claim(&data, identity, &owner).unwrap().unwrap();
+    let detached = candidate
+        .probe()
+        .await
+        .unwrap()
+        .claim(&data, identity, &owner)
+        .unwrap()
+        .unwrap();
     assert!(!dir.exists());
     store
         .ownership_mut()

@@ -232,6 +232,10 @@ impl OwnershipStore {
         result
     }
 
+    pub(crate) fn ids(&self) -> std::collections::HashSet<Uuid> {
+        self.latest.keys().copied().collect()
+    }
+
     pub fn get(&self, execution_id: Uuid) -> Option<&Ownership> {
         self.latest.get(&execution_id)
     }

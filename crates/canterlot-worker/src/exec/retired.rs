@@ -68,12 +68,16 @@ pub(crate) fn bin_name(id: Uuid, generation: u64) -> String {
     format!(".retired-{id}-{generation}")
 }
 
-pub(super) fn root(data: &Path, identity: (u64, u64)) -> io::Result<OwnedFd> {
+fn data_root(data: &Path, identity: (u64, u64)) -> io::Result<OwnedFd> {
     let fd = nofollow::open_dir(data)?;
     let st = fstat(&fd)?;
     check((st.st_dev, st.st_ino) == identity && st.st_mode & 0o077 == 0)?;
     owned(&fd)?;
-    child(&fd, "executions")
+    Ok(fd)
+}
+
+pub(super) fn root(data: &Path, identity: (u64, u64)) -> io::Result<OwnedFd> {
+    child(&data_root(data, identity)?, "executions")
 }
 
 /// Вложенный каталог проверяется по уже открытому дескриптору. Ссылка удаляется
@@ -173,36 +177,83 @@ fn stage(root: OwnedFd, dir: OwnedFd, id: Uuid, generation: u64) -> io::Result<B
     Ok(Batch { root, name, bin })
 }
 
-fn socket(parent: &OwnedFd, name: &str, remove: bool) -> io::Result<()> {
-    let Some(stat) = optional(statat(parent, name, AtFlags::SYMLINK_NOFOLLOW).map_err(Into::into))?
-    else {
-        return Ok(());
-    };
-    check(
-        FileType::from_raw_mode(stat.st_mode) == FileType::Socket
-            && stat.st_uid == rustix::process::geteuid().as_raw(),
-    )?;
-    let path = PathBuf::from(format!("/proc/self/fd/{}/{name}", parent.as_raw_fd()));
-    check(!maintenance::is_live_socket(&path))?;
-    if remove {
-        check(statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?.st_ino == stat.st_ino)?;
-        unlinkat(parent, name, AtFlags::empty())?;
-    }
-    Ok(())
+/// Открытый inode не может достаться новому сокету до конца проверки.
+struct Socket {
+    parent: OwnedFd,
+    name: String,
+    file: OwnedFd,
 }
 
-pub(super) fn external_socket(runtime: Option<&Path>, id: Uuid, remove: bool) -> io::Result<()> {
+impl Socket {
+    fn open(parent: &OwnedFd, name: String) -> io::Result<Option<Self>> {
+        let Some(file) = optional(
+            openat(
+                parent,
+                name.as_str(),
+                OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(Into::into),
+        )?
+        else {
+            return Ok(None);
+        };
+        owned(&file)?;
+        check(
+            FileType::from_raw_mode(fstat(&file)?.st_mode) == FileType::Socket
+                && mount(parent)? == mount(&file)?,
+        )?;
+        Ok(Some(Self {
+            parent: parent.try_clone()?,
+            name,
+            file,
+        }))
+    }
+
+    async fn refused(&self) -> bool {
+        let path = format!("/proc/self/fd/{}/{}", self.parent.as_raw_fd(), self.name);
+        matches!(tokio::time::timeout(Duration::from_secs(1),tokio::net::UnixStream::connect(path)).await,
+            Ok(Err(error)) if error.kind()==io::ErrorKind::ConnectionRefused)
+    }
+
+    fn remove(&self) -> io::Result<()> {
+        check(
+            statat(&self.parent, self.name.as_str(), AtFlags::SYMLINK_NOFOLLOW)?.st_ino
+                == inode(&self.file)?,
+        )?;
+        unlinkat(&self.parent, self.name.as_str(), AtFlags::empty())?;
+        Ok(())
+    }
+}
+
+fn external_socket(runtime: Option<&Path>, id: Uuid) -> io::Result<Option<Socket>> {
     if let Some(runtime) = runtime
         && let Some(base) = optional(nofollow::open_dir(runtime).map_err(Into::into))?
-        && let Some(sockets) = optional(child(&base, "canterlot"))?
+        && let Some(parent) = optional(child(&base, "canterlot"))?
     {
-        socket(&sockets, &format!("{id}.sock"), remove)?;
+        return Socket::open(&parent, format!("{id}.sock"));
     }
-    Ok(())
+    Ok(None)
+}
+
+fn inner_socket(dir: Option<&OwnedFd>) -> io::Result<Option<Socket>> {
+    dir.map(|fd| Socket::open(fd, "ipc.sock".into()))
+        .transpose()
+        .map(Option::flatten)
+}
+
+fn same(a: Option<&OwnedFd>, b: Option<&OwnedFd>) -> io::Result<()> {
+    match (a, b) {
+        (Some(a), Some(b)) => check(inode(a)? == inode(b)? && mount(a)? == mount(b)?),
+        (None, None) => Ok(()),
+        _ => Err(io::ErrorKind::InvalidData.into()),
+    }
 }
 
 pub(super) struct Candidate {
-    root: OwnedFd,
+    root: Option<OwnedFd>,
+    external: Option<Socket>,
+    inner: Option<Socket>,
     dir: Option<OwnedFd>,
     id: Uuid,
     generation: u64,
@@ -228,11 +279,17 @@ impl Candidate {
                 && Path::new(&record.exec_dir) == path
                 && Path::new(&record.ipc_socket) == expected,
         )?;
-        let Some(root) = optional(root(data, identity))? else {
-            return Ok(None);
-        };
-        let dir = optional(child(&root, &record.execution_id))?;
-        if let Some(fd) = &dir {
+        let mut candidate = Self::capture(data, identity, runtime, id)?;
+        candidate.generation = record.generation;
+        if candidate.dir.is_none() && candidate.external.is_none() {
+            let Some(parent) = &candidate.root else {
+                return Ok(None);
+            };
+            if optional(child(parent, &bin_name(id, record.generation)))?.is_none() {
+                return Ok(None);
+            }
+        }
+        if let Some(fd) = &candidate.dir {
             // Старый remove_dir_all мог уже удалить спецификацию. Если она осталась,
             // противоречие блокирует уборку; выбирать путь по ней нельзя.
             if let Some(file) = optional(nofollow::open_file(fd, "spec.toml").map_err(Into::into))?
@@ -249,16 +306,78 @@ impl Candidate {
                         && spec.ipc_socket.unwrap_or_else(|| path.join("ipc.sock")) == expected,
                 )?;
             }
-            socket(fd, "ipc.sock", false)?;
-            check(procfs::find_supervisor(&path).is_none())?;
         }
-        Ok(Some(Self {
+        Ok(Some(candidate))
+    }
+
+    pub(super) fn capture(
+        data: &Path,
+        identity: (u64, u64),
+        runtime: Option<PathBuf>,
+        id: Uuid,
+    ) -> io::Result<Self> {
+        let root = optional(child(&data_root(data, identity)?, "executions"))?;
+        let dir = execution(root.as_ref(), id)?;
+        if dir.is_some() {
+            check(
+                procfs::find_supervisor(&data.join("executions").join(id.to_string())).is_none(),
+            )?;
+        }
+        Ok(Self {
+            external: external_socket(runtime.as_deref(), id)?,
+            inner: inner_socket(dir.as_ref())?,
             root,
             dir,
             id,
-            generation: record.generation,
+            generation: 0,
             runtime,
-        }))
+        })
+    }
+
+    /// Проверка доступности всегда вне хранилища и блокировки регистрации.
+    /// Таймаут и неоднозначный результат оставляют каталог до следующей уборки.
+    pub(super) async fn probe(self) -> io::Result<Checked> {
+        for socket in [&self.inner, &self.external].into_iter().flatten() {
+            check(socket.refused().await)?;
+        }
+        Ok(Checked(self))
+    }
+}
+
+fn execution(root: Option<&OwnedFd>, id: Uuid) -> io::Result<Option<OwnedFd>> {
+    root.map(|fd| optional(child(fd, &id.to_string())))
+        .transpose()
+        .map(Option::flatten)
+}
+
+pub(super) struct Checked(Candidate);
+
+impl Checked {
+    fn verify(&self, data: &Path, identity: (u64, u64)) -> io::Result<()> {
+        let saved = &self.0;
+        let current = optional(child(&data_root(data, identity)?, "executions"))?;
+        same(current.as_ref(), saved.root.as_ref())?;
+        let now = execution(current.as_ref(), saved.id)?;
+        same(now.as_ref(), saved.dir.as_ref())?;
+        let inner = inner_socket(now.as_ref())?;
+        let external = external_socket(saved.runtime.as_deref(), saved.id)?;
+        same(
+            inner.as_ref().map(|s| &s.file),
+            saved.inner.as_ref().map(|s| &s.file),
+        )?;
+        same(
+            external.as_ref().map(|s| &s.file),
+            saved.external.as_ref().map(|s| &s.file),
+        )
+    }
+
+    pub(super) fn remove_orphan(self, data: &Path, identity: (u64, u64)) -> io::Result<()> {
+        self.verify(data, identity)?;
+        check(self.0.dir.is_none())?;
+        if let Some(socket) = self.0.external {
+            socket.remove()?;
+        }
+        Ok(())
     }
 
     pub(super) fn claim(
@@ -267,44 +386,50 @@ impl Candidate {
         identity: (u64, u64),
         record: &Ownership,
     ) -> io::Result<Option<Batch>> {
-        let current = root(data, identity)?;
-        check(inode(&current)? == inode(&self.root)? && mount(&current)? == mount(&self.root)?)?;
-        check(procfs::exited(
-            record.supervisor_pid,
-            record.supervisor_start_ticks,
-        ))?;
-        let now = optional(child(&current, &self.id.to_string()))?;
-        check(now.as_ref().map(inode).transpose()? == self.dir.as_ref().map(inode).transpose()?)?;
-        if let Some(dir) = &self.dir {
-            socket(dir, "ipc.sock", false)?;
+        self.verify(data, identity)?;
+        let saved = self.0;
+        check(
+            saved.generation != 0
+                && saved.generation == record.generation
+                && record.execution_id == saved.id.to_string()
+                && record.phase == OwnershipPhase::Released as i32
+                && procfs::exited(record.supervisor_pid, record.supervisor_start_ticks),
+        )?;
+        if let Some(socket) = saved.external {
+            socket.remove()?;
         }
-        external_socket(self.runtime.as_deref(), self.id, true)?;
-        if let Some(dir) = self.dir {
-            stage(self.root, dir, self.id, self.generation).map(Some)
+        let Some(root) = saved.root else {
+            return Ok(None);
+        };
+        if let Some(dir) = saved.dir {
+            stage(root, dir, saved.id, saved.generation).map(Some)
         } else {
-            resume(self.root, bin_name(self.id, self.generation))
+            resume(root, bin_name(saved.id, saved.generation))
         }
     }
-}
 
-pub(super) fn stale(
-    root: OwnedFd,
-    id: Uuid,
-    expected: u64,
-    runtime: Option<&Path>,
-    age: Duration,
-    now: SystemTime,
-) -> io::Result<Option<Batch>> {
-    let dir = child(&root, &id.to_string())?;
-    let meta = File::from(dir.try_clone()?).metadata()?;
-    if meta.ino() != expected
-        || !now
-            .duration_since(meta.modified()?)
-            .is_ok_and(|elapsed| elapsed > age)
-    {
-        return Ok(None);
+    pub(super) fn stale(
+        self,
+        data: &Path,
+        identity: (u64, u64),
+        expected: u64,
+        age: Duration,
+        now: SystemTime,
+    ) -> io::Result<Option<Batch>> {
+        self.verify(data, identity)?;
+        let saved = self.0;
+        let (Some(root), Some(dir)) = (saved.root, saved.dir) else {
+            return Ok(None);
+        };
+        let meta = File::from(dir.try_clone()?).metadata()?;
+        if saved.generation != 0
+            || meta.ino() != expected
+            || !now
+                .duration_since(meta.modified()?)
+                .is_ok_and(|elapsed| elapsed > age)
+        {
+            return Ok(None);
+        }
+        stage(root, dir, saved.id, 0).map(Some)
     }
-    socket(&dir, "ipc.sock", false)?;
-    external_socket(runtime, id, false)?;
-    stage(root, dir, id, 0).map(Some)
 }
