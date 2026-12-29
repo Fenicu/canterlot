@@ -212,3 +212,23 @@ async fn duplicate_active_login_cannot_overtake_the_result() {
 async fn late_cancel_cannot_overtake_the_result() {
     stalled_login(false).await;
 }
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn finished_id_cannot_restart_after_the_attempt_task_has_exited() {
+    use crate::adapter::opencode::login::{Login, Started};
+    let root = tempfile::tempdir().unwrap();
+    let login = Login::new();
+    let id = Uuid::now_v7().to_string();
+    let _cancel = login.begin_test_attempt(&id);
+    login.complete_test_attempt(&id);
+    let cfg = crate::config::OpenCodeConfig {
+        executable: root.path().join("absent"),
+        ..Default::default()
+    };
+    let repeated = login.request(&id, cfg, root.path().to_path_buf());
+    assert!(matches!(repeated, Started::Running(Some(state)) if state.state == "complete"));
+    let current = login.connect().current.unwrap();
+    assert_eq!(current.request_id, id);
+    assert_eq!(current.state.state, "complete");
+}
