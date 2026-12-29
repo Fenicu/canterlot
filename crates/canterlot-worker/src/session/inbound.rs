@@ -488,15 +488,10 @@ impl Inbound<'_, '_> {
                 // Накопительная квитанция после переподключения может
                 // опередить отправку на новом потоке. Уже выданный диапазон
                 // заведомо записан, иначе нужен свежий конец именно этого CJ.
-                if ack.up_to_seq >= *self.next_seq {
-                    let cursor = self
-                        .store
-                        .call(|slot| Ok(store_mut(slot)?.cj_cursor()?))
-                        .await
-                        .map_err(at("cj_ack_cursor"))?;
-                    if cursor.journal_id != self.journal_id || ack.up_to_seq > cursor.last_seq {
-                        return Err(failure("cj_ack_range", WorkerError::Protocol));
-                    }
+                if ack.up_to_seq >= *self.next_seq
+                    && !self.store.covers_cj_ack(self.journal_id, ack.up_to_seq)
+                {
+                    return Err(failure("cj_ack_range", WorkerError::Protocol));
                 }
                 let after = ack
                     .up_to_seq

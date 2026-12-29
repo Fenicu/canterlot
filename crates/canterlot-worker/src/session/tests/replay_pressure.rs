@@ -33,7 +33,7 @@ async fn cumulative_ack_during_blocked_store_keeps_both_streams_moving() {
         })),
     }
     .encode_to_vec();
-    cj.append_batch(&vec![body.as_slice(); 2050]).unwrap();
+    cj.append_batch(&vec![body.as_slice(); 2049]).unwrap();
     drop(cj);
     let worker = Worker::new(hub.config.clone(), WorkerStore::open(&path).unwrap());
     let client = worker.store.client();
@@ -56,6 +56,22 @@ async fn cumulative_ack_during_blocked_store_keeps_both_streams_moving() {
     .await
     .unwrap();
     assert_eq!(end, 2048);
+    // Последнее событие добавлено уже после Hello, за полным окном отправки.
+    let grown = client
+        .call(|slot| {
+            Ok(
+                store_mut(slot)?.append_cj_fact(record_body::Body::CommandRejected(
+                    CommandRejected {
+                        command_id: Uuid::now_v7().to_string(),
+                        dispatch_attempt: 1,
+                        reason: "busy".into(),
+                    },
+                ))?,
+            )
+        })
+        .await
+        .unwrap();
+    assert_eq!(grown, 2050);
     let (entered, blocked) = tokio::sync::oneshot::channel();
     let (release, held) = std::sync::mpsc::channel();
     let blocker = tokio::spawn(client.call(move |_| {
@@ -81,7 +97,7 @@ async fn cumulative_ack_during_blocked_store_keeps_both_streams_moving() {
     // Следующий пульс доказывает, что цикл прочитал и команду, и квитанцию за ней.
     let progress = timeout(Duration::from_secs(3), async {
         loop {
-            if let Observed::Control(frame) = hub.event().await
+            if let Some(Observed::Control(frame)) = hub.events.recv().await
                 && let Some(Up::Heartbeat(next)) = frame.msg
                 && next.seq > seq
             {
