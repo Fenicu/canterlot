@@ -1497,6 +1497,18 @@ async fn supervised_native_start(pool: PgPool, manual: bool) -> OwnerInput {
         .await
         .expect("background native start")
     };
+    // Коммит started предшествует передаче в канал. Ждём именно кадр Start.
+    let start = timeout(WAIT, async {
+        loop {
+            let frame = next_down(&mut f.peer).await;
+            assert!(!is_input_frame(frame.msg.as_ref()));
+            if let Some(start) = starts(vec![frame]).pop() {
+                break start;
+            }
+        }
+    })
+    .await
+    .expect("native Start on the control stream");
     let end = marker(f, conversation);
     let frames = drain_until_marker(&mut f.peer, end).await;
     assert!(
@@ -1504,7 +1516,7 @@ async fn supervised_native_start(pool: PgPool, manual: bool) -> OwnerInput {
             .iter()
             .all(|frame| !is_input_frame(frame.msg.as_ref()))
     );
-    let [start]: [pb::Command; 1] = starts(frames).try_into().expect("single native Start");
+    assert!(starts(frames).is_empty(), "duplicate native Start");
     let start_operation = sqlx::query_scalar(
         "select operation_id from go_native_reservations where conversation_id=$1 and start_anchor",
     )
@@ -1524,6 +1536,21 @@ async fn supervised_native_start(pool: PgPool, manual: bool) -> OwnerInput {
         })
         .await
         .expect("sibling failure observed");
+        timeout(WAIT, async {
+            while canterlot_hub::singleton::down_services(&f.pool).contains(&"scheduler") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("scheduler did not recover");
+        let state: String = sqlx::query_scalar(
+            "select state from go_native_delegate_tasks where conversation_id=$1",
+        )
+        .bind(conversation)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, "pending", "sibling crash interrupted native startup");
     }
     OwnerInput {
         worker,

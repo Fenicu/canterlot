@@ -3526,7 +3526,7 @@ async fn sweep_progress_both() -> TestResult {
 }
 
 #[cfg(feature = "testkit")]
-async fn supervised_admission(crash: bool) -> TestResult {
+async fn supervised_admission(crash: bool, lose_lock: bool) -> TestResult {
     use crate::background::tests::{arm, reached};
 
     let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
@@ -3567,6 +3567,23 @@ async fn supervised_admission(crash: bool) -> TestResult {
         wait_state(&f.pool, run_id, "started").await;
     } else {
         assert!(is_admitting(&run_id));
+        if lose_lock {
+            let terminated: bool = sqlx::query_scalar(
+                "select pg_terminate_backend(pid) from pg_locks where locktype='advisory' and granted
+                 and database=(select oid from pg_database where datname=current_database())
+                 and classid::bigint=((hashtextextended('canterlot:scheduler',0)>>32)&4294967295)
+                 and objid::bigint=(hashtextextended('canterlot:scheduler',0)&4294967295)
+                 and objsubid=1",
+            )
+            .fetch_one(&f.pool)
+            .await?;
+            assert!(terminated);
+            reached(&mut entry, 2).await;
+            assert!(
+                !is_admitting(&run_id),
+                "orphan admission after leader change"
+            );
+        }
     }
     stop.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(5), task).await??;
@@ -3582,13 +3599,13 @@ async fn supervised_admission(crash: bool) -> TestResult {
 #[cfg(feature = "testkit")]
 #[tokio::test]
 async fn supervised_admission_recovers_lease_after_child_panic() -> TestResult {
-    supervised_admission(true).await
+    supervised_admission(true, false).await
 }
 
 #[cfg(feature = "testkit")]
 #[tokio::test]
 async fn supervised_admission_drops_guard_before_stop_returns() -> TestResult {
-    supervised_admission(false).await
+    supervised_admission(false, false).await
 }
 
 #[tokio::test]
@@ -3679,4 +3696,10 @@ async fn sibling_admission_panic_preserves_precheck_reply() -> TestResult {
         1
     );
     Ok(())
+}
+
+#[cfg(feature = "testkit")]
+#[tokio::test]
+async fn supervised_admission_drops_guard_on_leadership_loss() -> TestResult {
+    supervised_admission(false, true).await
 }
