@@ -66,7 +66,7 @@ async fn startup_trials(pool: &PgPool) -> Result {
     Ok(())
 }
 
-async fn managed(pool: &PgPool, ready: bool) -> Result {
+fn managed_report(ready: bool) -> GoDeclarations {
     let mut report = declarations();
     for (idx, harness) in ["opencode", "pi"].into_iter().enumerate() {
         let src = &report.sources[idx];
@@ -97,6 +97,11 @@ async fn managed(pool: &PgPool, ready: bool) -> Result {
             },
         });
     }
+    report
+}
+
+async fn managed(pool: &PgPool, ready: bool) -> Result {
+    let report = managed_report(ready);
     let mut tx = db::begin(pool).await?;
     let at = sqlx::query_scalar("select clock_timestamp()")
         .fetch_one(&mut *tx)
@@ -298,5 +303,123 @@ async fn recent_uncertain_opencode_and_possible_dispatch_block_recovery(pool: Pg
     .await?;
     blocked(&preview(&owner, "recovery").await, "recovery_work");
     confirm(&owner, &view, "unclaimed", true, 409).await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn recovered_activation_refuses_restored_managed_pi(pool: PgPool) -> Result {
+    use crate::{
+        go_named::{self, AuthorizedGoChoice, GoPricing, NamedError},
+        go_policy::{NamedPolicyOrigin, NamedTurnContext},
+        session_tools::go_selection::{AccountIntent, Actor},
+    };
+    let (hub, scheduler, owner, _dir, mut link) = setup(&pool, false, false).await?;
+    let old = connect(&hub, LEGACY, Some("owner"), true).await?;
+    let view = preview(&owner, "recovery").await;
+    confirm(&owner, &view, "recover", true, 200).await;
+    age_round(&pool).await?;
+    scheduled(&hub, &scheduler, &mut link, &["main"]).await?;
+    restart::retire(&hub, &owner, &link, "other", Uuid::now_v7()).await?;
+    restart::retire(&hub, &owner, &old, "owner", Uuid::now_v7()).await?;
+
+    // После снятия usage_source обнаружение возвращает тот же профиль
+    // в управляемый каталог. Согласия на нативную связь ещё нет.
+    let mut report = pi_report(&hub, &link);
+    report.go_native_catalog.as_mut().unwrap().entries.clear();
+    report.go_declarations = Some(managed_report(true));
+    report.max_attachment_bytes = canterlot_proto::limits::MAX_ATTACHMENT_BYTES;
+    report.max_attachments_per_input = canterlot_proto::limits::MAX_ATTACHMENTS_PER_INPUT as u32;
+    publish_source(&hub, &link, report).await?;
+    sqlx::query("update owners set spawn_whitelist=$2,spawn_whitelist_revision=1 where id=$1")
+        .bind(OWNER)
+        .bind(json!([{"harness":"pi","model":MODEL}]))
+        .execute(&pool)
+        .await?;
+    scheduled(&hub, &scheduler, &mut link, &[B]).await?;
+    assert_eq!(history(&pool).await?, (3, 1, 1, 1));
+    let eligible: bool = sqlx::query_scalar(
+        "select exists(select from go_usage_snapshots where account='secondary' and poll_kind='named'
+            and rolling_percent=21 and weekly_percent=22 and monthly_percent=23)
+         and not exists(select from go_native_owner_approvals)",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert!(eligible);
+    let launch = go_declarations::load_launch_set_in_tx(
+        &mut *pool.acquire().await?,
+        OWNER,
+        SOURCE,
+        link.id,
+        RESTORE,
+        "pi",
+        B,
+    )
+    .await?
+    .unwrap();
+    assert_eq!(launch.account_revision, 1);
+    let choice = AuthorizedGoChoice::new(
+        OWNER,
+        SOURCE,
+        "pi",
+        B,
+        launch.profile_id,
+        launch.binding_revision,
+        launch.account_revision,
+        launch.catalog_generation,
+        MODEL,
+        GoPricing::Paid,
+    );
+    let response = owner
+        .send(
+            Method::POST,
+            "/api/v1/conversations",
+            Some("explicit-managed"),
+            Some(json!({
+                "machine_id":SOURCE,"harness":"pi","model":MODEL,"effort":"low",
+                "workdir":"/tmp/synthetic","permission_mode":"bypass","start":true,
+                "instruction_profile":"clean","go_intent":{"kind":"explicit","account":B}
+            })),
+        )
+        .await;
+    let body: Value = response.json();
+    assert_eq!(response.status.as_u16(), 422, "{body}");
+    assert_eq!(body["error"]["code"], "no_executor_available", "{body}");
+
+    // Ранее выбранный точный профиль также проверяется при привязке чата.
+    let chat = testkit::seed_conversation(&pool, OWNER, SOURCE).await;
+    sqlx::query("update conversations set harness='pi',model=$2 where id=$1")
+        .bind(chat)
+        .bind(MODEL)
+        .execute(&pool)
+        .await?;
+    let mut tx = db::begin(&pool).await?;
+    let turn = NamedTurnContext::placement(
+        OWNER,
+        Actor::Owner,
+        NamedPolicyOrigin::NewChat,
+        &AccountIntent::Explicit(B.into()),
+        None,
+    )?;
+    let ctx = crate::go_owner::named_context(&mut tx, &hub.registry, SOURCE, hub.limits.stale_after)
+        .await?
+        .with_turn(Some(turn));
+    let now = sqlx::query_scalar("select clock_timestamp()")
+        .fetch_one(&mut *tx)
+        .await?;
+    let result = go_named::bind_chat_in_tx(&mut tx, OWNER, chat, &choice, now, &ctx).await;
+    assert!(
+        matches!(result, Err(NamedError::PairConflict("native_recovery"))),
+        "{result:?}"
+    );
+    let untouched: bool = sqlx::query_scalar(
+        "select not exists(select from go_chat_bindings)
+         and not exists(select from quota_turn_assignments)
+         and not exists(select from quota_dispatch_assignments)
+         and not exists(select from commands) and not exists(select from executions)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    assert!(untouched);
+    assert!(link.commands.is_empty());
     Ok(())
 }
