@@ -392,6 +392,10 @@ grep -qF 'fixture advisories' "$gadir/advisories.log" || fail 'нет журна
 run 0 "${ga_env[@]}" bash "$ga/scripts/gate.sh" --runner local --rerun-failed
 grep -qx 'advisories_exit=0' "$gaatt" || fail 'успех проверки не попал в аттестацию'
 [[ ! -s "$tmp/advisory-calls" ]] || fail 'повторно запущены прошедшие шаги'
+# Успех в эти же сутки переиспользуется даже при недоступности OSV.
+run 0 "${ga_env[@]}" FAKE_ADVISORIES=2 bash "$ga/scripts/gate.sh" --runner local --rerun-failed --no-attest
+sed -i 's/^advisories_day.*/advisories_day\t2000-01-01/' "$gadir/state.tsv"
+run 1 "${ga_env[@]}" FAKE_ADVISORIES=2 bash "$ga/scripts/gate.sh" --runner local --rerun-failed --no-attest
 # Старый или неполный результат нельзя принять за успех при перезапуске.
 sed -i '/^advisories_exit/d' "$gadir/state.tsv"
 run 1 "${ga_env[@]}" FAKE_ADVISORIES=1 bash "$ga/scripts/gate.sh" --runner local --rerun-failed --no-attest
@@ -1335,6 +1339,7 @@ job_cases=(
     'sed -i "/^seams\t/d" state.tsv|швы'
     'sed -i "s/^npm_ci_exit\t0/npm_ci_exit\t1/" state.tsv|npm_ci_exit=1'
     'sed -i "s/^npm_ci_exit\t0/npm_ci_exit\tskipped/" state.tsv|npm_ci_exit=skipped'
+    'printf "advisories_exit\t1\n" >>state.tsv|advisories_exit'
     'sed -i "/^advisories_exit/d" state.tsv|advisories_exit'
     'sed -i "s/^advisories_exit\t0/advisories_exit\t2/" state.tsv|advisories_exit=2'
     'sed -i "s/^check_exit\t0/check_exit\t100/" state.tsv|check_exit=100'

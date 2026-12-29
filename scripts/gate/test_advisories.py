@@ -40,7 +40,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         }))
         self.rule = dict(ecosystem="crates.io", name="example", version="1.2.3",
                          id="RUSTSEC-2026-0001", accepted="2026-01-01",
-                         review="2026-02-01", reason="Только для сборки документации.")
+                         review="2026-01-31", reason="Только для сборки документации.")
         self.hits = {"example": ["RUSTSEC-2026-0001"]}
         self.sent = set()
 
@@ -74,6 +74,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
         self.check(0, [self.rule])
         self.hits["@scope/dev"] = ["GHSA-2222-3333-4444"]
         self.assertIn("GHSA-2222-3333-4444", self.check(1, [self.rule]))
+
+    def test_invalid_or_stale_exception(self):
+        self.check(2, [{**self.rule, "review": "2026-02-01"}])
+        self.check(2, [self.rule, self.rule])
+        self.check(2, [{**self.rule, "reason": " "}])
+        self.hits.clear()
+        self.assertIn("stale", self.check(1, [self.rule]))
 
     def test_mismatch(self):
         for key, changed in dict(ecosystem="npm", name="other", version="1.2.4",
