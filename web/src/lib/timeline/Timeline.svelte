@@ -593,7 +593,7 @@
   async function jumpToLatest(): Promise<void> {
     const reload = !feed && chat.timeline.tailDetached;
     if (!reload) {
-      if (!feed) chat.beginNavigation?.();
+      if (!feed) chat.beginNavigation?.('tail');
       held = null;
       controller?.jumpToBottom();
       return;

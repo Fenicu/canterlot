@@ -43,7 +43,16 @@ async function openChat(page: Page) {
   await expect(feed).toHaveAttribute('data-loaded', '100');
   await expect.poll(() => hub.subscribed(scope)).toBe(true);
 
-  async function resume() {
+  async function resume(duringSnapshot?: () => Promise<void>) {
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<void>();
+    if (duringSnapshot) {
+      await page.route(`**/conversations/${id}/snapshot*`, async (route) => {
+        started.resolve();
+        await pending.promise;
+        await route.fallback();
+      });
+    }
     await page.evaluate(() => {
       Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
       Object.defineProperty(document, 'hidden', { configurable: true, value: true });
@@ -58,6 +67,11 @@ async function openChat(page: Page) {
       Reflect.deleteProperty(document, 'hidden');
       document.dispatchEvent(new Event('visibilitychange'));
     });
+    if (duringSnapshot) {
+      await started.promise;
+      try { await duringSnapshot(); }
+      finally { pending.resolve(); }
+    }
     await expect.poll(() => hub.subscribed(scope)).toBe(true);
     hub.append(scope, {
       kind: 'block_delta', conversation_id: id,
@@ -84,14 +98,57 @@ async function openChat(page: Page) {
   return { feed, resume, other, delayRestore };
 }
 
+async function searchHistory(page: Page) {
+  await page.getByRole('button', { name: 'Меню сессии' }).click();
+  await page.getByRole('menuitem', { name: 'Искать в этой сессии' }).click();
+  await page.getByRole('searchbox', { name: 'Поиск по сообщениям' }).fill('Подсолнух');
+  await page.locator('[data-search-hit]').click();
+}
+
+for (const returning of [false, true]) {
+  test(`запоздалый снимок сохраняет ${returning ? 'возврат вниз' : 'переход из поиска'}`, async ({ page }) => {
+    const { feed, resume } = await openChat(page);
+    const target = feed.getByText('Подсолнух', { exact: true });
+    const latest = page.getByRole('button', { name: 'К последним сообщениям' });
+    if (returning) {
+      await searchHistory(page);
+      await expect(target).toBeInViewport();
+    }
+    const started = Promise.withResolvers<void>();
+    const pending = Promise.withResolvers<void>();
+    const queries: string[] = [];
+    await page.route('**/conversations/*/history*', async (route) => {
+      const query = new URL(route.request().url()).searchParams;
+      queries.push(query.get('around') ?? 'tail');
+      started.resolve();
+      await pending.promise;
+      await route.fallback();
+    });
+    try {
+      await resume(async () => {
+        if (returning) await latest.click();
+        else await searchHistory(page);
+        await started.promise;
+      });
+    } finally {
+      pending.resolve();
+    }
+    if (!returning) {
+      await expect(target).toBeInViewport();
+      await expect(feed).not.toHaveAttribute('data-pinned');
+      await latest.click();
+    }
+    await expect(feed.getByText('Начало ответа после возврата')).toBeInViewport();
+    await expect(feed).toHaveAttribute('data-pinned', '');
+    expect(queries).toEqual(returning ? ['tail'] : ['70', 'tail']);
+  });
+}
+
 for (const search of [false, true]) {
   test(`после фона сохраняет место чтения ${search ? 'из поиска' : 'внутри длинного ответа'}`, async ({ page }) => {
     const { feed, resume, delayRestore } = await openChat(page);
     if (search) {
-      await page.getByRole('button', { name: 'Меню сессии' }).click();
-      await page.getByRole('menuitem', { name: 'Искать в этой сессии' }).click();
-      await page.getByRole('searchbox', { name: 'Поиск по сообщениям' }).fill('Подсолнух');
-      await page.locator('[data-search-hit]').click();
+      await searchHistory(page);
       await expect(feed.getByText('Подсолнух', { exact: true })).toBeInViewport();
     }
     const text = feed.getByText(search ? 'Запрос 72' : 'Абзац 23', { exact: true });
