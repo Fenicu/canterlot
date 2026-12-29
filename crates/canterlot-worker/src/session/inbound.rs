@@ -491,8 +491,25 @@ impl Inbound<'_, '_> {
                 if ack.journal_id != self.journal_id {
                     return Err(WorkerError::Protocol);
                 }
-                *self.store_ack = Some(self.store_ack.unwrap_or(0).max(ack.up_to_seq));
-                *self.next_seq = (*self.next_seq).max(ack.up_to_seq.saturating_add(1));
+                if ack.up_to_seq <= *self.received_ack {
+                    self.ignored("cj_ack_stale");
+                    return Ok(());
+                }
+                // Накопительная квитанция после переподключения может
+                // опередить отправку на новом потоке. Уже выданный диапазон
+                // заведомо записан, иначе нужен свежий конец именно этого CJ.
+                if ack.up_to_seq >= *self.next_seq {
+                    let cursor = self
+                        .store
+                        .call(|slot| Ok(store_mut(slot)?.cj_cursor()?))
+                        .await?;
+                    if cursor.journal_id != self.journal_id || ack.up_to_seq > cursor.last_seq {
+                        return Err(WorkerError::Protocol);
+                    }
+                }
+                let after = ack.up_to_seq.checked_add(1).ok_or(WorkerError::Protocol)?;
+                *self.store_ack = Some(ack.up_to_seq);
+                *self.next_seq = (*self.next_seq).max(after);
                 while self
                     .pending_batches
                     .front()
@@ -500,17 +517,15 @@ impl Inbound<'_, '_> {
                 {
                     self.pending_batches.pop_front();
                 }
-                if ack.up_to_seq > *self.received_ack {
-                    *self.received_ack = ack.up_to_seq;
-                    for pending in self.pending_batches.iter_mut() {
-                        pending.deadline = None;
-                        pending.retried = false;
-                    }
-                    if let Some(head) = self.pending_batches.front_mut() {
-                        head.reset(self.config.timers.range_ack);
-                    }
-                    *self.range_outbound = None;
+                *self.received_ack = ack.up_to_seq;
+                for pending in self.pending_batches.iter_mut() {
+                    pending.deadline = None;
+                    pending.retried = false;
                 }
+                if let Some(head) = self.pending_batches.front_mut() {
+                    head.reset(self.config.timers.range_ack);
+                }
+                *self.range_outbound = None;
                 if self
                     .ready_batch
                     .as_ref()
