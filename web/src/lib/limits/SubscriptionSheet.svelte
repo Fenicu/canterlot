@@ -94,6 +94,7 @@
           {/each}
         </div>
       {/if}
+      {#if pair.trial}<p class="block line">Пробный замер показывает остаток. Для запуска с этой подпиской нужна отдельная привязка.</p>{/if}
       {#if pair.subscription}<div class="block"><GoSubscriptionInfo details={pair.subscription} showHarnesses={!single} /></div>
       {:else if pair.reloadMessage}<p class="block line" data-tone="warning">{pair.reloadMessage}</p>{/if}
       {#if pair.poll}

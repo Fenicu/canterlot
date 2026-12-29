@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from 'svelte';
+  import { useGoTrials } from '#lib/go/trials.svelte.js';
+  import type { ListStore } from '#lib/stores/list.svelte.js';
   import { providerBilling, refreshProviderBilling } from '#lib/stores/providerBilling.svelte.js';
   import type { LimitThresholds, ProviderLimits } from '#lib/stores/limits.js';
   import LimitsCards from './LimitsCards.svelte';
@@ -13,11 +15,13 @@
   import type { MachineCatalogSource } from './warnings.js';
 
   let {
+    list,
     providers,
     now,
     thresholds,
     machines = []
   }: {
+    list: Pick<ListStore, 'onLimitsHistoryChanged'>;
     providers: ProviderLimits[];
     now: number;
     thresholds: LimitThresholds;
@@ -29,9 +33,13 @@
   // Лист подробностей нужен только после клика: входной экран не держит его в себе.
   let Sheet = $state<typeof SubscriptionSheet | null>(null);
 
+  const trials = useGoTrials(() =>
+    limitDisplay.loaded && limitDisplay.display.view !== 'hidden' && !limitDisplay.display.hidden.includes('opencode')
+      ? list : null);
   const view = $derived(buildOverview({
     registry: limitDisplay.registry,
     limits: providers,
+    trials: trials.accounts,
     billing: providerBilling.view,
     thresholds,
     display: limitDisplay.display,

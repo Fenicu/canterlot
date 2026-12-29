@@ -22,6 +22,7 @@ import {
 } from '#lib/stores/limits.js';
 import { paymentDate, paymentMarker, type ProviderBillingView } from '#lib/screens/settings/providerBilling.js';
 import { fmt } from '#lib/format/ru.js';
+import type { GoAccountView } from '#lib/go/types.js';
 import type { LimitDisplay, Subscription, WindowId } from './api.js';
 import { orderedSubscriptions } from './display.js';
 import { directPollStale, directPollView, type PairPoll } from './direct.js';
@@ -88,6 +89,7 @@ export interface Pair {
   name: string;
   vendor: string;
   hidden: boolean;
+  trial?: boolean;
   windows: WindowView[];
   /** Есть хоть одно свежее окно. */
   hasData: boolean;
@@ -142,6 +144,7 @@ export interface Overview {
 export interface OverviewInput {
   registry: Subscription[];
   limits: ProviderLimits[];
+  trials?: GoAccountView[];
   billing: ProviderBillingView | null;
   thresholds: LimitThresholds;
   display: LimitDisplay;
@@ -281,10 +284,28 @@ function summaryOf(main: Pair[], note: Note | null, partial: boolean): Summary |
   return { text: `Лимиты в норме · ближе всех ${closest.name}${reset ? `, сброс через ${reset}` : ''}`, tone: 'normal' };
 }
 
+// При смене режима первая же строка хаба вытесняет пробный замер той же пары целиком.
+function trialRows(accounts: GoAccountView[], rows: ProviderLimits[]): ProviderLimits[] {
+  const known = new Set(rows.filter(row => row.provider === 'opencode').map(accountOf));
+  function window(value: NonNullable<GoAccountView['windows']>['monthly']) {
+    return value ? { ...value, resets_at: value.resets_at ?? null } : null;
+  }
+  return accounts.flatMap(({ account, windows }) => {
+    if (!windows || known.has(account)) return [];
+    known.add(account);
+    return [{
+      provider: 'opencode', account, weekly_reserve_active: false,
+      five_hour: window(windows.five_hour), weekly: window(windows.weekly), monthly: window(windows.monthly)
+    }];
+  });
+}
+
 export function buildOverview(input: OverviewInput): Overview {
   const { registry, limits, billing, thresholds, display, now } = input;
   const known = new Set(registry.map((item) => item.id));
   const rows = limits.filter((row) => known.has(row.provider));
+  const trials = known.has('opencode') && input.trials?.length ? trialRows(input.trials, rows) : [];
+  rows.push(...trials);
   const multi = multiAccountProviders(rows);
   const subscriptions = orderedSubscriptions(registry, display);
   const rowOf = new Map<string, ProviderLimits>();
@@ -314,7 +335,8 @@ export function buildOverview(input: OverviewInput): Overview {
       const suffix = multi.has(subscription.id) ? ` · ${account}` : '';
       const reading = row ? goSubscription(row, now) : null;
       const hiddenReading = Boolean(reading || row?.pairReload);
-      const name = reading?.label ?? `${displayName(subscription, display.names, row?.plan)}${suffix}`;
+      const trial = row !== null && trials.includes(row);
+      const name = trial ? `Go · ${account} · пробный замер` : reading?.label ?? `${displayName(subscription, display.names, row?.plan)}${suffix}`;
       const windows = windowViews(subscription, row, now, thresholds);
       const tight = tightest(windows);
       const seen = windows.map((item) => item.meter.observedAt).filter((stamp) => Number.isFinite(stamp));
@@ -328,6 +350,7 @@ export function buildOverview(input: OverviewInput): Overview {
         id: subscription.id,
         account,
         name,
+        trial,
         vendor: subscription.vendor,
         hidden: display.hidden.includes(subscription.id),
         windows,
@@ -379,7 +402,12 @@ export function buildOverview(input: OverviewInput): Overview {
   for (const warning of catalog) addWarning(warning);
 
   const open = pairs.filter((pair) => !pair.hidden);
-  const main = open.filter((pair) => pair.hasData || pair.subscription || pair.reloadMessage);
+  // Старый общий счётчик остаётся в подробностях, если на главной есть раздельные замеры.
+  const split = open.filter(pair => pair.trial && pair.hasData).length > 1;
+  const main = open.filter(pair => {
+    if (split && pair.key === 'opencode' && !pair.subscription && !pair.reloadMessage) return false;
+    return pair.hasData || pair.subscription || pair.reloadMessage;
+  });
   const legacy = main.filter((pair) => pair.hasData && !pair.subscription);
   const notes = open.flatMap((pair) => pair.notes).sort(urgency);
   const shown = new Set(main.map((pair) => pair.id));

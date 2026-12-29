@@ -589,7 +589,7 @@
     <SearchBar bind:value={query} onreset={resetSearch} />
   {/if}
   {#if runtime}
-    <MainLimits providers={runtime.list.limits} now={now} thresholds={limitThresholds} machines={machineRecords} />
+    <MainLimits list={runtime.list} providers={runtime.list.limits} now={now} thresholds={limitThresholds} machines={machineRecords} />
     {#if !synced && runtime.list.limits.length === 0}
       <!-- Место лимитов держится до снимка, чтобы строки не съезжали вниз, когда она придёт. -->
       <div class="strip-slot" aria-hidden="true"></div>
