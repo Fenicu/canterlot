@@ -26,6 +26,9 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[path = "inplace_jobs/reconnect.rs"]
+mod reconnect;
+
 const CAPS: [&str; 1] = ["jobs_inplace_v1"];
 
 struct Fx {
