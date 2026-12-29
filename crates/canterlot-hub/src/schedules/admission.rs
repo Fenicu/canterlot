@@ -2112,9 +2112,13 @@ async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
         let enqueued = !context.registry.is_shutting_down() && ticket.enqueue().is_ok();
         #[cfg(feature = "testkit")]
         let wait_for_stop = super::fault::hit(schedule.id, super::fault::Fault::WaitForNativeStop);
+        #[cfg(feature = "testkit")]
+        let panic_submit = super::fault::hit(schedule.id, super::fault::Fault::PanicNativeSubmit);
         scheduler
             .children
             .track("schedule_native_input", async move {
+                #[cfg(feature = "testkit")]
+                assert!(!panic_submit, "synthetic native submission panic");
                 #[cfg(feature = "testkit")]
                 if wait_for_stop {
                     context.shutdown.cancelled().await;

@@ -9,6 +9,8 @@ pub enum Fault {
     PanicAdmission,
     #[cfg(feature = "testkit")]
     WaitForNativeStop,
+    #[cfg(feature = "testkit")]
+    PanicNativeSubmit,
     /// Гибель до commit dispatch: транзакция откатывается, строка остаётся `claimed`.
     BeforeDispatchCommit,
     /// Гибель после commit dispatch, до ответа клиенту «Запустить сейчас».

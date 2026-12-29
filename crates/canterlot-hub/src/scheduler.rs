@@ -777,6 +777,8 @@ impl Scheduler {
                     let pool = self.pool.clone();
                     let job_id = job.id;
                     self.children.spawn("schedule_probe", async move {
+                        #[cfg(test)]
+                        crate::background::tests::checkpoint("schedule_probe");
                         let result = crate::session_tools::probe::ask(
                             &registry,
                             request.machine_id,
@@ -1927,6 +1929,48 @@ pub(crate) async fn publish_archive_cancellations(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn failed_probe_releases_job_before_stale_deadline() -> Result<(), sqlx::Error> {
+        use super::*;
+        let pool = crate::testkit::db().await;
+        let seed = crate::testkit::seed(&pool).await;
+        sqlx::query(
+            "insert into nudge_rules(conversation_id,owner_id,set_by,report_file)
+                     values($1,$2,'owner','report.txt')",
+        )
+        .bind(seed.conversation_id)
+        .bind(seed.owner_id)
+        .execute(&pool)
+        .await?;
+        let scheduler = Scheduler::new(pool.clone(), Dispatcher::channel().0, Default::default())
+            .with_limits(Registry::new(Default::default()), Default::default());
+        let job = JobRow {
+            id: Uuid::now_v7(),
+            kind: "session_task".into(),
+            owner_id: seed.owner_id,
+            conversation_id: Some(seed.conversation_id),
+            run_at: DateTime::UNIX_EPOCH,
+            payload: json!({"action": "nudge"}),
+            state: "pending".into(),
+            attempts: 0,
+            failures: 0,
+            result: None,
+            blocked_since: None,
+        };
+        let mut failure = crate::background::tests::arm("schedule_probe", 1);
+        let mut conn = pool.acquire().await?;
+        assert!(matches!(
+            scheduler.prepare_probe(&mut conn, &job).await?,
+            ProbeStep::Waiting
+        ));
+        crate::background::tests::reached(&mut failure, 1).await;
+        assert!(
+            scheduler.probes.claim(job.id).is_some(),
+            "failed probe pinned its job"
+        );
+        Ok(())
+    }
+
     /// Терпение очереди считается с первой заблокированной попытки, а не с создания
     /// задания: давно созданное событие не сгорает на первом `queue_full`.
     #[tokio::test]

@@ -1456,15 +1456,18 @@ async fn native_auto_schedule_create_compares_owner_preview_before_saving() {
     assert_eq!(members[0]["choice"]["account"], MAIN.1);
 }
 
-async fn supervised_native_start(pool: PgPool, manual: bool) -> OwnerInput {
+async fn supervised_native_start(
+    pool: PgPool,
+    manual_fault: Option<schedules::fault::Fault>,
+) -> OwnerInput {
     use schedules::fault::{self, Fault};
 
     let (mut worker, _) = ready(pool, "pi").await;
     let f = &mut worker.f;
     let schedule = save(f, "pi", MODEL).await;
-    let conversation = if manual {
+    let conversation = if let Some(mode) = manual_fault {
         // Пока нет подтверждения запуска, остановка должна передать отмену до отправки задания.
-        fault::arm(schedule.id, Fault::WaitForNativeStop);
+        fault::arm(schedule.id, mode);
         let owner = http::client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
         let reply = owner
             .send(
@@ -1524,7 +1527,7 @@ async fn supervised_native_start(pool: PgPool, manual: bool) -> OwnerInput {
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    if !manual {
+    if manual_fault.is_none() {
         fault::arm(schedule.id, Fault::PanicAdmission);
         supervised_due(f, schedule.id, 10).await;
         timeout(WAIT, async {
@@ -1576,7 +1579,7 @@ async fn supervised_due(f: &Fixture, id: Uuid, seconds: i32) {
 #[tokio::test]
 async fn sibling_admission_panic_preserves_native_start() {
     let pool = testkit::db().await;
-    let mut native = supervised_native_start(pool, false).await;
+    let mut native = supervised_native_start(pool, None).await;
     native.establish().await;
     let command = native
         .deliver()
@@ -1588,23 +1591,42 @@ async fn sibling_admission_panic_preserves_native_start() {
     native.assert_no_input_frame().await;
 }
 
-#[tokio::test]
-async fn manual_native_start_is_held_before_background_stop_returns() {
+async fn manual_native_interrupted(mode: schedules::fault::Fault) {
     let pool = testkit::db().await;
-    let native = supervised_native_start(pool.clone(), true).await;
+    let native = supervised_native_start(pool.clone(), Some(mode)).await;
+    if mode == schedules::fault::Fault::PanicNativeSubmit {
+        timeout(WAIT, async {
+            while !canterlot_hub::singleton::down_services(&pool).contains(&"scheduler") {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("manual submission panic went unnoticed");
+    }
     let child = native.conversation;
     let GrantFixture { f, .. } = native.worker;
     let Fixture { hub, peer, .. } = f;
     drop(peer);
     hub.shutdown.send(()).unwrap();
     timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
-    let result: (String, i64) = sqlx::query_as(
-        "select state,(select count(*) from inputs where conversation_id=$1)
+    let result: (String, i64, i64) = sqlx::query_as(
+        "select state,(select count(*) from inputs where conversation_id=$1 and not service_note),
+                (select count(*) from inputs where conversation_id=$1 and service_note)
          from go_native_delegate_tasks where conversation_id=$1",
     )
     .bind(child)
     .fetch_one(&pool)
     .await
     .unwrap();
-    assert_eq!(result, ("held".to_owned(), 0));
+    assert_eq!(result, ("held".to_owned(), 0, 1));
+}
+
+#[tokio::test]
+async fn manual_native_start_is_held_before_background_stop_returns() {
+    manual_native_interrupted(schedules::fault::Fault::WaitForNativeStop).await;
+}
+
+#[tokio::test]
+async fn manual_native_submit_panic_is_visible_and_held() {
+    manual_native_interrupted(schedules::fault::Fault::PanicNativeSubmit).await;
 }
