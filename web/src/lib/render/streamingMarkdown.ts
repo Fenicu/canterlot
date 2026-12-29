@@ -31,7 +31,7 @@ export interface StreamingOptions {
 
 /** Готовый HTML финальных блоков: возврат к ответу не разбирает markdown заново. */
 export class RenderCache {
-  readonly #html = new Map<string, string>();
+  readonly #html = new Map<string, { html: string; source: string }>();
   #bytes = 0;
 
   constructor(
@@ -47,23 +47,24 @@ export class RenderCache {
     return this.#bytes;
   }
 
-  get(key: string): string | undefined {
-    const html = this.#html.get(key);
-    if (html === undefined) return undefined;
+  get(key: string, source = ''): string | undefined {
+    const entry = this.#html.get(key);
+    // Показанный текст может измениться при той же ревизии и длине.
+    if (!entry || entry.source !== source) return undefined;
     this.#html.delete(key);
-    this.#html.set(key, html);
-    return html;
+    this.#html.set(key, entry);
+    return entry.html;
   }
 
-  set(key: string, html: string): void {
-    const bytes = html.length * 2;
+  set(key: string, html: string, source = ''): void {
+    const bytes = (html.length + source.length) * 2;
     if (bytes > this.maxBytes) return;
     const previous = this.#html.get(key);
     if (previous !== undefined) {
-      this.#bytes -= previous.length * 2;
+      this.#bytes -= (previous.html.length + previous.source.length) * 2;
       this.#html.delete(key);
     }
-    this.#html.set(key, html);
+    this.#html.set(key, { html, source });
     this.#bytes += bytes;
     while (
       this.#html.size > this.maxEntries ||
@@ -73,7 +74,7 @@ export class RenderCache {
       if (oldest === undefined) break;
       const dropped = this.#html.get(oldest)!;
       this.#html.delete(oldest);
-      this.#bytes -= dropped.length * 2;
+      this.#bytes -= (dropped.html.length + dropped.source.length) * 2;
     }
   }
 
@@ -346,7 +347,7 @@ export class StreamingMarkdown {
     opts?: StreamingOptions,
   ): StreamingResult {
     if (final) {
-      const cached = key ? this.cache?.get(key) : undefined;
+      const cached = key ? this.cache?.get(key, text) : undefined;
       if (cached !== undefined) {
         return {
           chunks: [{ id: 'final', html: cached }],
@@ -356,7 +357,7 @@ export class StreamingMarkdown {
       }
       const html = this.renderer.render(text);
       this.totalRendered++;
-      if (key) this.cache?.set(key, html);
+      if (key) this.cache?.set(key, html, text);
       return {
         chunks: [{ id: 'final', html }],
         tail: { html: '', plain: false },

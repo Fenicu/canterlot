@@ -130,3 +130,21 @@ export async function copyBlock(button: HTMLButtonElement): Promise<void> {
     showStatus(button, COPY_FAILED);
   }
 }
+
+// Широкий код прокручивается вбок: с клавиатуры до него можно дойти Tab и листать стрелками.
+export function makeCodeFocusable(host: HTMLElement): void {
+  for (const pre of host.querySelectorAll('pre')) {
+    pre.tabIndex = 0;
+    pre.setAttribute('role', 'region');
+    pre.setAttribute('aria-label', 'Код');
+  }
+}
+
+export function listenForCopy(host: HTMLElement): () => void {
+  const onClick = (event: MouseEvent) => {
+    const button = copyButtonFrom(event.target);
+    if (button && host.contains(button)) void copyBlock(button);
+  };
+  host.addEventListener('click', onClick);
+  return () => host.removeEventListener('click', onClick);
+}

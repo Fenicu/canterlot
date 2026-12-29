@@ -35,6 +35,12 @@ describe("final markdown cache", () => {
     expect(renders).toBe(2);
   });
 
+  it("rejects_a_same_length_correction_with_an_unchanged_revision", () => {
+    const engine = new StreamingMarkdown({ render: text => text }, new RenderCache());
+    engine.update("вчера", true, "b1:7");
+    expect(engine.update("после", true, "b1:7").chunks[0]!.html).toBe("после");
+  });
+
   it("bounds_what_is_kept_by_entries_and_bytes", () => {
     const cache = new RenderCache(3, 1_000);
     for (let index = 0; index < 5; index++)
