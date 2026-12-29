@@ -1,11 +1,11 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
   import { edgeFade } from '#lib/render/edgeFade.js';
-  import { highlightWithin } from '#lib/render/highlight.js';
+  import { streamingDom } from '#lib/render/streamingDom.js';
   import { mermaidWithin } from '#lib/render/mermaidBlock.js';
-  import Html from '#lib/render/Html.svelte';
+  import { preserveSelection } from '#lib/render/selection.js';
   import { sharedMarkdown } from '#lib/render/markdown.js';
-  import { caretInTail, markRevealWords, TextReveal } from '#lib/render/reveal.js';
+  import { TextReveal } from '#lib/render/reveal.js';
   import { StreamingMarkdown } from '#lib/render/streamingMarkdown.js';
   import { durationMs, motionScale, prefersReducedMotion } from '#lib/motion.js';
   import { theme } from '#lib/theme.js';
@@ -77,17 +77,20 @@
     const delta = next.startsWith(shownBefore) ? next.slice(shownBefore.length) : '';
     const newWords = countWords(delta);
     shownBefore = next;
-    return { text: next, newWords, settled: final && reveal.done };
+    return { text: next, newWords, settled: final && reveal.done && next === shownText };
   });
 
   // Разбор хвоста идёт только на новое слово, а не на каждый кадр проявления.
   let parsedText = '';
+  let parsedKey: string | undefined;
   let parsed: ReturnType<StreamingMarkdown['update']> | null = null;
   const rendered = $derived.by(() => {
-    if (shown.settled) return engine.update(shownText, true, finalKey);
-    if (parsed === null || parsedText !== shown.text) {
-      parsedText = shown.text;
-      parsed = engine.update(shown.text, false, undefined, { prosePlain: true });
+    const key = shown.settled ? finalKey : undefined;
+    const value = shown.settled ? shownText : shown.text;
+    if (parsed === null || parsedText !== value || parsedKey !== key) {
+      parsedKey = key;
+      parsedText = value;
+      parsed = engine.update(value, shown.settled, key, { prosePlain: true });
     }
     return parsed;
   });
@@ -120,16 +123,19 @@
   // Снятие обёрток — такая же правка DOM, как шаг проявления: обе идут в одном кадре,
   // иначе событие анимации добавляет кадру лишнюю пачку изменений.
   function unwrapFinished(): void {
-    for (const word of finishedWords.splice(0)) {
-      if (!word.isConnected) continue;
-      const text = document.createTextNode(word.textContent ?? '');
-      word.replaceWith(text);
-      const previous = text.previousSibling;
-      if (previous?.nodeType === Node.TEXT_NODE) {
-        (previous as Text).appendData(text.data);
-        text.remove();
+    if (!finishedWords.length || !root) return;
+    preserveSelection(root, () => {
+      for (const word of finishedWords.splice(0)) {
+        if (!word.isConnected) continue;
+        const previous = word.previousSibling;
+        if (previous instanceof Text) {
+          previous.appendData(word.textContent ?? '');
+          word.remove();
+        } else {
+          word.replaceWith(...word.childNodes);
+        }
       }
-    }
+    });
   }
 
   // Дельты не перерисовывают текст сами: один показ на кадр, а не на событие.
@@ -197,78 +203,23 @@
     if (frame) cancelAnimationFrame(frame);
   });
 
-  /** Простой хвост дописывается: показанные слова не пересобираются, новые проявляются. */
-  function revealTail(node: HTMLElement, value: { text: string; animate: boolean }) {
-    let shown = '';
-
-    const append = (value: string, animated: boolean) => {
-      for (const part of value.match(/(\s+|\S+)/g) ?? []) {
-        if (!animated || /^\s+$/.test(part) || part.length > 600) {
-          node.append(document.createTextNode(part));
-          continue;
-        }
-        const word = document.createElement('span');
-        word.className = 'reveal-word';
-        word.textContent = part;
-        node.append(word);
-        word.addEventListener(
-          'animationend',
-          () => {
-            finishedWords.push(word);
-            // Хвост мог доиграть раньше, чем кончился показ: тогда кадр нужно завести самим.
-            ensureFrame();
-          },
-          { once: true }
-        );
-      }
-    };
-
-    const update = (next: { text: string; animate: boolean }) => {
-      if (next.text.startsWith(shown)) {
-        append(next.text.slice(shown.length), next.animate);
-      } else {
-        node.replaceChildren();
-        append(next.text, false);
-      }
-      shown = next.text;
-    };
-
-    update(value);
-    return { update };
-  }
-
-  /** Подсветка стартует, только когда текст завершён; пока идёт поток, значение пустое и работы нет. */
-  function highlightFinal(node: HTMLElement, text: string | null) {
-    let stop: () => void = () => undefined;
-    const apply = (value: string | null) => {
-      stop();
-      stop = value === null ? () => undefined : highlightWithin(node);
-    };
-    apply(text);
-    return { update: apply, destroy: () => stop() };
+  function finishWord(word: HTMLElement): void {
+    finishedWords.push(word);
+    ensureFrame();
   }
 </script>
 
 <div class="text prose" data-block={block.id} bind:this={root}
-     use:highlightFinal={streaming ? null : shownText}
-     use:mermaidWithin={{ streaming, themeKey }} use:edgeFade>
-  {#each rendered.chunks as chunk, index (chunk.id)}
-    {@const html = shown.settled && index === rendered.chunks.length - 1 ? markRevealWords(chunk.html, animate ? shown.newWords : 0) : chunk.html}
-    <Html {html} copy source={streaming ? undefined : block.text} final={!streaming} />
-  {/each}
-  {#if rendered.tail.plain}
-    <div class="tail"><div use:revealTail={{ text: rendered.tail.text ?? '', animate }}></div>{#if streaming}<span class="caret" aria-hidden="true"></span>{/if}</div>
-  {:else if rendered.tail.html}
-    {@const tail = markRevealWords(rendered.tail.html, animate ? shown.newWords : 0)}
-    <div class="tail"><Html html={streaming ? caretInTail(tail) : tail} copy /></div>
-  {:else if streaming}
-    <span class="caret" aria-hidden="true"></span>
-  {/if}
+     use:mermaidWithin={{ streaming: !shown.settled, themeKey }} use:edgeFade>
+  <div class:tail={!shown.settled} use:streamingDom={{
+    rendered, streaming, source: shown.settled ? block.text : undefined,
+    animate, newWords: shown.newWords, finished: finishWord
+  }}></div>
 </div>
 
 <style>
   .text { min-width: 0; }
-  .tail > :global(div), .tail > :global(div > p:last-child) { display: inline; }
+  .tail > :global(p:has(+ .caret)) { display: inline; }
 
   :global(.mermaid-block) { max-width: 100%; min-width: 0; margin-block: var(--gutter); }
   :global(.mermaid-toolbar) { display: flex; gap: var(--gutter); }

@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
+import { sharedMarkdown } from "#lib/render/markdown.js";
 import TextBlock from "#lib/timeline/TextBlock.svelte";
 import { BlockModel } from "#lib/stores/blocks.js";
 
@@ -152,7 +153,7 @@ describe("TextBlock", () => {
     const view = mount(TextBlock, { target, props: { block } });
     flushSync();
     for (let step = 0; step < 20; step++) frames.advance(16);
-    expect(target.querySelector(".tail > div > ul > li:last-child > .caret")).not.toBeNull();
+    expect(target.querySelector(".tail > ul > li:last-child > .caret")).not.toBeNull();
     expect(target.querySelector(".tail > .caret")).toBeNull();
     unmount(view);
   });
@@ -180,6 +181,118 @@ describe("TextBlock", () => {
     frames.advance(16);
     expect(word!.isConnected).toBe(false);
     expect(target.textContent).toContain("первое второе");
+    unmount(view);
+  });
+
+  it("keeps_the_plain_paragraph_and_selection_through_reveal_cleanup_and_final", () => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const block = new BlockModel("plain-stream", "text");
+    block.text = "первое";
+    const view = mount(TextBlock, { target, props: { block } });
+    flushSync();
+    block.text += " второе";
+    flushSync();
+    frames.advance(40);
+    const word = target.querySelector(".reveal-word")!;
+    const paragraph = word.parentElement!;
+    const first = paragraph.firstChild!;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(word.firstChild!, 4, first, 3);
+    expect.soft(selection.toString()).toBe("вое втор");
+    word.dispatchEvent(new Event("animationend"));
+    frames.advance();
+    expect.soft(selection.toString()).toBe("вое втор");
+
+    block.state = "final";
+    flushSync();
+    frames.advance();
+    expect.soft(target.querySelector("p")).toBe(paragraph);
+    expect.soft(paragraph.firstChild).toBe(first);
+    expect.soft(selection.toString()).toBe("вое втор");
+    unmount(view);
+  });
+
+  it("keeps_a_scrolled_fence_when_it_moves_from_tail_to_closed_chunk_to_final", () => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const block = new BlockModel("code-stream", "text");
+    block.text = "До\n\n```text\nстрока\n```";
+    const view = mount(TextBlock, { target, props: { block } });
+    flushSync();
+    const pre = target.querySelector("pre")!;
+    pre.scrollLeft = 120;
+    pre.dataset.fade = "both";
+    const selection = document.getSelection()!;
+    selection.selectAllChildren(pre.querySelector("code")!);
+    const before = selection.toString();
+    expect(before).toBe("строка\n");
+    block.text += "\n\nПосле";
+    flushSync();
+    frames.advance(100);
+    expect.soft(target.querySelector("pre")).toBe(pre);
+    expect.soft(selection.toString()).toBe(before);
+    block.text = block.text.replace("До", "Пролог");
+    block.state = "final";
+    flushSync();
+    frames.advance();
+    expect.soft(target.querySelector("pre")).toBe(pre);
+    expect(pre.scrollLeft).toBe(120);
+    expect.soft(selection.toString()).toBe(before);
+    expect.soft(target.querySelector("p")?.textContent).toBe("Пролог");
+    unmount(view);
+  });
+
+  it("keeps_unchanged_blocks_when_the_final_corrects_their_neighbours", () => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const block = new BlockModel("shift", "text");
+    block.text = "Абзац\n\n```text\nстрока\n```\n\nЧерновик";
+    const view = mount(TextBlock, { target, props: { block } });
+    flushSync();
+    const p = target.querySelector("p")!;
+    const pre = target.querySelector("pre")!;
+    block.text = "# Заголовок\n\n" + block.text.replace("Черновик", "Итог");
+    block.state = "final";
+    flushSync();
+    frames.advance(200);
+    expect.soft(target.querySelector("p")).toBe(p);
+    expect.soft(target.querySelector("pre")).toBe(pre);
+    expect(target.querySelector("h1")?.textContent).toBe("Заголовок");
+    expect(target.textContent).toContain("Итог");
+    expect(target.textContent).not.toContain("Черновик");
+    unmount(view);
+  });
+
+  it.each([
+    ["links", "[ссылка][id]\n\nТекст\n\n[id]: https://example.com/", ""],
+    ["list", "- одно\n\n  продолжение\n\n- другое", ""],
+    ["fence", "текст\n\n```text\n<a> & **слово**", ""],
+    ["escaped", "до\n\n<img src=x> & \\*текст\\*", ""],
+    ["correction", "абзац\n\n**старый**", "абзац\n\n*новый*"],
+  ])("final_dom_matches_full_markdown_%s", (key, draft, corrected) => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const block = new BlockModel(key, "text");
+    block.text = draft;
+    const view = mount(TextBlock, { target, props: { block } });
+    flushSync();
+    block.text = corrected || draft;
+    block.state = "final";
+    flushSync();
+    frames.advance(200);
+    const host = target.querySelector(".text")!.firstElementChild!;
+    for (const pre of host.querySelectorAll("pre")) {
+      pre.removeAttribute("role");
+      pre.removeAttribute("aria-label");
+      pre.removeAttribute("tabindex");
+      pre.closest(".code-block")!.replaceWith(pre);
+    }
+    expect(target.querySelector(".text")!.childElementCount).toBe(1);
+    const expected = new DOMParser().parseFromString(sharedMarkdown.render(block.text), "text/html").body;
+    const body = document.createElement("body");
+    body.append(...host.childNodes);
+    expect(body.isEqualNode(expected)).toBe(true);
     unmount(view);
   });
 

@@ -107,6 +107,32 @@ describe('highlighting', () => {
     expect(again.classList.contains('hljs')).toBe(true);
   });
 
+  test('late_paint_preserves_a_backward_selection_ending_outside_the_code_and_indentation', async () => {
+    const root = document.createElement('div');
+    const lead = document.createTextNode('Example');
+    const pre = document.createElement('pre');
+    const code = document.createElement('code');
+    code.className = 'language-ts';
+    code.textContent = '  const value = 42;\n';
+    pre.append(code);
+    root.append(lead, pre);
+    document.body.append(root);
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(code.firstChild!, 10, lead, 3);
+    const before = selection.toString();
+    const stop = highlightWithin(root);
+    try {
+      await vi.waitFor(() => expect(code.querySelector('.hljs-keyword')).not.toBeNull());
+      expect.soft(code.textContent).toBe('  const value = 42;\n');
+      expect(selection.toString()).toBe(before);
+      expect(selection.focusNode).toBe(lead);
+      expect(code.contains(selection.anchorNode)).toBe(true);
+    } finally {
+      stop();
+      root.remove();
+    }
+  });
+
   test('highlighted_output_passes_through_the_dompurify_allow_list', async () => {
     // A snippet that contains HTML tags inside code
     const snippetWithHtml = 'const html = "<script>alert(1)</script><img src=x onerror=alert(2)>";';

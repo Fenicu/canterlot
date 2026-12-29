@@ -1,3 +1,4 @@
+import { preserveSelection } from './selection';
 import { sanitizeRendered } from './sanitize';
 
 export const HIGHLIGHT_LIMITS = {
@@ -119,8 +120,10 @@ function languageOf(code: Element): string | null {
 }
 
 function paint(code: Element, html: string): void {
-  const parsed = new DOMParser().parseFromString(html, 'text/html');
-  code.replaceChildren(...parsed.body.childNodes);
+  // Без явного body парсер отбрасывает пробелы до первого тега.
+  const parsed = new DOMParser().parseFromString(`<body>${html}</body>`, 'text/html');
+  if (parsed.body.textContent !== code.textContent) return;
+  preserveSelection(code, () => code.replaceChildren(...parsed.body.childNodes));
   code.classList.add('hljs');
 }
 

@@ -1,0 +1,157 @@
+import { createHash } from 'node:crypto';
+import type { Page } from '@playwright/test';
+import { FakeHub, FakeHubApi, seedMachine } from '../../testing/fake-hub';
+import { installChatRoutes } from '../../testing/fake-hub/http-playwright';
+import { seedConversation } from '../../testing/fake-hub/seed';
+import { Feed } from '../../testing/fixtures/feed-cards';
+import { expect, test } from './fixtures';
+
+const code = 'const sample = "' + 'x'.repeat(320) + '";';
+const draft = ['Начало **важной** строки.', '', '```ts', code, '```', '', 'См. [пример][ref].'].join('\n');
+const final = draft + '\n\n[ref]: https://example.com/';
+
+async function stream(page: Page, content = draft) {
+  const hub = new FakeHub();
+  const api = new FakeHubApi(hub);
+  seedMachine(api, { id: 'workstation', name: 'workstation', harnesses: [] });
+  const id = seedConversation(api, { title: 'Выделение' });
+  const feed = new Feed(api, Date.UTC(2025, 0, 1));
+  feed.input('Покажи пример.');
+  const block = feed.block({ state: 'streaming', input_command_id: api.id(), content });
+  api.blocks.set(block.id, { state: 'streaming', rev: 1, text: content });
+  api.histories.set(id, feed.items);
+  api.bindConversation(id);
+  const scope = `conversation:${id}`;
+  hub.reach(scope, String(feed.seq));
+  await installChatRoutes(page, hub, api, '00000000-0000-4000-8000-0000000000d1');
+  await page.goto(`/c/${id}`);
+  await expect.poll(() => hub.subscribed(scope)).toBe(true);
+  const root = page.locator(`.feed .text[data-block="${block.id}"]`);
+  await expect(root.locator('.caret')).toBeAttached();
+  return {
+    root,
+    append(text: string) {
+      hub.append(scope, {
+        kind: 'block_delta', conversation_id: id,
+        payload: { block_id: block.id, base_rev: 1, rev: 2, append: text }
+      });
+      hub.flush();
+    },
+    finish(text = final, rev = 2) {
+      api.blocks.set(block.id, { state: 'final', rev, text });
+      hub.append(scope, {
+        kind: 'block_final', conversation_id: id,
+        payload: {
+          block_id: block.id, rev, text, checksum: createHash('sha256').update(text).digest('hex'),
+          text_omitted: false, summary: null
+        }
+      });
+      hub.flush();
+    }
+  };
+}
+
+// Проверяем вставкой в одноразовое поле. За пределы страницы возвращаем только знакомый образец.
+async function copySelection(page: Page, expected: string) {
+  if (!await page.evaluate(() => getSelection()?.toString())) return '';
+  await page.keyboard.press('Control+c');
+  return paste(page, expected);
+}
+
+async function paste(page: Page, expected: string) {
+  const field = await page.evaluateHandle(() => {
+    const input = document.createElement('textarea');
+    document.body.append(input);
+    input.focus();
+    return input;
+  });
+  await page.keyboard.press('Control+v');
+  const copied = await field.evaluate((input, value) => {
+    const matches = input.value === value;
+    // Следующей вставке не должен достаться образец от предыдущей проверки.
+    input.value = '---';
+    input.select();
+    return matches ? value : null;
+  }, expected);
+  await page.keyboard.press('Control+c');
+  await field.evaluate(input => input.remove());
+  await field.dispose();
+  return copied;
+}
+
+for (const part of ['prose', 'code'] as const) {
+  test(`selection survives final markdown and highlighting in ${part}`, async ({ page, browserName }, info) => {
+    const { root, finish } = await stream(page);
+    const expected = part === 'code' ? code.slice(2, 28) : 'ало важной стр';
+    const original = await root.evaluateHandle(node => {
+      const p = node.querySelector('p')!;
+      const pre = node.querySelector('pre')!;
+      const code = pre.querySelector('code')!;
+      pre.scrollLeft = 180;
+      return { p, strong: p.querySelector('strong')!, pre, code };
+    });
+    const select = () => original.evaluate(({ p, code }, part) => {
+      const selection = getSelection()!;
+      if (part === 'code') selection.setBaseAndExtent(code.firstChild!, 28, code.firstChild!, 2);
+      else selection.setBaseAndExtent(p.firstChild!, 3, p.lastChild!, 4);
+    }, part);
+    const read = () => root.evaluate((node, old) => ({
+      selected: getSelection()!.toString(),
+      offset: node.querySelector('pre')!.scrollLeft,
+      same: Object.entries(old).every(([tag, el]) => node.querySelector(tag) === el),
+      highlighted: !!node.querySelector('code.hljs .hljs-keyword'),
+      link: node.querySelector('a')?.getAttribute('href') ?? null
+    }), original);
+    await select();
+    const before = { ...await read(), copied: await copySelection(page, expected) };
+    expect(before).toEqual({ selected: expected, copied: expected, offset: 180, same: true, highlighted: false, link: null });
+    await select();
+    finish();
+    await expect(root.locator('a')).toHaveText('пример');
+    await expect.soft(root.locator('code.hljs .hljs-keyword')).toHaveText('const');
+    await expect.soft(root.locator('.caret, .reveal-word')).toHaveCount(0);
+    const after = { ...await read(), copied: await copySelection(page, expected) };
+    await info.attach('selection', { body: JSON.stringify({ part, before, after }), contentType: 'application/json' });
+    await original.dispose();
+    expect(after).toEqual({ ...before, highlighted: true, link: 'https://example.com/' });
+    await expect(root.getByRole('region', { name: 'Код' })).toHaveAttribute('tabindex', '0');
+    await expect(root.locator('pre code')).toHaveJSProperty('textContent', code + '\n');
+    const button = root.getByRole('button', { name: 'Скопировать код' });
+    await expect(button).toHaveCount(1);
+    if (browserName === 'chromium') {
+      await page.context().grantPermissions(['clipboard-write'], { origin: new URL(page.url()).origin });
+      await button.click();
+    } else {
+      await button.press('Enter');
+    }
+    await expect(button).toHaveAttribute('data-copied', 'done');
+    expect(await paste(page, code + '\n')).toBe(code + '\n');
+  });
+}
+
+test('selection inside a revealing word survives animation cleanup and finalization', async ({ page }) => {
+  const { root, append, finish } = await stream(page, 'первая');
+  // Останавливаем именно анимацию слова, чтобы выделить его до снятия обёртки.
+  await root.evaluate(node => {
+    node.addEventListener('animationstart', event => {
+      const word = event.target;
+      if (word instanceof HTMLElement && word.classList.contains('reveal-word')) {
+        for (const animation of word.getAnimations()) animation.pause();
+      }
+    });
+  });
+  append(' вторая');
+  const word = root.locator('.reveal-word');
+  await expect(word).toHaveText('вторая');
+  await word.evaluate(node => {
+    getSelection()!.setBaseAndExtent(node.parentNode!.firstChild!, 3, node.firstChild!, 4);
+    for (const animation of node.getAnimations()) animation.finish();
+  });
+  const selected = () => page.evaluate(() => getSelection()?.toString());
+  await expect(word).toHaveCount(0);
+  expect(await selected()).toBe('вая втор');
+  finish('первая вторая', 3);
+  await expect(root.locator('.caret')).toHaveCount(0);
+  expect(await selected()).toBe('вая втор');
+  expect(await copySelection(page, 'вая втор')).toBe('вая втор');
+});
