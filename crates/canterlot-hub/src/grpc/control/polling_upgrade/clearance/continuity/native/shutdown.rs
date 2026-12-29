@@ -2,6 +2,7 @@
 use super::*;
 
 mod delivery;
+mod recovery;
 mod restart;
 
 async fn denied_before_approval(pool: &PgPool, owner: &TestClient) -> Result {
@@ -373,7 +374,13 @@ async fn owner_upgrade_and_input(pool: PgPool, restart: bool) -> Result {
             .fetch_one(&pool)
             .await?;
     assert!(!valid);
-    delivery::both(&hub, &owner, link).await?;
+    Box::pin(delivery::selected(
+        &hub,
+        &owner,
+        link,
+        &[("main", "opencode"), ("secondary", "pi")],
+    ))
+    .await?;
     assert!(old.commands.is_empty());
     Ok(())
 }

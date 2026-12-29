@@ -438,20 +438,30 @@ pub(crate) async fn load_designated_pair_in_tx(
 ) -> Result<QuotaPair, NamedError> {
     let pair = QuotaPair::new(GO_SUBSCRIPTION, &choice.account)
         .map_err(|_| NamedError::Invalid("invalid named pair"))?;
-    let lifecycle: Option<(String, Option<Uuid>)> = sqlx::query_as(
-        "select mode, polling_machine_id from quota_pair_lifecycle
-          where owner_id=$1 and provider=$2 and account=$3",
+    // Возврат управляемого каталога не заменяет согласие на нативную связь.
+    // Смотрим только на текущую активацию. До 0246 у закрепления нет поля восстановления.
+    let lifecycle: Option<(String, Option<Uuid>, bool)> = sqlx::query_as(
+        "select l.mode, l.polling_machine_id, exists(
+            select from go_confirmed_source_pins p
+             where (p.owner_id,p.account,p.activation_epoch,p.confirmation_id)
+                 = (l.owner_id,l.account,l.activation_epoch,l.confirmation_id)
+               and to_jsonb(p)->>'recovery_trial_id' is not null)
+           from quota_pair_lifecycle l
+          where l.owner_id=$1 and l.provider=$2 and l.account=$3",
     )
     .bind(choice.owner_id)
     .bind(GO_SUBSCRIPTION)
     .bind(&choice.account)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((mode, polling_machine)) = lifecycle else {
+    let Some((mode, polling_machine, recovered)) = lifecycle else {
         return Err(NamedError::PairNotNamed);
     };
     if mode != "named" {
         return Err(NamedError::PairNotNamed);
+    }
+    if recovered {
+        return Err(NamedError::PairConflict("native_recovery"));
     }
     if polling_machine != Some(choice.machine_id) {
         return Err(NamedError::PairConflict("polling_machine"));

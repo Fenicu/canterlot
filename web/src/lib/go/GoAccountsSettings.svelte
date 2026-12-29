@@ -55,6 +55,7 @@
     machineId: string;
     preview: GoConversionPreviewView | null;
     previewBase: string | null;
+    sameSubscription: boolean;
     state: 'idle' | 'loading' | 'ready' | 'error';
     error: string;
     warning: string;
@@ -383,6 +384,7 @@
       account: account.account,
       kind,
       token: conversionToken,
+      sameSubscription: false,
       machineId,
       preview: null,
       previewBase: null,
@@ -481,6 +483,7 @@
         conversion = {
           ...now,
           preview: answer.data,
+          sameSubscription: false,
           previewBase: base,
           state: 'ready',
           error: '',
@@ -537,6 +540,8 @@
     if (
       !current ||
       !current.preview ||
+      current.preview.kind !== current.kind ||
+      (current.kind === 'recovery' && !current.sameSubscription) ||
       current.state !== 'ready' ||
       current.saving ||
       unavailable
@@ -562,7 +567,7 @@
         return;
       }
       if (!goConversionCanConfirm(current.preview)) return;
-      const body = goConversionConfirmBody(current.preview);
+      const body = goConversionConfirmBody(current.preview, current.sameSubscription);
       const kind = current.kind;
       const scope = `go-conversion-confirm:${body.kind}:${body.account}:${body.preview_id}:${body.confirmation_id}`;
       conversion = { ...current, saving: true, confirmError: '', warning: '' };
@@ -577,7 +582,9 @@
         conversionSeq += 1;
         conversion = null;
         success =
-          kind === 'conversion'
+          kind === 'recovery'
+            ? `Подписка ${body.account} восстановлена. Завершите проверку старого опроса, дождитесь нового замера и отдельно подтвердите привязку запуска. После этого нужен ещё один замер.`
+            : kind === 'conversion'
             ? `Прежний вход переведён в именованный режим: ${body.account}. Чаты и расписания не переносились автоматически.`
             : `Новая подписка подключена: ${body.account}. Проверьте права и при необходимости включите «Участвует в Авто».`;
       } catch (error) {
@@ -676,7 +683,7 @@
               <span class="badge">{account.status === 'missing' && account.evidence === 'trial' && account.windows ? 'Запуск недоступен' : goStatusText(account.status)}</span>
             </div>
             <p class="line">
-              Режим: {account.lifecycle.mode === 'named' ? 'Именованная подписка' : 'Прежний вход'} · {pairs.length && account.evidence === 'none' ? 'Нет данных опроса' : poll.evidence}
+              Режим: {account.lifecycle.mode === 'named' ? 'Именованная подписка' : kind === 'recovery' ? 'После отката' : 'Прежний вход'} · {pairs.length && account.evidence === 'none' ? 'Нет данных опроса' : poll.evidence}
             </p>
             <GoTrialWindows {account} now={Date.now()} />
             <p class="line" data-go-freshness={poll.freshness}>
@@ -757,6 +764,12 @@
               {:else}
                 <div><Button onclick={() => openConversion(account)}>Перевести прежний вход…</Button></div>
               {/if}
+            {:else if kind === 'recovery'}
+              {#if surfaceBusy || unavailable}
+                <div><Button disabled reason={surfaceBusy ? busyLabel : 'Обновите список'}>Восстановить подписку…</Button></div>
+              {:else}
+                <div><Button onclick={() => openConversion(account)}>Восстановить подписку…</Button></div>
+              {/if}
             {:else if kind === 'fresh'}
               {#if surfaceBusy}
                 <div><Button disabled reason={busyLabel}>Зарегистрировать новую подписку…</Button></div>
@@ -770,10 +783,11 @@
             {/if}
 
             {#if conversion && conversion.account === account.account && conversion.kind === kind}
-              <section class="conversion" data-go-conversion aria-label={conversion.kind === 'conversion' ? 'Перевод прежнего входа' : 'Новая подписка'}>
+              {@const title = kind === 'recovery' ? 'Восстановление подписки' : kind === 'conversion' ? 'Перевод прежнего входа' : 'Новая подписка'}
+              <section class="conversion" data-go-conversion aria-label={title}>
                 <div class="conversion-head">
                   <h4>
-                    {conversion.kind === 'conversion' ? 'Перевод прежнего входа' : 'Новая подписка'} · {account.account}
+                    {title} · {account.account}
                   </h4>
                   {#if surfaceBusy}
                     <div><Button disabled reason={busyLabel}>Закрыть</Button></div>
@@ -782,7 +796,9 @@
                   {/if}
                 </div>
                 <p class="note">
-                  {conversion.kind === 'conversion'
+                  {kind === 'recovery'
+                    ? 'Сверьте машину и исходный профиль. Замеры до отката подтверждают источник опроса, но по ним нельзя проверить, что подписка осталась той же.'
+                    : kind === 'conversion'
                     ? 'Прежний вход Go переводится в именованный режим только после явного подтверждения. Чаты, правила и расписания не переносятся и не переназначаются автоматически.'
                     : 'Новая подписка OpenCode Go регистрируется только после явного подтверждения. Существующие чаты, правила и расписания не меняются.'}
                 </p>
@@ -854,6 +870,15 @@
                         ? ` · ${clockText(preview.expected.snapshot_hub_started_at)}`
                         : ''}
                     </p>
+                    {#if kind === 'recovery'}
+                      <p class="note">История расхода и запреты сохранятся. Права сбросятся. Для запуска нужны отдельная привязка и новые замеры. Старый опрос не отключается автоматически.</p>
+                      {#if goConversionCanConfirm(preview)}
+                        <label class="switch-row">
+                          <span>Я проверил, что {account.account} на этой машине использует ту же подписку, что и до отката.</span>
+                          <input type="checkbox" data-go-recovery bind:checked={conversion.sameSubscription} disabled={surfaceBusy || unavailable} />
+                        </label>
+                      {/if}
+                    {:else}
                     <div class="affected">
                       <h5>Затронутые чаты ({preview.affected.chats.length})</h5>
                       {#if preview.affected.chats.length === 0}
@@ -901,6 +926,7 @@
                       доступны для чтения, а запуски и расписания нужно выбрать заново. Другие провайдеры не
                       затрагиваются. Ключи и профили остаются локально на машине.
                     </p>
+                    {/if}
                   </div>
                 {/if}
 
@@ -912,7 +938,17 @@
                   {:else}
                     <div><Button onclick={() => void runPreview()}>Проверить условия</Button></div>
                   {/if}
-                  {#if conversion.kind === 'conversion'}
+                  {#if kind === 'recovery'}
+                    {#if surfaceBusy || unavailable}
+                      <div><Button disabled reason={surfaceBusy ? busyLabel : 'Обновите список'}>Подтвердить восстановление</Button></div>
+                    {:else if !conversion.preview || !goConversionCanConfirm(conversion.preview)}
+                      <div><Button disabled reason="Сначала проверьте условия и устраните препятствия">Подтвердить восстановление</Button></div>
+                    {:else if !conversion.sameSubscription}
+                      <div><Button disabled reason="Подтвердите совпадение подписки">Подтвердить восстановление</Button></div>
+                    {:else}
+                      <div><Button onclick={() => void confirmConversion()}>Подтвердить восстановление</Button></div>
+                    {/if}
+                  {:else if conversion.kind === 'conversion'}
                     {#if surfaceBusy}
                       <div><Button disabled reason={busyLabel}>Подтвердить перевод</Button></div>
                     {:else if unavailable}

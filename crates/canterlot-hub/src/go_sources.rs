@@ -28,6 +28,7 @@ use crate::quota_lifecycle::{
 };
 
 pub mod legacy_polling;
+mod recovery;
 
 const NOTICE: &str = "Обзор показывает проверенные объявления и режим пары; он не содержит ключей, путей профилей и не разрешает запуск сам по себе. Права пары и стоимость хода Авто меняет только владелец.";
 
@@ -347,6 +348,7 @@ pub struct GoCatalogExpectationView {
 pub enum GoConversionKind {
     Fresh,
     Conversion,
+    Recovery,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -414,6 +416,8 @@ pub struct GoConversionPreviewView {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GoConversionConfirmBody {
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub same_subscription: bool,
     pub preview_id: String,
     pub confirmation_id: Uuid,
     pub kind: GoConversionKind,
@@ -1110,7 +1114,7 @@ pub(crate) async fn owner_inventory_in_tx(
     let mut view = inventory_in_tx(tx, native, owner_id, now, limits).await?;
     if let Some((registry, restore)) = native {
         view.native_pairs = Some(
-            owner::inventory_in_tx(tx, registry, owner_id, restore)
+            owner::inventory_in_tx(tx, registry, owner_id, restore, limits)
                 .await
                 .map_err(|ApprovalError::Db(error)| error)?,
         );
@@ -1176,6 +1180,7 @@ pub async fn save_turn_cost_in_tx(
 
 /// Внутренний снимок предпросмотра: точная форма для `preview_id` и ответа.
 struct PreviewBuild {
+    recovery_sample: Option<go_usage::PublishedSnapshot>,
     view: GoConversionPreviewView,
     blockers: Vec<Blocker>,
 }
@@ -1299,7 +1304,7 @@ async fn build_preview_in_tx(
         quota_lifecycle::legacy_go_scopes_in_tx(&mut *conn, owner_id, &body.account).await?;
     let required_legacy_scopes = scope_views(&declared_scopes, &names);
     let effective_scopes = match body.kind {
-        GoConversionKind::Fresh => {
+        GoConversionKind::Fresh | GoConversionKind::Recovery => {
             if !body.legacy_scopes.is_empty() {
                 return Err(GoSourcesError::Invalid("legacy_scopes"));
             }
@@ -1416,14 +1421,16 @@ async fn build_preview_in_tx(
         .collect();
     // Источник только для опроса не объявляет управляемых запусков v1.
     // Перевод старых подписок по-прежнему требует их прежнего каталога.
-    let native_revision =
-        if launches.is_empty() && body.kind == GoConversionKind::Fresh && expected_source.is_some()
-        {
-            registration_revision(conn, native, owner_id, &body.account, &sources).await?
-        } else {
-            None
-        };
-    if launches.is_empty() && native_revision.is_none() {
+    let native_revision = if expected_source.is_some()
+        && (body.kind == GoConversionKind::Recovery
+            || (launches.is_empty() && body.kind == GoConversionKind::Fresh))
+    {
+        registration_revision(conn, native, owner_id, &body.account, &sources).await?
+    } else {
+        None
+    };
+    if (launches.is_empty() || body.kind == GoConversionKind::Recovery) && native_revision.is_none()
+    {
         blockers.push(Blocker::new(
             "catalog_missing",
             "На машине опросчика нет объявленного каталога запуска этой пары",
@@ -1472,7 +1479,7 @@ async fn build_preview_in_tx(
         None => None,
     };
     match body.kind {
-        GoConversionKind::Fresh => {
+        GoConversionKind::Fresh | GoConversionKind::Recovery => {
             if body.account == canterlot_proto::limits::OWNER_ACCOUNT {
                 blockers.push(Blocker::new(
                     "owner_account_conversion_required",
@@ -1569,7 +1576,7 @@ async fn build_preview_in_tx(
     });
     let mut affected_blockers = Vec::new();
     let affected = match body.kind {
-        GoConversionKind::Fresh => GoConversionAffectedView {
+        GoConversionKind::Fresh | GoConversionKind::Recovery => GoConversionAffectedView {
             chats: Vec::new(),
             rules: Vec::new(),
             schedules: Vec::new(),
@@ -1708,6 +1715,20 @@ async fn build_preview_in_tx(
         }
     };
     blockers.extend(affected_blockers);
+    let mut recovery_material = None;
+    let mut recovery_sample = None;
+    if body.kind == GoConversionKind::Recovery
+        && blockers.is_empty()
+        && let Ok(current) = strict
+    {
+        match recovery::evidence(conn, &current.snapshot, native, confirmation_id).await? {
+            Ok(material) => {
+                recovery_material = Some(material);
+                recovery_sample = Some(current.snapshot);
+            }
+            Err(blocker) => blockers.push(blocker),
+        }
+    }
     let conflict = blockers.iter().any(|blocker| {
         matches!(
             blocker.code,
@@ -1749,6 +1770,9 @@ async fn build_preview_in_tx(
     if let Some(revision) = native_revision {
         material["native_revision"] = serde_json::json!(revision);
     }
+    if let Some(recovery) = recovery_material {
+        material["recovery"] = recovery;
+    }
     let preview_id = preview_hash(&material);
     let view = GoConversionPreviewView {
         preview_id,
@@ -1763,10 +1787,17 @@ async fn build_preview_in_tx(
         required_legacy_scopes,
         expected,
         affected,
-        notice: NOTICE.to_owned(),
+        notice: if body.kind == GoConversionKind::Recovery {
+            "Старые замеры подтверждают источник опроса. Только владелец может подтвердить, что это та же подписка. История и запреты сохранятся. Права будут сброшены, запуск потребует отдельной привязки и новых замеров.".to_owned()
+        } else {
+            NOTICE.to_owned()
+        },
     };
-    let _ = confirmation_id;
-    Ok(PreviewBuild { view, blockers })
+    Ok(PreviewBuild {
+        view,
+        blockers,
+        recovery_sample,
+    })
 }
 
 pub async fn preview_conversion(
@@ -1852,7 +1883,13 @@ pub(crate) async fn register_in_tx(
     {
         return Err(GoSourcesError::Invalid("conversion_confirmation"));
     }
+    if body.same_subscription != (body.kind == GoConversionKind::Recovery) {
+        return Err(GoSourcesError::Invalid("same_subscription"));
+    }
     crate::conversations::lock_owner(&mut *conn, owner_id).await?;
+    if body.kind == GoConversionKind::Recovery {
+        recovery::lock_before_pair(conn, owner_id, body.expected.polling_machine_id).await?;
+    }
     go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, &body.account).await?;
     let now = Utc::now();
     let preview_body = GoConversionPreviewBody {
@@ -1902,6 +1939,20 @@ pub(crate) async fn register_in_tx(
                 owner_id,
                 &pair,
                 &confirmation,
+                now,
+                limits,
+            )
+            .await?;
+        }
+        GoConversionKind::Recovery => {
+            let sample = built
+                .recovery_sample
+                .ok_or(GoSourcesError::Stale("recovery_evidence"))?;
+            quota_lifecycle::recover_unused_pair_in_tx(
+                conn,
+                &sample,
+                &expected,
+                body.confirmation_id,
                 now,
                 limits,
             )

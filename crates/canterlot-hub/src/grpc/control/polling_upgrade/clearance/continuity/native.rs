@@ -48,6 +48,7 @@ async fn source_connection(
         session::CAPABILITY_PILOT_V1,
         session::CAPABILITY_INSTRUCTIONS_V1,
         session::CAPABILITY_GO_DECLARATIONS_V1,
+        session::CAPABILITY_GO_EXECUTION_V1,
         session::CAPABILITY_GO_USAGE_POLL_V1,
         session::CAPABILITY_GO_LEGACY_SUPPRESSION_V1,
         CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,

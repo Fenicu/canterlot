@@ -233,6 +233,16 @@ describe('go conversion helpers', () => {
     ).toBe('fresh');
   });
 
+  it('offers recovery only for the rolled back fresh pair without legacy scopes', () => {
+    const pair = makeAccount('secondary', {
+      lifecycle: { ...legacy.lifecycle, origin: 'fresh', polling_machine_id: null },
+    });
+    expect(goConversionPreviewBody(pair, M1)).toEqual({
+      kind: 'recovery', account: 'secondary', polling_machine_id: M1,
+    });
+    expect(goConversionKind({ ...pair, legacy_scopes: legacy.legacy_scopes })).toBe('conversion');
+  });
+
   it('sends exact scopes for conversion and omits them for fresh', () => {
     expect(goConversionPreviewBody(legacy, M1)).toEqual({
       kind: 'conversion',

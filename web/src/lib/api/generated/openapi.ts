@@ -4784,6 +4784,7 @@ export interface components {
             expected: components["schemas"]["GoConversionExpectedView"];
             kind: components["schemas"]["GoConversionKind"];
             preview_id: string;
+            same_subscription?: boolean;
         };
         GoConversionExpectedView: {
             launches: components["schemas"]["GoCatalogExpectationView"][];
@@ -4806,7 +4807,7 @@ export interface components {
             turn_cost_revision: number;
         };
         /** @enum {string} */
-        GoConversionKind: "fresh" | "conversion";
+        GoConversionKind: "fresh" | "conversion" | "recovery";
         GoConversionPreviewBody: {
             account: string;
             kind: components["schemas"]["GoConversionKind"];
