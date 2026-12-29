@@ -3964,7 +3964,7 @@ impl Worker {
         let mut histories_outbound = None;
         type HistoriesFuture = Pin<Box<dyn Future<Output = ClaudeHistories> + Send>>;
         let mut histories_operation: Option<HistoriesFuture> = None;
-        // Проба пути: тоже только последний запрос; чтение файла идёт в отдельном потоке.
+        // Проба пути: ограниченная очередь, чтение файла идёт в отдельном потоке.
         let mut probe_queue =
             crate::machine::probe::PendingProbes::new(crate::machine::probe::MAX_CONCURRENT_PROBES);
         let mut probe_outbound: VecDeque<ControlUp> = VecDeque::new();

@@ -940,7 +940,7 @@ impl Catalogs {
         if let Err(error) = stored {
             tracing::warn!(
                 kind = "opencode_filter_store_failed",
-                reason = %error,
+                error_kind = ?error.kind(),
                 "cannot remember the OpenCode catalog setting"
             );
         }
@@ -1144,7 +1144,7 @@ impl Catalogs {
         if let Err(error) = retained.save(&config.data_dir) {
             tracing::warn!(
                 kind = "opencode_auth_store_failed",
-                reason = %error,
+                error_kind = ?error.kind(),
                 "cannot remember the retained OpenCode model list"
             );
         }
@@ -1314,7 +1314,7 @@ fn remember_opencode(config: &WorkerConfig, catalog: Option<&OpenCodeCatalog>) {
     if let Err(error) = opencode::remember_go(&config.data_dir, &catalog.available) {
         tracing::warn!(
             kind = "opencode_go_marker_failed",
-            reason = %error,
+            error_kind = ?error.kind(),
             "cannot remember whether the OpenCode catalog has Go"
         );
     }
@@ -1327,7 +1327,7 @@ fn remember_codex(config: &WorkerConfig, catalog: Option<&CodexCatalog>) {
     if let Err(error) = codex::remember_models(&config.data_dir, &catalog.models) {
         tracing::warn!(
             kind = "codex_models_marker_failed",
-            reason = %error,
+            error_kind = ?error.kind(),
             "cannot remember the accepted Codex models"
         );
     }

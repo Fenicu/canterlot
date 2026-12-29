@@ -178,7 +178,7 @@ impl Inbound<'_, '_> {
                     go_poll::SubmitOutcome::Started => {}
                     go_poll::SubmitOutcome::Ignored => self.ignored("go_poll_scope"),
                     go_poll::SubmitOutcome::DuplicateDropped => self.ignored("go_poll_duplicate"),
-                    go_poll::SubmitOutcome::BusyDropped => self.ignored("go_poll_full"),
+                    go_poll::SubmitOutcome::BusyDropped => self.ignored("go_poll_busy"),
                 }
             }
             Some(Down::GoLegacyDrain(request)) if self.go_drain_enabled => {
@@ -412,7 +412,9 @@ impl Inbound<'_, '_> {
                 {
                     // Слот ответа зарезервирован: новая просьба получает
                     // `busy` в очередь (ограниченную), готовый ответ не затирается.
-                    queue_precheck_busy(self.precheck_outbound, request.attempt_id);
+                    if !queue_precheck_busy(self.precheck_outbound, request.attempt_id) {
+                        self.ignored("precheck_full");
+                    }
                 } else {
                     *self.precheck_next = Some(request);
                 }
@@ -559,16 +561,17 @@ impl Inbound<'_, '_> {
                 if !catalog_enabled || !self.reconciled {
                     self.ignored("session_catalog_disabled");
                 } else if !valid_session_catalog_request(&request) {
-                    tracing::debug!(
-                        kind = "session_catalog_dropped",
-                        "malformed session catalog request dropped"
-                    );
+                    self.ignored("session_catalog_invalid");
                 } else if self.catalog_operations.len() + self.catalog_outbound.len()
                     >= MAX_SESSION_CATALOGS_PER_MACHINE
                 {
                     // Предел машины покрывает и ожидания, и готовые,
                     // ещё не отправленные ответы: лишнее получает
                     // отказ, не занимая успешный слот.
+                    if self.catalog_busy.len() >= MAX_SESSION_CATALOGS_PER_MACHINE {
+                        self.ignored("session_catalog_full");
+                        return Ok(());
+                    }
                     let deadline = crate::exec::session_catalog_deadline(SESSION_CATALOG_WAIT);
                     push_catalog_outbound(
                         self.catalog_busy,
@@ -596,10 +599,7 @@ impl Inbound<'_, '_> {
                             }
                         };
                         if !push_session_catalog(self.catalog_operations, Box::pin(future)) {
-                            tracing::debug!(
-                                kind = "session_catalog_dropped",
-                                "session catalog operation limit reached"
-                            );
+                            self.ignored("session_catalog_limit");
                         }
                     } else if Instant::now() < deadline {
                         push_catalog_outbound(
