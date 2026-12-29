@@ -1,0 +1,264 @@
+use super::*;
+use crate::{
+    background::tests::{arm, reached},
+    delivery::submit::ContentBlock,
+    executions,
+    model::ExecutionState,
+    testkit::{self, Seed},
+};
+use sqlx::postgres::{PgListener, PgPoolOptions};
+use tokio::time::timeout;
+
+const LIMIT: Duration = Duration::from_secs(12);
+
+async fn running(pool: &PgPool, seed: &Seed) {
+    let execution = executions::start(pool, seed.owner_id, seed.conversation_id, Uuid::now_v7())
+        .await
+        .unwrap();
+    for state in [ExecutionState::Starting, ExecutionState::Running] {
+        executions::set_state(pool, execution.execution_id, state, None, Uuid::now_v7())
+            .await
+            .unwrap();
+    }
+}
+
+async fn enqueue(pool: &PgPool, seed: &Seed) -> Uuid {
+    submit::submit_input(
+        pool,
+        SubmitInput {
+            owner_id: seed.owner_id,
+            conversation_id: seed.conversation_id,
+            idempotency_key: Uuid::now_v7().to_string(),
+            content: vec![ContentBlock::Text {
+                text: "synthetic input".into(),
+            }],
+            received_at: chrono::Utc::now(),
+            correlation_id: Uuid::now_v7(),
+            origin: None,
+        },
+    )
+    .await
+    .unwrap()
+    .input_id
+}
+
+struct Lock {
+    tx: sqlx::Transaction<'static, sqlx::Postgres>,
+    pid: i32,
+}
+
+async fn lock(pool: &PgPool, chat: Uuid) -> Lock {
+    let mut tx = crate::db::begin(pool).await.unwrap();
+    let pid = sqlx::query_scalar(
+        "select pg_backend_pid() from queue_state where conversation_id=$1 for update",
+    )
+    .bind(chat)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    Lock { tx, pid }
+}
+
+async fn waiter(pool: &PgPool, holders: &[i32]) -> Option<(i32, i32)> {
+    sqlx::query_as(
+        "select h, pid from pg_stat_activity cross join unnest($1::int[]) h
+         where datname=current_database() and wait_event_type='Lock'
+           and query like '%queue_state%for update%' and h=any(pg_blocking_pids(pid))
+         order by query_start limit 1",
+    )
+    .bind(holders)
+    .fetch_optional(pool)
+    .await
+    .unwrap()
+}
+
+async fn blocked(pool: &PgPool, holders: &[i32]) -> (i32, i32) {
+    timeout(LIMIT, async {
+        loop {
+            if let Some(pair) = waiter(pool, holders).await {
+                return pair;
+            }
+        }
+    })
+    .await
+    .expect("no queue waiter")
+}
+
+async fn state(pool: &PgPool, input: Uuid) -> String {
+    sqlx::query_scalar(
+        "select concat_ws('/',i.state,c.delivery_state,c.dispatch_attempt,q.run_slot,
+                 c.execution_id is not null,coalesce(q.run_slot_input_id=i.id,false))
+         from inputs i join commands c on c.id=i.command_id
+         join queue_state q on q.conversation_id=i.conversation_id where i.id=$1",
+    )
+    .bind(input)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+const QUEUED: &str = "queued/held/0/free/f/f";
+const SENT: &str = "dispatched/pending/1/dispatching/t/t";
+
+async fn stamp(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("select (extract(epoch from clock_timestamp())*1000000)::bigint")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Wake {
+    Direct,
+    Periodic,
+    Available,
+}
+
+async fn measure(pool: PgPool, wake: Wake, contended: bool) {
+    // Клон testkit по умолчанию не задаёт lock_timeout. Повторяем настройку db::connect.
+    let service_pool = PgPoolOptions::new()
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("set lock_timeout = '5s'").execute(conn).await?;
+                Ok(())
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let a = testkit::seed(&pool).await;
+    let b = Seed {
+        owner_id: a.owner_id,
+        machine_id: a.machine_id,
+        conversation_id: testkit::seed_conversation(&pool, a.owner_id, a.machine_id).await,
+    };
+    running(&pool, &a).await;
+    running(&pool, &b).await;
+    let timers = HubTimers {
+        dispatch_sweep: Duration::from_secs(3600),
+        ..Default::default()
+    };
+    let registry = Registry::new(timers.clone());
+    let connect = || testkit::fake_session(&registry, a.machine_id, &["pilot_v1"], true);
+    let mut session = (wake != Wake::Available).then(connect);
+    let (dispatcher, rx) = Dispatcher::channel();
+    let (stop, stopped) = watch::channel(false);
+    let service = run(service_pool, registry.clone(), rx, timers, stopped);
+    let mut scan = arm("dispatch_scan", 0);
+    let mut task = None;
+    let mut service = Some(service);
+    // Вне проверки таймера ждём пустой начальный обход до записи ввода.
+    if wake != Wake::Periodic {
+        task = Some(tokio::spawn(service.take().unwrap()));
+        reached(&mut scan, 1).await;
+    }
+    let mut chats = [a.conversation_id, b.conversation_id];
+    let mut inputs = [enqueue(&pool, &a).await, enqueue(&pool, &b).await];
+    for input in inputs {
+        assert_eq!(state(&pool, input).await, QUEUED);
+    }
+    let mut listener = PgListener::connect_with(&pool).await.unwrap();
+    listener.listen("canterlot_outbox").await.unwrap();
+    let mut locks = Vec::new();
+    if contended {
+        locks.push(lock(&pool, chats[0]).await);
+        if wake != Wake::Direct {
+            locks.push(lock(&pool, chats[1]).await);
+        }
+    }
+    let mut start = stamp(&pool).await;
+    match wake {
+        Wake::Periodic => task = Some(tokio::spawn(service.take().unwrap())),
+        Wake::Available => session = Some(connect()),
+        Wake::Direct => dispatcher.trigger(chats[0]),
+    }
+    let mut wait = None;
+    if contended {
+        // SQL не обещает порядок обхода. Оставляем занятым первый встреченный чат,
+        // освобождаем второй и отсчитываем задержку с момента его готовности.
+        let holders: Vec<_> = locks.iter().map(|l| l.pid).collect();
+        let pair = blocked(&pool, &holders).await;
+        wait = Some(pair);
+        if pair.0 != holders[0] {
+            chats.swap(0, 1);
+            inputs.swap(0, 1);
+            locks.swap(0, 1);
+        }
+        start = stamp(&pool).await;
+        if locks.len() == 2 {
+            locks.pop().unwrap().tx.rollback().await.unwrap();
+        }
+    }
+    if wake == Wake::Direct {
+        dispatcher.trigger(chats[1]);
+    }
+    let latency = timeout(LIMIT, async {
+        loop {
+            listener.recv().await.unwrap();
+            if state(&pool, inputs[1]).await == SENT {
+                break stamp(&pool).await - start;
+            }
+        }
+    })
+    .await
+    .expect("B did not dispatch");
+    let still_waiting = if let Some(l) = locks.pop() {
+        let current = waiter(&pool, &[l.pid]).await;
+        let before = state(&pool, inputs[0]).await;
+        eprintln!(
+            "R8 {wake:?} B_us={latency} A={before} B={SENT} blocker_waiter={wait:?} at_B={current:?}"
+        );
+        assert_eq!(before, QUEUED);
+        l.tx.rollback().await.unwrap();
+        if current.is_none() {
+            dispatcher.trigger(chats[0]);
+        }
+        current
+    } else {
+        eprintln!("R8 {wake:?} idle B_us={latency} B={SENT}");
+        None
+    };
+    timeout(LIMIT, async {
+        while state(&pool, inputs[0]).await != SENT {
+            listener.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("A did not dispatch after unlock");
+    stop.send(true).unwrap();
+    timeout(LIMIT, task.unwrap()).await.unwrap().unwrap();
+    drop(session);
+    for input in inputs {
+        assert_eq!(state(&pool, input).await, SENT);
+    }
+    eprintln!("R8 {wake:?} final A=B={SENT}");
+    assert_eq!(
+        still_waiting, wait,
+        "B must commit while A is still blocked"
+    );
+}
+
+#[tokio::test]
+async fn idle_direct() {
+    measure(testkit::db().await, Wake::Direct, false).await;
+}
+#[tokio::test]
+async fn idle_periodic() {
+    measure(testkit::db().await, Wake::Periodic, false).await;
+}
+#[tokio::test]
+async fn idle_available() {
+    measure(testkit::db().await, Wake::Available, false).await;
+}
+#[tokio::test]
+async fn blocked_direct() {
+    measure(testkit::db().await, Wake::Direct, true).await;
+}
+#[tokio::test]
+async fn blocked_periodic() {
+    measure(testkit::db().await, Wake::Periodic, true).await;
+}
+#[tokio::test]
+async fn blocked_available() {
+    measure(testkit::db().await, Wake::Available, true).await;
+}

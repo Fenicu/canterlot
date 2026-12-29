@@ -298,6 +298,8 @@ async fn deliveries(input: Deliveries<'_>) {
                     report_steer_expiry_error(&error);
                 }
                 if let Ok(conversations) = queued_conversations(pool, machine).await {
+                    #[cfg(test)]
+                    crate::background::tests::checkpoint("dispatch_scan");
                     for conversation in conversations {
                         dispatch(pool, &registry, conversation, stale_after, &authority).await;
                     }
@@ -378,3 +380,6 @@ async fn dispatch(
         }
     }
 }
+
+#[cfg(test)]
+mod tests;
