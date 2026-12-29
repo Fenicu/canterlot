@@ -214,6 +214,16 @@ fn matches_attempt(receipts: &OwnedFd, dir: &OwnedFd, id: Uuid) -> io::Result<bo
     )
 }
 
+// После освобождения исполнения отметка по-прежнему требует свидетельства.
+// Запоминаем её наличие, чтобы при исчезновении не принять каталог за старый.
+fn verified_preparation(data: &OwnedFd, dir: &OwnedFd, id: Uuid) -> io::Result<bool> {
+    let prepared = marked(data, &receipt(id, 0))?;
+    if prepared {
+        check(matches_attempt(&child(data, RECEIPTS)?, dir, id)?)?;
+    }
+    Ok(prepared)
+}
+
 pub(super) struct Batch {
     data: OwnedFd,
     root: OwnedFd,
@@ -290,20 +300,17 @@ fn stage(
     dir: OwnedFd,
     id: Uuid,
     generation: u64,
+    prepared: bool,
 ) -> io::Result<Batch> {
     same(Some(&child(&data, "executions")?), Some(&root))?;
     let name = bin_name(id, generation);
     let source = id.to_string();
     let target = inode(&dir)?.to_string();
-    let attempt = generation == 0 && marked(&data, &receipt(id, 0))?;
+    let attempt = generation == 0 && prepared;
     let verify = || -> io::Result<()> {
         check(inode(&child(&root, &source)?)? == inode(&dir)?)?;
         check(!marked(&data, &source)?)?;
-        if attempt {
-            check(matches_attempt(&child(&data, RECEIPTS)?, &dir, id)?)
-        } else {
-            check(generation != 0 || !marked(&data, &receipt(id, 0))?)
-        }
+        check(verified_preparation(&data, &dir, id)? == prepared)
     };
     verify()?;
     // В корзине подготовки каждая попытка занимает отдельный inode. Единственная
@@ -446,6 +453,7 @@ pub(super) struct Candidate {
     external: Vec<Socket>,
     inner: Vec<Socket>,
     dir: Option<OwnedFd>,
+    prepared: bool,
     id: Uuid,
     generation: u64,
     runtime: Option<PathBuf>,
@@ -476,6 +484,7 @@ impl Candidate {
                 pending: Some(batch),
                 root: None,
                 dir: None,
+                prepared: false,
                 external: Vec::new(),
                 inner: Vec::new(),
                 id,
@@ -516,19 +525,24 @@ impl Candidate {
         runtime: Option<PathBuf>,
         id: Uuid,
     ) -> io::Result<Self> {
-        let root = optional(child(&data_root(data, identity)?, "executions"))?;
+        let base = data_root(data, identity)?;
+        let root = optional(child(&base, "executions"))?;
         let dir = execution(root.as_ref(), id)?;
-        if dir.is_some() {
+        let prepared = if let Some(fd) = &dir {
             check(
                 procfs::find_supervisor(&data.join("executions").join(id.to_string())).is_none(),
             )?;
-        }
+            verified_preparation(&base, fd, id)?
+        } else {
+            false
+        };
         Ok(Self {
             pending: None,
             external: external_sockets(runtime.as_deref(), id)?,
             inner: sockets(dir.as_ref(), "ipc")?,
             root,
             dir,
+            prepared,
             id,
             generation: 0,
             runtime,
@@ -595,7 +609,11 @@ impl Checked {
         }
         self.verify(data, identity)?;
         let saved = self.0;
-        check(!marked(&data_root(data, identity)?, &saved.id.to_string())?)?;
+        let base = data_root(data, identity)?;
+        check(!marked(&base, &saved.id.to_string())?)?;
+        if let Some(dir) = &saved.dir {
+            check(verified_preparation(&base, dir, saved.id)? == saved.prepared)?;
+        }
         for socket in saved.external {
             socket.remove()?;
         }
@@ -609,6 +627,7 @@ impl Checked {
                 dir,
                 saved.id,
                 saved.generation,
+                saved.prepared,
             )
             .map(Some)
         } else {
@@ -638,6 +657,14 @@ impl Checked {
         {
             return Ok(None);
         }
-        stage(data_root(data, identity)?, root, dir, saved.id, 0).map(Some)
+        stage(
+            data_root(data, identity)?,
+            root,
+            dir,
+            saved.id,
+            0,
+            saved.prepared,
+        )
+        .map(Some)
     }
 }
