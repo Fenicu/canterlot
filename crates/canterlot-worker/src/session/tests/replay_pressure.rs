@@ -303,6 +303,17 @@ async fn saturated_file_slots_keep_ack_heartbeat_and_ordinary_commands_moving() 
         )
         .await;
     }
+    let forget = Uuid::now_v7().to_string();
+    send(
+        &hub,
+        Down::Command(Command {
+            command_id: forget.clone(),
+            dispatch_attempt: 1,
+            kind: Some(command::Kind::ForgetConversation(Default::default())),
+            ..Default::default()
+        }),
+    )
+    .await;
     let (command, _, target) = cancel_command();
     send(&hub, Down::Command(command)).await;
     let progress = timeout(Duration::from_secs(4), async {
@@ -327,7 +338,7 @@ async fn saturated_file_slots_keep_ack_heartbeat_and_ordinary_commands_moving() 
                                 Some(Body::CancelWon(f)) if f.command_id == target => {
                                     won = record.seq;
                                 }
-                                Some(Body::WorktreeRemoved(_)) => {
+                                Some(Body::WorktreeRemoved(_) | Body::ConversationForgotten(_)) => {
                                     panic!("file work escaped the limit")
                                 }
                                 _ => {}
@@ -342,13 +353,22 @@ async fn saturated_file_slots_keep_ack_heartbeat_and_ordinary_commands_moving() 
     .await;
     drop(permits);
     timeout(STATE_WAIT, async {
-        while !pending.is_empty() {
+        let mut forgotten = false;
+        while !pending.is_empty() || !forgotten {
             if let Observed::Control(frame) = hub.event().await
                 && let Some(Up::CjRecords(batch)) = frame.msg
             {
                 for record in batch.records {
-                    if let Some(Body::WorktreeRemoved(f)) = record.body.and_then(|body| body.body) {
-                        assert!(pending.remove(&f.command_id));
+                    match record.body.and_then(|body| body.body) {
+                        Some(Body::WorktreeRemoved(f)) => assert!(pending.remove(&f.command_id)),
+                        Some(Body::ConversationForgotten(f)) => {
+                            assert!(!forgotten);
+                            assert_eq!(f.command_id, forget);
+                            assert_eq!(f.outcome, "forgotten");
+                            assert_eq!((f.dispatch_attempt, f.removed, f.skipped), (1, 0, 0));
+                            forgotten = true;
+                        }
+                        _ => {}
                     }
                 }
             }
