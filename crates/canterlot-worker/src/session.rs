@@ -3471,6 +3471,10 @@ impl Worker {
                 Some(control_down::Msg::HelloReply(reply)) => accept(reply)?,
                 _ => return Err(WorkerError::Protocol),
             };
+            // Незапрошенная возможность из ответа не даёт хабу новых прав.
+            accepted
+                .capabilities
+                .retain(|cap| hello.optional_capabilities.contains(cap));
             check_generation(generation, &accepted)?;
             let pilot = accepted.capabilities.iter().any(|c| c == "pilot_v1");
             if pilot {
@@ -3872,6 +3876,7 @@ impl Worker {
             cursor.last_seq
         };
         let mut acknowledged = committed;
+        let mut ignored_frames = 0u64;
         let mut received_ack = committed;
         let mut next_seq = committed + 1;
         let mut pending_batches: VecDeque<Pending> = VecDeque::new();
@@ -3946,6 +3951,7 @@ impl Worker {
         // очередью, чтобы затор отправки не копил непостоянные кадры.
         let mut catalog_operations: Vec<SessionCatalogFuture<'_>> = Vec::new();
         let mut catalog_outbound: VecDeque<CatalogOutbound> = VecDeque::new();
+        let mut catalog_busy = VecDeque::new();
         // Чтение инструкций владельца: тоже только последний запрос.
         let mut owner_next: Option<ReadOwnerInstructions> = None;
         let mut owner_outbound: Option<ControlUp> = None;
@@ -3986,7 +3992,7 @@ impl Worker {
         let mut mcp_operation: Option<McpFuture> = None;
         // Правки конфигураций идут по одной на машину: файлы и команды CLI не любят гонок.
         let mut mcp_config_queue: VecDeque<McpConfigRequest> = VecDeque::new();
-        let mut mcp_config_outbound: Option<ControlUp> = None;
+        let mut mcp_config_outbound = VecDeque::new();
         type McpConfigFuture = Pin<Box<dyn Future<Output = ControlUp> + Send>>;
         let mut mcp_config_operation: Option<McpConfigFuture> = None;
         // Отчёт сторожа: первый вскоре после подключения, затем раз в 5 минут и сразу,
@@ -4166,6 +4172,7 @@ impl Worker {
                         || matches!(command.kind, Some(command::Kind::StartExecution(_))))
             })
             .collect();
+        let mut prefer_journal = false;
         let mut native_retry_due = false;
         loop {
             self.systemd_watchdog.ping();
@@ -4307,6 +4314,7 @@ impl Worker {
                 }));
             }
             if owner_write_operation.is_none()
+                && owner_write_outbound.len() < MAX_PENDING_INSTRUCTIONS
                 && let Some(request) = owner_write_next.pop_front()
             {
                 let owner_config = self.config.clone();
@@ -4356,6 +4364,7 @@ impl Worker {
                 }));
             }
             if project_operation.is_none()
+                && project_outbound.len() < MAX_PENDING_INSTRUCTIONS
                 && let Some(request) = project_next.pop_front()
             {
                 project_operation = Some(Box::pin(async move {
@@ -4479,7 +4488,7 @@ impl Worker {
                 }));
             }
             if mcp_config_operation.is_none()
-                && mcp_config_outbound.is_none()
+                && mcp_config_outbound.is_empty()
                 && let Some(request) = mcp_config_queue.pop_front()
             {
                 let mcp_config = self.config.clone();
@@ -4522,6 +4531,7 @@ impl Worker {
                 }));
             }
             if probe_operation.is_none()
+                && probe_outbound.len() < MAX_PENDING_INSTRUCTIONS
                 && let Some(request) = probe_queue.start_next()
             {
                 let roots = self.config.execution.allowed_workdir_roots.clone();
@@ -4704,6 +4714,7 @@ impl Worker {
             prune_catalog_outbound(&mut catalog_outbound, &|binding| {
                 manager.session_catalog_binding_current(binding)
             });
+            prune_catalog_outbound(&mut catalog_busy, &|_| true);
             let running_legacy_account = legacy_go_operation.as_ref().map(|op| op.account.clone());
             let machine_draining = pending_go_drain
                 .as_ref()
@@ -4745,10 +4756,11 @@ impl Worker {
                 || mcp_outbound.is_some()
                 || (catalog_send && !opencode_outbound.is_empty())
                 || !login_outbound.is_empty()
-                || mcp_config_outbound.is_some()
+                || !mcp_config_outbound.is_empty()
                 || !probe_outbound.is_empty()
                 || !precheck_outbound.is_empty()
                 || !catalog_outbound.is_empty()
+                || !catalog_busy.is_empty()
                 || lease_outbound.is_some()
                 || jobs_outbound.is_some()
                 || !chunk_outbound.is_empty()
@@ -4785,6 +4797,7 @@ impl Worker {
                 message = inbound.message(), if commands.len() < 32 => {
                     let message = message.map_err(status_error)?.ok_or(WorkerError::Transport)?;
                     inbound::Inbound {
+                        ignored_frames: &mut ignored_frames,
                         config: &self.config,
                         store: &self.store,
                         limits_cache: &self.limits_cache,
@@ -4867,6 +4880,7 @@ impl Worker {
                         reconciled,
                         catalog_operations: &mut catalog_operations,
                         catalog_outbound: &mut catalog_outbound,
+                        catalog_busy: &mut catalog_busy,
                     }.handle(
                         message,
                         #[cfg(feature = "test-seams")]
@@ -4975,6 +4989,9 @@ impl Worker {
                     let permit = permit.map_err(|_| WorkerError::Transport)?;
                     let mut machine_lane = false;
                     let selected: Option<ControlUp>;
+                    // При непрерывных просьбах к каталогу сохраняем место под
+                    // журнал. Пульс и остановка по-прежнему идут первыми.
+                    let journal_turn = prefer_journal && ready_batch.is_some() && pending_batches.len() < 8;
                     if let Some(message) = heartbeat_outbound.take() {selected=Some(message);}
                     else if let Some(message)=legacy_go_account_outbound.take() {selected=Some(message);}
                     else if go_drain_ready {
@@ -4992,18 +5009,6 @@ impl Worker {
                     else if let Some(message)=native_go_outcomes.pop_front() {selected=Some(message);}
                     else if machine_dirty { machine_dirty = false; machine_lane=true; selected=None; }
                     else if let Some(message)=go_poll::take_named_or_legacy(&mut go_poll_lane, &mut limits_outbound, &mut go_poll_take_limits).or_else(|| legacy_limits_outbound.take()) {selected=Some(message);}
-                    else if let Some(message)=suggest_outbound.take() {selected=Some(message);}
-                    else if let Some(message)=histories_outbound.take() {selected=Some(message);}
-                    else if let Some(message)=owner_outbound.take() {selected=Some(message);}
-                    else if let Some(message)=owner_write_outbound.pop_front() {selected=Some(message);}
-                    else if let Some(message)=project_outbound.pop_front() {selected=Some(message);}
-                    else if let Some(message)=mcp_outbound.take() {selected=Some(message);}
-                    else if catalog_send && let Some(message)=opencode_outbound.pop_front() {selected=Some(message);}
-                    else if let Some(message)=login_outbound.pop_front() {selected=Some(message);}
-                    else if let Some(message)=mcp_config_outbound.take() {selected=Some(message);}
-                    else if let Some(message)=probe_outbound.pop_front() {selected=Some(message);}
-                    else if let Some(message)=precheck_outbound.pop_front() {selected=Some(message);}
-                    else if let Some(message)=pop_catalog_outbound(&mut catalog_outbound, &|binding| manager.session_catalog_binding_current(binding)) {selected=Some(message);}
                     else if let Some(message)=lease_outbound.take() {selected=Some(message);}
                     else if let Some(message)=jobs_outbound.take() {selected=Some(message);}
                     else if let Some(message)=chunk_outbound.pop_front() {selected=Some(message);}
@@ -5020,7 +5025,24 @@ impl Worker {
                         selected=Some(message)
                     }
                     else if let Some(message) = range_outbound.take() { selected=Some(message) }
-                    else {
+                    else if journal_turn {
+                        selected=None;
+                    }
+                    else if let Some(message)=suggest_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=histories_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=owner_outbound.take() {selected=Some(message);}
+                    else if let Some(message)=owner_write_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=project_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=mcp_outbound.take() {selected=Some(message);}
+                    else if catalog_send && let Some(message)=opencode_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=login_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=mcp_config_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=probe_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=precheck_outbound.pop_front() {selected=Some(message);}
+                    else if let Some(message)=pop_catalog_outbound(&mut catalog_outbound, &|binding| manager.session_catalog_binding_current(binding)) {selected=Some(message);}
+                    else if let Some(message)=pop_catalog_outbound(&mut catalog_busy, &|_| true) {selected=Some(message);}
+                    else { selected=None; }
+                    let selected = if !machine_lane && selected.is_none() {
                         // Живой кадр каталога мог истечь, пока ждали permit:
                         // тогда отправлять нечего, цикл продолжается.
                         let Some((message, last)) = ready_batch.take() else { continue; };
@@ -5029,7 +5051,11 @@ impl Worker {
                         pending_batches.push_back(pending);
                         next_seq = last + 1;
                         dirty = true;
-                        selected=Some(message)
+                        prefer_journal = false;
+                        Some(message)
+                    } else {
+                        prefer_journal = true;
+                        selected
                     };
                     if machine_lane {
                         self.catalogs.send_machine_report(
@@ -5138,9 +5164,9 @@ impl Worker {
                     mcp_operation=None;mcp_outbound=Some(reply);
                 }
                 reply=async{mcp_config_operation.as_mut().unwrap().await}, if mcp_config_operation.is_some()=>{
-                    mcp_config_operation=None;mcp_config_outbound=Some(reply);
+                    mcp_config_operation=None;mcp_config_outbound.push_back(reply);
                 }
-                update = login_updates.recv() => {
+                update = login_updates.recv(), if opencode_login_enabled && login_outbound.len() < MAX_PENDING_INSTRUCTIONS => {
                     if let Some(update) = update {
                         login_outbound.push_back(opencode_login_message(&update.request_id, &update.state));
                     }

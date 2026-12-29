@@ -1,8 +1,10 @@
 //! Обработка одного входящего кадра Control. Очереди и таймеры остаются
 //! у цикла соединения, обработчик заимствует их только на время приёма.
 use super::*;
+use control_down::Msg as Down;
 
 pub(super) struct Inbound<'a, 'session> {
+    pub(super) ignored_frames: &'a mut u64,
     pub(super) config: &'a WorkerConfig,
     pub(super) store: &'a StoreThread,
     pub(super) limits_cache: &'a LimitsCache,
@@ -55,7 +57,7 @@ pub(super) struct Inbound<'a, 'session> {
     pub(super) owner_write_next: &'a mut VecDeque<WriteOwnerInstructions>,
     pub(super) project_next: &'a mut VecDeque<ProjectInstructionsRequest>,
     pub(super) mcp_config_queue: &'a mut VecDeque<McpConfigRequest>,
-    pub(super) mcp_config_outbound: &'a mut Option<ControlUp>,
+    pub(super) mcp_config_outbound: &'a mut VecDeque<ControlUp>,
     pub(super) login: &'a std::sync::Arc<crate::adapter::opencode::login::Login>,
     pub(super) probe_queue: &'a mut crate::machine::probe::PendingProbes,
     pub(super) precheck_running: bool,
@@ -85,22 +87,31 @@ pub(super) struct Inbound<'a, 'session> {
     pub(super) reconciled: bool,
     pub(super) catalog_operations: &'a mut Vec<SessionCatalogFuture<'session>>,
     pub(super) catalog_outbound: &'a mut VecDeque<CatalogOutbound>,
+    pub(super) catalog_busy: &'a mut VecDeque<CatalogOutbound>,
 }
 
 impl Inbound<'_, '_> {
+    fn ignored(&mut self, site: &'static str) {
+        *self.ignored_frames = self.ignored_frames.saturating_add(1);
+        tracing::debug!(kind = "control_ignored", site, count = *self.ignored_frames,
+            connection_id = %self.connection_id, "control frame ignored");
+    }
+
     pub(super) async fn handle(
-        self,
+        mut self,
         message: ControlDown,
         #[cfg(feature = "test-seams")] audit: &mut input_audit::Lane<'_>,
     ) -> Result<(), WorkerError> {
         match message.msg {
-            Some(control_down::Msg::GoNativeInputReconcileRequest(_request)) => {
+            Some(Down::GoNativeInputReconcileRequest(_request)) => {
                 #[cfg(feature = "test-seams")]
                 audit.submit(_request);
+                #[cfg(not(feature = "test-seams"))]
+                self.ignored("native_reconcile_disabled");
                 #[cfg(all(test, feature = "test-seams"))]
                 audit.received(self.commands.len(), self.storing, self.executing);
             }
-            Some(control_down::Msg::GoNativeInputProbe(probe)) => {
+            Some(Down::GoNativeInputProbe(probe)) => {
                 if let Some(reply_to) = self.readiness_tx {
                     #[cfg(feature = "fault-injection")]
                     self.probe
@@ -110,20 +121,21 @@ impl Inbound<'_, '_> {
                     audit.probe(probe, reply_to);
                     #[cfg(not(feature = "test-seams"))]
                     self.native_hub_link.try_probe(probe, reply_to);
+                } else {
+                    self.ignored("native_probe_disabled");
                 }
             }
-            Some(control_down::Msg::GoNativeInputDelivery(delivery)) => {
+            Some(Down::GoNativeInputDelivery(delivery)) => {
                 if self.native_probe_enabled {
                     self.native_hub_link
                         .try_input_delivery(delivery, self.pilot);
+                } else {
+                    self.ignored("native_delivery_disabled");
                 }
             }
             // Корректная просьба старого формата не по адресу этой машины
             // отбрасывается без вызова источника и без разрыва связи.
-            Some(control_down::Msg::PollLimits(request)) => {
-                if !self.pilot {
-                    return Err(WorkerError::Protocol);
-                }
+            Some(Down::PollLimits(request)) if self.pilot => {
                 if (matches!(
                     request.provider.as_str(),
                     "opencode" | "codex" | "claude" | "pi"
@@ -138,12 +150,14 @@ impl Inbound<'_, '_> {
                             PollKind::Hub
                         };
                         queue_limits_poll(self.polls, request.provider, kind);
+                    } else {
+                        self.ignored("poll_suppressed");
                     }
                 } else {
-                    tracing::debug!(kind = "limits_poll_ignored", reason = "address", provider = %request.provider, "legacy limits poll for another address ignored");
+                    self.ignored("poll_address");
                 }
             }
-            Some(control_down::Msg::GoUsagePoll(request)) => {
+            Some(Down::GoUsagePoll(request)) => {
                 let blocked = if *self.shutdown_requested {
                     !self.inspected.as_deref().is_some_and(|fence| {
                         LegacyGoUncertain::intact(
@@ -155,13 +169,19 @@ impl Inbound<'_, '_> {
                 } else {
                     (self.legacy_blocks_account)(&request.account)
                 };
-                if blocked {
-                    self.go_poll_lane.reject_legacy_conflict(request);
+                let outcome = if blocked {
+                    self.go_poll_lane.reject_legacy_conflict(request)
                 } else {
-                    self.go_poll_lane.submit(request);
+                    self.go_poll_lane.submit(request)
+                };
+                match outcome {
+                    go_poll::SubmitOutcome::Started => {}
+                    go_poll::SubmitOutcome::Ignored => self.ignored("go_poll_scope"),
+                    go_poll::SubmitOutcome::DuplicateDropped => self.ignored("go_poll_duplicate"),
+                    go_poll::SubmitOutcome::BusyDropped => self.ignored("go_poll_full"),
                 }
             }
-            Some(control_down::Msg::GoLegacyDrain(request)) if self.go_drain_enabled => {
+            Some(Down::GoLegacyDrain(request)) if self.go_drain_enabled => {
                 if valid_go_legacy_drain(&request)
                     && request.connection_id == self.connection_id
                     && (if request.machine_shutdown {
@@ -199,9 +219,11 @@ impl Inbound<'_, '_> {
                     if let Some(watch) = self.legacy_go_status_watch {
                         watch.send_replace(Some(true));
                     }
+                } else {
+                    self.ignored("drain_scope");
                 }
             }
-            Some(control_down::Msg::GoLegacySuppression(status)) => {
+            Some(Down::GoLegacySuppression(status)) => {
                 if self.go_suppression_enabled {
                     let valid = canterlot_proto::limits::valid_go_legacy_suppression(&status)
                         && self.legacy_opencode_account.as_deref() == Some(status.account.as_str());
@@ -218,38 +240,38 @@ impl Inbound<'_, '_> {
                         watch.send_replace(if valid { Some(status.suppressed) } else { None });
                     }
                     if !valid {
-                        tracing::debug!(
-                            kind = "go_legacy_suppression_invalid",
-                            "invalid legacy Go suppression status ignored"
-                        );
+                        self.ignored("suppression_scope");
                     }
+                } else {
+                    self.ignored("suppression_disabled");
                 }
             }
-            Some(control_down::Msg::LimitsSnapshot(snapshot)) => {
-                if !self.pilot {
-                    return Err(WorkerError::Protocol);
-                }
+            Some(Down::LimitsSnapshot(snapshot)) if self.pilot => {
                 if !legacy_snapshot_matches(self.config, &snapshot) {
-                    tracing::debug!(kind = "limits_snapshot_ignored", reason = "address", provider = %snapshot.provider, "legacy limits snapshot for another address ignored");
+                    self.ignored("snapshot_address");
                 } else if !self.legacy_go_gate.allows_legacy(&snapshot.provider) {
-                    tracing::debug!(kind = "limits_snapshot_ignored", reason = "suppressed", provider = %snapshot.provider, "legacy limits snapshot held by local gate ignored");
+                    self.ignored("snapshot_suppressed");
                 } else {
                     self.limits_cache.update(snapshot);
                 }
             }
-            Some(control_down::Msg::SuggestWorkdirs(request)) if self.suggest_enabled => {
+            Some(Down::SuggestWorkdirs(request)) if self.suggest_enabled => {
                 *self.suggest_next = Some(request);
             }
-            Some(control_down::Msg::ListClaudeHistories(request)) if self.histories_enabled => {
+            Some(Down::ListClaudeHistories(request)) if self.histories_enabled => {
                 *self.histories_next = Some(request);
             }
-            Some(control_down::Msg::ReadOwner(request)) if self.owner_enabled => {
+            Some(Down::ReadOwner(request)) if self.owner_enabled => {
                 *self.owner_next = Some(request);
             }
-            Some(control_down::Msg::WriteOwner(request)) if self.write_enabled => {
+            Some(Down::WriteOwner(request)) if self.write_enabled => {
                 let request_id = request.request_id.clone();
                 let kind = request.kind.clone();
                 if !push_bounded(self.owner_write_next, request, MAX_PENDING_INSTRUCTIONS) {
+                    if self.owner_write_outbound.len() >= MAX_PENDING_INSTRUCTIONS {
+                        self.ignored("owner_write_full");
+                        return Ok(());
+                    }
                     self.owner_write_outbound.push_back(ControlUp {
                         msg: Some(control_up::Msg::OwnerWrite(
                             canterlot_proto::worker::v1::OwnerWriteResult {
@@ -262,10 +284,14 @@ impl Inbound<'_, '_> {
                     });
                 }
             }
-            Some(control_down::Msg::ProjectInstructions(request)) if self.write_enabled => {
+            Some(Down::ProjectInstructions(request)) if self.write_enabled => {
                 let request_id = request.request_id.clone();
                 let op = request.op;
                 if !push_bounded(self.project_next, request, MAX_PENDING_INSTRUCTIONS) {
+                    if self.project_outbound.len() >= MAX_PENDING_INSTRUCTIONS {
+                        self.ignored("project_full");
+                        return Ok(());
+                    }
                     self.project_outbound.push_back(ControlUp {
                         msg: Some(control_up::Msg::ProjectInstructions(
                             canterlot_proto::worker::v1::ProjectInstructionsReply {
@@ -278,30 +304,39 @@ impl Inbound<'_, '_> {
                     });
                 }
             }
-            Some(control_down::Msg::RequestMcpServers(request)) if self.mcp_enabled => {
+            Some(Down::RequestMcpServers(request)) if self.mcp_enabled => {
                 *self.mcp_next = Some(request);
             }
-            Some(control_down::Msg::OpencodeCatalogSetting(setting))
-                if self.opencode_catalog_enabled =>
-            {
+            Some(Down::OpencodeCatalogSetting(setting)) if self.opencode_catalog_enabled => {
                 self.catalogs.set_opencode_filter(
                     self.config,
                     setting.filter.map(catalog::filter_from_message),
                 );
             }
-            Some(control_down::Msg::RequestOpencodeCatalog(request))
-                if self.opencode_catalog_enabled
-                    && self.opencode_outbound.len() < MAX_PENDING_INSTRUCTIONS =>
-            {
+            Some(Down::RequestOpencodeCatalog(request)) if self.opencode_catalog_enabled => {
+                // Ещё одно окно только под короткие отказы. Сверх него
+                // нехватку ответа обработает штатный таймер хаба.
+                let reply = if self.opencode_outbound.len() < MAX_PENDING_INSTRUCTIONS {
+                    self.catalogs.opencode_overview(self.config, &request)
+                } else if self.opencode_outbound.len() < 2 * MAX_PENDING_INSTRUCTIONS {
+                    OpenCodeCatalogOverview {
+                        request_id: request.request_id,
+                        error: "catalog_unavailable".into(),
+                        ..Default::default()
+                    }
+                } else {
+                    self.ignored("opencode_catalog_full");
+                    return Ok(());
+                };
                 self.opencode_outbound.push_back(ControlUp {
-                    msg: Some(control_up::Msg::OpencodeCatalog(
-                        self.catalogs.opencode_overview(self.config, &request),
-                    )),
+                    msg: Some(control_up::Msg::OpencodeCatalog(reply)),
                 });
             }
-            Some(control_down::Msg::RequestOpencodeLogin(request))
-                if self.opencode_login_enabled =>
-            {
+            Some(Down::RequestOpencodeLogin(request)) if self.opencode_login_enabled => {
+                if self.login_outbound.len() >= MAX_PENDING_INSTRUCTIONS {
+                    self.ignored("login_full");
+                    return Ok(());
+                }
                 match self.config.opencode.clone() {
                     Some(opencode) => {
                         let started = self.login.request(
@@ -331,12 +366,12 @@ impl Inbound<'_, '_> {
                     )),
                 }
             }
-            Some(control_down::Msg::CancelOpencodeLogin(request))
-                if self.opencode_login_enabled =>
-            {
+            Some(Down::CancelOpencodeLogin(request)) if self.opencode_login_enabled => {
                 // Отменить можно только идущую попытку с тем же запросом; её
                 // исход задача сообщит сама.
-                if !self.login.cancel(&request.request_id) {
+                if !self.login.cancel(&request.request_id)
+                    && self.login_outbound.len() < MAX_PENDING_INSTRUCTIONS
+                {
                     self.login_outbound.push_back(opencode_login_message(
                         &request.request_id,
                         &crate::adapter::opencode::login::LoginState {
@@ -350,11 +385,15 @@ impl Inbound<'_, '_> {
                     ));
                 }
             }
-            Some(control_down::Msg::McpConfig(request)) if self.mcp_config_enabled => {
-                if self.mcp_config_queue.len() < 8 {
+            Some(Down::McpConfig(request)) if self.mcp_config_enabled => {
+                if self.mcp_config_queue.len() < MAX_PENDING_INSTRUCTIONS {
                     self.mcp_config_queue.push_back(request);
                 } else {
-                    *self.mcp_config_outbound = Some(ControlUp {
+                    if self.mcp_config_outbound.len() >= MAX_PENDING_INSTRUCTIONS {
+                        self.ignored("mcp_config_full");
+                        return Ok(());
+                    }
+                    self.mcp_config_outbound.push_back(ControlUp {
                         msg: Some(control_up::Msg::McpConfigResult(McpConfigResult {
                             request_id: request.request_id,
                             harness: request.harness,
@@ -364,9 +403,13 @@ impl Inbound<'_, '_> {
                     });
                 }
             }
-            Some(control_down::Msg::ProbePath(request)) if self.probe_enabled => {
+            Some(Down::ProbePath(request)) if self.probe_enabled => {
                 if let Err(request) = self.probe_queue.submit(request) {
                     let request_id = request.request_id;
+                    if self.probe_outbound.len() >= MAX_PENDING_INSTRUCTIONS {
+                        self.ignored("probe_full");
+                        return Ok(());
+                    }
                     self.probe_outbound.push_back(ControlUp {
                         msg: Some(control_up::Msg::PathProbe(crate::machine::probe::reply(
                             request_id,
@@ -375,7 +418,7 @@ impl Inbound<'_, '_> {
                     });
                 }
             }
-            Some(control_down::Msg::SchedulePrecheck(request)) if self.precheck_enabled => {
+            Some(Down::SchedulePrecheck(request)) if self.precheck_enabled => {
                 if self.precheck_next.is_some()
                     || self.precheck_running
                     || !self.precheck_outbound.is_empty()
@@ -387,31 +430,27 @@ impl Inbound<'_, '_> {
                     *self.precheck_next = Some(request);
                 }
             }
-            Some(control_down::Msg::Command(command)) => {
+            Some(Down::Command(command)) => {
                 #[cfg(feature = "test-seams")]
                 audit.command();
                 self.commands.push_back(command);
             }
-            Some(control_down::Msg::RunnersAssigned(list)) if self.runners_bridge.is_some() => {
+            Some(Down::RunnersAssigned(list)) if self.runners_bridge.is_some() => {
                 self.runners_bridge.unwrap().on_assigned(list);
             }
-            Some(control_down::Msg::RunnerToken(token)) if self.runners_bridge.is_some() => {
+            Some(Down::RunnerToken(token)) if self.runners_bridge.is_some() => {
                 self.runners_bridge.unwrap().on_token(token);
             }
-            Some(control_down::Msg::OwnerJobAccepted(accepted))
-                if self.runners_bridge.is_some() =>
-            {
+            Some(Down::OwnerJobAccepted(accepted)) if self.runners_bridge.is_some() => {
                 self.runners_bridge.unwrap().on_owner_accepted(accepted);
             }
-            Some(control_down::Msg::OwnerJobRefused(refused)) if self.runners_bridge.is_some() => {
+            Some(Down::OwnerJobRefused(refused)) if self.runners_bridge.is_some() => {
                 self.runners_bridge.unwrap().on_owner_refused(refused);
             }
-            Some(control_down::Msg::RunnerTokenRefused(refused))
-                if self.runners_bridge.is_some() =>
-            {
+            Some(Down::RunnerTokenRefused(refused)) if self.runners_bridge.is_some() => {
                 self.runners_bridge.unwrap().on_refused(refused);
             }
-            Some(control_down::Msg::SecretDeliver(request)) if self.secret_enabled => {
+            Some(Down::SecretDeliver(request)) if self.secret_enabled => {
                 // Запись файла коротка и не держит пульс: значение живёт
                 // только в этом сообщении и в файле.
                 let config = self.config.secrets.clone();
@@ -448,7 +487,7 @@ impl Inbound<'_, '_> {
                     .await?;
                 *self.dirty = true;
             }
-            Some(control_down::Msg::CjAck(ack)) => {
+            Some(Down::CjAck(ack)) => {
                 if ack.journal_id != self.journal_id {
                     return Err(WorkerError::Protocol);
                 }
@@ -482,7 +521,7 @@ impl Inbound<'_, '_> {
                 *self.dirty = true;
                 tracing::debug!(up_to_seq = ack.up_to_seq, "journal acknowledged");
             }
-            Some(control_down::Msg::HeartbeatAck(ack)) => {
+            Some(Down::HeartbeatAck(ack)) => {
                 if self
                     .pending_heartbeat
                     .as_ref()
@@ -496,12 +535,14 @@ impl Inbound<'_, '_> {
                     // занятый профиль не задерживал остановку и другие команды.
                     *self.native_retry_due |= self.native_go_enabled;
                     tracing::debug!(seq = ack.seq, "heartbeat acknowledged");
+                } else {
+                    self.ignored("heartbeat_stale");
                 }
             }
             // Каталог исполнения: только на согласованном соединении
             // после сверки, в точной форме и через актор живого
             // исполнения. Срок отсчитывается от приёма запроса.
-            Some(control_down::Msg::RequestSessionCatalog(request)) => {
+            Some(Down::RequestSessionCatalog(request)) => {
                 let catalog_enabled = match request.harness.as_str() {
                     "codex" => self.session_catalog_enabled,
                     "pi" => self.session_catalog_pi_enabled,
@@ -509,8 +550,7 @@ impl Inbound<'_, '_> {
                     _ => false,
                 };
                 if !catalog_enabled || !self.reconciled {
-                    // Старый хаб или ещё не сверенное соединение:
-                    // возможность не согласована, молча мимо.
+                    self.ignored("session_catalog_disabled");
                 } else if !valid_session_catalog_request(&request) {
                     tracing::debug!(
                         kind = "session_catalog_dropped",
@@ -524,7 +564,7 @@ impl Inbound<'_, '_> {
                     // отказ, не занимая успешный слот.
                     let deadline = crate::exec::session_catalog_deadline(SESSION_CATALOG_WAIT);
                     push_catalog_outbound(
-                        self.catalog_outbound,
+                        self.catalog_busy,
                         None,
                         deadline,
                         crate::adapter::session_catalog_refusal(
@@ -567,7 +607,33 @@ impl Inbound<'_, '_> {
                     }
                 }
             }
-            _ => return Err(WorkerError::Protocol),
+            Some(Down::PollLimits(_)) => self.ignored("poll_limits_disabled"),
+            Some(Down::GoLegacyDrain(_)) => self.ignored("go_legacy_drain_disabled"),
+            Some(Down::LimitsSnapshot(_)) => self.ignored("limits_snapshot_disabled"),
+            Some(Down::SuggestWorkdirs(_)) => self.ignored("suggest_workdirs_disabled"),
+            Some(Down::ListClaudeHistories(_)) => self.ignored("list_claude_histories_disabled"),
+            Some(Down::ReadOwner(_)) => self.ignored("read_owner_disabled"),
+            Some(Down::WriteOwner(_)) => self.ignored("write_owner_disabled"),
+            Some(Down::ProjectInstructions(_)) => self.ignored("project_instructions_disabled"),
+            Some(Down::RequestMcpServers(_)) => self.ignored("request_mcp_servers_disabled"),
+            Some(Down::OpencodeCatalogSetting(_)) => {
+                self.ignored("opencode_catalog_setting_disabled")
+            }
+            Some(Down::RequestOpencodeCatalog(_)) => {
+                self.ignored("request_opencode_catalog_disabled")
+            }
+            Some(Down::RequestOpencodeLogin(_)) => self.ignored("request_opencode_login_disabled"),
+            Some(Down::CancelOpencodeLogin(_)) => self.ignored("cancel_opencode_login_disabled"),
+            Some(Down::McpConfig(_)) => self.ignored("mcp_config_disabled"),
+            Some(Down::ProbePath(_)) => self.ignored("probe_path_disabled"),
+            Some(Down::SchedulePrecheck(_)) => self.ignored("schedule_precheck_disabled"),
+            Some(Down::RunnersAssigned(_)) => self.ignored("runners_assigned_disabled"),
+            Some(Down::RunnerToken(_)) => self.ignored("runner_token_disabled"),
+            Some(Down::OwnerJobAccepted(_)) => self.ignored("owner_job_accepted_disabled"),
+            Some(Down::OwnerJobRefused(_)) => self.ignored("owner_job_refused_disabled"),
+            Some(Down::RunnerTokenRefused(_)) => self.ignored("runner_token_refused_disabled"),
+            Some(Down::SecretDeliver(_)) => self.ignored("secret_deliver_disabled"),
+            Some(Down::HelloReply(_)) | None => return Err(WorkerError::Protocol),
         }
         Ok(())
     }

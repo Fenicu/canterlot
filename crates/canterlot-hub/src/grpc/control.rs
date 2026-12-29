@@ -25,6 +25,68 @@ fn accepted_secret_v2(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid) ->
         })
 }
 
+/// Последняя проверка очереди перед выдачей. У 1.80.x несогласованная
+/// просьба обрывает Control. Команды проходят собственный допуск и учёт
+/// outbox, а приватные кадры требуют ещё и проверки билета в цикле.
+fn compatible_with_worker(frame: &control_down::Msg, caps: &[String]) -> bool {
+    use crate::session::*;
+    use canterlot_proto::limits::{
+        CAPABILITY_GO_LEGACY_SHUTDOWN_V1, CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,
+    };
+    use control_down::Msg as Down;
+
+    let has = |name: &str| caps.iter().any(|cap| cap == name);
+    match frame {
+        Down::Command(_) => true,
+        // Эти кадры выдаёт сам поток, вне очереди.
+        Down::HelloReply(_) | Down::CjAck(_) | Down::HeartbeatAck(_) => false,
+        Down::PollLimits(_) | Down::LimitsSnapshot(_) => has(CAPABILITY_PILOT_V1),
+        Down::SuggestWorkdirs(_) => has(CAPABILITY_WORKDIR_SUGGEST_V1),
+        Down::ReadOwner(_) => has(CAPABILITY_OWNER_INSTRUCTIONS_V1),
+        Down::ListClaudeHistories(_) => has(CAPABILITY_CLAUDE_HISTORIES_V1),
+        Down::ProbePath(_) => has(CAPABILITY_PATH_PROBE_V1),
+        Down::SecretDeliver(_) => has(CAPABILITY_SECRET_REQUESTS_V2),
+        Down::SchedulePrecheck(_) => has(CAPABILITY_SCHEDULE_PRECHECK_V1),
+        Down::RunnersAssigned(_)
+        | Down::RunnerToken(_)
+        | Down::RunnerTokenRefused(_)
+        | Down::OwnerJobAccepted(_)
+        | Down::OwnerJobRefused(_) => has(CAPABILITY_RUNNERS_V1),
+        Down::WriteOwner(_) | Down::ProjectInstructions(_) => has(CAPABILITY_INSTRUCTIONS_WRITE_V1),
+        Down::RequestMcpServers(_) => has(CAPABILITY_MCP_SERVERS_V1),
+        Down::McpConfig(_) => has(CAPABILITY_MCP_CONFIG_V1),
+        Down::OpencodeCatalogSetting(_) | Down::RequestOpencodeCatalog(_) => {
+            has(CAPABILITY_OPENCODE_CATALOG_V1)
+        }
+        Down::RequestOpencodeLogin(_) | Down::CancelOpencodeLogin(_) => {
+            has(CAPABILITY_OPENCODE_LOGIN_V1)
+        }
+        Down::RequestSessionCatalog(request) => {
+            session_catalog_capability(&request.harness).is_some_and(has)
+        }
+        Down::GoUsagePoll(_) => has(CAPABILITY_GO_USAGE_POLL_V1),
+        Down::GoLegacySuppression(_) => has(CAPABILITY_GO_LEGACY_SUPPRESSION_V1),
+        Down::GoLegacyDrain(request) => {
+            has(CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+                && has(CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1)
+                && (!request.machine_shutdown || has(CAPABILITY_GO_LEGACY_SHUTDOWN_V1))
+        }
+        Down::GoNativeInputProbe(_) | Down::GoNativeInputDelivery(_) => {
+            has(canterlot_proto::go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+        }
+        Down::GoNativeInputReconcileRequest(_) => {
+            #[cfg(feature = "testkit")]
+            {
+                has(canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1)
+            }
+            #[cfg(not(feature = "testkit"))]
+            {
+                false
+            }
+        }
+    }
+}
+
 fn negotiated(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid, wanted: &str) -> bool {
     state
         .registry
@@ -907,6 +969,7 @@ impl WorkerControl for HubGrpc {
             #[cfg(feature = "testkit")]
             state.registry.remember_proof_control(&lease, &hello, &accepted);
             accepted.data_incarnation = acceptance.data_incarnation.map(|id| id.to_string());
+            let peer_caps = accepted.capabilities.clone();
             let reply = HelloReply { result: Some(hello_reply::Result::Accepted(accepted)) };
             let go_usage_enabled = negotiated(
                 &state,
@@ -1592,7 +1655,14 @@ impl WorkerControl for HubGrpc {
                     }
                     Next::Command(command) => {
                         let Some((command, _kind)) = command else { break; };
-                        if command.msg.is_none() { session_log.reason = "command_stored_timeout"; break; }
+                        let Some(frame) = &command.msg else { session_log.reason = "command_stored_timeout"; break; };
+                        if !compatible_with_worker(frame, &peer_caps) {
+                            let meta = take_quota_meta(&state, machine_id, connection_id, &command);
+                            settle_command(&state, machine_id, connection_id, &command, meta, false, false).await;
+                            tracing::debug!(site = "control_peer_capability", %connection_id,
+                                "unnegotiated control frame suppressed");
+                            continue;
+                        }
                         #[cfg(feature = "fault-injection")]
                         {
                             tokio::select! {
