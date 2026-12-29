@@ -5230,7 +5230,8 @@ impl Worker {
                 reply=async{mcp_config_operation.as_mut().unwrap().await}, if mcp_config_operation.is_some()=>{
                     mcp_config_operation=None;mcp_config_outbound.push_back(reply);
                 }
-                update = login_updates.recv(), if opencode_login_enabled && login_outbound.len() < MAX_PENDING_INSTRUCTIONS => {
+                // У принятой попытки есть место даже при заполненном окне отказов.
+                update = login_updates.recv(), if opencode_login_enabled && login_outbound.len() <= 2 * MAX_PENDING_INSTRUCTIONS => {
                     if let Some(update) = update {
                         login_outbound.push_back(opencode_login_message(&update.request_id, &update.state));
                     }

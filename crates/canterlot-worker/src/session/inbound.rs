@@ -338,13 +338,13 @@ impl Inbound<'_, '_> {
                 let reply = if self.login_outbound.len() >= 2 * MAX_PENDING_INSTRUCTIONS {
                     self.ignored("login_full");
                     return Ok(());
-                } else if self.login_outbound.len() >= MAX_PENDING_INSTRUCTIONS {
-                    LoginState::terminal("failed", "not_ready")
                 } else if let Some(opencode) = self.config.opencode.clone() {
-                    match self
-                        .login
-                        .request(id, opencode, self.config.data_dir.clone())
-                    {
+                    match self.login.request_if_ready(
+                        id,
+                        opencode,
+                        self.config.data_dir.clone(),
+                        self.login_outbound.len() < MAX_PENDING_INSTRUCTIONS,
+                    ) {
                         Started::Started | Started::Running(None) => return Ok(()),
                         Started::Running(Some(state)) => state,
                         Started::Busy => LoginState::terminal("failed", "not_ready"),
@@ -358,18 +358,13 @@ impl Inbound<'_, '_> {
             Some(Down::CancelOpencodeLogin(request)) if self.opencode_login_enabled => {
                 // Отмена идущей попытки не зависит от окна отказов. Её исход
                 // задача сообщит сама, в том числе при гонке с успешным входом.
-                if !self.login.cancel(&request.request_id) {
+                if let Some(reply) = self.login.cancel_or_reply(&request.request_id) {
                     if self.login_outbound.len() >= 2 * MAX_PENDING_INSTRUCTIONS {
                         self.ignored("login_cancel_full");
                         return Ok(());
                     }
-                    self.login_outbound.push_back(opencode_login_message(
-                        &request.request_id,
-                        &crate::adapter::opencode::login::LoginState::terminal(
-                            "cancelled",
-                            "cancelled",
-                        ),
-                    ));
+                    self.login_outbound
+                        .push_back(opencode_login_message(&request.request_id, &reply));
                 }
             }
             Some(Down::McpConfig(request)) if self.mcp_config_enabled => {

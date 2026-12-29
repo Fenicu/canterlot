@@ -112,7 +112,20 @@ struct Shared {
     attempts: usize,
     /// Последнее состояние попытки: его переотправляет новое соединение.
     current: Option<Update>,
+    // Запоздалый повтор старого запроса не должен отменять его замену.
+    // Сохраняем только исходы без ссылки и кода устройства.
+    recent: std::collections::VecDeque<Update>,
     subscribers: Vec<mpsc::Sender<Update>>,
+}
+
+impl Shared {
+    fn state(&self, id: &str) -> Option<&LoginState> {
+        self.current
+            .iter()
+            .chain(&self.recent)
+            .find(|update| update.request_id == id)
+            .map(|update| &update.state)
+    }
 }
 
 struct Running {
@@ -124,7 +137,7 @@ struct Running {
 
 /// Чем кончился запрос на новую попытку.
 pub enum Started {
-    /// Попытка с этим запросом уже идёт; состояние — последнее, что она сообщила.
+    /// Попытка с этим запросом уже принята, возвращаем её последнее состояние.
     Running(Option<LoginState>),
     /// Замена уже ждёт остановки сервера или нет места для её ответов.
     Busy,
@@ -186,17 +199,32 @@ impl Login {
         cfg: OpenCodeConfig,
         data_dir: PathBuf,
     ) -> Started {
+        self.request_if_ready(request_id, cfg, data_dir, true)
+    }
+
+    pub(crate) fn request_if_ready(
+        self: &Arc<Self>,
+        request_id: &str,
+        cfg: OpenCodeConfig,
+        data_dir: PathBuf,
+        ready: bool,
+    ) -> Started {
         let mut shared = self.shared.lock().expect("login lock");
-        if let Some(running) = &shared.running
-            && running.request_id == request_id
+        if let Some(state) = shared.state(request_id) {
+            return Started::Running(Some(state.clone()));
+        }
+        if shared
+            .running
+            .as_ref()
+            .is_some_and(|running| running.request_id == request_id)
         {
-            let state = shared.current.as_ref().map(|update| update.state.clone());
-            return Started::Running(state);
+            return Started::Running(None);
         }
         // Одновременно живут сервер и максимум одна его замена. Под блокировкой
         // оставляем место для pending и одного исхода. После replace обновления
         // старой попытки отсечёт publish, даже если сервер ещё завершается.
-        if shared.attempts >= 2
+        if !ready
+            || shared.attempts >= 2
             || shared
                 .subscribers
                 .iter()
@@ -212,7 +240,12 @@ impl Login {
             cancel,
             finished: finished.clone(),
         });
-        shared.current = None;
+        if let Some(update) = shared.current.take()
+            && update.state.state != "pending"
+        {
+            shared.recent.push_front(update);
+            shared.recent.truncate(16);
+        }
         drop(shared);
         let login = Arc::clone(self);
         let id = request_id.to_owned();
@@ -246,11 +279,24 @@ impl Login {
 
     /// Отменить идущую попытку с этим запросом; исход она сообщит сама.
     pub fn cancel(&self, request_id: &str) -> bool {
+        self.cancel_or_reply(request_id).is_none()
+    }
+
+    pub(crate) fn cancel_or_reply(&self, request_id: &str) -> Option<LoginState> {
         let shared = self.shared.lock().expect("login lock");
-        match &shared.running {
-            Some(running) if running.request_id == request_id => running.cancel.send(true).is_ok(),
-            _ => false,
+        if let Some(state) = shared.state(request_id)
+            && state.state != "pending"
+        {
+            return Some(state.clone());
         }
+        if let Some(running) = &shared.running
+            && running.request_id == request_id
+        {
+            // Канал отмены может уже закрыться, пока исход ещё идёт из задачи.
+            let _ = running.cancel.send(true);
+            return None;
+        }
+        Some(LoginState::terminal("cancelled", "cancelled"))
     }
 
     fn publish(&self, request_id: &str, state: LoginState) {

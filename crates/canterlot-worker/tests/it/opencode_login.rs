@@ -730,8 +730,30 @@ async fn duplicate_finished_login_replays_the_result_without_another_server() {
     let repeated = login.request(id, config(&fake), root.path().to_path_buf());
     assert!(matches!(repeated, Started::Running(Some(ref prior)) if prior == result));
     assert_eq!(last(&login), *result);
+    let mut next = login.connect();
+    assert!(matches!(
+        login.request("request-2", config(&fake), root.path().to_path_buf()),
+        Started::Started
+    ));
+    assert!(!login.cancel(id));
+    assert!(
+        matches!(login.request(id, config(&fake), root.path().to_path_buf()), Started::Running(Some(ref prior)) if prior == result)
+    );
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let update = next.recv().await.unwrap();
+            assert_eq!(update.request_id, "request-2");
+            if update.state.state != "pending" {
+                assert_eq!(update.state.state, "complete");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    fake.wait_gone().await;
     assert_eq!(
         fake.entries().iter().filter(|e| e["boot"] == true).count(),
-        1
+        2
     );
 }
