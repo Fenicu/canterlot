@@ -572,6 +572,9 @@ async fn repeat_preparation(purge_first: bool, replace: bool) {
             .unwrap();
         let thread = StoreThread::new(store);
         let manager = gc_manager(root.path(), &thread);
+        // Управляем очередью вручную: обе точки перезапуска не зависят
+        // от того, успела ли фоновая задача начать первый проход.
+        let mut pending = manager.shared.cleanup_rx.lock().unwrap().take().unwrap();
         let mut link = Some(manager.native_hub_link(Uuid::now_v7(), Some(admission)));
         let dispatch = link.as_ref().unwrap().dispatch.clone().unwrap();
         assert!(!dispatch.permits(&command));
@@ -659,6 +662,7 @@ async fn repeat_preparation(purge_first: bool, replace: bool) {
             .await
             .unwrap();
         if attempt == 2 {
+            assert_eq!(pending.try_recv().unwrap(), id);
             if purge_first {
                 cleanup_requested(&manager.shared, id).await.unwrap();
                 assert!(
