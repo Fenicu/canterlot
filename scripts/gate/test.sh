@@ -338,7 +338,12 @@ run 0 bash "$scratch/scripts/gate.sh" --help
 # и Notes в журнал вызовов, чтобы тест видел, что именно перезапускалось.
 new_gate_repo() {
     local dir=$1
-    mkdir -p "$dir/scripts"
+    mkdir -p "$dir/scripts/gate"
+    cat >"$dir/scripts/gate/advisories.py" <<'PYTHON'
+import os
+print("fixture advisories")
+raise SystemExit(int(os.getenv("FAKE_ADVISORIES", "0")))
+PYTHON
     cp scripts/gate.sh scripts/lease.sh "$dir/scripts/"
     chmod 0755 "$dir/scripts/gate.sh"
     (
@@ -370,6 +375,27 @@ gate2_env=(
     CANTERLOT_GATE_STEP_NPM="$fake_npm" CANTERLOT_GATE_STEP_CHECK="$fake_check"
     CANTERLOT_GATE_STEP_DEPLOY="$fake_deploy" CANTERLOT_GATE_STEP_WEB="$fake_web"
 )
+# Закрываем путь к аттестации даже при зелёных тестах и успешном npm ci.
+ga="$tmp/advisories"
+new_gate_repo "$ga"
+gasha=$(git -C "$ga" rev-parse HEAD)
+gadir="$ga/.superpowers/gate/${gasha:0:8}"
+gaatt="$ga/.superpowers/gate/$gasha.ok"
+ga_env=("${gate2_env[@]}" CANTERLOT_GATE_STEP_CHECK=true GATE_FAKE_CALLS="$tmp/advisory-calls")
+run 0 "${ga_env[@]}" bash "$ga/scripts/gate.sh" --runner local --no-attest
+run 1 "${ga_env[@]}" FAKE_ADVISORIES=2 bash "$ga/scripts/gate.sh" --runner local
+[[ ! -e "$gaatt" ]] || fail 'провал проверки зависимостей дал аттестацию'
+grep -qxF $'advisories_exit\t2' "$gadir/state.tsv" || fail 'потерян код проверки зависимостей'
+grep -qF 'advisories=2' "$gadir/result.txt" || fail 'нет проверки зависимостей в сводке'
+grep -qF 'fixture advisories' "$gadir/advisories.log" || fail 'нет журнала проверки зависимостей'
+: >"$tmp/advisory-calls"
+run 0 "${ga_env[@]}" bash "$ga/scripts/gate.sh" --runner local --rerun-failed
+grep -qx 'advisories_exit=0' "$gaatt" || fail 'успех проверки не попал в аттестацию'
+[[ ! -s "$tmp/advisory-calls" ]] || fail 'повторно запущены прошедшие шаги'
+# Старый или неполный результат нельзя принять за успех при перезапуске.
+sed -i '/^advisories_exit/d' "$gadir/state.tsv"
+run 1 "${ga_env[@]}" FAKE_ADVISORIES=1 bash "$ga/scripts/gate.sh" --runner local --rerun-failed --no-attest
+
 run 1 "${gate2_env[@]}" bash "$g2/scripts/gate.sh" --no-attest
 short=$(git -C "$g2" rev-parse --short=8 HEAD)
 state="$g2/.superpowers/gate/$short/state.tsv"
@@ -1075,7 +1101,7 @@ att="$r1/.superpowers/gate/$r1sha.ok"
 [[ -s "$att" ]] || { cat "$out" >&2; fail 'успешный гейт на раннере не записал аттестацию'; }
 grep -qx "sha=$r1sha" "$att" || fail 'аттестация раннера: нет полного sha'
 grep -qx 'runner=runner-a' "$att" || fail 'аттестация раннера: нет runner= из отчёта раннера'
-for key in started finished duration_s npm_ci_exit npm_ci_duration_s check_exit check_duration_s deploy_exit deploy_duration_s web_exit web_duration_s logs; do
+for key in started finished duration_s advisories_exit advisories_duration_s npm_ci_exit npm_ci_duration_s check_exit check_duration_s deploy_exit deploy_duration_s web_exit web_duration_s logs; do
     grep -q "^$key=" "$att" || fail "аттестация раннера: нет ключа $key"
 done
 grep -qx 'check_exit=0' "$att" || fail 'аттестация раннера: check_exit не взят из состояния'
@@ -1110,6 +1136,7 @@ grep -qF -- '--machine runner-a ' "$FAKE_WORKER_CALLS" || fail 'имя маши�
 fail_cases=(
     "FAKE_WORKER_RESULT_SHA=deadbeef|result.txt"
     "FAKE_WORKER_STATE_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef|sha"
+    "FAKE_WORKER_ADVISORIES=2|advisories_exit"
     "FAKE_WORKER_CHECK=1|check_exit"
     "FAKE_WORKER_TREE=dirty|tree"
     "FAKE_WORKER_CODE=1|код задачи"
@@ -1258,6 +1285,7 @@ put_job_outputs() {
         printf 'started\t2026-01-01T10:00:00Z\n'
         printf 'schema\t1\nsha\t%s\ntree\tclean\nseams\t0\n' "$sha"
         printf 'finished\t2026-01-01T10:04:30Z\ncompleted\t1\n'
+        printf 'advisories_exit\t0\nadvisories_duration_s\t2\n'
         printf 'npm_ci_exit\t0\nnpm_ci_duration_s\t5\n'
         printf 'check_exit\t0\ncheck_duration_s\t7\n'
         printf 'stress_exit\tskipped\nstress_duration_s\t0\n'
@@ -1279,7 +1307,7 @@ fj_gate=("${job_env[@]}" bash "$fj/scripts/gate.sh" --from-job "$job_id")
 put_job_outputs "$fjout" "$fjsha"
 run 0 "${fj_gate[@]}"
 [[ -s "$fjatt" ]] || { cat "$out" >&2; fail '--from-job не записал аттестацию'; }
-for line in "sha=$fjsha" source=job "job=$job_id" runner=runner-a check_exit=0 web_exit=0 \
+for line in "sha=$fjsha" source=job "job=$job_id" runner=runner-a advisories_exit=0 check_exit=0 web_exit=0 \
     deploy_exit=skipped stress_exit=skipped duration_s=270 started=2026-01-01T10:00:00Z \
     finished=2026-01-01T10:04:30Z; do
     grep -qxF -- "$line" "$fjatt" || { cat "$fjatt" >&2; fail "аттестация --from-job: нет строки $line"; }
@@ -1307,6 +1335,8 @@ job_cases=(
     'sed -i "/^seams\t/d" state.tsv|швы'
     'sed -i "s/^npm_ci_exit\t0/npm_ci_exit\t1/" state.tsv|npm_ci_exit=1'
     'sed -i "s/^npm_ci_exit\t0/npm_ci_exit\tskipped/" state.tsv|npm_ci_exit=skipped'
+    'sed -i "/^advisories_exit/d" state.tsv|advisories_exit'
+    'sed -i "s/^advisories_exit\t0/advisories_exit\t2/" state.tsv|advisories_exit=2'
     'sed -i "s/^check_exit\t0/check_exit\t100/" state.tsv|check_exit=100'
     'sed -i "s/^stress_exit\t.*/stress_exit\t1/" state.tsv|stress_exit=1'
     'sed -i "s/^deploy_exit\t.*/deploy_exit\t1/" state.tsv|deploy_exit=1'
@@ -1736,6 +1766,7 @@ if grep -q '^tmp ' "$FAKE_DOCKER_CALLS"; then fail 'gate-remote --local: на /t
 
 # --- быстрый прогон ветки: scripts/gate/fast-job.sh и runner-fast.sh ---
 bash scripts/gate/test-fast-output.sh
+python3 -I scripts/gate/test_advisories.py
 # Синтетические git-репозитории во временном каталоге и fake docker: настоящих
 # машин, сети и контейнера нет. Seed с тремя коммитами: base, head (обычный файл),
 # dockerhead (файл в docker/compose/web).

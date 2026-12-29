@@ -43,6 +43,7 @@ mkdir -p "$dir/.gate-out"
     printf 'tree\t%s\n' "${FAKE_WORKER_TREE:-clean}"
     printf 'seams\t0\n'
     printf 'completed\t1\n'
+    printf 'advisories_exit\t%s\nadvisories_duration_s\t2\n' "${FAKE_WORKER_ADVISORIES:-0}"
     printf 'npm_ci_exit\t0\nnpm_ci_duration_s\t5\n'
     printf 'check_exit\t%s\ncheck_duration_s\t7\n' "${FAKE_WORKER_CHECK:-0}"
     printf 'stress_exit\t%s\nstress_duration_s\t4\n' "${FAKE_WORKER_STRESS:-0}"
