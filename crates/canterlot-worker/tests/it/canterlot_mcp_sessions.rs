@@ -19,7 +19,7 @@ const PROVIDERS: [(ToolSet, &str); 3] = [
     (ToolSet::LimitsOnly, "opencode"),
 ];
 
-const SESSION_TOOLS: [(&str, &str); 24] = [
+const SESSION_TOOLS: [(&str, &str); 27] = [
     ("sessions_list", "sessions.list"),
     ("session_inspect", "sessions.inspect"),
     ("session_send", "sessions.send"),
@@ -42,6 +42,9 @@ const SESSION_TOOLS: [(&str, &str); 24] = [
     ("plan_update", "plan.update"),
     ("plan_archive", "plan.archive"),
     ("plan_adopt", "plan.adopt"),
+    ("release_create", "release.create"),
+    ("release_list", "release.list"),
+    ("release_get", "release.get"),
     ("history_search", "history.search"),
     ("secret_request", "secrets.request"),
 ];
@@ -123,6 +126,8 @@ fn session_tools_listed_for_all_three_providers() {
             ("session_spawn", vec!["brief"]),
             ("session_inspect", vec!["session_id"]),
             ("session_wait", vec!["session_id"]),
+            ("release_create", vec!["idempotency_key", "version", "goal"]),
+            ("release_get", vec!["release_id"]),
         ] {
             let tool = tools
                 .iter()
@@ -246,6 +251,8 @@ fn read_tools_are_read_only() {
                         | "alarm_list"
                         | "route_preview"
                         | "plan_list"
+                        | "release_list"
+                        | "release_get"
                         | "history_search"
                         | "runners_list"
                 )
@@ -671,6 +678,7 @@ fn no_agent_tool_applies_a_setting_itself() {
                 || hub_name.starts_with("routing.")
                 || hub_name.starts_with("spawn_queue.")
                 || hub_name.starts_with("plan.")
+                || hub_name.starts_with("release.")
                 || hub_name.starts_with("history.")
                 || hub_name.starts_with("memory.")
                 || hub_name.starts_with("secrets.")
@@ -681,7 +689,11 @@ fn no_agent_tool_applies_a_setting_itself() {
             "{hub_name}"
         );
     }
-    assert_eq!(mcp::AGENT_TOOLS.len(), 48);
+    assert_eq!(mcp::AGENT_TOOLS.len(), 51);
+    assert!(!mcp::MODE_FREE_TOOLS.contains(&"release_create"));
+    for name in ["release_list", "release_get"] {
+        assert!(mcp::MODE_FREE_TOOLS.contains(&name));
+    }
 }
 
 /// Клиент сокета отдельным процессом: ждёт строку в stdin, соединяется с секретом,
@@ -874,6 +886,116 @@ async fn session_call_reaches_the_hub_and_returns_text_with_hint() {
         .as_str()
         .expect("text");
     assert!(text.ends_with("\nQueued."), "{text}");
+}
+
+/// Настоящий Unix-брокер и обработчики хаба; вместо транспорта передаём событие
+/// прямо в диспетчер с синтетическим вызывающим разговором.
+#[tokio::test]
+async fn release_round_trip_through_broker_and_hub() {
+    let pool = canterlot_hub::testkit::db().await;
+    use canterlot_hub::{
+        session::Registry,
+        session_tools::{self, Caller, ToolContext},
+        testkit,
+    };
+    let seed = testkit::seed(&pool).await;
+    sqlx::query("update conversations set permission_mode='ask' where id=$1")
+        .bind(seed.conversation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let ctx = ToolContext {
+        pool,
+        config: Default::default(),
+        memory: Default::default(),
+        limits: Default::default(),
+        settle: Default::default(),
+        alarms_enabled: true,
+        nudge_enabled: true,
+        routing_enabled: true,
+        routing_stale: Duration::from_secs(1800),
+        routing_queue_horizon: Duration::from_secs(6 * 3600),
+        spawn_queue: Default::default(),
+        guards: Default::default(),
+        dispatcher: None,
+        cloud: None,
+        registry: Registry::new(Default::default()),
+        shutdown: Default::default(),
+    };
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut broker = Broker::bind_with(dir.path(), ToolSet::LimitsOnly, "codex")
+        .await
+        .unwrap();
+    let stream = UnixStream::connect(dir.path().join("mcp.sock"))
+        .await
+        .unwrap();
+    let (read, mut sink) = stream.into_split();
+    sink.write_all(relay_hello(broker.relay_secret()).as_bytes())
+        .await
+        .unwrap();
+    let mut socket = BufReader::new(read);
+    let execution_id = uuid::Uuid::now_v7();
+    let mut release = Value::Null;
+    for (i, name) in [
+        "release_create",
+        "release_list",
+        "release_get",
+        "release_create",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let args = match name {
+            "release_list" => json!({}),
+            "release_get" => json!({"release_id":release["id"]}),
+            _ => json!({"version":"2.4", "goal":"Импорт", "idempotency_key":"attempt"}),
+        };
+        let request = json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":name,"arguments":args}});
+        sink.write_all(format!("{request}\n").as_bytes())
+            .await
+            .unwrap();
+        let BrokerEvent::AgentTool {
+            call_id,
+            tool,
+            arguments,
+            ..
+        } = tokio::time::timeout(Duration::from_secs(10), broker.next())
+            .await
+            .unwrap()
+        else {
+            panic!("expected a broker call")
+        };
+        let caller = Caller {
+            owner_id: seed.owner_id,
+            conversation_id: seed.conversation_id,
+            machine_id: seed.machine_id,
+            execution_id,
+            call_id,
+        };
+        let result = session_tools::call(&ctx, &caller, tool, arguments)
+            .await
+            .unwrap();
+        broker
+            .answer_agent_tool(call_id, &AgentCallResult::Ok(result))
+            .await;
+        let mut reply = String::new();
+        tokio::time::timeout(Duration::from_secs(10), socket.read_line(&mut reply))
+            .await
+            .unwrap()
+            .unwrap();
+        let reply: Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(reply["id"], i);
+        let value: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        match i {
+            0 => {
+                assert!(value["id"].is_string());
+                release = value;
+            }
+            1 => assert_eq!(value["releases"][0]["id"], release["id"]),
+            _ => assert_eq!(value, release),
+        }
+    }
 }
 
 #[test]

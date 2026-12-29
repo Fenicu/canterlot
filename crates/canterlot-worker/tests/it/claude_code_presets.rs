@@ -333,6 +333,8 @@ fn settings_json_modes_match_the_plan() {
                 "mcp__canterlot__plan_add",
                 "mcp__canterlot__plan_update",
                 "mcp__canterlot__plan_archive",
+                "mcp__canterlot__release_list",
+                "mcp__canterlot__release_get",
                 "mcp__canterlot__history_search",
                 "mcp__canterlot__memory_search",
                 "mcp__canterlot__memory_get",
@@ -374,6 +376,7 @@ fn settings_json_leaves_tools_acting_on_others_to_the_mode() {
         "canterlot_preset_save",
         "canterlot_preset_apply",
         "plan_adopt",
+        "release_create",
         "approve",
     ] {
         let name = format!("mcp__canterlot__{tool}");
