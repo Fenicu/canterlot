@@ -44,13 +44,12 @@
   import RoutingScreen from './RoutingScreen.svelte';
   import SchedulesScreen from './SchedulesScreen.svelte';
   import UpdatesScreen from './UpdatesScreen.svelte';
+  import { browserStorage, hasEvidence } from '#lib/updates/pendingApply.js';
   import ComposeUpdate from './ComposeUpdate.svelte';
   import {
     hubReleaseApi,
     isUpdateNewer,
     readDismissedVersion,
-    runActive,
-    runOf,
     type UpdatesView
   } from '#lib/updates/updatesStore.js';
   import SignInSettings from '../signin/SignInSettings.svelte';
@@ -85,24 +84,23 @@
   const showReleaseDot = $derived(
     !!releaseVersion && seenRelease !== releaseVersion && dismissedRelease !== releaseVersion
   );
-  async function loadRelease(): Promise<void> {
+  let releaseRead = 0;
+  function showRelease(view: UpdatesView) {
+    releaseRead++;
+    hubRelease = view;
+  }
+  async function loadRelease() {
+    const read = ++releaseRead;
     try {
-      hubRelease = await releaseApi.get();
-      dismissedRelease = readDismissedVersion(localStorage);
+      const view = await releaseApi.get();
+      if (read === releaseRead) showRelease(view);
     } catch {
-      // Хаба нет или он перезапускается: местная заявка покажет ход обновления.
-      hubRelease = null;
+      // Сохраняем последние сведения для повторного открытия карточки.
     }
   }
   // Открытый раздел считается просмотренным: точка гаснет до следующего выпуска.
   $effect(() => {
     if (category === 'app' && releaseVersion) seenRelease = releaseVersion;
-  });
-  // Пока ход обновления активен, хаб опрашивается чаще: владелец видит шаги.
-  $effect(() => {
-    if (!runActive(runOf(hubRelease))) return;
-    const id = setInterval(() => void loadRelease(), 2_000);
-    return () => clearInterval(id);
   });
   const update = $derived.by(() => { void ticker.second; return currentUpdate(); });
   const updateState = $derived.by(() => { void ticker.second; return update?.state ?? 'idle'; });
@@ -120,19 +118,36 @@
     reasoning = value as ReasoningPref;
     saveReasoningPref(reasoning);
   }
+  let recoveryOwner = $state('');
+  let retryLoad: ReturnType<typeof setTimeout>;
+  let disposed = false;
   async function load() {
+    clearTimeout(retryLoad);
     error = '';
-    try { const [rt, cfg, who] = await Promise.all([browserRuntime(), loadConfig(), me()]); runtime = rt; config = cfg; login = who.data.login; }
-    catch { error = 'Не удалось загрузить настройки. Повторите при восстановлении связи'; }
+    try {
+      const [rt, cfg, who] = await Promise.all([browserRuntime(), loadConfig(), me()]);
+      if (rt.ownerId !== who.data.owner_id) throw Error('Owner changed');
+      runtime = rt;
+      config = cfg;
+      login = who.data.login;
+    } catch {
+      error = 'Не удалось загрузить настройки. Повторите при восстановлении связи';
+      if (category !== 'app' || disposed || purged) return;
+      // При перезапуске хаба можно показать сохранённый этап, но не подтвердить версию.
+      const rt = await browserRuntime().catch(() => null);
+      if (rt && hasEvidence(rt.ownerId)) recoveryOwner = rt.ownerId;
+      if (!disposed) retryLoad = setTimeout(() => void load(), 5_000);
+    }
   }
   onMount(() => {
     enter = getEnterPref(); motion = motionPref(); reasoning = reasoningPref(); ready = true;
     const install = installation(); const changed = () => canInstall = install.canInstall;
     changed(); install.addEventListener('change', changed); void load();
-    dismissedRelease = readDismissedVersion(localStorage);
-    void loadRelease();
+    const storage = browserStorage();
+    if (storage) dismissedRelease = readDismissedVersion(storage);
+    if (category !== 'app') void loadRelease();
     const releaseTicker = ticker.retain();
-    return () => { releaseTicker(); install.removeEventListener('change', changed); };
+    return () => { disposed = true; clearTimeout(retryLoad); releaseTicker(); install.removeEventListener('change', changed); };
   });
   /** Выход: сначала сеанс на хабе (HttpOnly-cookie снимает только ответ хаба), затем данные устройства в любом случае. */
   async function clear(exit: boolean) {
@@ -149,6 +164,15 @@
       if (exit && closed) session.expire('session_revoked', 'logout');
     } catch { error = 'Не удалось очистить данные на устройстве. Повторите очистку'; }
     finally { busy = false; }
+  }
+  async function reloadApp() {
+    if (!update || checking) return;
+    checking = true;
+    try {
+      await update.apply();
+      if (update.state === 'failed') error = update.message;
+    } catch { error = 'Не удалось обновить страницу'; }
+    finally { checking = false; }
   }
   // Итог ручной проверки: без него «новой версии нет» и «кнопка не сработала» выглядят одинаково.
   let checking = $state(false);
@@ -262,6 +286,8 @@
       <div class="pane secondary-content" data-settings-pane={category}>
         {#if error}<p class="error" role="alert">{error}</p>{#if !runtime}<button type="button" onclick={load}>Повторить</button>{/if}{/if}
         {#if purged}<p role="status">Данные на устройстве удалены</p>{#if logoutFailed}<p class="error" role="alert">Данные удалены, но сеанс на сервере не завершён: завершите его с другого устройства</p>{/if}
+        {:else if !config && category === 'app' && recoveryOwner}
+          <ComposeUpdate deployment="compose" current="" owner={recoveryOwner} api={releaseApi} recoveryOnly />
         {:else if !config}<p>Загружаю настройки…</p>
         {:else if category === 'appearance'}
           <div class="group">
@@ -326,7 +352,7 @@
             <dl class="facts">
               <dt>Приложение</dt><dd><strong>{APP_VERSION}</strong></dd>
               <dt>Хаб</dt><dd><strong>{hubVersion ?? 'нет данных'}</strong></dd>
-              <dt>Обновление</dt><dd>{updateState === 'idle' ? 'установлена текущая версия' : updateState === 'applying' ? 'обновляю…' : 'доступна новая версия'}</dd>
+              <dt>Обновление PWA</dt><dd>{updateState === 'idle' ? 'нет уведомлений' : updateState === 'applying' ? 'обновляю…' : 'доступна новая версия'}</dd>
             </dl>
             {#if versionMismatch}<p class="note">Версии приложения и хаба различаются. Обновите отставшую часть при удобном случае</p>{/if}
             <div class="buttons">
@@ -335,7 +361,14 @@
             </div>
             {#if checked && updateState === 'idle'}<p class="note" role="status">{checked.result === 'current' ? `Новой версии нет · проверено ${fmt.whenAt(checked.at, today)}` : 'Не удалось проверить: нет связи с сервером'}</p>{/if}
           </div>
-          {#if config}<ComposeUpdate deployment={config.deployment} current={config.version} updates={hubRelease} api={releaseApi} onapplied={() => void loadRelease()} onrefresh={loadRelease} ondismiss={(version) => { dismissedRelease = version; }} />{/if}
+          {#if config && runtime}
+            {#key runtime.ownerId}
+              <ComposeUpdate deployment={config.deployment} current={config.version} owner={runtime.ownerId}
+                updates={hubRelease} api={releaseApi} onview={showRelease}
+                onversion={(version) => { if (config) config = { ...config, version }; }}
+                onreload={update ? reloadApp : undefined} ondismiss={(version) => { dismissedRelease = version; }} />
+            {/key}
+          {/if}
           <a class="link-row" href={resolve('/changes')}><span>История изменений</span><Icon name="chevron" /></a>
           <a class="link-row" href={resolve('/machines')}><span>Машины</span><Icon name="chevron" /></a>
         {:else if category === 'updates'}

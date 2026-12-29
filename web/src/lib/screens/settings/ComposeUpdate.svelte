@@ -1,8 +1,6 @@
 <script lang="ts">
-  import { onDestroy, onMount } from 'svelte';
+  import { onDestroy, onMount, untrack } from 'svelte';
   import type { components } from '#lib/api/generated/openapi.js';
-  import { errorText } from '#lib/api/errors.js';
-  import { NetworkError } from '#lib/api/http.js';
   import { COPY_DONE, COPY_FAILED } from '#lib/render/copy.js';
   import { composeUpdateCommand, releaseNumber, RELEASES_URL } from '#lib/updates/compose.js';
   import {
@@ -12,21 +10,14 @@
     enableUpdaterCommand,
     hubReleaseApi,
     isUpdateNewer,
-    runOf,
-    runSettled,
     unavailableReasonText,
     updateCommand,
     type HubReleaseApi,
     type UpdatesView
   } from '#lib/updates/updatesStore.js';
   import { notesBlocks } from '#lib/updates/notesMarkdown.js';
-  import {
-    clearPendingApply,
-    readPendingApply,
-    writePendingApply,
-    type PendingApply,
-    type PendingStorage
-  } from '#lib/updates/pendingApply.js';
+  import { browserStorage, type PendingStorage } from '#lib/updates/pendingApply.js';
+  import { UpdateFlow } from '#lib/updates/updateFlow.svelte.js';
   import Button from '#lib/ui/Button.svelte';
   import Field from '#lib/ui/Field.svelte';
   import UpdateRun from './UpdateRun.svelte';
@@ -37,34 +28,38 @@
     updates?: UpdatesView | null;
     api?: HubReleaseApi | null;
     storage?: PendingStorage | null;
-    onapplied?: (pending: PendingApply) => void;
+    recoveryOnly?: boolean;
+    owner?: string;
+    onview?: (view: UpdatesView) => void;
+    onversion?: (version: string) => void;
+    onreload?: () => void;
     ondismiss?: (version: string) => void;
-    onrefresh?: () => void | Promise<void>;
   };
 
   let {
     deployment,
     current,
-    updates = null,
+    updates: initial = null,
     api = null,
     storage = null,
-    onapplied,
-    ondismiss,
-    onrefresh
+    recoveryOnly = false,
+    owner = '',
+    onview,
+    onversion,
+    onreload,
+    ondismiss
   }: Props = $props();
 
-  const client = $derived(api ?? hubReleaseApi());
-  const store = $derived<PendingStorage | null>(
-    storage ?? (typeof localStorage === 'undefined' ? null : localStorage)
-  );
-
+  const store = untrack(() => storage ?? browserStorage());
+  const flow = untrack(() => new UpdateFlow(owner, api ?? hubReleaseApi(), store, initial, onview, onversion));
+  const updates = $derived(flow.view);
+  const status = $derived(flow.receipt || flow.installation || flow.legacy || flow.disconnected);
   const latest = $derived(updates?.latest ?? null);
   const newer = $derived(isUpdateNewer(updates));
   const updater = $derived(updates?.updater ?? null);
-  const run = $derived(runOf(updates));
   const notes = $derived(notesBlocks(latest?.notes_markdown ?? ''));
   const reason = $derived(updater && !updater.available ? unavailableReasonText(updater.reason) : '');
-  const enableCommand = $derived(enableUpdaterCommand(current));
+  const enableCommand = $derived(enableUpdaterCommand(updates?.current ?? current));
   const disableCommand = $derived(disableUpdaterCommand());
 
   let wanted = $state('');
@@ -72,15 +67,8 @@
   let noticeCopied = $state('');
   let enableCopied = $state('');
   let timer: ReturnType<typeof setTimeout> | null = null;
-  let confirming = $state(false);
-  let applying = $state(false);
-  let actionError = $state('');
-  let pending = $state<PendingApply | null>(null);
-  let now = $state(Date.now());
-  let poll = 0;
-
   const target = $derived(releaseNumber(wanted));
-  const manualCommand = $derived(composeUpdateCommand(current, target));
+  const manualCommand = $derived(composeUpdateCommand(updates?.current ?? current, target));
   const latestCommand = $derived(updateCommand(updates));
 
   function expireCopied(): void {
@@ -114,90 +102,23 @@
     ondismiss?.(latest.version);
   }
 
-  /** Пока хаб перезапускается, GET повторяется с растущей паузой; местная заявка ведёт экран. */
-  function pollOutcome(delay = 2_000): void {
-    if (!onrefresh) return;
-    const token = ++poll;
-    setTimeout(async () => {
-      if (token !== poll) return;
-      try {
-        await onrefresh();
-      } catch {
-        // Следующая попытка придёт по таймеру.
-      }
-      if (token === poll && pending) pollOutcome(Math.min(delay * 2, 30_000));
-    }, delay);
-  }
-
-  async function startApply(): Promise<void> {
-    if (!latest || applying) return;
-    applying = true;
-    actionError = '';
-    // Повтор той же заявки идёт с прежним ключом: хаб вернёт тот же ход, а не заведёт второй.
-    const retry = pending && pending.version === latest.version ? pending : null;
-    const next: PendingApply = retry ?? {
-      version: latest.version,
-      started_at: new Date().toISOString(),
-      idempotency_key: crypto.randomUUID()
-    };
-    if (store) writePendingApply(store, next);
-    pending = next;
-    try {
-      await client.apply(latest.version, next.idempotency_key);
-      confirming = false;
-      onapplied?.(next);
-      pollOutcome();
-    } catch (err) {
-      actionError = errorText(err, 'Не удалось запустить обновление');
-      if (err instanceof NetworkError) {
-        // Связь пропала, но заявка могла дойти: ключ остаётся, ход читается дальше.
-        pollOutcome();
-      } else {
-        if (store) clearPendingApply(store);
-        pending = null;
-      }
-    } finally {
-      applying = false;
-    }
-  }
-
-  onMount(() => {
-    if (store) pending = readPendingApply(store);
-    if (pending) pollOutcome();
-    const tick = setInterval(() => {
-      now = Date.now();
-    }, 30_000);
-    return () => clearInterval(tick);
-  });
-
-  // Хаб вернулся и принёс итог этого выпуска: местная заявка больше не нужна.
-  $effect(() => {
-    if (!store || !pending || !run) return;
-    const sameRun =
-      run.target === pending.version &&
-      !!run.started_at &&
-      run.started_at >= pending.started_at &&
-      runSettled(run);
-    if (!sameRun) return;
-    clearPendingApply(store);
-    pending = null;
-    poll += 1;
-  });
-
+  onMount(() => deployment === 'compose' ? flow.start() : undefined);
   onDestroy(() => {
-    poll += 1;
     if (timer) clearTimeout(timer);
   });
 </script>
 
 {#if deployment === 'compose'}
   <h3 class="title">Обновление установки в Docker</h3>
-
-  {#if newer && latest}
-    <div class="card notice" data-release-notice>
-      <p class="lead">Доступна <strong>{latest.version}</strong></p>
+  <section class="card" aria-label="Обновление установки" data-release-notice>
+    {#if status}<UpdateRun {flow} {onreload} />{/if}
+    {#if flow.warning || flow.error}<p class="error" role="alert">{flow.warning || flow.error}</p>{/if}
+    {#if !recoveryOnly && newer && latest}
+      {#if !flow.blocked || (flow.receipt?.version ?? flow.installation?.target) !== latest.version}
+        <p class="lead">Доступна новая версия · <strong>{updates?.current} → {latest.version}</strong></p>
+      {/if}
       {#if notes.length > 0}
-        <div class="notes">
+        <details class="notes"><summary>Что изменилось</summary>
           {#each notes as block, index (index)}
             {#if block.kind === 'heading'}
               <h4>{block.text}</h4>
@@ -209,75 +130,85 @@
               <p>{block.text}</p>
             {/if}
           {/each}
-        </div>
+        </details>
       {/if}
 
-      {#if updater?.available}
-        {#if confirming}
+      {#if flow.offer}
+        {#if flow.preview}
+          <p>Обновятся службы этой установки Docker. Удалённые машины обновляются отдельно.</p>
           <p class="warning" role="alert" data-confirmation>{applyConfirmation(updates?.running_sessions ?? 0)}</p>
           <div class="line">
-            <Button variant="primary" busy={applying} onclick={() => void startApply()}>Продолжить</Button>
-            <Button onclick={() => (confirming = false)}>Отмена</Button>
+            <Button variant="primary" busy={flow.sending} onclick={() => void flow.send()}>Продолжить</Button>
+            <Button onclick={() => flow.cancel()}>Отмена</Button>
           </div>
         {:else}
-          <Button variant="primary" onclick={() => (confirming = true)}>Обновить установку</Button>
+          <Button variant="primary" onclick={() => { flow.error = ''; flow.preview = flow.offer; }}>Обновить установку</Button>
         {/if}
-      {:else}
+      {:else if !flow.blocked && !updater?.available}
         <p class="note" data-unavailable>{reason}</p>
         {#if updater?.reason === 'not_enabled'}
-          <p class="note">Включите обновление кнопкой командой на хосте в каталоге с <code>compose.yaml</code>. Она скачает файл обновлялки вашей установленной версии и сверит его с её же контрольными суммами.</p>
-          <pre data-enable-command>{enableCommand}</pre>
-          <div class="line">
-            <Button onclick={() => void copy(enableCommand, 'enable')}>Копировать команду включения</Button>
-            {#if enableCopied}<span class="status" role="status">{enableCopied}</span>{/if}
-          </div>
-          <details class="off">
-            <summary>Выключить обновление кнопкой</summary>
-            <pre>{disableCommand}</pre>
+          <details>
+            <summary>Как включить обновление кнопкой</summary>
+            <p class="note">Включите обновление кнопкой командой на хосте в каталоге с <code>compose.yaml</code>. Она скачает файл обновлялки вашей установленной версии и сверит его с её же контрольными суммами.</p>
+            <pre data-enable-command>{enableCommand}</pre>
+            <div class="line">
+              <Button onclick={() => void copy(enableCommand, 'enable')}>Копировать команду включения</Button>
+              {#if enableCopied}<span class="status" role="status">{enableCopied}</span>{/if}
+            </div>
+            <details class="off">
+              <summary>Выключить обновление кнопкой</summary>
+              <pre>{disableCommand}</pre>
+            </details>
           </details>
         {/if}
-        <p class="note">Либо обновите вручную командой:</p>
-        <pre data-update-command>{latestCommand}</pre>
-        <div class="line">
-          <Button onclick={() => void copy(latestCommand, 'notice')}>Копировать</Button>
-          {#if noticeCopied}<span class="status" role="status">{noticeCopied}</span>{/if}
-        </div>
+        <details>
+          <summary>Команда для обновления вручную</summary>
+          <pre data-update-command>{latestCommand}</pre>
+          <div class="line">
+            <Button onclick={() => void copy(latestCommand, 'notice')}>Копировать</Button>
+            {#if noticeCopied}<span class="status" role="status">{noticeCopied}</span>{/if}
+          </div>
+        </details>
       {/if}
 
-      {#if actionError}<p class="error" role="alert">{actionError}</p>{/if}
-      {#if ondismiss}<Button variant="text" onclick={dismiss}>Скрыть для этой версии</Button>{/if}
-    </div>
-
-    {#if run || pending}
-      <UpdateRun {run} {pending} {now} />
+      {#if ondismiss && !flow.blocked && !flow.preview}<Button variant="text" onclick={dismiss}>Скрыть для этой версии</Button>{/if}
+    {:else if !status && updates}
+      <p class="lead">Хаб {updates.current}</p>
+      {#if updates.check === 'off'}<p class="note">Проверка выпусков выключена</p>
+      {:else if updates.check_error}<p class="note">Не удалось проверить выпуски</p>{/if}
     {/if}
-  {/if}
-
-  <div class="card manual">
-    <p>Выполните команды на хосте в каталоге с <code>compose.yaml</code>. Прежние файлы останутся с окончанием <code>.prev</code>, настройки в <code>.env</code> не меняются. Перед изменением базы создаётся проверенный дамп.</p>
-    <Field label="Новая версия" hint="Номер из списка выпусков, например 2.0.0">
-      {#snippet children({ id, describedby })}
-        <input {id} aria-describedby={describedby} bind:value={wanted} inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="X.Y.Z" />
-      {/snippet}
-    </Field>
-    <p><a href={RELEASES_URL} target="_blank" rel="external noreferrer">Список выпусков</a></p>
-    <pre data-update-command>{manualCommand}</pre>
-    <div class="line">
-      {#if target}
-        <Button onclick={() => void copy(manualCommand, 'manual')}>Копировать</Button>
-      {:else}
-        <Button disabled reason="Впишите номер новой версии">Копировать</Button>
-      {/if}
-      {#if copied}<span class="status" role="status">{copied}</span>{/if}
-    </div>
-  </div>
+    {#if owner && !flow.preview}
+      <Button busy={flow.reading} onclick={() => void flow.refresh()}>Проверить состояние</Button>
+    {/if}
+    {#if !recoveryOnly && !flow.blocked && !flow.preview}
+      <details class="manual">
+        <summary>Обновить вручную</summary>
+        <p>Выполните команды на хосте в каталоге с <code>compose.yaml</code>. Прежние файлы останутся с окончанием <code>.prev</code>, настройки в <code>.env</code> не меняются. Перед изменением базы создаётся проверенный дамп.</p>
+        <Field label="Новая версия" hint="Номер из списка выпусков, например 2.0.0">
+          {#snippet children({ id, describedby })}
+            <input {id} aria-describedby={describedby} bind:value={wanted} inputmode="decimal" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="X.Y.Z" />
+          {/snippet}
+        </Field>
+        <p><a href={RELEASES_URL} target="_blank" rel="external noreferrer">Список выпусков</a></p>
+        <pre data-update-command>{manualCommand}</pre>
+        <div class="line">
+          {#if target}
+            <Button onclick={() => void copy(manualCommand, 'manual')}>Копировать</Button>
+          {:else}
+            <Button disabled reason="Впишите номер новой версии">Копировать</Button>
+          {/if}
+          {#if copied}<span class="status" role="status">{copied}</span>{/if}
+        </div>
+      </details>
+    {/if}
+  </section>
 {/if}
 
 <style>
   .title { margin: var(--s10) var(--s6) var(--s4); color: var(--secondary); font-size: var(--fs-sm); font-weight: var(--weight-semibold); }
-  .card { margin-bottom: var(--s6); padding: var(--s6) var(--s8); border-radius: var(--radius-card); background: var(--surface); }
-  .notice .lead { margin: var(--s0) var(--s0) var(--s4); font-size: var(--fs-body); font-weight: var(--weight-semibold); }
-  .notes { display: flex; flex-direction: column; gap: var(--s3); margin: var(--s0) var(--s0) var(--s6); }
+  .card { overflow-wrap: anywhere; min-width: 0; margin-bottom: var(--s6); padding: var(--s6) var(--s8); border-radius: var(--radius-card); background: var(--surface); }
+  .lead { margin: var(--s0) var(--s0) var(--s4); font-size: var(--fs-body); font-weight: var(--weight-semibold); }
+  .notes[open] { margin-bottom: var(--s4); }
   .notes h4 { margin: var(--s4) var(--s0) var(--s0); font-size: var(--fs-body); font-weight: var(--weight-semibold); }
   .notes p { margin: var(--s0); }
   .notes ul { margin: var(--s0); padding-left: var(--s8); }
@@ -288,5 +219,5 @@
   .line { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s4); }
   .status { color: var(--secondary); font-size: var(--fs-sm); }
   .off { margin-top: var(--s4); color: var(--secondary); font-size: var(--fs-sm); }
-  .off summary { cursor: pointer; }
+  summary { min-height: var(--target); align-content: center; cursor: pointer; color: var(--accent); }
 </style>
