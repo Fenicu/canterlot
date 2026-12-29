@@ -430,3 +430,141 @@ async fn saturation_backpressures_then_serves_tail_and_shutdown_cancels_waiters(
         assert!(pending(&pool, chat).await);
     }
 }
+
+async fn scan_during_burst(pool: PgPool, signals: usize) {
+    let service = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let seed = testkit::seed(&pool).await;
+    running(&pool, &seed).await;
+    let input = enqueue(&pool, &seed).await;
+    let chat = settings(&pool).await;
+    assert_eq!(
+        queued_conversations(&pool, None).await.unwrap(),
+        [seed.conversation_id]
+    );
+    let registry = Registry::new(slow_sweep());
+    let _session = testkit::fake_session(&registry, seed.machine_id, &["pilot_v1"], true);
+
+    // Обход уже занял единственное соединение, но ещё не прочитал очередь.
+    let mut gate = crate::db::begin(&pool).await.unwrap();
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    sqlx::query("lock table inputs in access exclusive mode")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (dispatcher, rx) = Dispatcher::channel();
+    let (stop, stopped) = watch::channel(false);
+    let mut scans = arm("dispatch_scan", 0);
+    let mut received = arm("dispatch_received", 0);
+    let mut started = arm("dispatch_start", 0);
+    let mut finished = arm("dispatch_finished", 0);
+    let task = tokio::spawn(run(service.clone(), registry, rx, slow_sweep(), stopped));
+    timeout(LIMIT, async {
+        while !sqlx::query_scalar::<_, bool>(
+            "select exists(select from pg_stat_activity where datname=current_database()
+             and query like 'select distinct i.conversation_id from inputs%'
+             and $1=any(pg_blocking_pids(pid)))",
+        )
+        .bind(pid)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+        {}
+    })
+    .await
+    .expect("scan did not reach the inputs lock");
+
+    dispatcher.trigger(chat);
+    for _ in 1..signals {
+        dispatcher.trigger(Uuid::now_v7());
+    }
+    reached(&mut received, signals).await;
+    reached(&mut started, PARALLEL).await;
+    assert_eq!(*finished.borrow(), 0);
+    assert_eq!(*scans.borrow(), 0);
+    assert!(pending(&pool, chat).await);
+    gate.rollback().await.unwrap();
+
+    // Сторож срабатывает раньше тайм-аута захвата соединения. Для продвижения
+    // не нужны ни ошибка выдачи, ни новое пробуждение, ни следующий обход.
+    let completed = matches!(
+        timeout(LIMIT, scans.wait_for(|count| *count == 1)).await,
+        Ok(Ok(_))
+    );
+    if completed {
+        reached(&mut finished, signals + 1).await;
+    }
+    stop.send(true).unwrap();
+    timeout(LIMIT, task).await.unwrap().unwrap();
+    timeout(LIMIT, service.close()).await.unwrap();
+    assert!(
+        completed,
+        "unlocked scan stalled with {signals} signals and {PARALLEL} deliveries"
+    );
+    assert_eq!(*finished.borrow(), signals + 1);
+    assert!(!pending(&pool, chat).await);
+    assert_eq!(state(&pool, input).await, SENT);
+}
+
+#[tokio::test]
+async fn scan_releases_only_connection_with_one_slot_left() {
+    scan_during_burst(testkit::db().await, CAPACITY - 1).await;
+}
+
+#[tokio::test]
+async fn scan_releases_only_connection_at_capacity() {
+    scan_during_burst(testkit::db().await, CAPACITY).await;
+}
+
+#[tokio::test]
+async fn settings_survive_one_failed_initial_query() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let pool = testkit::db().await;
+    let chat = settings(&pool).await;
+    let acquisitions = Arc::new(AtomicUsize::new(0));
+    let count = acquisitions.clone();
+    let service = PgPoolOptions::new()
+        .max_connections(1)
+        .before_acquire(move |conn, _| {
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                // На первом чтении таблицы недоступны только этому соединению.
+                if attempt == 0 {
+                    sqlx::query("set search_path = pg_catalog")
+                        .execute(conn)
+                        .await?;
+                } else if attempt == 1 {
+                    sqlx::query("set search_path = public")
+                        .execute(conn)
+                        .await?;
+                }
+                Ok(true)
+            })
+        })
+        .connect_with((*pool.connect_options()).clone())
+        .await
+        .unwrap();
+    let authority: Arc<dyn crate::go_named::NamedAuthority> =
+        Arc::new(crate::go_named::ClosedNamedAuthority);
+    dispatch(
+        &service,
+        &Registry::new(slow_sweep()),
+        chat,
+        crate::config::LimitsConfig::default().stale_after,
+        &authority,
+    )
+    .await;
+    service.close().await;
+    assert!(acquisitions.load(Ordering::SeqCst) > 0);
+    assert!(
+        !pending(&pool, chat).await,
+        "initial query lost settings wakeup"
+    );
+}
