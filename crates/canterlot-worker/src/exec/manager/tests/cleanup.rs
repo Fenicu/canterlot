@@ -1,0 +1,228 @@
+use super::*;
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+fn fixture(root: &Path) -> (WorkerStore, Ownership, PathBuf) {
+    let data = root.join("store");
+    let store = WorkerStore::open(&data).unwrap();
+    let id = Uuid::now_v7();
+    let dir = data.join("executions").join(id.to_string());
+    let socket = root.join(format!("runtime/canterlot/{id}.sock"));
+    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    fs::write(
+        dir.join("spec.toml"),
+        format!(
+            "execution_id = '{id}'\ngeneration = 1\nipc_socket = '{}'\n",
+            socket.display()
+        ),
+    )
+    .unwrap();
+    let owner = Ownership {
+        execution_id: id.to_string(),
+        conversation_id: Uuid::now_v7().to_string(),
+        generation: 1,
+        exec_dir: dir.to_string_lossy().into_owned(),
+        ipc_socket: socket.to_string_lossy().into_owned(),
+        phase: OwnershipPhase::Released as i32,
+        ..Default::default()
+    };
+    (store, owner, dir)
+}
+
+#[tokio::test]
+async fn release_retires_even_when_removal_fails_and_retries_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, mut owner, dir) = fixture(root.path());
+    let id = Uuid::parse_str(&owner.execution_id).unwrap();
+    let parent = dir.parent().unwrap();
+    owner.phase = OwnershipPhase::Attached as i32;
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(owner.clone())
+        .unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    let (_, rx) = mpsc::unbounded_channel();
+    let mut actor = Actor::new(manager.shared.clone(), id, 1, rx);
+    actor.exec_dir = Some(dir.clone());
+    actor.ipc_socket = Some(owner.ipc_socket.into());
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o500)).unwrap();
+    let result = actor.release().await;
+    let repeated = actor.release().await;
+    let retired = actor.released;
+    drop(actor);
+    manager.shutdown().await;
+    thread
+        .call(move |slot| {
+            let ownership = open(slot)?.ownership_mut()?;
+            assert_eq!(
+                ownership.get(id).unwrap().phase,
+                OwnershipPhase::Released as i32
+            );
+            ownership.append(Ownership {
+                execution_id: Uuid::now_v7().to_string(),
+                generation: 2,
+                conversation_id: owner.conversation_id,
+                phase: OwnershipPhase::Attached as i32,
+                ..Default::default()
+            })?;
+            ownership.compact()?;
+            assert!(ownership.get(id).is_some());
+            Ok(())
+        })
+        .await
+        .unwrap();
+    thread.close().await.unwrap();
+    fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(dir.exists());
+    assert!(
+        result.is_ok() && repeated.is_ok() && retired,
+        "cleanup must not restart a settled actor"
+    );
+    let thread = StoreThread::new(WorkerStore::open(&root.path().join("store")).unwrap());
+    let manager = gc_manager(root.path(), &thread);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert!(!dir.exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn periodic_sweep_repairs_only_directories_of_the_released_tree() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = fixture(root.path());
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(owner.clone())
+        .unwrap();
+    let sibling = dir.with_file_name(Uuid::now_v7().to_string());
+    fs::create_dir(&sibling).unwrap();
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(Ownership {
+            execution_id: sibling.file_name().unwrap().to_str().unwrap().into(),
+            phase: OwnershipPhase::Attached as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    let sentinel = sibling.join("sentinel");
+    fs::write(&sentinel, "outside").unwrap();
+    fs::set_permissions(&sentinel, fs::Permissions::from_mode(0o400)).unwrap();
+    let inner = dir.join("cache/modules");
+    fs::create_dir_all(&inner).unwrap();
+    fs::hard_link(&sentinel, inner.join("link")).unwrap();
+    symlink(&sibling, inner.join("outside")).unwrap();
+    for path in [&inner, inner.parent().unwrap()] {
+        fs::set_permissions(path, fs::Permissions::from_mode(0o555)).unwrap();
+    }
+    drop(std::os::unix::net::UnixListener::bind(&owner.ipc_socket).unwrap());
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    sweep_runtime(&manager.shared).await.unwrap();
+    assert_eq!(fs::read(&sentinel).unwrap(), b"outside");
+    assert_eq!(
+        fs::metadata(&sentinel).unwrap().permissions().mode() & 0o777,
+        0o400
+    );
+    assert!(!dir.exists() && !Path::new(&owner.ipc_socket).exists());
+    assert_eq!(fs::read_dir(dir.parent().unwrap()).unwrap().count(), 1);
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_release_cannot_retire_a_new_generation() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, mut owner, dir) = fixture(root.path());
+    let id = Uuid::parse_str(&owner.execution_id).unwrap();
+    owner.phase = OwnershipPhase::Attached as i32;
+    owner.generation = 2;
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(owner.clone())
+        .unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    let (_, rx) = mpsc::unbounded_channel();
+    let mut actor = Actor::new(manager.shared.clone(), id, 1, rx);
+    actor.exec_dir = Some(dir.clone());
+    let _ = actor.release().await;
+    drop(actor);
+    let observed = thread
+        .call(move |slot| Ok(open(slot)?.ownership().get(id).cloned()))
+        .await
+        .unwrap();
+    assert_eq!(observed, Some(owner));
+    assert!(dir.exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn untrusted_socket_and_replaced_spec_cannot_authorize_deletion() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, mut owner, dir) = fixture(root.path());
+    let sentinel = root.path().join("sentinel");
+    fs::write(&sentinel, "outside").unwrap();
+    owner.ipc_socket = sentinel.to_string_lossy().into_owned();
+    fs::write(
+        dir.join("spec.toml"),
+        format!(
+            "execution_id = '{}'\ngeneration = 2\nipc_socket = '{}'\n",
+            owner.execution_id,
+            sentinel.display()
+        ),
+    )
+    .unwrap();
+    store.ownership_mut().unwrap().append(owner).unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    cleanup_released(&manager.shared).await.unwrap();
+    assert_eq!(fs::read(&sentinel).unwrap(), b"outside");
+    assert!(dir.exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn stale_sweep_does_not_follow_a_replacement_after_listing() {
+    let root = tempfile::tempdir().unwrap();
+    let (store, _, dir) = fixture(root.path());
+    age_tree(&dir);
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    let original = dir.clone();
+    *BEFORE_RECHECK.lock().unwrap() = Some(Arc::new(move |_| {
+        let path = original.clone();
+        Box::pin(async move {
+            fs::rename(&path, path.with_file_name("original")).unwrap();
+            fs::create_dir(&path).unwrap();
+            fs::write(path.join("replacement"), "keep").unwrap();
+            age_tree(&path);
+        })
+    }));
+    sweep_runtime(&manager.shared).await.unwrap();
+    *BEFORE_RECHECK.lock().unwrap() = None;
+    assert_eq!(fs::read(dir.join("replacement")).unwrap(), b"keep");
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_supervisor_fences_released_cleanup() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, mut owner, dir) = fixture(root.path());
+    owner.supervisor_pid = std::process::id();
+    owner.supervisor_start_ticks = procfs::stat(owner.supervisor_pid).unwrap().start_ticks;
+    store.ownership_mut().unwrap().append(owner).unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    cleanup_released(&manager.shared).await.unwrap();
+    assert!(dir.exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
