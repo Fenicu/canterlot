@@ -101,6 +101,9 @@
   let controller = $state<ScrollController | null>(null);
   let range = $state({ start: 0, end: 0, padTop: 0, padBottom: 0 });
   let mountingHeight = $state(0);
+  let foldingHeight = $state(0);
+  const minimumHeight = $derived(Math.max(mountingHeight, foldingHeight));
+  let foldRevision = 0;
   let phase = $state<'idle' | 'streaming' | 'done' | 'error'>('idle');
   // Страница истории в пути или ещё встаёт на место в DOM.
   let page = $state<{ navigation: number; older: boolean } | null>(null);
@@ -408,11 +411,25 @@
     if (auto && controller?.pinned) return;
     controller?.release();
     hold();
-    if (!closing) return;
-    // Свёрнутое у самого низа возвращает окно к хвосту.
+    const revision = ++foldRevision;
+    if (!closing || !host) {
+      foldingHeight = 0;
+      return;
+    }
+    // Если свёрнуто больше, чем осталось до низа, браузер обрежет scrollTop
+    // ещё до замера. Держим прежнюю высоту до поправки: тогда в scrollTop
+    // остаётся и движение руки, а сдвиг абзаца учитывается ровно один раз.
+    const reading = held;
+    if (reading && !foldingHeight) foldingHeight = host.firstElementChild?.getBoundingClientRect().height ?? 0;
     const navigation = chat.navigation;
-    void tick().then(() => {
-      if (navigation !== chat.navigation) return;
+    const current = () => revision === foldRevision && navigation === chat.navigation && held === reading && !jumping();
+    void tick().then(async () => {
+      if (revision !== foldRevision) return;
+      if (current()) compensate();
+      foldingHeight = 0;
+      await tick();
+      // Только настоящий низ после снятия запаса возвращает слежение.
+      if (!current() || (!feed && chat.timeline.tailDetached)) return;
       if (!host || host.scrollHeight - host.clientHeight - host.scrollTop > PIN_PX) return;
       held = null;
       controller?.jumpToBottom();
@@ -1180,7 +1197,7 @@
     data-rows={windowRows.length}
     data-renders="0"
   >
-    <div class="flow" style:min-height={mountingHeight ? `${mountingHeight}px` : undefined}>
+    <div class="flow" style:min-height={minimumHeight ? `${minimumHeight}px` : undefined}>
     <div class="sentinel" use:sentinel></div>
     <div class="pad" style:height={`${range.padTop}px`} use:spacer></div>
     {#each windowRows as row (row.key)}

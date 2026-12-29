@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { flushSync, mount, unmount } from 'svelte';
+import { flushSync, mount, tick, unmount } from 'svelte';
 import { SvelteMap } from 'svelte/reactivity';
 import { RoutineReportsModel } from '#lib/routines/reports.js';
 import { BlockModel, type BlockPage } from '#lib/stores/blocks.js';
@@ -50,7 +50,7 @@ function render(pages?: () => AsyncIterable<BlockPage>) {
   } else timeline.applyHistoryPage([entry], 'tail');
   const serial = cell(7);
   const chat = {
-    id: 'chat', timeline, routineReports: new RoutineReportsModel(),
+    id: 'chat', navigation: 0, timeline, routineReports: new RoutineReportsModel(),
     blocks: new SvelteMap([[call.id, call], [output.id, output]]), blockContent: pages,
     requests: { items: new SvelteMap() }, deltaMarks: [], get deltaSerial() { return serial.get(); },
     takeJumpRequest: () => null, markRead: () => undefined, settings: { effective: null }
@@ -74,7 +74,7 @@ function render(pages?: () => AsyncIterable<BlockPage>) {
     vi.advanceTimersToNextFrame();
     flushSync();
   }
-  return { feed, jump, block, timeline, entry, height, readAbove, delta, serial, output };
+  return { feed, jump, block, timeline, entry, height, readAbove, delta, serial, output, chat };
 }
 
 it('offers a return for one growing answer without moving the reader, and clears it on return', () => {
@@ -271,3 +271,27 @@ it('ignores a response to a collapsed output', async () => {
   expect(feed.scrollTop).toBe(1300);
   expect(feed.textContent).not.toContain('row 1:');
 });
+
+it.each(['detached history', 'new navigation', 'new scroll'])(
+  'does not pin the local bottom after a manual collapse with %s',
+  async scenario => {
+    const pending = Promise.withResolvers<BlockPage>();
+    const { feed, timeline, height, chat, readAbove } = openLog(async function* () { yield await pending.promise; });
+    if (scenario === 'detached history') timeline.tailDetached = true;
+    flushSync();
+    height.mockReturnValue(1900);
+    feed.querySelector<HTMLButtonElement>('button[aria-expanded="true"]')!.click();
+    flushSync();
+    if (scenario === 'new navigation') chat.navigation++;
+    if (scenario === 'new scroll') readAbove(1280);
+    pending.resolve(page());
+    // Сначала сворачивание, затем снятие временной минимальной высоты.
+    await tick();
+    await tick();
+    flushSync();
+    expect(feed.querySelector('.out')).toBeNull();
+    expect(feed.querySelector<HTMLElement>('.flow')!.style.minHeight).toBe('');
+    expect(feed.hasAttribute('data-pinned')).toBe(false);
+    expect(feed.scrollTop).toBe(scenario === 'new scroll' ? 1280 : 1300);
+  }
+);
