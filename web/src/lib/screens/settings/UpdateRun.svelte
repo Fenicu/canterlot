@@ -22,6 +22,7 @@
     if (flow.legacy || flow.unverified || receipt?.phase === 'ambiguous') return 'Итог заявки неизвестен';
     if (receipt?.phase === 'conflict') return 'Данные заявки расходятся. Итог неизвестен';
     if (receipt?.phase === 'refused') return 'Хаб отклонил заявку';
+    if (flow.historical) return run?.outcome === 'failed' ? 'Предыдущее обновление завершилось ошибкой' : 'Предыдущее обновление';
     if (flow.superseded && active && run) return 'Другой запуск · ' + runStateText(run);
     if (flow.superseded && run?.outcome === 'failed') return 'Другой запуск завершился ошибкой';
     if (flow.superseded) return 'На установке уже другой запуск';
@@ -72,6 +73,8 @@
       {:else}
         <p>Страница покажет следующий этап автоматически.</p>
       {/if}
+    {:else if flow.historical}
+      <p>Сейчас отвечает хаб версии {flow.version}. Перед установкой следующего выпуска обновлялка проверит файлы на хосте.</p>
     {:else if flow.mismatch || run?.outcome === 'failed'}
       <p>Проверьте журнал на хосте перед следующими действиями.</p>
     {/if}

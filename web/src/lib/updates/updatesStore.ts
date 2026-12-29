@@ -3,6 +3,7 @@
 import { http, NetworkError } from '#lib/api/http.js';
 import type { components } from '#lib/api/generated/openapi.js';
 import { composeUpdateCommand, RELEASES_URL, releaseNumber } from '#lib/updates/compose.js';
+import { fmt } from '#lib/format/ru.js';
 import { compareVersions } from '#lib/version.js';
 
 export type UpdatesView = components['schemas']['UpdatesView'];
@@ -98,7 +99,9 @@ export function unavailableReasonText(reason: string | null | undefined): string
 /** Подтверждение перед остановкой стека: число идущих сессий владелец видит заранее. */
 export function applyConfirmation(runningSessions: number): string {
 	const count = Math.max(0, Math.trunc(runningSessions));
-	return `Стек остановится на несколько минут; идущие сессии (${count}) прервутся`;
+	const impact = count === 0 ? 'Активных сессий нет.'
+		: `Обновление прервёт ${count} ${fmt.plural(count, ['сессию', 'сессии', 'сессий'])}.`;
+	return `Хаб будет недоступен несколько минут. ${impact}`;
 }
 
 /** Включение обновлялки: файл своей установленной версии и её же контрольные суммы. */

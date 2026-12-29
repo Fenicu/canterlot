@@ -1,8 +1,8 @@
 import { ApiError } from '#lib/api/http.js';
 import { onOwnerRetired } from '#lib/storage/owner.js';
 import { browserStorage, compact, newReceipt, PENDING_KEY, readEvidence, requestId, type Evidence, type PendingStorage, type Receipt } from './pendingApply.js';
-import { accepted, addressed, dangerous, decision, expectedVersion, mergeLocal, reconcile, refusal } from './reconcile.js';
-import { runActive, runSettled, type HubReleaseApi, type UpdatesView } from './updatesStore.js';
+import { accepted, addressed, dangerous, decision, expectedVersion, historicalRun, mergeLocal, reconcile, refusal } from './reconcile.js';
+import { runActive, runSettled, type ApplyState, type HubReleaseApi, type UpdatesView } from './updatesStore.js';
 
 const unsafe = 'Не удалось сохранить заявку или согласовать вкладки. Запуск с телефона недоступен. Проверьте состояние установки.';
 const changed = 'Условия изменились. Проверьте версию и число сессий ещё раз.';
@@ -21,6 +21,8 @@ export class UpdateFlow {
 	reading = $state(false);
 	now = $state(Date.now());
 
+	#address = $state.raw<ApplyState | null>(null);
+	historical = $derived(historicalRun(this.view, this.data, this.version, this.#address));
 	receipt = $derived(this.data.receipt);
 	installation = $derived(this.data.installation);
 	foreign = $derived(this.installation?.id !== this.receipt?.runId ? this.installation : undefined);
@@ -29,13 +31,13 @@ export class UpdateFlow {
 	superseded = $derived(!!this.foreign && !!this.run && runSettled(this.run)
 		&& (this.foreign.revision ?? 0) > (this.run.revision ?? 0));
 	expected = $derived(expectedVersion(this.superseded || !this.receipt ? this.installation : this.run));
-	mismatch = $derived(!!this.expected && !!this.version && (this.expected !== this.version || this.view?.current !== this.version));
+	mismatch = $derived(!this.historical && !!this.expected && !!this.version && (this.expected !== this.version || this.view?.current !== this.version));
 	pending = $derived(!!this.receipt && this.receipt.phase !== 'refused'
 		&& (this.receipt.phase !== 'confirmed' || !runSettled(this.run ?? null)));
 	blocked = $derived(this.disconnected || this.unverified || this.legacy || this.pending || this.mismatch
-		|| (!!this.expected && !this.version) || dangerous(this.installation)
-		|| (!this.superseded && dangerous(this.run)));
-	offer = $derived(this.blocked || this.warning ? null : decision(this.view, this.data));
+		|| (!!this.expected && !this.version)
+		|| (!this.historical && (dangerous(this.installation) || (!this.superseded && dangerous(this.run)))));
+	offer = $derived(this.blocked || this.warning ? null : decision(this.view, this.data, this.historical));
 
 	#stopped = false;
 	#retired = false;
@@ -203,6 +205,7 @@ export class UpdateFlow {
 					if (write && (next.receipt || next.installation)) saved.save(next);
 				} catch { this.warning = unsafe; }
 				this.data = next;
+				this.#address = response;
 				this.legacy = !!legacy && next.legacyId !== requestId(this.owner, legacy.idempotency_key);
 				this.disconnected = disconnected;
 				this.unverified = unverified;
@@ -249,15 +252,27 @@ export class UpdateFlow {
 			await navigator.locks.request(PENDING_KEY, async () => {
 				if (consent !== this.#consent) return;
 				let view: UpdatesView;
-				try { view = await this.api.get(); }
-				catch { this.disconnected = true; return; }
+				let version = '';
+				let address: ApplyState | null = null;
+				const prior = this.historical;
+				const id = this.#id(this.receipt);
+				try {
+					if (prior) {
+						[version, address] = await Promise.all([this.api.version(), id ? this.api.request(id) : null]);
+					}
+					view = await this.api.get();
+				} catch { this.disconnected = true; return; }
 				if (consent !== this.#consent || !navigator.onLine) return;
 				const saved = this.#read();
 				const data = reconcile(saved.data, view, this.#id(saved.data.receipt));
+				if (prior && data.receipt && address && id) {
+					data.receipt = addressed(data.receipt, id, address);
+				}
+				const historical = prior && historicalRun(view, data, version, address);
 				this.view = view;
 				this.onview?.(view);
-				if (saved.legacy || this.offer !== preview || decision(view, data) !== preview ||
-					compact(saved.data) !== compact(this.data)) {
+				if (saved.legacy || this.offer !== preview || decision(view, data, historical) !== preview ||
+					compact(saved.data) !== compact(this.data) || (prior && compact(data) !== compact(saved.data))) {
 					this.error = changed;
 					return;
 				}

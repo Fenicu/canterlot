@@ -104,7 +104,7 @@ describe('settings/compose update release notice', () => {
 		button('Обновить установку')!.click();
 		flushSync();
 		const body = document.body.textContent ?? '';
-		expect(body).toContain('Стек остановится на несколько минут; идущие сессии (2) прервутся');
+		expect(body).toContain('Хаб будет недоступен несколько минут. Обновление прервёт 2 сессии.');
 		button('Продолжить')!.click();
 		await vi.waitFor(() => expect(apply).toHaveBeenCalledOnce());
 		expect(apply.mock.calls[0]?.[0]).toBe('1.3.0');
@@ -282,6 +282,109 @@ describe('settings/compose update release notice', () => {
 		expect(storage.getItem(PENDING_KEY + '.' + owner)).toContain('accepted');
 		expect(button('Обновить установку')).toBeUndefined();
 		expect(api.apply).toHaveBeenCalledOnce();
+	});
+
+	describe('higher release after a restart without another updater run', () => {
+		const oldKey = 'previous-request';
+		const id = requestId(owner, oldKey);
+		const last = {
+			id: 'previous', request_id: id, from: '1.2.2', target: '1.3.0', started_at: now,
+			state: 'failed', outcome: 'failed', error_code: 'init_failed', sticky_no_restore: true, revision: 8
+		};
+		const next = view({ current: last.target, latest: { ...offer.latest!, version: '1.4.0' },
+			updater: { available: true, last }, running_sessions: 2 });
+		const linked = { request_id: id, run_id: last.id, version: last.target, state: 'confirmed',
+			requested_at: now, observed_at: now, elapsed_source: 'unknown', last };
+		let api: ReturnType<typeof client>;
+
+		beforeEach(() => {
+			vi.useFakeTimers();
+			api = client();
+			api.get.mockResolvedValue(next);
+			api.version.mockResolvedValue(last.target);
+			api.request.mockImplementation(async address => {
+				if (address !== id) throw missing;
+				return linked;
+			});
+		});
+
+		async function open(link = true) {
+			const storage = memory();
+			if (link) storage.setItem(PENDING_KEY, JSON.stringify({
+				version: last.target, started_at: now, idempotency_key: oldKey
+			}));
+			show({ updates: next, api, storage });
+			await vi.advanceTimersByTimeAsync(0);
+			expect(api.apply).not.toHaveBeenCalled();
+		}
+
+		it.each([true, false])('keeps failure history and requires a fresh key for C (linked=%s)', async link => {
+			await open(link);
+			expect(button('Обновить установку')).toBeDefined();
+			expect(document.body.textContent).toContain('Обновить вручную');
+			expect(document.body.textContent).toContain('Автоматический откат запрещён');
+			expect(document.body.textContent).toContain('Подготовка новой версии завершилась с ошибкой');
+			expect(document.body.textContent).toContain('Сейчас отвечает хаб версии 1.3.0');
+			expect(document.body.textContent).not.toMatch(/Хаб обновлён|Возвращена версия|восстановлена/);
+			button('Обновить установку')!.click();
+			flushSync();
+			expect(document.body.textContent).toContain('Обновление прервёт 2 сессии');
+			expect(api.apply).not.toHaveBeenCalled();
+			button('Продолжить')!.click();
+			await vi.advanceTimersByTimeAsync(0);
+			expect(api.apply).toHaveBeenCalledOnce();
+			expect(api.apply).toHaveBeenCalledWith('1.4.0', expect.any(String));
+			expect(api.apply.mock.calls[0]![1]).not.toBe(oldKey);
+		});
+
+		it.each(['config', 'offline', 'impact', 'absent', 'claim', 'revision', 'active', 'empty', 'newer snapshot'])(
+			'revalidates %s under the lock before dispatch', async change => {
+				await open();
+				expect(button('Обновить установку')).toBeDefined();
+				if (change === 'config') api.version.mockResolvedValue(last.from);
+				if (change === 'offline') api.version.mockRejectedValue(offline);
+				if (change === 'impact') api.get.mockResolvedValue({ ...next, running_sessions: 7 });
+				if (change === 'absent') api.get.mockResolvedValue({ ...next, updater: { available: false, last } });
+				if (change === 'claim') api.request.mockRejectedValue(missing);
+				if (change === 'revision') api.get.mockResolvedValue({ ...next, updater: { available: true, last: { ...last, revision: 7 } } });
+				if (change === 'newer snapshot') api.get.mockResolvedValue({ ...next, updater: { available: true, last, revision: 9 } });
+				if (change === 'empty') api.get.mockResolvedValue({ ...next, updater: { available: true } });
+				if (change === 'active') api.get.mockResolvedValue({ ...next, updater: { available: true, last,
+					current: { ...last, id: 'later', revision: 9, state: 'applying', outcome: null } } });
+				confirm();
+				await vi.advanceTimersByTimeAsync(0);
+				expect(api.apply).not.toHaveBeenCalled();
+				expect(button('Продолжить')).toBeUndefined();
+			}
+		);
+
+		it.each(['old', 'mismatch', 'restore_failed', 'restore_conflict', 'init_unknown', 'unresolved', 'unavailable'])(
+			'keeps the previous safety guard for %s', async fault => {
+				if (fault === 'old') api.get.mockResolvedValue({ ...next, current: last.from });
+				if (fault === 'old' || fault === 'mismatch') api.version.mockResolvedValue(last.from);
+				if (fault === 'unresolved') api.request.mockRejectedValue(missing);
+				if (fault === 'unavailable') api.get.mockResolvedValue({ ...next, updater: { available: false, last } });
+				if (['restore_failed', 'restore_conflict', 'init_unknown'].includes(fault)) {
+					const failed = { ...last, error_code: fault };
+					api.get.mockResolvedValue({ ...next, updater: { available: true, last: failed } });
+					api.request.mockResolvedValue({ ...linked, last: failed });
+				}
+				await open();
+				expect(button('Обновить установку')).toBeUndefined();
+				expect(document.querySelector('[data-update-command]')).toBeNull();
+			}
+		);
+
+		it('distinguishes a later manual version from the historical completed target', async () => {
+			const done = { ...last, state: 'done', outcome: 'done', sticky_no_restore: false, error_code: null };
+			api.get.mockResolvedValue({ ...next, current: '1.3.1', updater: { available: true, last: done } });
+			api.version.mockResolvedValue('1.3.1');
+			api.request.mockResolvedValue({ ...linked, last: done });
+			await open();
+			expect(button('Обновить установку')).toBeDefined();
+			expect(document.body.textContent).toContain('Сейчас отвечает хаб версии 1.3.1');
+			expect(document.body.textContent).not.toContain('Хаб обновлён');
+		});
 	});
 
 	it('unavailable_reason_is_shown', () => {

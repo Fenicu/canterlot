@@ -83,7 +83,10 @@ describe('состояние обновления установки', () => {
 	});
 
 	it('button_confirmation_names_the_running_sessions', () => {
-		expect(applyConfirmation(3)).toBe('Стек остановится на несколько минут; идущие сессии (3) прервутся');
+		expect(applyConfirmation(3)).toBe('Хаб будет недоступен несколько минут. Обновление прервёт 3 сессии.');
+		expect(applyConfirmation(1)).toContain('прервёт 1 сессию');
+		expect(applyConfirmation(7)).toContain('прервёт 7 сессий');
+		expect(applyConfirmation(0)).toBe('Хаб будет недоступен несколько минут. Активных сессий нет.');
 	});
 
 	it('a_release_is_newer_only_forward', () => {
