@@ -3,6 +3,7 @@ import type {
   GoAccountView,
   GoAccountsView,
   GoConversionConfirmBody,
+  GoConversionKind,
   GoConversionPreviewBody,
   GoConversionPreviewView,
   GoConversionExpectedView,
@@ -13,10 +14,12 @@ export const GO_PREVIEW_STALE_NOTICE =
 export const GO_CONFIRM_STALE_NOTICE =
   'Подтверждение устарело: данные изменились. Постройте предпросмотр заново и подтвердите ещё раз.';
 
-/** Уже именованная пара не переводится; прежние области требуют перевода, иначе новая регистрация. */
-export function goConversionKind(account: GoAccountView): 'fresh' | 'conversion' | null {
+/** После отката запись остаётся. Допуск к восстановлению проверяет хаб. */
+export function goConversionKind(account: GoAccountView): GoConversionKind | null {
   if (account.lifecycle.mode === 'named') return null;
-  return account.legacy_scopes.length > 0 ? 'conversion' : 'fresh';
+  if (account.legacy_scopes.length) return 'conversion';
+  if (account.lifecycle.origin === 'fresh' && account.account !== 'owner') return 'recovery';
+  return 'fresh';
 }
 
 export function goConversionPreviewBody(
@@ -37,7 +40,7 @@ export function goConversionPreviewBody(
     };
   }
   return {
-    kind: 'fresh',
+    kind,
     account: account.account,
     polling_machine_id: pollingMachineId,
   };
@@ -48,8 +51,13 @@ function cloneExpected(expected: GoConversionExpectedView): GoConversionExpected
 }
 
 /** Тело подтверждения берёт ровно ответ предпросмотра, а не пересобранные догадки. */
-export function goConversionConfirmBody(preview: GoConversionPreviewView): GoConversionConfirmBody {
+export function goConversionConfirmBody(
+  preview: GoConversionPreviewView,
+  sameSubscription = false,
+): GoConversionConfirmBody {
+  if (preview.kind === 'recovery' && !sameSubscription) throw new Error('same_subscription_required');
   return {
+    ...(preview.kind === 'recovery' ? { same_subscription: true } : {}),
     preview_id: preview.preview_id,
     confirmation_id: preview.confirmation_id,
     kind: preview.kind,

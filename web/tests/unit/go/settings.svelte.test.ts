@@ -740,6 +740,43 @@ describe('GoAccountsSettings owner management', () => {
     expect(button(card(target, 'owner'), 'Перевести прежний вход…')).toBeUndefined();
   });
 
+  it('requires a new same-subscription decision for each recovery preview', async () => {
+    const view = settingsView();
+    const pair = view.accounts.find((row) => row.account === 'go-new')!;
+    pair.lifecycle.origin = 'fresh';
+    pair.lifecycle.polling_machine_id = null;
+    api.getGoAccounts.mockResolvedValueOnce({ data: view });
+    const target = await mountSettings();
+    const row = card(target, 'go-new');
+    const check = () => row.querySelector<HTMLInputElement>('[data-go-recovery]')!;
+    const submit = () => button(row, 'Подтвердить восстановление')!;
+    api.previewGoConversion.mockResolvedValue({
+      data: { ...makePreview('go-new', 'fresh'), kind: 'recovery' },
+    });
+    button(row, 'Восстановить подписку…')!.click();
+    flushSync();
+    for (let i = 0; i < 2; i++) {
+      button(row, 'Проверить условия')!.click();
+      await settle();
+      expect(api.previewGoConversion).toHaveBeenLastCalledWith({
+        kind: 'recovery', account: 'go-new', polling_machine_id: M1,
+      });
+      expect(check().checked).toBe(false);
+      expect(submit().disabled).toBe(true);
+      check().click();
+      flushSync();
+      expect(submit().disabled).toBe(false);
+    }
+    expect(api.confirmGoConversion).not.toHaveBeenCalled();
+    submit().click();
+    await settle();
+    expect(api.confirmGoConversion).toHaveBeenCalledWith(
+      expect.objectContaining({ kind: 'recovery', same_subscription: true, account: 'go-new' }),
+      expect.any(String),
+    );
+    expect(target.textContent).toContain('Подписка go-new восстановлена');
+  });
+
   it('handles fresh registration separately and sends no legacy scopes', async () => {
     const target = await mountSettings();
     const freshPreview = makePreview('go-new', 'fresh');
