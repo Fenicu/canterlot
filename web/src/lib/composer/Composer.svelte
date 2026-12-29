@@ -35,6 +35,7 @@
   import { getRuntime } from '#lib/app/runtime.js';
   import { dilSession } from '#lib/timeline/dilContext.js';
   import { dilChatContext, type DilChatDetail } from '#lib/timeline/dilGate.js';
+  import { bindCompactExecution } from '#lib/screens/chat/controls.js';
   import { sessionUploads } from '#lib/screens/chat/open.js';
   import type { ChatStore, InlineLive } from '#lib/stores/chat.svelte.js';
   import SlashPicker from '#lib/composer/SlashPicker.svelte';
@@ -540,6 +541,8 @@
   });
 
   let readySignature = '';
+
+  onMount(() => bindCompactExecution(ownChat.id, () => ownChat.execution?.execution_id));
 
   onMount(() => {
     const stop = bindComposerRestore((text) => {

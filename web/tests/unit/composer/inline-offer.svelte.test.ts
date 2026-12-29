@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { ComposerModel } from '#lib/composer/model.svelte.js';
-import { controlBusy } from '#lib/screens/chat/controls.js';
+import { compactSessionContext } from '#lib/screens/chat/controls.js';
 import { ApiError } from '#lib/api/http.js';
 import type { DraftRecord } from '#lib/drafts/sync.js';
 import type { ChatStore, InlineLive } from '#lib/stores/chat.svelte.js';
@@ -10,7 +10,6 @@ import { pane } from '#lib/shell/pane.svelte.js';
 
 const mocks = vi.hoisted(() => ({
   insert: vi.fn(),
-  compact: vi.fn(),
   capabilities: ['compact_v1'],
   getDraft: vi.fn(),
   put: vi.fn(),
@@ -34,7 +33,6 @@ vi.mock('#lib/api/client.js', async (original) => ({
   ...(await original<typeof import('#lib/api/client.js')>()),
   getConversationDraft: mocks.getDraft,
   insertInlineSuggestion: mocks.insert,
-  compact: mocks.compact,
   putConversationDraft: mocks.put
 }));
 vi.mock('#lib/api/config.js', () => ({ loadConfig: () => new Promise(() => undefined) }));
@@ -136,6 +134,16 @@ class LiveChat {
 
 describe('composer/inline offer', () => {
   let instance: ReturnType<typeof mount> | undefined;
+  const compact = vi.fn<(path: string, init: RequestInit) => Promise<Response>>();
+  function keys(chat: LiveChat) {
+    return compact.mock.calls.map(([path, init]) => {
+      expect(path).toBe(`/api/v1/conversations/${chat.id}/compact`);
+      expect(init.method).toBe('POST');
+      const key = new Headers(init.headers).get('Idempotency-Key');
+      expect(key).toBeTruthy();
+      return key;
+    });
+  }
 
   beforeEach(() => {
     // Сенсорный указатель: кнопка «Подставить» живёт в капсуле, как у Claude.
@@ -144,7 +152,8 @@ describe('composer/inline offer', () => {
     connection.status = { phase: 'live' };
     mocks.drafts.set.mockClear();
     mocks.insert.mockReset();
-    mocks.compact.mockReset();
+    compact.mockReset().mockImplementation(async () => Response.json({}));
+    vi.stubGlobal('fetch', compact);
     mocks.capabilities = ['compact_v1'];
     mocks.put.mockReset();
     mocks.getDraft.mockResolvedValue({ data: { text: '', attachment_ids: [], revision: 0 } });
@@ -338,12 +347,12 @@ describe('composer/inline offer', () => {
     action().click();
     flushSync();
     expect(action().textContent).toBe('Точно сжать?');
-    expect(mocks.compact).not.toHaveBeenCalled();
+    expect(compact).not.toHaveBeenCalled();
     const confirmed = action();
     confirmed.click();
     confirmed.click();
     await vi.waitFor(() => expect(chat.compacting).toBe(true));
-    expect(mocks.compact).toHaveBeenCalledExactlyOnceWith(chat.id, expect.any(String));
+    expect(keys(chat)).toHaveLength(1);
     expect(field(target).value).toBe('');
     expect(mocks.insert).not.toHaveBeenCalled();
     indicator!.click();
@@ -358,30 +367,75 @@ describe('composer/inline offer', () => {
     expect(accept(target)).not.toBeNull();
   });
 
-  it.each(['rejection', 'execution change'])('does not re-arm compaction after %s', async (outcome) => {
-    const chat = new LiveChat();
-    const target = await show(chat);
-    const reply = Promise.withResolvers<void>();
-    mocks.compact.mockReturnValueOnce(reply.promise);
-    target.querySelector<HTMLButtonElement>('button[aria-label^="Контекст"]')!.click();
+  function confirmCompact(target: HTMLElement) {
+    const indicator = target.querySelector<HTMLButtonElement>('button[aria-label^="Контекст"]')!;
+    if (indicator.getAttribute('aria-expanded') !== 'true') indicator.click();
     flushSync();
     const action = () => target.querySelector<HTMLButtonElement>('[data-details] button')!;
+    expect(action().disabled).toBe(false);
     action().click();
     flushSync();
+    expect(action().textContent).toBe('Точно сжать?');
     action().click();
-    await vi.waitFor(() => expect(mocks.compact).toHaveBeenCalledOnce());
-    if (outcome === 'rejection') {
-      reply.reject(new Error('refused'));
-      await vi.waitFor(() => expect(target.querySelector('[data-details] [role="status"]')).not.toBeNull());
-      expect(action().disabled).toBe(false);
-    } else {
-      chat.execution.execution_id = 'exec-2';
-      flushSync();
-      reply.resolve();
-      await vi.waitFor(() => expect(controlBusy(`compact:${chat.id}`)).toBe(false));
-      expect(target.querySelector('[data-details]')).toBeNull();
-    }
+    flushSync();
+  }
+
+  it('does not re-arm compaction after rejection', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    compact.mockResolvedValueOnce(Response.json({ error: {
+      code: 'refused', message: 'refused', scope: 'browser', retry: 'never', correlation_id: 'mock'
+    } }, { status: 409 }));
+    confirmCompact(target);
+    await vi.waitFor(() => expect(target.querySelector('[data-details] [role="status"]')).not.toBeNull());
+    expect(target.querySelector<HTMLButtonElement>('[data-details] button')!.disabled).toBe(false);
+    expect(keys(chat)).toHaveLength(1);
     expect(chat.compacting).toBe(false);
+  });
+
+  it('sends a new POST for E2 while E1 is in flight and ignores the stale success', async () => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    const first = Promise.withResolvers<Response>();
+    const second = Promise.withResolvers<Response>();
+    compact.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    confirmCompact(target);
+    await vi.waitFor(() => expect(compact).toHaveBeenCalledOnce());
+    const same = compactSessionContext(chat.id);
+    chat.execution.execution_id = 'exec-2';
+    flushSync();
+    expect(target.querySelector('[data-details]')).toBeNull();
+    confirmCompact(target);
+    first.resolve(Response.json({}));
+    await same;
+    flushSync();
+    expect(chat.compacting).toBe(false);
+    expect(keys(chat)).toHaveLength(2);
+    expect(keys(chat)[1]).not.toBe(keys(chat)[0]);
+    second.resolve(Response.json({}));
+    await vi.waitFor(() => expect(chat.compacting).toBe(true));
+    expect(compact).toHaveBeenCalledTimes(2);
+  });
+
+  it('retries a lost reply across remount only in the same execution', async () => {
+    const chat = new LiveChat();
+    let target = await show(chat);
+    compact.mockRejectedValueOnce(new Error('lost')).mockRejectedValueOnce(new Error('lost'));
+    for (let i = 0; i < 2; i++) {
+      confirmCompact(target);
+      await vi.waitFor(() => expect(target.querySelector('[data-details] [role="status"]')).not.toBeNull());
+      expect(chat.compacting).toBe(false);
+      expect(target.querySelector<HTMLButtonElement>('[data-details] button')!.disabled).toBe(false);
+      await unmount(instance!);
+      target = await show(chat);
+    }
+    expect(keys(chat)[1]).toBe(keys(chat)[0]);
+    chat.execution.execution_id = 'exec-2';
+    flushSync();
+    confirmCompact(target);
+    await vi.waitFor(() => expect(chat.compacting).toBe(true));
+    expect(keys(chat)).toHaveLength(3);
+    expect(keys(chat)[2]).not.toBe(keys(chat)[0]);
   });
 
   it.each(['read_only', 'unsupported', 'busy', 'stopping', 'stopped', 'requested', 'compacting'])(
@@ -407,7 +461,7 @@ describe('composer/inline offer', () => {
       flushSync();
       expect(target.querySelector('[data-details]')).not.toBeNull();
       expect(action()).toBeNull();
-      expect(mocks.compact).not.toHaveBeenCalled();
+      expect(compact).not.toHaveBeenCalled();
     }
   );
 

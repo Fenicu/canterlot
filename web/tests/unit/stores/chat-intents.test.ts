@@ -8,6 +8,8 @@ import type { ConnectionManager } from "#lib/sync/connection.js";
 import { NetworkError } from "#lib/api/http.js";
 import { intents, RETRY_WINDOW_MS } from "#lib/ops/intent.js";
 import {
+  bindCompactExecution,
+  compactSessionContext,
   cancelResumeAtReset,
   resumeAtReset,
 } from "#lib/screens/chat/controls.js";
@@ -96,6 +98,35 @@ describe("исход команды в потоке событий", () => {
       { event: ev("compaction_started", { id: "00000000-0000-4000-8000-0000000000c1", trigger: "manual" }, "3"), overlap: false },
     ]);
     expect(await nextKey(`compact:${CONV}`)).not.toBe(lost);
+  });
+
+  it("does not restore the retry key when a manual event precedes the lost HTTP reply", async () => {
+    const store = chat();
+    const unbind = bindCompactExecution(CONV, () => "exec-1");
+    const first = Promise.withResolvers<Response>();
+    const post = vi.fn<(path: string, init: RequestInit) => Promise<Response>>()
+      .mockReturnValueOnce(first.promise).mockResolvedValueOnce(Response.json({}));
+    vi.stubGlobal("fetch", post);
+    try {
+      const flight = compactSessionContext(CONV);
+      await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+      store.applier.applyEvents([
+        { event: ev("compaction_started", { id: "manual", trigger: "manual" }, "3"), overlap: false },
+      ]);
+      first.reject(new Error("lost"));
+      await expect(flight).rejects.toBeInstanceOf(NetworkError);
+      await compactSessionContext(CONV);
+      const keys = post.mock.calls.map(([path, init]) => {
+        expect(path).toBe(`/api/v1/conversations/${CONV}/compact`);
+        expect(init.method).toBe("POST");
+        return new Headers(init.headers).get("Idempotency-Key");
+      });
+      expect(keys).toEqual([expect.any(String), expect.any(String)]);
+      expect(keys[1]).not.toBe(keys[0]);
+    } finally {
+      unbind();
+      vi.unstubAllGlobals();
+    }
   });
 
   it("событие чужой сессии ключ не отпускает", async () => {

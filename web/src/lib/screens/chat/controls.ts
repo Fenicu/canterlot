@@ -65,11 +65,23 @@ export async function resolveOwnerLost(conversationId: string, key?: string) {
   );
 }
 
+// Карточки паузы и ленты знают только номер беседы. Все три кнопки сжатия
+// должны делить один запрос и ключ повтора в пределах текущего исполнения.
+const compactExecutions = new Map<string, () => string | undefined>();
+
+export function bindCompactExecution(conversationId: string, current: () => string | undefined) {
+  compactExecutions.set(conversationId, current);
+  return () => {
+    if (compactExecutions.get(conversationId) === current) compactExecutions.delete(conversationId);
+  };
+}
+
 export async function compactSessionContext(
   conversationId: string,
   key?: string,
 ) {
-  return once(`compact:${conversationId}`, key, (used) =>
+  const execution = compactExecutions.get(conversationId)?.();
+  return once(`compact:${conversationId}:${execution ?? ""}`, key, (used) =>
     client.compact(conversationId, used),
   );
 }
