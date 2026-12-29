@@ -140,11 +140,11 @@ impl WorkerData for HubGrpc {
                         let Some(ack) = ack else { break; };
                         let ack = match ack {
                             Ok(ack) => ack,
-                            Err(error) => {
+                            Err((site, error)) => {
                                 let error = state
                                     .revoked_by_ingest(machine_id, connection_id, control_key, error)
                                     .await;
-                                Err(session_log.error("data_sj_ingest", error))?
+                                Err(session_log.error(site, error))?
                             }
                         };
                         let Some(ack) = ack else { continue; };

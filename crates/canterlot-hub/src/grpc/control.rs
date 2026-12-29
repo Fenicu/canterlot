@@ -715,7 +715,7 @@ async fn settle_command(
 // Команды растут с аддитивными полями; ожидание живёт на стеке один шаг.
 #[allow(clippy::large_enum_variant)]
 enum Next {
-    Ack(Option<Result<Option<JournalRangeAck>, Status>>),
+    Ack(Option<super::IngestReply>),
     Inbound(Result<Option<ControlUp>, Status>),
     Command(Option<(ControlDown, crate::session::CommandFrameKind)>),
     /// Пора сверить то, что хаб шлёт по изменению: раннеры несущей и настройку OpenCode.
@@ -1271,11 +1271,11 @@ impl WorkerControl for HubGrpc {
                         let Some(ack) = ack else { break; };
                         let ack = match ack {
                             Ok(ack) => ack,
-                            Err(error) => {
+                            Err((site, error)) => {
                                 let error = state
                                     .revoked_by_ingest(machine_id, connection_id, lease.key, error)
                                     .await;
-                                Err(session_log.error("control_cj_ingest", error))?
+                                Err(session_log.error(site, error))?
                             }
                         };
                         let Some(ack) = ack else {

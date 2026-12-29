@@ -293,12 +293,25 @@ enum IngestJob {
     JobLogChunk(JobLogChunk),
 }
 
-/// Метрики и опрос лимитов теряются без остановки потока: следующий образец заменит их.
-fn volatile(result: Result<(), Status>) {
-    if result.is_err() {
-        tracing::warn!(kind = "volatile_ingest_failed", "volatile ingest failed");
+impl IngestJob {
+    fn site(&self, lane: LaneKind) -> &'static str {
+        match self {
+            Self::Records(_) => match lane {
+                LaneKind::Cj(_) => "control_cj_ingest",
+                LaneKind::Sj => "data_sj_ingest",
+            },
+            Self::Reconcile(_) => "control_reconcile",
+            Self::MachineReport(_) => "control_machine_report_commit",
+            Self::MachineMetrics(_) => "control_metrics",
+            Self::MachineWatch(_) => "control_watch",
+            Self::LeaseState(_) => "control_lease",
+            Self::JobsReport(_) => "control_jobs_report",
+            Self::JobLogChunk(_) => "control_job_chunk",
+        }
     }
 }
+
+type IngestReply = Result<Option<JournalRangeAck>, (&'static str, Status)>;
 
 type LimitsReportKey = Vec<(String, String, String, i32)>;
 
@@ -402,7 +415,7 @@ impl LimitsSlot {
 /// а цикл потока продолжает обслуживать heartbeat и команды.
 struct IngestLane {
     batches: mpsc::Sender<IngestJob>,
-    acks: mpsc::Receiver<Result<Option<JournalRangeAck>, Status>>,
+    acks: mpsc::Receiver<IngestReply>,
     _stop: DropGuard,
     limits: Arc<LimitsSlot>,
     leases: tokio::sync::watch::Sender<Option<LeaseState>>,
@@ -549,6 +562,14 @@ impl IngestLane {
                 let Some(job) = job else {
                     break;
                 };
+                let site = job.site(kind);
+                // Сбой непостоянного сообщения не завершает поток.
+                let volatile = |result: Result<(), Status>| {
+                    if let Err(error) = result {
+                        tracing::warn!(kind = "volatile_ingest_failed", site, %machine_id,
+                            %connection_id, code = ?error.code(), "volatile ingest failed");
+                    }
+                };
                 let applied = async {
                     match job {
                         IngestJob::Records(records) => Some(
@@ -605,14 +626,22 @@ impl IngestLane {
                         }
                     }
                 };
-                let result = tokio::select! {
+                let (result, database) = tokio::select! {
                     biased;
                     _ = cancelled.cancelled() => break,
-                    result = applied => result,
+                    result = crate::ingest::with_database_diagnostic(applied) => result,
                 };
                 let Some(result) = result else {
                     continue;
                 };
+                let result = result.map_err(|mut status| {
+                    if let Some(error) = database {
+                        let correlation_id = diagnostics::correlate(&mut status);
+                        tracing::warn!(site, %connection_id, %machine_id, %correlation_id,
+                            %error, "ingest database operation failed");
+                    }
+                    (site, status)
+                });
                 let failed = result.is_err();
                 if reply.send(result).await.is_err() || failed {
                     break;
@@ -670,7 +699,7 @@ impl IngestLane {
         self.limits.submit(intake);
     }
 
-    async fn next_ack(&mut self) -> Option<Result<Option<JournalRangeAck>, Status>> {
+    async fn next_ack(&mut self) -> Option<IngestReply> {
         self.acks.recv().await
     }
 }
