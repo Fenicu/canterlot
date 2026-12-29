@@ -30,7 +30,7 @@ async fn prior_work(
     sample: &go_usage::PublishedSnapshot,
 ) -> Result<bool, sqlx::Error> {
     let owner = sample.owner_id;
-    let account = &sample.pair.account;
+    let account = sample.pair.account.as_str();
     let profile = sample.profile_id;
     let used:bool = sqlx::query_scalar(
         "select exists(select from go_chat_bindings where owner_id=$1 and (account=$2 or profile_id=$3))
