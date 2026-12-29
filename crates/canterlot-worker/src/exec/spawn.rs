@@ -174,12 +174,8 @@ pub(super) fn prepare(
         .create(&root)?;
     fs::File::open(data_dir)?.sync_all()?;
     let dir = root.join(execution_id.to_string());
-    // Каталог без записи принадлежности остался от прерванной подготовки: процесса там нет.
-    match fs::remove_dir_all(&dir) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.into()),
-    }
+    // Остаток прежней подготовки отделён до вызова. Если имя занято снова,
+    // запуск не вправе удалять подмену.
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     fs::File::open(&root)?.sync_all()?;
     let secret: [u8; 32] = rand::random();

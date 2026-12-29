@@ -1197,6 +1197,7 @@ pub struct WorkerStore {
     #[cfg(test)]
     fail_floor_confirm_sync: bool,
     data_dir: PathBuf,
+    pub(crate) data_identity: (u64, u64),
     cj: Journal,
     /// Конец `CJ` при открытии, до восстановления: по нему первый рукопожатие ловит
     /// потерю целого хвоста, которую чистый файл больше не показывает.
@@ -1348,6 +1349,11 @@ impl WorkerStore {
             #[cfg(test)]
             fail_floor_confirm_sync: false,
             data_dir: data_dir.to_path_buf(),
+            data_identity: {
+                use std::os::unix::fs::MetadataExt;
+                let meta = fs::metadata(data_dir)?;
+                (meta.dev(), meta.ino())
+            },
             cj,
             cj_open_last_seq,
             inbox,

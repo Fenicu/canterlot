@@ -226,3 +226,79 @@ async fn live_supervisor_fences_released_cleanup() {
     manager.shutdown().await;
     thread.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn detached_tree_survives_compaction_and_cleanup_never_retargets_its_old_name() {
+    use crate::exec::retired::Candidate;
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = fixture(root.path());
+    let id = Uuid::parse_str(&owner.execution_id).unwrap();
+    let data = store.data_dir().to_owned();
+    let identity = store.data_identity;
+    let runtime = Some(root.path().join("runtime"));
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(owner.clone())
+        .unwrap();
+    // После сбоя старой версии спецификации могло уже не остаться.
+    fs::remove_file(dir.join("spec.toml")).unwrap();
+    let candidate = Candidate::inspect(&data, identity, runtime, &owner)
+        .unwrap()
+        .unwrap();
+    let detached = candidate.claim(&data, identity, &owner).unwrap().unwrap();
+    assert!(!dir.exists());
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(Ownership {
+            execution_id: Uuid::now_v7().to_string(),
+            conversation_id: owner.conversation_id.clone(),
+            generation: 2,
+            phase: OwnershipPhase::Attached as i32,
+            ..Default::default()
+        })
+        .unwrap();
+    store.ownership_mut().unwrap().compact().unwrap();
+    drop(store);
+    let store = WorkerStore::open(&data).unwrap();
+    assert_eq!(store.ownership().get(id), Some(&owner));
+    fs::create_dir(&dir).unwrap();
+    fs::write(dir.join("replacement"), "keep").unwrap();
+    detached.purge().unwrap();
+    assert_eq!(fs::read(dir.join("replacement")).unwrap(), b"keep");
+}
+
+#[tokio::test]
+async fn cleanup_rechecks_released_ownership_after_inspection() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, mut owner, dir) = fixture(root.path());
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(owner.clone())
+        .unwrap();
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    owner.generation += 1;
+    owner.phase = OwnershipPhase::Attached as i32;
+    let client = thread.client();
+    *BEFORE_RECHECK.lock().unwrap() = Some(Arc::new(move |_| {
+        let owner = owner.clone();
+        let client = client.clone();
+        Box::pin(async move {
+            client
+                .call(move |slot| {
+                    open(slot)?.ownership_mut()?.append(owner)?;
+                    Ok(())
+                })
+                .await
+                .unwrap();
+        })
+    }));
+    cleanup_released(&manager.shared).await.unwrap();
+    *BEFORE_RECHECK.lock().unwrap() = None;
+    assert!(dir.exists());
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}

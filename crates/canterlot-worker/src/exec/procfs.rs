@@ -13,6 +13,10 @@ pub(super) fn boot_id() -> io::Result<String> {
 
 pub(super) fn stat(pid: u32) -> Option<ProcStat> {
     let text = crate::containment::read_stat(format!("/proc/{pid}/stat")).ok()?;
+    parse_stat(&text)
+}
+
+fn parse_stat(text: &str) -> Option<ProcStat> {
     let fields: Vec<_> = text[text.rfind(')')? + 1..].split_whitespace().collect();
     Some(ProcStat {
         start_ticks: fields.get(19)?.parse().ok()?,
@@ -23,6 +27,18 @@ pub(super) fn stat(pid: u32) -> Option<ProcStat> {
 /// Процесс жив и это тот же процесс: совпадают pid и время старта.
 pub(super) fn is_same_process(pid: u32, start_ticks: u64) -> bool {
     stat(pid).is_some_and(|stat| !stat.zombie && stat.start_ticks == start_ticks)
+}
+
+/// Ошибка чтения или разбора не доказывает, что каталог свободен.
+pub(super) fn exited(pid: u32, ticks: u64) -> bool {
+    if pid == 0 {
+        return ticks == 0;
+    }
+    match crate::containment::read_stat(format!("/proc/{pid}/stat")) {
+        Err(error) => error.kind() == io::ErrorKind::NotFound,
+        Ok(text) => parse_stat(&text)
+            .is_some_and(|stat| stat.zombie || (ticks != 0 && stat.start_ticks != ticks)),
+    }
 }
 
 /// Состояние процесса для отладочных строк: буква состояния и время старта или `absent`.

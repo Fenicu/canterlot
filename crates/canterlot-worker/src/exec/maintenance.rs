@@ -14,13 +14,13 @@ use uuid::Uuid;
 pub(crate) struct StaleExecution {
     pub id: Uuid,
     pub dir: PathBuf,
-    pub socket: PathBuf,
+    pub inode: u64,
+    pub staged: bool,
 }
 
 /// Каталоги старше срока запуска: каталог мог остаться от прерванной подготовки.
 pub(crate) fn stale_executions(
     data_dir: &Path,
-    runtime_dir: Option<&Path>,
     spawn_timeout: Duration,
     now: SystemTime,
 ) -> io::Result<Vec<StaleExecution>> {
@@ -36,20 +36,30 @@ pub(crate) fn stale_executions(
         if !file_type.is_dir() {
             continue;
         }
-        let Ok(id) = Uuid::parse_str(&entry.file_name().to_string_lossy()) else {
+        use std::os::unix::fs::DirEntryExt;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let staged = name
+            .strip_prefix(".retired-")
+            .and_then(|s| s.strip_suffix("-0"));
+        let Ok(id) = Uuid::parse_str(staged.unwrap_or(name)) else {
             continue;
         };
+        if id.to_string() != staged.unwrap_or(name) {
+            continue;
+        }
         let old = entry
             .metadata()
             .and_then(|meta| meta.modified())
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > spawn_timeout);
-        if old {
+        if staged.is_some() || old {
             stale.push(StaleExecution {
                 id,
                 dir: entry.path(),
-                socket: socket_path(runtime_dir, &executions, id),
+                inode: entry.ino(),
+                staged: staged.is_some(),
             });
         }
     }
@@ -84,7 +94,7 @@ pub(crate) fn stale_sockets(
         let Ok(id) = Uuid::parse_str(name) else {
             continue;
         };
-        if executions.join(id.to_string()).exists() {
+        if path != sockets.join(format!("{id}.sock")) || executions.join(id.to_string()).exists() {
             continue;
         }
         stale.push((id, path));
@@ -92,38 +102,39 @@ pub(crate) fn stale_sockets(
     Ok(stale)
 }
 
-/// Удаляет каталог, если его не занял запуск: возраст и сокеты сверяются снова.
-pub(crate) fn remove_stale_execution(
+/// После отделения дерева его исходное имя может сразу занять новое исполнение.
+pub(super) fn stage_stale(
     execution: &StaleExecution,
-    spawn_timeout: Duration,
+    data: &Path,
+    identity: (u64, u64),
+    runtime: Option<&Path>,
+    timeout: Duration,
     now: SystemTime,
-) -> io::Result<()> {
-    let old = fs::symlink_metadata(&execution.dir)
-        .and_then(|meta| meta.modified())
-        .ok()
-        .and_then(|modified| now.duration_since(modified).ok())
-        .is_some_and(|age| age > spawn_timeout);
-    if !old || is_live_socket(&execution.socket) || is_live_socket(&execution.dir.join("ipc.sock"))
-    {
-        return Ok(());
+) -> io::Result<Option<super::retired::Batch>> {
+    let root = super::retired::root(data, identity)?;
+    if execution.staged {
+        let name = super::retired::bin_name(execution.id, 0);
+        if rustix::fs::statat(&root, name.as_str(), rustix::fs::AtFlags::SYMLINK_NOFOLLOW)?.st_ino
+            != execution.inode
+        {
+            return Ok(None);
+        }
+        return super::retired::resume(root, name);
     }
-    match fs::remove_dir_all(&execution.dir) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+    super::retired::stale(root, execution.id, execution.inode, runtime, timeout, now)
 }
 
-/// Удаляет сокет, если каталог исполнения не появился и сокет не ожил.
-pub(crate) fn remove_stale_socket(id: Uuid, path: &Path, executions: &Path) -> io::Result<()> {
-    if executions.join(id.to_string()).exists() || is_live_socket(path) {
-        return Ok(());
+pub(super) fn remove_stale_socket(
+    id: Uuid,
+    runtime: Option<&Path>,
+    executions: &Path,
+) -> io::Result<()> {
+    if fs::symlink_metadata(executions.join(id.to_string()))
+        .is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    {
+        super::retired::external_socket(runtime, id, true)?;
     }
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+    Ok(())
 }
 
 /// В тестовой сборке уборка не имеет права трогать общий каталог сокетов.
@@ -156,14 +167,14 @@ pub(crate) fn ensure_test_runtime_allowed(runtime_dir: Option<&Path>) -> io::Res
     }
 }
 
-fn socket_path(runtime_dir: Option<&Path>, executions: &Path, id: Uuid) -> PathBuf {
+pub(super) fn socket_path(runtime_dir: Option<&Path>, executions: &Path, id: Uuid) -> PathBuf {
     runtime_dir.map_or_else(
         || executions.join(id.to_string()).join("ipc.sock"),
         |runtime| runtime.join("canterlot").join(format!("{id}.sock")),
     )
 }
 
-fn is_live_socket(path: &Path) -> bool {
+pub(super) fn is_live_socket(path: &Path) -> bool {
     match UnixStream::connect(path) {
         Ok(_) => true,
         Err(error) => !matches!(
@@ -645,8 +656,8 @@ mod tests {
 
     use super::{
         Grade, TRASH_DIR, build_candidates, ensure_test_runtime_allowed, lock_build, purge_trash,
-        remove_stale_execution, remove_stale_socket, stage_build, stale_build_units,
-        stale_executions, stale_sockets, target_in_use, trash_root,
+        remove_stale_socket, stage_build, stage_stale, stale_build_units, stale_executions,
+        stale_sockets, target_in_use, trash_root,
     };
 
     fn old(path: &Path) {
@@ -1423,6 +1434,8 @@ mod tests {
         let sockets = runtime.join("canterlot");
         fs::create_dir_all(&executions).unwrap();
         fs::create_dir_all(&sockets).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&data, fs::Permissions::from_mode(0o700)).unwrap();
 
         let stale_socket = Uuid::now_v7();
         drop(UnixListener::bind(socket(&sockets, stale_socket)).unwrap());
@@ -1490,7 +1503,7 @@ mod tests {
         let now = SystemTime::now();
         let timeout = Duration::from_secs(10);
         let records = [released, unreleased, released_dir_record];
-        let executions_stale = stale_executions(&data, Some(&runtime), timeout, now).unwrap();
+        let executions_stale = stale_executions(&data, timeout, now).unwrap();
         let sockets_stale = stale_sockets(&data, Some(&runtime)).unwrap();
         for execution in executions_stale {
             if records
@@ -1499,7 +1512,18 @@ mod tests {
             {
                 continue;
             }
-            remove_stale_execution(&execution, timeout, now).unwrap();
+            use std::os::unix::fs::MetadataExt;
+            let meta = fs::metadata(&data).unwrap();
+            if let Ok(Some(batch)) = stage_stale(
+                &execution,
+                &data,
+                (meta.dev(), meta.ino()),
+                Some(&runtime),
+                timeout,
+                now,
+            ) {
+                batch.purge().unwrap();
+            }
         }
         for (id, path) in sockets_stale {
             let unreleased = records.iter().any(|record| {
@@ -1509,7 +1533,7 @@ mod tests {
             if unreleased {
                 continue;
             }
-            remove_stale_socket(id, &path, &executions).unwrap();
+            let _ = remove_stale_socket(id, Some(&runtime), &executions);
         }
 
         assert!(!socket(&sockets, stale_socket).exists());

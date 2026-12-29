@@ -51,6 +51,7 @@ pub use manager::native_probe::NativeInputWitness;
 pub(crate) use manager::{install_paired_actor, install_probe_test_actor};
 
 mod procfs;
+pub(crate) mod retired;
 mod spawn;
 
 use manager::{Msg, Start};
@@ -557,7 +558,8 @@ pub(crate) struct Shared {
     /// Уборки рабочих копий в работе: повтор той же команды не запускает вторую.
     pub worktree_jobs: Mutex<HashSet<String>>,
     pub runtime_dir: Option<PathBuf>,
-    pub maintenance_started: AtomicBool,
+    cleanup: mpsc::Sender<Uuid>,
+    cleanup_rx: Mutex<Option<mpsc::Receiver<Uuid>>>,
     /// Сроки уборки сборки: простаивающая живая копия и копия без живого исполнения.
     pub cache_ages: Mutex<CacheAges>,
     pub data_dir: OnceCell<PathBuf>,
@@ -747,6 +749,48 @@ fn retain_unfinished(tasks: &mut Vec<JoinHandle<()>>) {
 }
 
 impl Shared {
+    /// Очередь лишь ускоряет уборку. Если она полна, доказательство остаётся в
+    /// журнале владения, а следующий часовой проход подберёт пропущенное.
+    fn request_cleanup(self: &Arc<Self>, id: Uuid) {
+        self.start_maintenance();
+        let _ = self.cleanup.try_send(id);
+    }
+
+    fn start_maintenance(self: &Arc<Self>) {
+        let Some(mut pending) = self.cleanup_rx.lock().expect("cleanup lock").take() else {
+            return;
+        };
+        let shared = self.clone();
+        let mut shutdown = self.shutdown.clone();
+        let mut tasks = self.tasks.lock().expect("tasks lock");
+        if *shutdown.borrow() {
+            return;
+        }
+        tasks.push(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(3600));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.wait_for(|stop| *stop) => break,
+                    _ = tick.tick() => {
+                        if let Err(error) = manager::sweep_runtime(&shared).await {
+                            tracing::warn!(reason = %error, "runtime sweep failed");
+                        }
+                        if !*shutdown.borrow() && let Err(error) = manager::gc_worktrees(&shared).await {
+                            tracing::warn!(reason = %error, "worktree build gc failed");
+                        }
+                    }
+                    Some(id) = pending.recv() => {
+                        if let Err(error) = manager::cleanup_requested(&shared, id).await {
+                            tracing::warn!(execution_id = %id, reason = %error, "execution cleanup failed");
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
     /// Держит только незавершённые задачи: законченную уже нечего ждать, а список
     /// иначе растёт на каждое исполнение и уборку.
     pub(crate) fn track_task(&self, task: JoinHandle<()>) {
@@ -898,18 +942,6 @@ impl Shared {
 
 pub(crate) fn runtime_dir_from_env() -> Option<PathBuf> {
     std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from)
-}
-
-/// Уборка при старте: ошибка файловой системы только логируется, а не мешает
-/// запуску воркера. Ошибки хранилища и владения возвращаются как раньше.
-fn best_effort_cleanup(error: ExecError, step: &'static str) -> Result<(), ExecError> {
-    match error {
-        ExecError::Io(error) => {
-            tracing::warn!(step, reason = %error, "startup maintenance skipped");
-            Ok(())
-        }
-        error => Err(error),
-    }
 }
 
 #[derive(Clone)]
@@ -1819,6 +1851,7 @@ impl ExecutionManager {
         runtime_dir: Option<PathBuf>,
     ) -> Self {
         let (shutdown, shutdown_rx) = watch::channel(false);
+        let (cleanup, cleanup_rx) = mpsc::channel(32);
         ExecutionManager {
             shared: Arc::new(Shared {
                 route_lock: tokio::sync::Mutex::new(()),
@@ -1847,7 +1880,8 @@ impl ExecutionManager {
                 tasks: Mutex::default(),
                 worktree_jobs: Mutex::default(),
                 runtime_dir,
-                maintenance_started: AtomicBool::new(false),
+                cleanup,
+                cleanup_rx: Mutex::new(Some(cleanup_rx)),
                 cache_ages: Mutex::new(CacheAges::default()),
                 data_dir: OnceCell::new(),
                 boot_id: OnceCell::new(),
@@ -2423,53 +2457,9 @@ impl ExecutionManager {
         }
     }
 
-    fn start_maintenance(&self) {
-        if self
-            .shared
-            .maintenance_started
-            .swap(true, Ordering::Relaxed)
-        {
-            return;
-        }
-        let shared = self.shared.clone();
-        let mut shutdown = self.shared.shutdown.clone();
-        let task = tokio::spawn(async move {
-            let mut tick = tokio::time::interval(Duration::from_secs(3600));
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            tick.tick().await;
-            loop {
-                tokio::select! {
-                    _ = tick.tick() => {
-                        if let Err(error) = manager::sweep_runtime(&shared).await {
-                            tracing::warn!(reason = %error, "runtime sweep failed");
-                        }
-                        if let Err(error) = manager::gc_worktrees(&shared).await {
-                            tracing::warn!(reason = %error, "worktree build gc failed");
-                        }
-                    }
-                    changed = shutdown.changed() => {
-                        if changed.is_err() || *shutdown.borrow() {
-                            break;
-                        }
-                    }
-                }
-            }
-        });
-        self.shared.track_task(task);
-    }
-
     pub async fn startup_verify(&self) -> Result<Vec<Uuid>, ExecError> {
+        self.shared.start_maintenance();
         let _route = self.shared.route_lock.lock().await;
-        manager::cleanup_released(&self.shared)
-            .await
-            .or_else(|error| best_effort_cleanup(error, "cleanup_released"))?;
-        manager::sweep_runtime(&self.shared)
-            .await
-            .or_else(|error| best_effort_cleanup(error, "sweep_runtime"))?;
-        manager::gc_worktrees(&self.shared)
-            .await
-            .or_else(|error| best_effort_cleanup(error, "gc_worktrees"))?;
-        self.start_maintenance();
         let records = self
             .shared
             .store
