@@ -40,6 +40,11 @@ check_code=$(uncommented "$check")
 web_code=$(uncommented "$web_check")
 [[ $(grep -cE '&& npm ci |^[[:space:]]*npm ci ' <<<"$code") == 1 ]] \
     || fail 'в gate.sh не один npm ci'
+[[ $(grep -cF 'python3 -I scripts/gate/advisories.py' <<<"$code") == 1 ]] \
+    || fail 'gate.sh должен проверять зависимости по OSV ровно один раз'
+if has "$check_code" -F 'advisories.py' || has "$web_code" -F 'advisories.py'; then
+    fail 'сетевая проверка OSV попала в быстрые проверки'
+fi
 has "$code" 'bash scripts/check.sh --all --no-web' \
     || fail 'gate.sh не зовёт check.sh --all --no-web'
 has "$code" 'bash scripts/check-web.sh' \
@@ -176,7 +181,7 @@ printf 'Состав гейта:\n'
 printf '  версия, fmt, clippy, nextest, речь, эта сверка      %s\n' "$check"
 printf '  статические проверки, vitest, сборки, vitest.build  %s\n' "$web_check"
 printf '  --no-web снимает только веб-этап, Rust и речь целы: да\n'
-printf '  один npm ci, check.sh --all --no-web, профиль stress, наборы выката, check-web.sh: да\n'
+printf '  OSV, один npm ci, check.sh --all --no-web, профиль stress, наборы выката, check-web.sh: да\n'
 printf '  контейнерный путь (gate-remote.sh, runner-gate.sh) = scripts/gate.sh, наборы выката включены: да\n'
 printf '  быстрый путь (fast-job.sh, runner-fast.sh) = check.sh --fast в .fast-out без аттестации: да\n'
 printf 'Итог: состав гейта на месте\n'
