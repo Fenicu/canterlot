@@ -258,6 +258,8 @@ struct Fake {
     stdin_broken: bool,
     set_model_calls: u32,
     prompt_refused_once_done: bool,
+    prompt_seen: bool,
+    last_stats_id: Option<String>,
 }
 
 impl Fake {
@@ -322,7 +324,11 @@ impl Fake {
 
     fn rewrite(&self, mut frame: Value, id: &str) -> Value {
         if frame.get("type").and_then(Value::as_str) == Some("response") {
-            frame["id"] = json!(id);
+            frame["id"] = if frame["id"] == "previous_stats" {
+                json!(self.last_stats_id)
+            } else {
+                json!(id)
+            };
         }
         if let Some(path) = frame
             .pointer_mut("/data/sessionFile")
@@ -599,6 +605,7 @@ impl Fake {
         }
         match kind.as_str() {
             "prompt" => {
+                self.prompt_seen = true;
                 let refuse_once =
                     self.options.prompt_refused_once && !self.prompt_refused_once_done;
                 if self.options.prompt_refused || refuse_once {
@@ -801,6 +808,16 @@ impl Fake {
                 self.respond(&id, "set_thinking_level", Value::Null).await;
             }
             "get_session_stats" => {
+                if let Some(step) = self.scenario.take("get_session_stats") {
+                    self.emit_step(step, &id).await;
+                    self.last_stats_id = Some(id);
+                    return true;
+                }
+                // Барьер и фиктивный расход старых сценариев относятся к концу хода.
+                if !self.prompt_seen {
+                    self.respond(&id, "get_session_stats", Value::Null).await;
+                    return true;
+                }
                 if let Some(dir) = self.options.stats_gate.clone() {
                     let _ = std::fs::create_dir_all(&dir);
                     let _ = std::fs::write(dir.join("stats-requested"), b"");
@@ -1018,6 +1035,8 @@ pub async fn main(args: Vec<String>) -> ExitCode {
         stdin_broken: false,
         set_model_calls: 0,
         prompt_refused_once_done: false,
+        prompt_seen: false,
+        last_stats_id: None,
     };
     let replaced = project_replaces_canterlot();
     if !fake.options.no_relay && !replaced {

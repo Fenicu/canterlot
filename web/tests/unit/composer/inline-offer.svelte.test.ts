@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushSync, mount, unmount } from 'svelte';
 import { ComposerModel } from '#lib/composer/model.svelte.js';
+import { controlBusy } from '#lib/screens/chat/controls.js';
 import { ApiError } from '#lib/api/http.js';
 import type { DraftRecord } from '#lib/drafts/sync.js';
 import type { ChatStore, InlineLive } from '#lib/stores/chat.svelte.js';
@@ -9,6 +10,8 @@ import { pane } from '#lib/shell/pane.svelte.js';
 
 const mocks = vi.hoisted(() => ({
   insert: vi.fn(),
+  compact: vi.fn(),
+  capabilities: ['compact_v1'],
   getDraft: vi.fn(),
   put: vi.fn(),
   drafts: { load: vi.fn(async () => null), set: vi.fn(), clear: vi.fn(async () => undefined) }
@@ -21,7 +24,7 @@ vi.mock('#lib/app/runtime.js', () => ({
     drafts: mocks.drafts,
     deviceId: 'device-1',
     connection,
-    machines: { items: new Map() }
+    machines: { items: new Map([['m1', { capabilities: mocks.capabilities, harnesses: [] }]]) }
   })
 }));
 vi.mock('#lib/screens/chat/open.js', () => ({
@@ -31,6 +34,7 @@ vi.mock('#lib/api/client.js', async (original) => ({
   ...(await original<typeof import('#lib/api/client.js')>()),
   getConversationDraft: mocks.getDraft,
   insertInlineSuggestion: mocks.insert,
+  compact: mocks.compact,
   putConversationDraft: mocks.put
 }));
 vi.mock('#lib/api/config.js', () => ({ loadConfig: () => new Promise(() => undefined) }));
@@ -74,7 +78,13 @@ class LiveChat {
   activity = { state: 'idle', evidence: {} };
   queue = { pause_reasons: [], hold_reasons: [], run_slot: 'free', queued: 0 };
   promptSuggestion: string | null = null;
-  context = null;
+  context = $state<{ tokens: number; window: number | null } | null>(null);
+  execution = $state({ execution_id: 'exec-1', state: 'running' });
+  settings = $state({ effective: { permission_mode: 'owner' } });
+  compacting = $state(false);
+  noteCompactionRequested(): void {
+    this.compacting = true;
+  }
   draft = $state<DraftRecord | null>(null);
   draftSerial = $state(1);
   inlineLive = $state<InlineLive | null>(null);
@@ -134,6 +144,8 @@ describe('composer/inline offer', () => {
     connection.status = { phase: 'live' };
     mocks.drafts.set.mockClear();
     mocks.insert.mockReset();
+    mocks.compact.mockReset();
+    mocks.capabilities = ['compact_v1'];
     mocks.put.mockReset();
     mocks.getDraft.mockResolvedValue({ data: { text: '', attachment_ids: [], revision: 0 } });
     vi.stubGlobal(
@@ -307,6 +319,97 @@ describe('composer/inline offer', () => {
     expect(field(target).value).toBe('');
     expect(mocks.insert).not.toHaveBeenCalled();
   });
+
+  it('keeps manual Pi compaction beside a phone offer without inventing a measurement', async () => {
+    pane.mode = 'phone';
+    const chat = new LiveChat();
+    const target = await show(chat);
+    chat.inlineLive = liveOffer();
+    flushSync();
+    await vi.waitFor(() => expect(accept(target)).not.toBeNull());
+    const indicator = target.querySelector<HTMLButtonElement>('button[aria-label^="Контекст"]');
+    expect(indicator).not.toBeNull();
+    expect(indicator?.getAttribute('aria-label')).not.toMatch(/\d|%/);
+    expect(target.querySelector('[role="meter"]')).toBeNull();
+    indicator!.click();
+    flushSync();
+    const action = () => target.querySelector<HTMLButtonElement>('[data-details] button')!;
+    expect(action().textContent).toBe('Сжать контекст');
+    action().click();
+    flushSync();
+    expect(action().textContent).toBe('Точно сжать?');
+    expect(mocks.compact).not.toHaveBeenCalled();
+    const confirmed = action();
+    confirmed.click();
+    confirmed.click();
+    await vi.waitFor(() => expect(chat.compacting).toBe(true));
+    expect(mocks.compact).toHaveBeenCalledExactlyOnceWith(chat.id, expect.any(String));
+    expect(field(target).value).toBe('');
+    expect(mocks.insert).not.toHaveBeenCalled();
+    indicator!.click();
+    flushSync();
+    expect(action().disabled).toBe(true);
+    chat.compacting = false;
+    chat.context = { tokens: 300_000, window: 272_000 };
+    flushSync();
+    expect(indicator?.getAttribute('aria-label')).toBe('Контекст: ост. 0%');
+    expect(target.querySelector('[data-details]')?.textContent).toContain('300 тыс. из 272 тыс. токенов');
+    expect(action().disabled).toBe(false);
+    expect(accept(target)).not.toBeNull();
+  });
+
+  it.each(['rejection', 'execution change'])('does not re-arm compaction after %s', async (outcome) => {
+    const chat = new LiveChat();
+    const target = await show(chat);
+    const reply = Promise.withResolvers<void>();
+    mocks.compact.mockReturnValueOnce(reply.promise);
+    target.querySelector<HTMLButtonElement>('button[aria-label^="Контекст"]')!.click();
+    flushSync();
+    const action = () => target.querySelector<HTMLButtonElement>('[data-details] button')!;
+    action().click();
+    flushSync();
+    action().click();
+    await vi.waitFor(() => expect(mocks.compact).toHaveBeenCalledOnce());
+    if (outcome === 'rejection') {
+      reply.reject(new Error('refused'));
+      await vi.waitFor(() => expect(target.querySelector('[data-details] [role="status"]')).not.toBeNull());
+      expect(action().disabled).toBe(false);
+    } else {
+      chat.execution.execution_id = 'exec-2';
+      flushSync();
+      reply.resolve();
+      await vi.waitFor(() => expect(controlBusy(`compact:${chat.id}`)).toBe(false));
+      expect(target.querySelector('[data-details]')).toBeNull();
+    }
+    expect(chat.compacting).toBe(false);
+  });
+
+  it.each(['read_only', 'unsupported', 'busy', 'stopping', 'stopped', 'requested', 'compacting'])(
+    'does not enable Pi compaction while %s, with or without a measurement',
+    async (reason) => {
+      const chat = new LiveChat();
+      if (reason === 'read_only') chat.settings.effective.permission_mode = 'read_only';
+      if (reason === 'unsupported') mocks.capabilities = [];
+      if (reason === 'busy') Object.assign(chat.queue, { run_slot: { running: { input_id: 'i1' } } });
+      if (reason === 'stopping' || reason === 'stopped') chat.execution.state = reason;
+      if (reason === 'requested') Object.assign(chat.queue, { pause_reasons: [{ reason: 'context_exhausted', compaction: 'requested' }] });
+      if (reason === 'compacting') chat.compacting = true;
+      const target = await show(chat);
+      const indicator = () => target.querySelector<HTMLButtonElement>('button[aria-label^="Контекст"]');
+      const action = () => target.querySelector<HTMLButtonElement>('[data-details] button:not(:disabled)');
+      indicator()?.click();
+      flushSync();
+      expect(action()).toBeNull();
+      chat.context = { tokens: 90, window: null };
+      flushSync();
+      expect(indicator()).not.toBeNull();
+      if (indicator()?.getAttribute('aria-expanded') !== 'true') indicator()?.click();
+      flushSync();
+      expect(target.querySelector('[data-details]')).not.toBeNull();
+      expect(action()).toBeNull();
+      expect(mocks.compact).not.toHaveBeenCalled();
+    }
+  );
 
   it('keeps_placeholder_visible_in_phone_layout_without_a_compact_shadow', async () => {
     pane.mode = 'phone';

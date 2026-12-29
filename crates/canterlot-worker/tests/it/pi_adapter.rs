@@ -2969,6 +2969,228 @@ fn compact_script(outputs: Vec<Value>) -> String {
     script
 }
 
+fn stats_reply(usage: Value) -> Value {
+    json!({"type":"response", "command":"get_session_stats", "success":true,
+           "data":{"contextUsage":usage}})
+}
+
+fn stats_step(outputs: &[Value]) -> String {
+    let mut script = String::from("> {\"type\":\"get_session_stats\"}\n");
+    for frame in outputs {
+        script.push_str(&frame.to_string());
+        script.push('\n');
+    }
+    script
+}
+
+// Диагностика за последним ответом служит границей проверки, в том числе
+// когда от адаптера не должно прийти ни одного измерения.
+async fn context_until_marker(bench: &mut Bench) -> Vec<(u64, u64)> {
+    let mut samples = Vec::new();
+    loop {
+        match bench.event().await {
+            AdapterEvent::ContextProgress {
+                context_tokens,
+                context_window_tokens,
+            } => samples.push((context_tokens, context_window_tokens)),
+            AdapterEvent::Diagnostic {
+                kind: "extension_error",
+                ..
+            } => return samples,
+            AdapterEvent::McpServers { .. } => {}
+            AdapterEvent::RunFinished { .. } => panic!("stats finished a nonexistent turn"),
+            other => panic!("unexpected event before stats marker: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn context_on_resume_uses_the_new_window_before_input() {
+    let marker = json!({"type":"extension_error"});
+    let script = stats_step(&[
+        stats_reply(json!({"tokens":300000,"contextWindow":500000})),
+        marker.clone(),
+    ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    let session = bench.start_ok().await.native_conversation_id;
+    assert_eq!(context_until_marker(&mut bench).await, [(300_000, 500_000)]);
+    bench.turn("history").await;
+    bench.close().await;
+
+    let restored = stats_step(&[
+        stats_reply(json!({"tokens":300000,"contextWindow":272000})),
+        marker,
+    ]);
+    fs::write(bench._root.path().join("script.jsonl"), restored).unwrap();
+    bench.resume(&session).await;
+    assert_eq!(context_until_marker(&mut bench).await, [(300_000, 272_000)]);
+    assert_eq!(
+        bench
+            .requests()
+            .iter()
+            .filter(|r| r["type"] == "prompt")
+            .count(),
+        1
+    );
+    let events = bench.turn("next").await;
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::RunFinished {
+            context_tokens: 42,
+            context_window_tokens: 32000,
+            ..
+        })
+    ));
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn context_after_compaction_ignores_the_late_startup_reply() {
+    let mut late = stats_reply(json!({"tokens":300000,"contextWindow":500000}));
+    late["id"] = json!("previous_stats");
+    let script = stats_step(&[])
+        + &compact_script(vec![
+            compact_started(),
+            compact_ok_end(300000),
+            compact_success_response(300000),
+        ])
+        + &stats_step(&[
+            stats_reply(json!({"tokens":11000,"contextWindow":272000})),
+            late,
+            json!({"type":"extension_error"}),
+        ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    assert_eq!(
+        bench.adapter.compact(Uuid::now_v7()).await,
+        CompactOutcome::Accepted
+    );
+    let events = until_compacted(&mut bench).await;
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::Compacted { ok: true })
+    ));
+    assert!(!events.iter().any(|e| matches!(
+        e,
+        AdapterEvent::RunFinished { .. } | AdapterEvent::ContextProgress { .. }
+    )));
+    assert_eq!(context_until_marker(&mut bench).await, [(11_000, 272_000)]);
+    let requests = bench.requests();
+    assert!(!requests.iter().any(|r| r["type"] == "prompt"));
+    let stats: Vec<_> = requests
+        .iter()
+        .filter(|r| r["type"] == "get_session_stats")
+        .collect();
+    assert_eq!(stats.len(), 2);
+    assert_ne!(stats[0]["id"], stats[1]["id"]);
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn context_auto_compaction_supersedes_pending_end_of_turn_stats() {
+    let mut end = compact_ok_end(300000);
+    end["reason"] = json!("threshold");
+    let script = stats_step(&[])
+        + &stats_step(&[
+            json!({"type":"compaction_start","reason":"threshold"}),
+            end,
+            stats_reply(json!({"tokens":300000,"contextWindow":500000})),
+        ])
+        + &stats_step(&[
+            stats_reply(json!({"tokens":11000})),
+            json!({"type":"extension_error"}),
+        ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    let events = bench.turn("history").await;
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::RunFinished {
+            context_tokens: 0,
+            context_window_tokens: 0,
+            ..
+        })
+    ));
+    loop {
+        match bench.event().await {
+            AdapterEvent::Phase { .. } | AdapterEvent::CompactionStarted { manual: false } => {}
+            AdapterEvent::CompactionFinished {
+                manual: false,
+                ok: true,
+                ..
+            } => break,
+            other => panic!("unexpected compaction event: {other:?}"),
+        }
+    }
+    assert_eq!(context_until_marker(&mut bench).await, [(11_000, 0)]);
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn context_without_usage_stays_unknown_until_a_real_turn() {
+    for reply in [
+        stats_reply(json!({"tokens":null,"contextWindow":272000})),
+        stats_reply(json!({})),
+        stats_reply(json!({"tokens":u64::MAX,"contextWindow":272000})),
+        json!({"type":"response","command":"get_session_stats","success":false}),
+        json!({"type":"response","command":"get_state","success":true,
+               "data":{"contextUsage":{"tokens":7,"contextWindow":500000}}}),
+    ] {
+        let script = stats_step(&[reply, json!({"type":"extension_error"})]);
+        let mut bench = Bench::scripted(&script, &[]);
+        bench.start_ok().await;
+        assert!(context_until_marker(&mut bench).await.is_empty());
+        let events = bench.turn("next").await;
+        assert!(matches!(
+            events.last(),
+            Some(AdapterEvent::RunFinished {
+                context_tokens: 42,
+                context_window_tokens: 32000,
+                ..
+            })
+        ));
+        bench.close().await;
+    }
+}
+
+#[tokio::test]
+async fn context_pending_at_model_change_cannot_finish_the_new_turn() {
+    let mut late = stats_reply(json!({"tokens":300000,"contextWindow":500000}));
+    late["id"] = json!("previous_stats");
+    let script = stats_step(&[])
+        + &stats_step(&[
+            late,
+            stats_reply(json!({"tokens":90,"contextWindow":272000})),
+        ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    let mut input = bench.input("next");
+    input.settings = Some(SettingsChange {
+        model: Some("mock/other".into()),
+        ..Default::default()
+    });
+    assert!(matches!(
+        bench.transmit(&input).await,
+        TransmitOutcome::Accepted(_)
+    ));
+    let (_, events) = bench.until_finished().await;
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, AdapterEvent::ContextProgress { .. }))
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::RunFinished {
+            context_tokens: 90,
+            context_window_tokens: 272000,
+            ..
+        })
+    ));
+    bench.expect_awaiting_input().await;
+    bench.close().await;
+}
+
 async fn await_compact_hold(hold: &TempDir, bench: &mut Bench, seen: &mut Vec<AdapterEvent>) {
     let mut attempts = 0;
     let marker = hold.path().join("compact-hold");

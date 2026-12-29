@@ -299,16 +299,15 @@
   // Ход идёт: отправка ставит сообщение в очередь, а рядом появляется «Влить в ход».
   const turnLive = $derived(turnIsLive(chat.activity, chat.queue.run_slot));
   const harnessId = $derived((chat.detail?.harness as { id?: string } | undefined)?.id ?? '');
+  const machineId = $derived((chat.detail?.machine as { id?: string } | undefined)?.id);
+  const machine = $derived(machineId ? runtime.machines.items.get(machineId) : undefined);
   const canSteer = $derived(turnLive && steerSupported(harnessId));
   const goalSupported = $derived(!!(chat.detail?.harness as { goals?: boolean } | null)?.goals);
 
   // Каталог slash-команд берётся только у харнесса этой сессии на её машине.
   const slashCatalog = $derived.by<SlashItem[]>(() => {
-    const machineId = (chat.detail as { machine?: { id?: string } } | null)?.machine?.id;
-    if (!machineId || !harnessId) return [];
-    const entry = runtime.machines.items
-      .get(machineId)
-      ?.harnesses.find((item) => item.id === harnessId);
+    if (!machine || !harnessId) return [];
+    const entry = machine.harnesses.find((item) => item.id === harnessId);
     return (entry?.catalog ?? []).map((item) => ({
       name: item.name,
       description: item.description,
@@ -1190,9 +1189,10 @@
       {#if canDictate}
         <span class="mic"><IconButton icon="mic" label="Диктовка" inert={composerBusy} onclick={startDictation} /></span>
       {/if}
-      <!-- Подсказка добавляет в нижнюю строку ещё одну кнопку: на телефоне счётчик уступает ей место, пока поле пустое. -->
-      {#if !(touch && displaySuggestion)}
-        <ContextIndicator {chat} />
+      {#if harnessId === 'pi' || !(touch && displaySuggestion)}
+        {#key chat.execution?.execution_id}
+          <ContextIndicator {chat} pi={harnessId === 'pi'} supported={machine?.capabilities?.includes('compact_v1') ?? false} />
+        {/key}
       {/if}
       {#if goalSupported}
         <button type="button" class="goal" class:off={!model.text.trim() || model.sending}
@@ -1393,6 +1393,9 @@
     color: var(--secondary);
   }
   .steer :global(svg) { width: var(--icon-small); height: var(--icon-small); }
+  /* Подсказка Pi оставляет индикатору целую цель касания даже рядом с микрофоном. */
+  .capsule:has(.accept):has(:global(.ctx)) { column-gap: var(--s1); }
+  .capsule:has(:global(.ctx)) .accept { padding-inline: var(--s2); }
   .accept { grid-area: clock; min-height: var(--target); padding-inline: var(--s5); border: var(--s0); border-radius: var(--radius-round); background: var(--raised); color: var(--text); font-size: var(--fs-meta); }
   .off { background: var(--raised); color: var(--muted); }
   .reason, .hint, .notice { margin: 0; padding-inline: var(--s5); color: var(--muted); font-size: var(--fs-sm); }

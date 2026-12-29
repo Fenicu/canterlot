@@ -302,6 +302,8 @@ pub struct PiAdapter {
     finishing: Option<Finishing>,
     /// Номер запроса статистики: ответ сверяется по id, как и через `request`.
     stats_seq: u64,
+    /// Единственный фоновый замер. Его ответ не завершает ход и не задерживает ввод.
+    context_request: Option<String>,
     /// Статус вышедшего процесса: ждём один раз и не теряем при отмене ожидания.
     exit_status: Option<Option<std::process::ExitStatus>>,
     /// Просроченный `prompt` в ожидании запоздалого доказательства приёма.
@@ -383,6 +385,7 @@ impl PiAdapter {
             limits_calls: HashMap::new(),
             finishing: None,
             stats_seq: 0,
+            context_request: None,
             exit_status: None,
             late_prompt: None,
             settled_opt_in: false,
@@ -610,6 +613,14 @@ impl PiAdapter {
         }
     }
 
+    fn reset_process_requests(&mut self) {
+        self.context_request = None;
+        self.clear_late_prompt();
+        self.clear_manual_compact();
+        self.clear_settled_runtime();
+        self.live_catalog.reset_process();
+    }
+
     /// Окончательный отказ записи в stdin: байты и writer уже сброшены
     /// каналом, поэтому запрос не повторяется. Останавливаем процесс и отдаём
     /// одну обязательную диагностику; терминальный статус команды пишет
@@ -619,10 +630,7 @@ impl PiAdapter {
             return;
         }
         self.transport_failed = true;
-        self.clear_late_prompt();
-        self.clear_manual_compact();
-        self.clear_settled_runtime();
-        self.live_catalog.reset_process();
+        self.reset_process_requests();
         self.open_compaction = None;
         self.compacting = false;
         self.stop_process();
@@ -1001,6 +1009,7 @@ impl PiAdapter {
         // Замена экземпляра расширения в том же процессе — смена сессии:
         // доказательство прежней границы при этом умирает без продолжения.
         if self.runtime_seq >= 1 {
+            self.context_request = None;
             if let Some(runtime_state) = self.settled_runtime.as_mut() {
                 runtime_state.poisoned = true;
             }
@@ -1622,6 +1631,7 @@ impl PiAdapter {
                 };
                 mode.commit_session(root.clone(), baseline, models.clone());
             }
+            self.request_context();
             Ok(Started {
                 native_conversation_id: session,
                 cli_pid: pid,
@@ -1637,10 +1647,7 @@ impl PiAdapter {
     }
 
     async fn cleanup_native_start(&mut self) {
-        self.clear_late_prompt();
-        self.clear_manual_compact();
-        self.clear_settled_runtime();
-        self.live_catalog.reset_process();
+        self.reset_process_requests();
         self.open_compaction = None;
         self.compacting = false;
         let child_gone = match self.proc.take() {
@@ -1698,10 +1705,7 @@ impl PiAdapter {
             return Err(AdapterError::StartFailed(go_profile::SESSION_MISMATCH));
         }
         // Новый процесс: удержание прошлого канала уже не доказательство.
-        self.clear_late_prompt();
-        self.clear_manual_compact();
-        self.clear_settled_runtime();
-        self.live_catalog.reset_process();
+        self.reset_process_requests();
         self.open_compaction = None;
         self.transport_failed = false;
         let started_at = Instant::now();
@@ -2218,6 +2222,7 @@ impl PiAdapter {
         } else {
             0
         };
+        self.request_context();
         Ok(Started {
             native_conversation_id: session,
             cli_pid: pid,
@@ -2229,10 +2234,7 @@ impl PiAdapter {
     /// Остановить процесс перед перезапуском: EOF stdin, срок, TERM, KILL; брокер
     /// этого процесса больше не нужен, сокет освобождается для нового.
     async fn stop_for_restart(&mut self) {
-        self.clear_late_prompt();
-        self.clear_manual_compact();
-        self.clear_settled_runtime();
-        self.live_catalog.reset_process();
+        self.reset_process_requests();
         self.inline_installed = 0;
         self.running = false;
         self.open_compaction = None;
@@ -2938,6 +2940,8 @@ impl PiAdapter {
         self.clear_late_prompt();
         // Доказательство прежнего хода новому вводу не достаётся.
         self.clear_settled_candidate();
+        // Настройки ввода могут сменить модель ещё до отправки prompt.
+        self.context_request = None;
         let previous_model_for_switch = self.model.clone();
         let previous_effort_for_switch = self.effort.clone();
         let previous_images_for_switch = self.model_images;
@@ -2981,6 +2985,8 @@ impl PiAdapter {
             }
             return TransmitOutcome::Rejected(reason.into());
         }
+        // Применение настроек могло перезапустить Pi и начать новый замер.
+        self.context_request = None;
         let id = input::proof_id(input.command_id, input.attempt);
         // Имя команды берётся из отправляемого кадра, а не из исходного текста:
         // вложения меняют текст, и именно кадр увидит Pi.
@@ -3226,16 +3232,28 @@ impl PiAdapter {
         })
     }
 
+    /// Запрос после готовности или сжатия живёт до первого ответа либо смены
+    /// контекста. Отдельный id не позволяет старому ответу закрыть новый замер.
+    fn request_context(&mut self) {
+        let id = format!("canterlot_context_{}", Uuid::now_v7());
+        self.context_request = self
+            .write_request(&id, "get_session_stats", json!({}))
+            .ok()
+            .map(|()| id);
+    }
+
     /// Числа контекста из ответа `get_session_stats`; нет полей — нули, как и
     /// при отказе или сроке.
     fn stats_of(data: &Value) -> (u64, u64) {
         let tokens = data
             .pointer("/contextUsage/tokens")
             .and_then(Value::as_u64)
+            .filter(|value| i64::try_from(*value).is_ok())
             .unwrap_or(0);
         let window = data
             .pointer("/contextUsage/contextWindow")
             .and_then(Value::as_u64)
+            .filter(|value| i64::try_from(*value).is_ok())
             .unwrap_or(0);
         (tokens, window)
     }
@@ -3277,6 +3295,7 @@ impl PiAdapter {
         if self.finishing.is_some() {
             self.finish_run(0, 0, true, false);
         }
+        self.context_request = None;
         let stats_id = format!("canterlot_stats_{}", self.stats_seq);
         self.stats_seq += 1;
         let deadline = self.finishing_deadline();
@@ -3851,6 +3870,7 @@ impl PiAdapter {
             Some("agent_start" | "message_start" | "compaction_start" | "auto_retry_start")
         ) {
             self.invalidate_live_catalog();
+            self.context_request = None;
         }
         let kind = frame.get("type").and_then(Value::as_str);
         if kind == Some("response") {
@@ -4218,7 +4238,7 @@ impl PiAdapter {
     }
 
     /// Ответ на запрос, пришедший без ожидающего `request`: так приходит
-    /// статистика конца хода. Остальные ответы (просроченные) отбрасываются.
+    /// статистика сессии и конца хода. Просроченные ответы отбрасываются.
     fn on_response(&mut self, frame: Value) {
         // Ответ живого каталога со своим RPC-идентификатором разбирает его
         // модуль: ни статистику, ни удержание позднего `prompt` он не трогает.
@@ -4231,17 +4251,33 @@ impl PiAdapter {
         if self.try_late_prompt(&frame) {
             return;
         }
-        let Some(finishing) = self.finishing.as_ref() else {
+        let Some(id) = frame.get("id").and_then(Value::as_str) else {
             return;
         };
-        if frame.get("id").and_then(Value::as_str) != Some(finishing.stats_id.as_str()) {
+        let progress = self.context_request.as_deref() == Some(id);
+        if !progress && self.finishing.as_ref().is_none_or(|f| f.stats_id != id) {
             return;
         }
-        let (tokens, window) = if frame.get("success").and_then(Value::as_bool) == Some(true) {
+        let (tokens, window) = if frame.get("command").and_then(Value::as_str)
+            == Some("get_session_stats")
+            && frame.get("success").and_then(Value::as_bool) == Some(true)
+        {
             Self::stats_of(frame.get("data").unwrap_or(&Value::Null))
         } else {
             (0, 0)
         };
+        if progress {
+            self.context_request = None;
+            // Ноль в ContextProgress гасит расход. Отсутствие ответа не сбрасывает
+            // замер, а успешное сжатие уже погасило старый расход в сопровождении.
+            if tokens > 0 {
+                self.events.push_back(AdapterEvent::ContextProgress {
+                    context_tokens: tokens,
+                    context_window_tokens: window,
+                });
+            }
+            return;
+        }
         // Конец хода ждёт ещё и свидетеля, если кандидат был: числа просто
         // запоминаются, а срок конца хода остаётся прежним.
         if let Some(finishing) = self.finishing.as_mut() {
@@ -4288,6 +4324,10 @@ impl PiAdapter {
                         pre_tokens,
                         post_tokens,
                     });
+                    self.context_request = None;
+                    if ok {
+                        self.request_context();
+                    }
                 }
                 other => self.events.push_back(other),
             }
@@ -5235,6 +5275,7 @@ impl Adapter for PiAdapter {
         // Сжатие меняет контекст проекта: снимок каталога до него чужой.
         self.invalidate_live_catalog();
         self.spoil_settled();
+        self.context_request = None;
         self.compact_seq += 1;
         let rpc_id = input::compact_id(command, self.compact_seq);
         self.manual_compact = Some(ManualCompaction {
@@ -5532,10 +5573,7 @@ impl Adapter for PiAdapter {
                     continue;
                 }
                 if !self.exited {
-                    self.clear_late_prompt();
-                    self.clear_manual_compact();
-                    self.clear_settled_runtime();
-                    self.live_catalog.reset_process();
+                    self.reset_process_requests();
                     self.open_compaction = None;
                     self.compacting = false;
                     self.exited = true;
@@ -5583,6 +5621,12 @@ impl Adapter for PiAdapter {
                     )
                 ) {
                     self.spoil_settled();
+                    // До ответа уже началось следующее действие. Завершаем
+                    // настоящий ход без устаревших чисел, сохраняя порядок кадров.
+                    if let Some(finishing) = self.finishing.as_mut() {
+                        finishing.stats_result = None;
+                    }
+                    self.finish_run(0, 0, true, false);
                 }
                 // Кадр свидетеля разбирается сейчас же: подтверждение ждёт
                 // ровно это окно, а не очередь после `RunFinished`.
@@ -5615,10 +5659,7 @@ impl Adapter for PiAdapter {
         mode: CloseMode,
         _group: &dyn Containment,
     ) -> Result<(), AdapterError> {
-        self.clear_late_prompt();
-        self.clear_manual_compact();
-        self.clear_settled_runtime();
-        self.live_catalog.reset_process();
+        self.reset_process_requests();
         self.open_compaction = None;
         self.compacting = false;
         let child_gone = match self.proc.take() {

@@ -1649,6 +1649,52 @@ fn compact_script_ok() -> String {
     )
 }
 
+#[tokio::test]
+async fn pi_context_before_input_is_execution_scoped_and_capability_gated() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("stats.jsonl");
+    fs::write(
+        &path,
+        r#"> {"type":"get_session_stats"}
+{"type":"response","command":"get_session_stats","success":true,"data":{"contextUsage":{"tokens":300000,"contextWindow":272000}}}
+{"type":"extension_error"}
+"#,
+    )
+    .unwrap();
+    for enabled in [true, false] {
+        let (mut harness, _pi) =
+            start_pi_with_script(&path, "owner", "", None, false, enabled).await;
+        let bodies = harness
+            .wait_records("after startup stats", |b| {
+                b.iter().any(|body| matches!(body, Body::AdapterDiagnostic(d) if d.event_type == "extension_error"))
+            })
+            .await;
+        let samples: Vec<_> = bodies
+            .iter()
+            .filter_map(|body| match body {
+                Body::ContextProgress(f) => Some(f),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(samples.len(), usize::from(enabled));
+        if enabled {
+            let sample = samples[0];
+            assert_eq!(sample.execution_id, harness.execution_id.to_string());
+            assert_eq!(sample.generation, 1);
+            assert_eq!(
+                (sample.context_tokens, sample.context_window_tokens),
+                (300_000, 272_000)
+            );
+        }
+        assert!(
+            !bodies
+                .iter()
+                .any(|body| matches!(body, Body::RunFinished(_) | Body::TransmissionStarted(_)))
+        );
+        harness.shutdown().await;
+    }
+}
+
 /// Медленное ручное сжатие Pi через настоящий супервизор: старт виден до
 /// отпускания барьера, ввод держится, отмена и повтор команды обслуживаются,
 /// а терминальный статус и запуск ввода идут в причинном порядке.

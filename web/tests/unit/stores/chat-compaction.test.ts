@@ -326,6 +326,31 @@ describe("compaction store: terminal transitions", () => {
 });
 
 describe("compaction store: phase lifecycle and requests", () => {
+  it("a manual episode already received before the POST response does not re-arm pending", async () => {
+    const chat = chatOf();
+    apply(chat, started("9", T0, "manual"), finished("10", T1, true, "manual"));
+    await settle();
+    apply(chat, ev("context_changed", { tokens: 11_000, window_tokens: 272_000 }, "11"));
+    chat.noteCompactionRequested("8");
+    expect(chat.compactRequested).toBe(false);
+    expect(chat.compacting).toBe(false);
+    expect(chat.context).toEqual({ tokens: 11_000, window: 272_000 });
+    apply(chat, started("9", T0, "manual"));
+    expect(chat.compacting).toBe(false);
+  });
+
+  it("older manual history and unrelated progress do not settle the next request", () => {
+    const chat = chatOf();
+    snapshot(chat, [compactionItem({ trigger: "manual", ok: true, seq: "8", finished_at: T1 })]);
+    apply(chat, ev("context_changed", { tokens: 136_000, window_tokens: 272_000 }, "10"));
+    chat.noteCompactionRequested("9");
+    expect(chat.compactRequested).toBe(true);
+    const id = "00000000-0000-4000-8000-0000000000c2";
+    apply(chat, ev("compaction_started", { id, trigger: "manual" }, "11"));
+    expect(chat.compactRequested).toBe(false);
+    expect(chat.compacting).toBe(true);
+  });
+
   it("manual request TTL and fresh phase-only status create no authoritative row or ticking state", () => {
     const clock = new FakeClock(1);
     const chat = chatOf(async () => ({ items: [] }), {
