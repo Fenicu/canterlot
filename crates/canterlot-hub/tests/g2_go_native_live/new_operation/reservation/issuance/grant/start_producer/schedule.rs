@@ -1467,6 +1467,13 @@ async fn supervised_native_start(pool: PgPool, scenario: NativeScenario) -> Owne
     let (mut worker, _) = ready(pool, "pi").await;
     let f = &mut worker.f;
     let schedule = save(f, "pi", MODEL).await;
+    // Перед записью в поток транспорт проверяет pending. Ранняя паника
+    // удержит задание до выдачи Start и не проверит неопределённый исход.
+    let gate = matches!(
+        scenario,
+        NativeScenario::Manual(Some(Fault::PanicNativeSubmit))
+    )
+    .then(|| fault::arm_stall(schedule.id));
     let conversation = if let NativeScenario::Manual(mode) = scenario {
         if let Some(mode) = mode {
             fault::arm(schedule.id, mode);
@@ -1530,6 +1537,9 @@ async fn supervised_native_start(pool: PgPool, scenario: NativeScenario) -> Owne
     .fetch_one(&f.pool)
     .await
     .unwrap();
+    if let Some(gate) = gate {
+        gate.notify_one();
+    }
     if matches!(scenario, NativeScenario::SiblingPanic) {
         fault::arm(schedule.id, Fault::PanicAdmission);
         supervised_due(f, schedule.id, 10).await;

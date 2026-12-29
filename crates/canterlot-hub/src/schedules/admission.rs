@@ -2113,14 +2113,18 @@ async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
         #[cfg(feature = "testkit")]
         let wait_for_stop = super::fault::hit(schedule.id, super::fault::Fault::WaitForNativeStop);
         #[cfg(feature = "testkit")]
-        let panic_submit = super::fault::hit(schedule.id, super::fault::Fault::PanicNativeSubmit);
+        let panic_submit = super::fault::hit(schedule.id, super::fault::Fault::PanicNativeSubmit)
+            .then_some(schedule.id);
         scheduler
             .submissions
             .track("schedule_native_input", async move {
                 use futures_util::FutureExt;
                 let submit = async {
                     #[cfg(feature = "testkit")]
-                    assert!(!panic_submit, "synthetic native submission panic");
+                    if let Some(id) = panic_submit {
+                        super::fault::stall(id).await;
+                        panic!("synthetic native submission panic");
+                    }
                     #[cfg(feature = "testkit")]
                     if wait_for_stop {
                         context.shutdown.cancelled().await;
