@@ -10,6 +10,8 @@ use canterlot_proto::worker::v1::{Command, JournalCursor};
 
 #[derive(Clone, Default)]
 pub struct SessionProbe {
+    hold_file_operations: Arc<std::sync::atomic::AtomicBool>,
+    hold_optional_replies: Arc<std::sync::atomic::AtomicBool>,
     sent: Arc<Mutex<std::collections::HashMap<u64, Instant>>>,
     sends: Arc<Mutex<Vec<Instant>>>,
     acks: Arc<Mutex<Vec<std::time::Duration>>>,
@@ -45,6 +47,24 @@ struct NativeReadinessState {
 }
 
 impl SessionProbe {
+    /// Заполняем входные очереди до начала работы с файлами.
+    pub fn hold_file_operations(&self, hold: bool) {
+        self.hold_file_operations.store(hold, Ordering::SeqCst);
+    }
+
+    pub(crate) fn file_operations_held(&self) -> bool {
+        self.hold_file_operations.load(Ordering::SeqCst)
+    }
+
+    /// Удерживаем выдачу ответов каталога, входа и настроек независимо от размера буферов транспорта.
+    pub fn hold_optional_replies(&self, hold: bool) {
+        self.hold_optional_replies.store(hold, Ordering::SeqCst);
+    }
+
+    pub(crate) fn optional_replies_held(&self) -> bool {
+        self.hold_optional_replies.load(Ordering::SeqCst)
+    }
+
     pub fn hold_control_slot_for_next_native_probe(&self) {
         let mut trace = self.native_readiness.0.lock().unwrap();
         assert!(!trace.hold_next && trace.held.is_none());

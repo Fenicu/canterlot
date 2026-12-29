@@ -142,7 +142,7 @@ impl HubGrpc {
                 {
                     tracing::warn!(
                         kind = "runner_availability_projection",
-                        error = %crate::dberr::describe(&error),
+                        site = "runner_availability", %runner, error = %crate::dberr::summary(&error),
                         "runner availability projection failed"
                     );
                 }

@@ -687,6 +687,12 @@ async fn a_new_request_cancels_the_running_attempt() {
         login.request("request-2", config(&fake), root.path().to_path_buf()),
         Started::Started
     ));
+    // До первой уступки исполнителю одна задача ещё не завершена, вторая
+    // ждёт её остановки. Третья не должна вытеснять уже принятую замену.
+    assert!(!matches!(
+        login.request("request-3", config(&fake), root.path().to_path_buf()),
+        Started::Started
+    ));
     tokio::time::timeout(WAIT, async {
         loop {
             let update = connection.recv().await.expect("update");
@@ -705,4 +711,49 @@ async fn a_new_request_cancels_the_running_attempt() {
         .filter(|entry| entry["boot"] == true)
         .count();
     assert_eq!(boots, 2, "each attempt opens its own server");
+}
+
+#[tokio::test]
+async fn duplicate_finished_login_replays_the_result_without_another_server() {
+    let fake = Fake::new(script(
+        device_attempt(),
+        vec![status("complete", "")],
+        "Synthetic",
+    ));
+    let root = tempfile::TempDir::new().unwrap();
+    let login = holder();
+    let id = "request-1";
+    let updates = run(&fake, root.path(), login.clone(), id).await;
+    let result = updates.last().unwrap();
+    assert_eq!(result.state, "complete");
+    fake.wait_gone().await;
+    let repeated = login.request(id, config(&fake), root.path().to_path_buf());
+    assert!(matches!(repeated, Started::Running(Some(ref prior)) if prior == result));
+    assert_eq!(last(&login), *result);
+    let mut next = login.connect();
+    assert!(matches!(
+        login.request("request-2", config(&fake), root.path().to_path_buf()),
+        Started::Started
+    ));
+    assert!(!login.cancel(id));
+    assert!(
+        matches!(login.request(id, config(&fake), root.path().to_path_buf()), Started::Running(Some(ref prior)) if prior == result)
+    );
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let update = next.recv().await.unwrap();
+            assert_eq!(update.request_id, "request-2");
+            if update.state.state != "pending" {
+                assert_eq!(update.state.state, "complete");
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    fake.wait_gone().await;
+    assert_eq!(
+        fake.entries().iter().filter(|e| e["boot"] == true).count(),
+        2
+    );
 }

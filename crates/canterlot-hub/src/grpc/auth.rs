@@ -29,7 +29,14 @@ pub(super) async fn intercept<T>(pool: &PgPool, request: &mut Request<T>) -> Res
         .ok_or_else(|| Status::unauthenticated("invalid machine credential"))?;
     let machine_id = machines::verify(pool, token)
         .await
-        .map_err(|_| Status::internal("machine authentication unavailable"))?
+        .map_err(|error| {
+            super::diagnostics::database(
+                "auth_verify",
+                None,
+                &error,
+                "machine authentication unavailable",
+            )
+        })?
         .ok_or_else(|| Status::unauthenticated("invalid machine credential"))?;
     let belongs: bool = sqlx::query_scalar(
         "select exists(
@@ -39,7 +46,14 @@ pub(super) async fn intercept<T>(pool: &PgPool, request: &mut Request<T>) -> Res
     .bind(machine_id)
     .fetch_one(pool)
     .await
-    .map_err(|_| Status::internal("machine authentication unavailable"))?;
+    .map_err(|error| {
+        super::diagnostics::database(
+            "auth_installation",
+            None,
+            &error,
+            "machine authentication unavailable",
+        )
+    })?;
     if !belongs {
         return Err(Status::permission_denied("machine_not_installation_owner"));
     }

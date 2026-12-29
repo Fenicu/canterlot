@@ -87,3 +87,15 @@ impl fmt::Display for DbErrorInfo {
         )
     }
 }
+
+/// Для потоков и отправки команд достаточно SQLSTATE и класса. Имя
+/// ограничения может содержать произвольный текст из схемы.
+pub(crate) fn summary(error: &sqlx::Error) -> impl fmt::Display {
+    let info = describe(error);
+    let code = info.sqlstate.as_deref().filter(|s| {
+        s.len() == 5
+            && s.bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
+    });
+    format!("sqlstate={} class={}", code.unwrap_or("-"), info.class)
+}

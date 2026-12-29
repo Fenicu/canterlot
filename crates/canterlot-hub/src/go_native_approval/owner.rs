@@ -10,7 +10,7 @@ use uuid::Uuid;
 use super::{
     ApprovalError, GenerationRow, Outcome, Preview, Scope, authority, confirm_in_tx,
     disable_locked, load_active_approval, load_generation, lock_machine_in_tx, preview_in_tx,
-    proof,
+    proof, recovery_measured,
 };
 use crate::{go_usage, idempotency, session::Registry};
 
@@ -109,6 +109,7 @@ impl Target {
         registry: &Registry,
         owner: Uuid,
         revision: &str,
+        limits: &crate::config::LimitsConfig,
     ) -> Result<Option<(Preview, String)>, ApprovalError> {
         let machine = self.machine_id;
         let row = &self.row;
@@ -142,7 +143,10 @@ impl Target {
             return Ok(None);
         };
         let binding = &preview.binding;
-        if binding.pair_generation != row.generation || !row.matches_binding(binding) {
+        if binding.pair_generation != row.generation
+            || !row.matches_binding(binding)
+            || !recovery_measured(tx, binding, limits).await?
+        {
             return Ok(None);
         }
         let incarnation = binding.control_incarnation;
@@ -167,6 +171,7 @@ impl Target {
         registry: &Registry,
         owner: Uuid,
         check_live: bool,
+        limits: &crate::config::LimitsConfig,
     ) -> Result<Snapshot, ApprovalError> {
         let row = &self.row;
         let approval =
@@ -223,7 +228,9 @@ impl Target {
         };
         let revision = URL_SAFE_NO_PAD.encode(saved);
         let (preview, live_revision) = if check_live {
-            self.live(tx, registry, owner, &revision).await?.unzip()
+            self.live(tx, registry, owner, &revision, limits)
+                .await?
+                .unzip()
         } else {
             (None, None)
         };
@@ -332,10 +339,16 @@ pub(crate) async fn inventory_in_tx(
     registry: &Registry,
     owner: Uuid,
     restore: Uuid,
+    limits: &crate::config::LimitsConfig,
 ) -> Result<Vec<GoNativePairView>, ApprovalError> {
     let mut views = Vec::new();
     for target in targets(tx, owner, restore).await? {
-        views.push(target.snapshot(tx, registry, owner, true).await?.view);
+        views.push(
+            target
+                .snapshot(tx, registry, owner, true, limits)
+                .await?
+                .view,
+        );
     }
     Ok(views)
 }
@@ -345,6 +358,7 @@ pub(crate) async fn decide_in_tx(
     registry: &Registry,
     owner: Uuid,
     restore: Uuid,
+    limits: &crate::config::LimitsConfig,
     decision: &GoNativePairDecision,
 ) -> Result<bool, ApprovalError> {
     use GoNativePairAction::*;
@@ -355,7 +369,7 @@ pub(crate) async fn decide_in_tx(
     crate::conversations::lock_owner(tx, owner).await?;
     for mut target in targets(tx, owner, restore).await? {
         if !target
-            .snapshot(tx, registry, owner, enabling)
+            .snapshot(tx, registry, owner, enabling, limits)
             .await?
             .matches(decision)
         {
@@ -393,13 +407,15 @@ pub(crate) async fn decide_in_tx(
                 .fetch_one(&mut **tx)
                 .await?;
         target.row = row;
-        let current = target.snapshot(tx, registry, owner, enabling).await?;
+        let current = target
+            .snapshot(tx, registry, owner, enabling, limits)
+            .await?;
         if !current.matches(decision) {
             return Ok(false);
         }
         return match (decision.action, current.preview, current.change) {
             (Confirm, Some(preview), None) => Ok(matches!(
-                confirm_in_tx(tx, registry, owner, &preview, Uuid::now_v7()).await?,
+                confirm_in_tx(tx, registry, owner, &preview, Uuid::now_v7(), limits).await?,
                 Outcome::Applied(_)
             )),
             (Disable, _, Some(_)) => disable_locked(tx, owner, machine, &target.row).await,

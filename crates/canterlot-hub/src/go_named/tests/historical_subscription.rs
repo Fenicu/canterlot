@@ -227,6 +227,7 @@ impl Scenario {
             &mut tx,
             self.owner,
             &GoConversionConfirmBody {
+                same_subscription: false,
                 preview_id: preview.preview_id,
                 confirmation_id: preview.confirmation_id,
                 kind: preview.kind,

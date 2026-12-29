@@ -1534,6 +1534,7 @@ async fn confirmed_balancing_pair(
             &mut tx,
             env.owner(),
             &GoConversionConfirmBody {
+                same_subscription: false,
                 preview_id: preview.preview_id,
                 confirmation_id: preview.confirmation_id,
                 kind: preview.kind,
