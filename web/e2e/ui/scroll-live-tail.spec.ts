@@ -15,7 +15,10 @@ test.use({ reducedMotion: 'reduce' });
 const OWNER = '00000000-0000-4000-8000-0000000000d1';
 
 /** Касание с инерцией через CDP: есть только в Chromium. */
-async function swipe(page: import('@playwright/test').Page, direction: 'up' | 'down', distance = 1100, during?: () => void | Promise<void>): Promise<void> {
+async function swipe(
+  page: Page, direction: 'up' | 'down', distance = 1100,
+  during?: () => void | Promise<void>, steps = 8
+): Promise<void> {
   const cdp = await page.context().newCDPSession(page);
   try {
     const box = await page.locator('.feed').boundingBox();
@@ -24,7 +27,6 @@ async function swipe(page: import('@playwright/test').Page, direction: 'up' | 'd
     const startY = direction === 'up' ? box.y + box.height * 0.72 : box.y + box.height * 0.28;
     const endY = direction === 'up' ? startY - distance : startY + distance;
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y: startY, id: 1 }] });
-    const steps = 8;
     for (let i = 1; i <= steps; i += 1) {
       await cdp.send('Input.dispatchTouchEvent', {
         type: 'touchMove',
@@ -156,7 +158,6 @@ async function returnToBottom(
   touch = false
 ): Promise<void> {
   const notes: string[] = [];
-  const mark = async (): Promise<number> => page.evaluate(() => performance.now());
   await expect.poll(async () => feed.evaluate((el) => el.hasAttribute('data-pinned')), { timeout: 15_000 }).toBe(true);
 
   // Разогрев: проход по всей ленте монтирует строки и даёт карточкам устаканить
@@ -192,54 +193,63 @@ async function returnToBottom(
   expect(up.pinned, 'подъём отжимает ленту от низа').toBe(false);
   expect(up.height - up.view - up.top, 'за хвостом есть запас').toBeGreaterThan(800);
 
-  await page.evaluate((touch) => {
-    const el = document.querySelector('.feed') as HTMLElement;
-    const samples: Array<{ t: number; top: number; height: number; view: number; pinned: boolean }> = [];
-    const events: Array<{ t: number; top: number }> = [];
-    const push = () => samples.push({ t: Math.round(performance.now()), top: el.scrollTop, height: el.scrollHeight, view: el.clientHeight, pinned: el.hasAttribute('data-pinned') });
-    (window as unknown as { __samples: unknown[] }).__samples = samples;
-    (window as unknown as { __events: unknown[] }).__events = events;
-    (window as unknown as { __sampler: number }).__sampler = window.setInterval(push, 50);
-    const record = () => events.push({ t: Math.round(performance.now()), top: el.scrollTop });
-    const listen = () => el.addEventListener('scroll', record, { passive: true });
-    if (touch) {
-      // До первого касания ещё идёт инерция подъёма. Берём начало до обработчика
-      // ленты, чтобы учесть и первый сдвиг, даже если он сразу направлен вверх.
-      el.addEventListener('touchstart', () => {
-        record();
-        listen();
-      }, { capture: true, once: true, passive: true });
-    } else listen();
-    push();
+  const trace = await feed.evaluateHandle((el, touch) => {
+    const read = () => ({
+      t: Math.round(performance.now()), top: el.scrollTop, height: el.scrollHeight,
+      view: el.clientHeight, pinned: el.hasAttribute('data-pinned')
+    });
+    const samples = [read()];
+    const sampler = window.setInterval(() => samples.push(read()), 50);
+    const events: ReturnType<typeof read>[] = [];
+    const gestures: ReturnType<typeof read>[] = [];
+    const record = () => events.push(read());
+    const start = () => {
+      record();
+      el.addEventListener('scroll', record, { passive: true });
+    };
+    // До первого касания ещё идёт инерция подъёма. Берём начало до обработчика
+    // ленты, чтобы учесть и первый сдвиг, даже если он сразу направлен вверх.
+    if (touch) el.addEventListener('touchstart', start, { capture: true, once: true, passive: true });
+    else start();
+    return {
+      checkpoint() {
+        gestures.push(read());
+        return events.some((s, i) => i > 0 && s.height - s.view - s.top <= 2);
+      },
+      finishGestures() {
+        el.removeEventListener('scroll', record);
+        return { events, gestures };
+      },
+      finishSampling() {
+        window.clearInterval(sampler);
+        return samples;
+      }
+    };
   }, touch);
 
-  const downStart = await mark();
-  for (let i = 0; i < 8; i += 1) await back();
-  // Граница по числу записей отделяет жест от прыжка даже при совпадении времён.
-  const downEnd = await page.evaluate(() => ({
-    t: performance.now(),
-    count: (window as unknown as { __events: unknown[] }).__events.length
-  }));
-  await feed.evaluate((el) => {
-    el.scrollTop = el.scrollHeight;
+  // Все восемь обратных жестов обязательны. Пока владелец листал, ответ вырос:
+  // дальше листаем на ту же длину быстрее, чтобы обогнать поток даже при
+  // долгих кадрах. Если до низа так и не доехали, проверка упадёт до прыжка.
+  const originalCount = 8;
+  for (let i = 0; i < 64; i++) {
+    if (i < originalCount || !touch) await back();
+    else await swipe(page, 'up', 1100, undefined, 4);
+    const reached = await trace.evaluate(t => t.checkpoint());
+    if (i + 1 >= originalCount && reached) break;
+  }
+  const { events: downEvents, gestures } = await trace.evaluate(t => t.finishGestures());
+  const gap = (s: typeof up) => s.height - s.view - s.top;
+  const start = downEvents[0]!;
+  const end = gestures.at(-1)!;
+  const minGap = Math.min(...downEvents.slice(1).map(gap));
+  const arrival = downEvents.find((s, i) => i > 0 && gap(s) <= 2);
+  await testInfo.attach('gesture-trace', {
+    body: JSON.stringify({ up, gestures, downEvents, arrival }), contentType: 'application/json'
   });
-  await page.waitForTimeout(2500);
-  const endMark = await mark();
-
-  const samples = await page.evaluate(
-    () => (window as unknown as { __samples: Array<{ t: number; top: number; height: number; view: number; pinned: boolean }> }).__samples
-  );
-  const events = await page.evaluate(() => (window as unknown as { __events: Array<{ t: number; top: number }> }).__events);
-  await page.evaluate(() => window.clearInterval((window as unknown as { __sampler: number }).__sampler));
-  const gap = (s: { top: number; height: number; view: number }): number => s.height - s.view - s.top;
-  const down = samples.filter((s) => s.t >= downStart - 60 && s.t <= endMark);
-  const minGap = Math.min(...down.map(gap));
-  const finalGap = gap(samples[samples.length - 1]!);
-  const downEvents = touch ? events.slice(0, downEnd.count) : events.filter((e) => e.t >= downStart - 60 && e.t <= downEnd.t);
+  expect(downEvents.length, 'начался возврат и лента прокрутилась').toBeGreaterThan(1);
+  notes.push(`gestures=${gestures.length} startGap=${gap(start)} afterEight=${gap(gestures[originalCount - 1]!)} travel=${end.top - start.top} growth=${end.height - start.height} minGap=${minGap}`);
   if (touch) {
-    expect(downEvents.length, 'началось первое касание для возврата').toBeGreaterThan(0);
-    expect(downEvents.length, 'после касания лента прокрутилась').toBeGreaterThan(1);
-    notes.push(`touchstart t=${downEvents[0]!.t} top=${downEvents[0]!.top} firstTop=${downEvents[1]!.top} scrollEvents=${downEvents.length - 1}`);
+    notes.push(`touchstart t=${start.t} top=${start.top} firstTop=${downEvents[1]!.top} scrollEvents=${downEvents.length - 1}`);
   }
   let eventAgainst = 0;
   let eventMaxAgainst = 0;
@@ -250,16 +260,29 @@ async function returnToBottom(
       eventMaxAgainst = Math.max(eventMaxAgainst, -step);
     }
   }
-  notes.push(`samples=${down.length} minGap=${Math.round(minGap)} finalGap=${Math.round(finalGap)} eventAgainst=${eventAgainst} eventMaxAgainst=${Math.round(eventMaxAgainst)}`);
+  notes.push(`eventAgainst=${eventAgainst} eventMaxAgainst=${Math.round(eventMaxAgainst)}`);
   await testInfo.attach('scroll-trace', { body: notes.join('\n'), contentType: 'text/plain' });
+  expect(gap(start)).toBeGreaterThan(800);
+  expect(end.top - start.top).toBeGreaterThan(800);
+  expect(end.height).toBeGreaterThan(start.height);
   expect(minGap, 'низ достижим во время возврата').toBeLessThanOrEqual(2);
-  expect(finalGap, 'лента остаётся у низа').toBeLessThanOrEqual(48);
   // Удержание читаемой строки иногда правит прокрутку против жеста, когда строка
   // над окном меняет высоту (карточка встала и перераскладывается). Такое одиночное
   // и небольшое подруливание — не тот рывок из жалобы: там низ отъезжал на экраны
   // и окно прыгало. Граница ловит именно его.
   expect(eventAgainst, 'подруливаний против жеста не больше одного').toBeLessThanOrEqual(1);
   expect(eventMaxAgainst, 'нет рывков против жеста на сотни пикселей').toBeLessThanOrEqual(300);
+
+  // Прыжок проверяет только дальнейшее слежение за растущим ответом.
+  await feed.evaluate((el) => {
+    el.scrollTop = el.scrollHeight;
+  });
+  await page.waitForTimeout(2500);
+  const samples = await trace.evaluate(t => t.finishSampling());
+  await trace.dispose();
+  const finalGap = gap(samples.at(-1)!);
+  await testInfo.attach('settling', { body: JSON.stringify({ finalGap, samples }), contentType: 'application/json' });
+  expect(finalGap, 'лента остаётся у низа').toBeLessThanOrEqual(48);
 }
 
 test('возврат к идущему хвосту касанием: низ достижим без рывков', { tag: '@return-touch' }, async ({ page }, testInfo) => {
