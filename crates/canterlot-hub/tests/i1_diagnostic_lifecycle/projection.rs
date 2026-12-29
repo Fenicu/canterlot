@@ -1,0 +1,282 @@
+use std::time::Duration;
+
+use canterlot_hub::{
+    config::GuardsConfig,
+    db, events, http, machine_info,
+    session_tools::guard,
+    testkit::{self, Method, Seed, TestClient},
+};
+use canterlot_proto::worker::v1::MachineMetrics;
+use chrono::{DateTime, Utc};
+use serde_json::Value;
+use sqlx::{PgPool, postgres::PgListener};
+use uuid::Uuid;
+
+use super::{disconnect, hub_process::HubProfile, installation, wire};
+
+async fn view(client: &TestClient, machine: Uuid) -> Value {
+    let resp = client
+        .send(
+            Method::GET,
+            &format!("/api/v1/machines/{machine}"),
+            None,
+            None,
+        )
+        .await;
+    assert_eq!(resp.status.as_u16(), 200);
+    resp.json()
+}
+
+fn stale(view: &Value) -> bool {
+    view["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "metrics_stale")
+}
+
+async fn sample(pool: &PgPool, seed: &Seed, cpu: u32) {
+    let tick: i64 = sqlx::query_scalar(
+        "select greatest(
+           floor(extract(epoch from clock_timestamp()) * 1000)::bigint,
+           (select machine_time_ms+1 from machine_metrics where machine_id=$1)
+         )",
+    )
+    .bind(seed.machine_id)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let result = machine_info::apply_metrics(
+        pool,
+        seed.owner_id,
+        seed.machine_id,
+        &MachineMetrics {
+            machine_time_ms: u64::try_from(tick).unwrap(),
+            cpu_cores: 2,
+            cpu_permille: cpu,
+            mem_total_bytes: 4096,
+            mem_available_bytes: 2048,
+            ..Default::default()
+        },
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result, machine_info::MetricsOutcome::Stored);
+}
+
+async fn listen(pool: &PgPool) -> PgListener {
+    let mut listener = PgListener::connect_with(&db::listener_pool(pool))
+        .await
+        .unwrap();
+    listener.listen(events::CHANNEL).await.unwrap();
+    listener
+}
+
+async fn disconnected(pool: &PgPool, machine: Uuid) -> Option<DateTime<Utc>> {
+    sqlx::query_scalar("select disconnected_at from machines where id=$1")
+        .bind(machine)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+async fn projected(listener: &mut PgListener, pool: &PgPool, machine: Uuid, expected: &str) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let state: String = sqlx::query_scalar("select availability from machines where id=$1")
+                .bind(machine)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if state == expected {
+                return;
+            }
+            listener.recv().await.unwrap();
+        }
+    })
+    .await
+    .expect("availability projection did not commit");
+}
+
+#[tokio::test]
+async fn startup_uncertainty_invalidates_old_sample_without_a_live_disconnect() {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    sqlx::query("update machine_credentials set token_sha256=$2 where machine_id=$1")
+        .bind(seed.machine_id)
+        .bind(wire::wire_credential(seed.machine_id))
+        .execute(&pool)
+        .await
+        .unwrap();
+    installation(&pool, &seed).await;
+    let profile = HubProfile::new(&pool).await;
+    let mut notices = listen(&pool).await;
+    let client = profile.client().await;
+    let first = profile.start().await;
+    let journal = Uuid::now_v7();
+    let peer = profile.connect_pilot(&seed, journal).await;
+    projected(&mut notices, &pool, seed.machine_id, "degraded").await;
+    sample(&pool, &seed, 123).await;
+    let before = view(&client, seed.machine_id).await;
+    assert_eq!(before["metrics"]["cpu_permille"], 123);
+    assert!(
+        !stale(&before),
+        "fixture sample must be fresh before restart"
+    );
+    let previous_disconnect = disconnected(&pool, seed.machine_id).await;
+
+    // Убиваем собственный процесс при открытом Control: старый хаб не
+    // наблюдает живого обрыва. Второй процесс читает те же устойчивые факты.
+    first.stop().await;
+    drop(peer);
+    let restarted = profile.start().await;
+    projected(&mut notices, &pool, seed.machine_id, "unavailable").await;
+    let offline = view(&client, seed.machine_id).await;
+    let inferred_close: bool = sqlx::query_scalar(
+        "select exists(select 1 from events where payload->>\x27machine_id\x27=$1::uuid::text and kind=\x27connection_closed\x27)",
+    )
+    .bind(seed.machine_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(offline["availability"], "unavailable");
+    assert_eq!(
+        disconnected(&pool, seed.machine_id).await,
+        previous_disconnect,
+        "startup must not open the live-disconnect auto-resume window"
+    );
+
+    let new_peer = profile.connect_pilot(&seed, journal).await;
+    projected(&mut notices, &pool, seed.machine_id, "degraded").await;
+    let before_probe = view(&client, seed.machine_id).await;
+    let guard_stale = {
+        let mut connection = pool.acquire().await.unwrap();
+        guard::check_in_tx(
+            &mut connection,
+            seed.owner_id,
+            seed.machine_id,
+            None,
+            &GuardsConfig::default(),
+            sqlx::query_scalar("select clock_timestamp()")
+                .fetch_one(&pool)
+                .await
+                .unwrap(),
+        )
+        .await
+        .unwrap()
+        .stale
+    };
+    assert_eq!(
+        before_probe["metrics"]["observed_at"],
+        before["metrics"]["observed_at"]
+    );
+
+    sample(&pool, &seed, 456).await;
+    let recovered = view(&client, seed.machine_id).await;
+    assert_eq!(recovered["metrics"]["cpu_permille"], 456);
+    assert!(!stale(&recovered));
+
+    drop(new_peer);
+    projected(&mut notices, &pool, seed.machine_id, "unavailable").await;
+    assert!(
+        disconnected(&pool, seed.machine_id).await > previous_disconnect,
+        "a live disconnect must still be recorded"
+    );
+    assert!(stale(&view(&client, seed.machine_id).await));
+    restarted.stop().await;
+
+    assert_eq!(
+        (
+            stale(&offline),
+            stale(&before_probe),
+            guard_stale,
+            inferred_close
+        ),
+        (true, true, true, false),
+        "a young pre-startup sample is historical even after a new connection"
+    );
+}
+
+#[tokio::test]
+async fn projection_uses_actual_negotiated_capabilities_including_empty() {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    sqlx::query("update machine_credentials set token_sha256=$2 where machine_id=$1")
+        .bind(seed.machine_id)
+        .bind(wire::wire_credential(seed.machine_id))
+        .execute(&pool)
+        .await
+        .unwrap();
+    installation(&pool, &seed).await;
+    let hub = testkit::spawn_test_hub_http(
+        pool.clone(),
+        Default::default(),
+        testkit::test_http_config(),
+    )
+    .await;
+    let client = TestClient::in_process(http::router(hub.app().clone())).as_owner();
+    let journal = Uuid::now_v7();
+    let with_option =
+        wire::connect_with(&hub, &seed, journal, &["claude_histories_v1"], 1000).await;
+    machine_info::project_availability(&pool, &hub.registry, Uuid::now_v7())
+        .await
+        .unwrap();
+    let nonempty = view(&client, seed.machine_id).await;
+    disconnect(with_option).await;
+    let empty = wire::connect_with(&hub, &seed, journal, &[], 2000).await;
+    machine_info::project_availability(&pool, &hub.registry, Uuid::now_v7())
+        .await
+        .unwrap();
+    let no_options = view(&client, seed.machine_id).await;
+    disconnect(empty).await;
+    hub.shutdown.send(()).unwrap();
+    hub.join.await.unwrap().unwrap();
+    assert_eq!(
+        (&nonempty["capabilities"], &no_options["capabilities"]),
+        (
+            &serde_json::json!(["claude_histories_v1"]),
+            &serde_json::json!([])
+        ),
+    );
+}
+
+#[tokio::test]
+async fn stale_and_unknown_times_match_the_live_payload() {
+    let pool = canterlot_hub::testkit::db().await;
+    let hub = testkit::spawn_test_hub_http(
+        pool.clone(),
+        Default::default(),
+        testkit::test_http_config(),
+    )
+    .await;
+    let seed = wire::installed_wire_seed(&pool, &hub).await;
+    let client = TestClient::in_process(http::router(hub.app().clone())).as_owner();
+    let old: i64 =
+        sqlx::query_scalar("select (extract(epoch from clock_timestamp())*1000)::bigint-3600000")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    for time in [0, 1, old] {
+        let outcome = machine_info::apply_metrics(
+            &pool,
+            seed.owner_id,
+            seed.machine_id,
+            &wire::metrics(time as u64),
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(outcome, machine_info::MetricsOutcome::Stored);
+        let snapshot = view(&client, seed.machine_id).await;
+        assert!(stale(&snapshot));
+        let event:Value=sqlx::query_scalar("select payload from events where kind='machine_metrics' order by scope_seq desc limit 1").fetch_one(&pool).await.unwrap();
+        assert!(event.get("observed_at").is_some());
+        assert_eq!(event["observed_at"], snapshot["metrics"]["observed_at"]);
+        assert_eq!(event["observed_at"].is_null(), time != old);
+        assert!(event["received_at"].is_string());
+        assert_eq!(event["received_at"], snapshot["metrics"]["received_at"]);
+    }
+    hub.shutdown.send(()).unwrap();
+    hub.join.await.unwrap().unwrap();
+}
