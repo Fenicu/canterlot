@@ -562,6 +562,8 @@ pub(crate) struct Shared {
     pub runtime_dir: Option<PathBuf>,
     cleanup: mpsc::Sender<Uuid>,
     cleanup_rx: Mutex<Option<mpsc::Receiver<Uuid>>>,
+    #[cfg(feature = "synthetic-adapter")]
+    startup_swept: watch::Sender<bool>,
     /// Сроки уборки сборки: простаивающая живая копия и копия без живого исполнения.
     pub cache_ages: Mutex<CacheAges>,
     pub data_dir: OnceCell<PathBuf>,
@@ -785,6 +787,8 @@ impl Shared {
                         if let Err(error) = manager::gc_worktrees(&shared).await {
                             tracing::warn!(reason = %error, "worktree build gc failed");
                         }
+                        #[cfg(feature = "synthetic-adapter")]
+                        shared.startup_swept.send_replace(true);
                     }
                     Some(id) = pending.recv() => {
                         if let Err(error) = manager::cleanup_requested(&shared, id).await {
@@ -1889,6 +1893,8 @@ impl ExecutionManager {
                 runtime_dir,
                 cleanup,
                 cleanup_rx: Mutex::new(Some(cleanup_rx)),
+                #[cfg(feature = "synthetic-adapter")]
+                startup_swept: watch::channel(false).0,
                 cache_ages: Mutex::new(CacheAges::default()),
                 data_dir: OnceCell::new(),
                 boot_id: OnceCell::new(),
@@ -2462,6 +2468,14 @@ impl ExecutionManager {
         }) {
             let _ = sender.send(message);
         }
+    }
+
+    /// В тесте ждём весь первый проход, даже если его сигнал пришёл до подписки.
+    #[cfg(feature = "synthetic-adapter")]
+    #[doc(hidden)]
+    pub async fn wait_startup_sweep(&self) {
+        let mut done = self.shared.startup_swept.subscribe();
+        done.wait_for(|done| *done).await.expect("manager is alive");
     }
 
     pub async fn startup_verify(&self) -> Result<Vec<Uuid>, ExecError> {
