@@ -218,7 +218,20 @@ pub(in crate::exec) async fn sweep_runtime(shared: &Arc<Shared>) -> Result<(), E
 
 /// Уже зарегистрированный актор может встретить каталог от прерванной подготовки.
 /// Отделяем его до создания нового, но только пока нет записи владения.
-pub(super) async fn before_prepare(shared: &Arc<Shared>, id: Uuid) -> Result<(), ExecError> {
+pub(super) async fn before_prepare(
+    shared: &Arc<Shared>,
+    id: Uuid,
+) -> Result<(u64, u64), ExecError> {
+    let identity = shared
+        .store
+        .call(move |slot| {
+            let store = open(slot)?;
+            if store.ownership().get(id).is_some() {
+                return Err(WorkerError::Execution);
+            }
+            Ok(store.data_identity)
+        })
+        .await?;
     let path = shared
         .data_dir()
         .await?
@@ -237,12 +250,8 @@ pub(super) async fn before_prepare(shared: &Arc<Shared>, id: Uuid) -> Result<(),
     .await
     .map_err(|_| ExecError::Shutdown)??
     else {
-        return Ok(());
+        return Ok(identity);
     };
-    let identity = shared
-        .store
-        .call(|slot| Ok(open(slot)?.data_identity))
-        .await?;
     let checked = probe(shared, id, identity).await?;
     shared
         .store
@@ -262,5 +271,5 @@ pub(super) async fn before_prepare(shared: &Arc<Shared>, id: Uuid) -> Result<(),
         .await??
         .ok_or(ExecError::Verify("preparation replaced"))?;
     shared.request_cleanup(id);
-    Ok(())
+    Ok(identity)
 }

@@ -666,6 +666,10 @@ async fn repeat_preparation(purge_first: bool, replace: bool) {
             if purge_first {
                 cleanup_requested(&manager.shared, id).await.unwrap();
                 assert!(
+                    !dir.with_file_name(crate::exec::retired::bin_name(id, 0))
+                        .exists()
+                );
+                assert!(
                     data.join(".retired")
                         .join(format!("{id}.preparation"))
                         .exists()
@@ -681,6 +685,8 @@ async fn repeat_preparation(purge_first: bool, replace: bool) {
                 fs::rename(&dir, &other).unwrap();
                 fs::create_dir(&dir).unwrap();
                 fs::copy(other.join("spec.toml"), dir.join("spec.toml")).unwrap();
+                // Даже перенос файла попытки не делает новый каталог исходным.
+                fs::rename(other.join(".attempt"), dir.join(".attempt")).unwrap();
                 fs::write(dir.join("sentinel"), "keep").unwrap();
                 age_tree(&dir);
             }

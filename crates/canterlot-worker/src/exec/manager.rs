@@ -2684,11 +2684,11 @@ impl Actor {
             .unwrap_or_else(|| self.shared.config.delegate_mcp_servers.clone());
         let usage_only_go_sources = self.shared.usage_only_sources();
         let native_spec = native.as_ref().map(|native| native.spec.clone());
-        if cleanup::before_prepare(&self.shared, id).await.is_err() {
+        let Ok(identity) = cleanup::before_prepare(&self.shared, id).await else {
             return self
                 .preparation_failed(&command, native.as_ref(), "supervisor_start_failed")
                 .await;
-        }
+        };
         let prepared = tokio::task::spawn_blocking(move || {
             let params = SupervisorSpecParams {
                 execution_id: id,
@@ -2709,7 +2709,7 @@ impl Actor {
                 Some(native) => super::supervisor_spec_toml_with_native_go(&params, &native)?,
                 None => supervisor_spec_toml(&params)?,
             };
-            let prepared = spawn::prepare(&data_dir, id, runtime_dir.as_deref(), &spec)?;
+            let prepared = spawn::prepare(&data_dir, identity, id, runtime_dir.as_deref(), &spec)?;
             fs::File::open(prepared.dir.join("spec.toml"))?.sync_all()?;
             Ok::<_, ExecError>(prepared)
         })

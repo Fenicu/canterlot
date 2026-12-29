@@ -6,8 +6,8 @@ use super::{maintenance, procfs};
 use crate::machine::nofollow;
 use canterlot_proto::worker::ipc::{Ownership, OwnershipPhase};
 use rustix::fs::{
-    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, StatxFlags, fchmod, fstat, mkdirat, openat,
-    renameat_with, statat, statx, unlinkat,
+    AtFlags, Dir, FileType, Mode, OFlags, RenameFlags, StatxFlags, fchmod, fstat, linkat, mkdirat,
+    openat, renameat_with, statat, statx, unlinkat,
 };
 use std::{
     fs::File,
@@ -128,19 +128,90 @@ fn receipt(id: Uuid, generation: u64) -> String {
     }
 }
 
-fn retired(data: &OwnedFd, id: Uuid, generation: u64) -> io::Result<bool> {
+fn marked(data: &OwnedFd, name: &str) -> io::Result<bool> {
     let Some(dir) = optional(child(data, RECEIPTS))? else {
         return Ok(false);
     };
-    let preparation = (generation == 0).then(|| receipt(id, 0));
-    for name in std::iter::once(id.to_string()).chain(preparation) {
-        match statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
-            Ok(_) => return Ok(true),
-            Err(rustix::io::Errno::NOENT) => {}
-            Err(error) => return Err(error.into()),
-        }
+    match statat(&dir, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => Ok(true),
+        Err(rustix::io::Errno::NOENT) => Ok(false),
+        Err(error) => Err(error.into()),
     }
-    Ok(false)
+}
+
+fn persist(data: &OwnedFd, marker: &str) -> io::Result<OwnedFd> {
+    match mkdirat(data, RECEIPTS, Mode::from_raw_mode(0o700)) {
+        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    let dir = child(data, RECEIPTS)?;
+    check(fstat(&dir)?.st_mode & 0o077 == 0)?;
+    match nofollow::create_file(&dir, marker) {
+        Ok(_) | Err(rustix::io::Errno::EXIST) => {}
+        Err(error) => return Err(error.into()),
+    }
+    nofollow::sync_dir(&dir)?;
+    nofollow::sync_dir(data)?;
+    Ok(dir)
+}
+
+const ATTEMPT: &str = ".attempt";
+
+fn witness(id: Uuid, dir: &OwnedFd) -> io::Result<String> {
+    Ok(format!("{id}.attempt-{}", inode(dir)?))
+}
+
+/// До публикации имени закрепляем за этим inode собственный пустой файл.
+/// Копия спецификации и даже копия самого файла не заменяют жёсткую ссылку.
+/// Постоянную отметку подготовки не снимаем, в том числе между попытками.
+pub(super) fn publish_preparation(data: &Path, identity: (u64, u64), id: Uuid) -> io::Result<()> {
+    let data = data_root(data, identity)?;
+    let root = child(&data, "executions")?;
+    check(!marked(&data, &id.to_string())?)?;
+    let receipts = persist(&data, &receipt(id, 0))?;
+    let temporary = format!(".new-{}", Uuid::now_v7());
+    mkdirat(&receipts, temporary.as_str(), Mode::from_raw_mode(0o700))?;
+    let dir = child(&receipts, &temporary)?;
+    nofollow::create_file(&dir, ATTEMPT)?;
+    let key = witness(id, &dir)?;
+    linkat(&dir, ATTEMPT, &receipts, key.as_str(), AtFlags::empty())?;
+    nofollow::sync_dir(&dir)?;
+    nofollow::sync_dir(&receipts)?;
+    renameat_with(
+        &receipts,
+        temporary.as_str(),
+        &root,
+        id.to_string().as_str(),
+        RenameFlags::NOREPLACE,
+    )?;
+    nofollow::sync_dir(&root)?;
+    nofollow::sync_dir(&receipts)?;
+    Ok(())
+}
+
+fn matches_attempt(receipts: &OwnedFd, dir: &OwnedFd, id: Uuid) -> io::Result<bool> {
+    let Some(key) = optional(
+        statat(
+            receipts,
+            witness(id, dir)?.as_str(),
+            AtFlags::SYMLINK_NOFOLLOW,
+        )
+        .map_err(Into::into),
+    )?
+    else {
+        return Ok(false);
+    };
+    let Some(file) = optional(statat(dir, ATTEMPT, AtFlags::SYMLINK_NOFOLLOW).map_err(Into::into))?
+    else {
+        return Ok(false);
+    };
+    Ok(
+        FileType::from_raw_mode(key.st_mode) == FileType::RegularFile
+            && key.st_uid == rustix::process::geteuid().as_raw()
+            && key.st_nlink == 2
+            && key.st_size == 0
+            && (key.st_dev, key.st_ino) == (file.st_dev, file.st_ino),
+    )
 }
 
 pub(super) struct Batch {
@@ -148,28 +219,11 @@ pub(super) struct Batch {
     root: OwnedFd,
     name: String,
     bin: OwnedFd,
+    id: Uuid,
     marker: String,
 }
 
 impl Batch {
-    // Дорогие сбросы идут уже вне хранилища. До появления отметки и её
-    // сохранения непустая корзина сама запрещает повторный захват.
-    fn persist(&self) -> io::Result<()> {
-        match mkdirat(&self.data, RECEIPTS, Mode::from_raw_mode(0o700)) {
-            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-            Err(error) => return Err(error.into()),
-        }
-        let dir = child(&self.data, RECEIPTS)?;
-        check(fstat(&dir)?.st_mode & 0o077 == 0)?;
-        match nofollow::create_file(&dir, &self.marker) {
-            Ok(_) | Err(rustix::io::Errno::EXIST) => {}
-            Err(error) => return Err(error.into()),
-        }
-        nofollow::sync_dir(&dir)?;
-        nofollow::sync_dir(&self.data)?;
-        Ok(())
-    }
-
     pub(super) fn purge(self) -> io::Result<()> {
         check(inode(&child(&self.root, &self.name)?)? == inode(&self.bin)?)?;
         same(Some(&child(&self.data, "executions")?), Some(&self.root))?;
@@ -184,7 +238,17 @@ impl Batch {
             check(name.to_bytes() == inode(&dir)?.to_string().as_bytes())?;
             nofollow::sync_dir(&self.bin)?;
             nofollow::sync_dir(&self.root)?;
-            self.persist()?;
+            let receipts = persist(&self.data, &self.marker)?;
+            // Отделённый inode ещё занят: новая подготовка не может получить
+            // его имя свидетельства. После сброса повтор уже не требует ссылки.
+            if matches_attempt(&receipts, &dir, self.id)? {
+                unlinkat(
+                    &receipts,
+                    witness(self.id, &dir)?.as_str(),
+                    AtFlags::empty(),
+                )?;
+                nofollow::sync_dir(&receipts)?;
+            }
             empty(&dir, 0)?;
             check(inode(&directory(&self.bin, name)?)? == inode(&dir)?)?;
             unlinkat(&self.bin, name, AtFlags::REMOVEDIR)?;
@@ -215,6 +279,7 @@ pub(super) fn resume(
         root,
         name,
         bin,
+        id,
         marker: receipt(id, generation),
     }))
 }
@@ -227,29 +292,56 @@ fn stage(
     generation: u64,
 ) -> io::Result<Batch> {
     same(Some(&child(&data, "executions")?), Some(&root))?;
-    check(!retired(&data, id, generation)?)?;
     let name = bin_name(id, generation);
     let source = id.to_string();
     let target = inode(&dir)?.to_string();
-    check(inode(&child(&root, &source)?)? == inode(&dir)?)?;
-    mkdirat(&root, name.as_str(), Mode::from_raw_mode(0o700))?;
-    let bin = child(&root, &name)?;
-    check(fstat(&bin)?.st_mode & 0o077 == 0)?;
-    check(!retired(&data, id, generation)?)?;
-    check(inode(&child(&root, &source)?)? == inode(&dir)?)?;
-    renameat_with(
-        &root,
-        source.as_str(),
-        &bin,
-        target.as_str(),
-        RenameFlags::NOREPLACE,
-    )?;
-    check(inode(&child(&bin, &target)?)? == inode(&dir)?)?;
+    let attempt = generation == 0 && marked(&data, &receipt(id, 0))?;
+    let verify = || -> io::Result<()> {
+        check(inode(&child(&root, &source)?)? == inode(&dir)?)?;
+        check(!marked(&data, &source)?)?;
+        if attempt {
+            check(matches_attempt(&child(&data, RECEIPTS)?, &dir, id)?)
+        } else {
+            check(generation != 0 || !marked(&data, &receipt(id, 0))?)
+        }
+    };
+    verify()?;
+    // В корзине подготовки каждая попытка занимает отдельный inode. Единственная
+    // фоновая уборка может успеть убрать пустую корзину перед renameat.
+    let detach = || -> io::Result<OwnedFd> {
+        match mkdirat(&root, name.as_str(), Mode::from_raw_mode(0o700)) {
+            Ok(()) => {}
+            Err(rustix::io::Errno::EXIST) if attempt => {}
+            Err(error) => return Err(error.into()),
+        }
+        let bin = child(&root, &name)?;
+        check(fstat(&bin)?.st_mode & 0o077 == 0)?;
+        verify()?;
+        renameat_with(
+            &root,
+            source.as_str(),
+            &bin,
+            target.as_str(),
+            RenameFlags::NOREPLACE,
+        )?;
+        Ok(bin)
+    };
+    let bin = match detach() {
+        Err(error) if attempt && error.kind() == io::ErrorKind::NotFound => detach()?,
+        result => result?,
+    };
+    // Обход ранее созданной корзины мог уже удалить эту запись. Открытый
+    // дескриптор отличает её удаление от перемещения или подмены имени.
+    match optional(child(&bin, &target))? {
+        Some(moved) => same(Some(&moved), Some(&dir))?,
+        None => check(attempt && fstat(&dir)?.st_nlink == 0)?,
+    }
     Ok(Batch {
         data,
         root,
         name,
         bin,
+        id,
         marker: receipt(id, generation),
     })
 }
@@ -391,7 +483,7 @@ impl Candidate {
                 runtime,
             }));
         }
-        if retired(&data_root(data, identity)?, id, record.generation)? {
+        if marked(&data_root(data, identity)?, &id.to_string())? {
             return Ok(None);
         }
         let mut candidate = Self::capture(data, identity, runtime, id)?;
@@ -503,11 +595,7 @@ impl Checked {
         }
         self.verify(data, identity)?;
         let saved = self.0;
-        check(!retired(
-            &data_root(data, identity)?,
-            saved.id,
-            saved.generation,
-        )?)?;
+        check(!marked(&data_root(data, identity)?, &saved.id.to_string())?)?;
         for socket in saved.external {
             socket.remove()?;
         }
