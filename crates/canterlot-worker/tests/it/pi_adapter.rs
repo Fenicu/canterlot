@@ -3087,10 +3087,51 @@ async fn context_after_compaction_ignores_the_late_startup_reply() {
 }
 
 #[tokio::test]
+async fn context_auto_compaction_supersedes_pending_end_of_turn_stats() {
+    let mut end = compact_ok_end(300000);
+    end["reason"] = json!("threshold");
+    let script = stats_step(&[])
+        + &stats_step(&[
+            json!({"type":"compaction_start","reason":"threshold"}),
+            end,
+            stats_reply(json!({"tokens":300000,"contextWindow":500000})),
+        ])
+        + &stats_step(&[
+            stats_reply(json!({"tokens":11000})),
+            json!({"type":"extension_error"}),
+        ]);
+    let mut bench = Bench::scripted(&script, &[]);
+    bench.start_ok().await;
+    let events = bench.turn("history").await;
+    assert!(matches!(
+        events.last(),
+        Some(AdapterEvent::RunFinished {
+            context_tokens: 0,
+            context_window_tokens: 0,
+            ..
+        })
+    ));
+    loop {
+        match bench.event().await {
+            AdapterEvent::Phase { .. } | AdapterEvent::CompactionStarted { manual: false } => {}
+            AdapterEvent::CompactionFinished {
+                manual: false,
+                ok: true,
+                ..
+            } => break,
+            other => panic!("unexpected compaction event: {other:?}"),
+        }
+    }
+    assert_eq!(context_until_marker(&mut bench).await, [(11_000, 0)]);
+    bench.close().await;
+}
+
+#[tokio::test]
 async fn context_without_usage_stays_unknown_until_a_real_turn() {
     for reply in [
         stats_reply(json!({"tokens":null,"contextWindow":272000})),
         stats_reply(json!({})),
+        stats_reply(json!({"tokens":u64::MAX,"contextWindow":272000})),
         json!({"type":"response","command":"get_session_stats","success":false}),
         json!({"type":"response","command":"get_state","success":true,
                "data":{"contextUsage":{"tokens":7,"contextWindow":500000}}}),
