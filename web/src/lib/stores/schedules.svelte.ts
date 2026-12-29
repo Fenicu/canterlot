@@ -29,6 +29,10 @@ function rangeOf(body: unknown, after: string): RangeResult {
 
 const LOAD_FAILED = "Не удалось загрузить расписания. Повторите при восстановлении связи";
 
+export function deletionTarget(item: Schedule): string {
+  return `${item.id}:${item.revision}`;
+}
+
 export class SchedulesStore {
   items = $state<Schedule[]>([]);
   /** Растёт на каждое событие расписания: экраны истории перечитывают журнал по этому признаку. */
@@ -41,8 +45,11 @@ export class SchedulesStore {
   /** Номер чтения, чей ответ сейчас показан. */
   #shown = 0;
 
-  async change(item: Schedule, action: "toggle" | "delete"): Promise<string> {
+  async change(item: Schedule, action: "toggle" | "delete", confirmed = ""): Promise<string> {
     if (this.busy) return "";
+    // Снимок мог смениться между нажатием и перерисовкой кнопки.
+    if (action === "delete" && (confirmed !== deletionTarget(item) ||
+      !this.items.some(row => row.id === item.id && row.revision === item.revision))) return "";
     this.busy = item.id;
     const request = action === "delete" ? deleteSchedule : item.enabled ? pauseSchedule : resumeSchedule;
     try {

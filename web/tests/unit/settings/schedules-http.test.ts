@@ -103,6 +103,87 @@ describe.each([false, true])('schedule HTTP (detail=%s)', (detail) => {
     expect(writes).toHaveLength(1);
   });
 
+  it('requires fresh confirmation after a live edit and deletes only the newly shown revision', async () => {
+    const { writes, change, list } = await show(detail);
+    const edited = { ...row, name: 'Новое утро', revision: 18 };
+    button('Удалить расписание').click();
+    flushSync();
+    const stale = button('Удалить');
+    list.mockResolvedValueOnce(Response.json([edited, other]));
+    const snapshot = await subscription.loadSnapshot();
+    subscription.applySnapshot(snapshot.data, snapshot.cursor);
+    flushSync();
+    expect(document.body.textContent).toContain(edited.name);
+    stale.click();
+    flushSync();
+    expect(writes).toHaveLength(0);
+    expect(document.body.textContent).not.toContain('вместе с историей');
+    button('Удалить расписание').click();
+    flushSync();
+    button('Отмена').click();
+    flushSync();
+    button('Удалить расписание').click();
+    flushSync();
+    expect(writes).toHaveLength(0);
+    list.mockResolvedValue(Response.json([other]));
+    change.mockResolvedValue(Response.json(edited));
+    button('Удалить').click();
+    await vi.waitFor(() => expect(document.body.textContent).not.toContain(edited.name));
+    expect(writes).toHaveLength(1);
+    expect(writes[0]!.path).toBe('/api/v1/schedules/a');
+    expect(writes[0]!.init.method).toBe('DELETE');
+    expect(JSON.parse(String(writes[0]!.init.body))).toEqual({ base_revision: 18 });
+  });
+
+  it('does not transfer consent to another ID with the same revision', async () => {
+    const { writes, list } = await show(detail);
+    button('Удалить расписание').click();
+    flushSync();
+    if (detail) page.url = url('b');
+    else {
+      list.mockResolvedValueOnce(Response.json([other]));
+      const snapshot = await subscription.loadSnapshot();
+      subscription.applySnapshot(snapshot.data, snapshot.cursor);
+    }
+    flushSync();
+    expect(document.body.textContent).toContain('Вечер');
+    expect(document.body.textContent).not.toContain('вместе с историей');
+    button('Удалить расписание').click();
+    flushSync();
+    expect(button('Удалить')).toBeDefined();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('does not send a stale confirmation between snapshot application and rendering', async () => {
+    const { writes, list } = await show(detail);
+    button('Удалить расписание').click();
+    flushSync();
+    const stale = button('Удалить');
+    list.mockResolvedValueOnce(Response.json([paused, other]));
+    const snapshot = await subscription.loadSnapshot();
+    subscription.applySnapshot(snapshot.data, snapshot.cursor);
+    stale.click();
+    flushSync();
+    expect(writes).toHaveLength(0);
+  });
+
+  it('keeps consent for the same revision and reloads a delete conflict without replay', async () => {
+    const { writes, change, list } = await show(detail);
+    button('Удалить расписание').click();
+    flushSync();
+    const snapshot = await subscription.loadSnapshot();
+    subscription.applySnapshot(snapshot.data, snapshot.cursor);
+    flushSync();
+    change.mockResolvedValue(refusal('schedule_revision_conflict', 409));
+    list.mockResolvedValue(Response.json([{ ...paused, name: 'Новое утро' }, other]));
+    button('Удалить').click();
+    await vi.waitFor(() => expect(document.body.textContent).toContain('Расписание изменено с другого устройства'));
+    expect(writes).toHaveLength(1);
+    expect(JSON.parse(String(writes[0]!.init.body))).toEqual({ base_revision: 17 });
+    expect(document.body.textContent).toContain('Новое утро');
+    expect(document.body.textContent).not.toContain('вместе с историей');
+  });
+
   it('uses the confirmed revision and a fresh key on the next tap', async () => {
     const { change, list, writes } = await show(detail);
     list.mockRejectedValue(new Error('offline'));
