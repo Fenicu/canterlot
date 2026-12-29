@@ -70,7 +70,7 @@ async fn probe(f: &mut Fixture, flag: Option<bool>) -> Option<GoNativeInputDeliv
     f.control
         .try_reconcilable_probe(
             correlation.clone(),
-            &tx,
+            tx,
             &capabilities(),
             &capabilities(),
             NativeHubLink::input_deadline(),

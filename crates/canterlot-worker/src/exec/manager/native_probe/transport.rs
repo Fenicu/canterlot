@@ -250,7 +250,7 @@ impl NativeHubLink {
     pub(crate) async fn try_reconcilable_probe(
         &self,
         request: GoNativeInputProbe,
-        reply_to: &mpsc::Sender<ControlUp>,
+        reply_to: mpsc::Sender<ControlUp>,
         offered: &[String],
         accepted: &[String],
         deadline: Instant,
@@ -313,7 +313,7 @@ impl NativeHubLink {
         let _ = send.try_send(Ingress::Probe(Probe {
             request,
             dispatch: dispatch.clone(),
-            reply_to: reply_to.clone(),
+            reply_to,
             ingress: Some(permit),
             #[cfg(feature = "fault-injection")]
             trace: self.probe_trace.clone(),

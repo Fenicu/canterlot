@@ -68,9 +68,11 @@ impl<'a> Lane<'a> {
         if !self.enabled || !self.link.original_data_live() {
             self.link.try_probe(probe, reply_to);
         } else if self.probing.is_none() && valid_probe(&probe) {
+            // Сверяемая проба тоже отвечает через очередь Ready. В обычной
+            // очереди после heartbeat остаётся лишь последнее место, занимать его нельзя.
             self.probing = Some(Box::pin(self.link.try_reconcilable_probe(
                 probe,
-                self.tx,
+                reply_to.clone(),
                 self.offered,
                 self.accepted,
                 NativeHubLink::input_deadline(),
