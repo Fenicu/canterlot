@@ -1365,19 +1365,28 @@ describe("место чтения после переподключения", ()
     const { chat, requests, pages } = pendingHistory(() => response.promise);
     const live = { ...blockItem(500), state: "streaming", content: "a", content_bytes: 1 } as HistoryItem;
     const subscribed = Promise.withResolvers<string | undefined>();
+    let subscription = "";
     const scope = new ScopeSync(`conversation:${CONV}`, chat.applier, {
       now: () => 0, rng: () => 0, schedule: () => () => undefined,
       send: (op) => {
-        if (op.op === "subscribe") subscribed.resolve(op.after);
+        if (op.op === "subscribe") {
+          subscription = op.id;
+          subscribed.resolve(op.after);
+        }
         return true;
       },
     });
     scope.onTransportOpen();
     scope.start();
-    async function deliver() {
-      response.resolve({ cursor: "500", data: { ...gap, history: { ...gap.history, items: [live] } } });
-      expect(await subscribed.promise).toBe("500");
-      expect(scope.cursor).toBe("500");
+    async function deliver(cursor = "500", history: HistoryPage = { ...gap.history, items: [live] }, event?: HubEvent) {
+      response.resolve({ cursor, data: { ...gap, history } });
+      expect(await subscribed.promise).toBe(cursor);
+      expect(scope.cursor).toBe(cursor);
+      if (event) {
+        scope.onFrame({ op: "event", id: subscription, event });
+        scope.flushNow();
+        expect(scope.cursor).toBe(event.scope_seq);
+      }
       expect(chat.detail?.title).toBe("Новая тема");
       scope.stop();
     }
@@ -1456,6 +1465,47 @@ describe("место чтения после переподключения", ()
 
   for (const snapshotFirst of [true, false]) {
     const order = snapshotFirst ? "снимок первым" : "снимок последним";
+    it(`поиск до 200 сохраняет хвост снимка и событие 202, ${order}`, async () => {
+      const { chat, requests, pages, deliver } = reconnect();
+      const around = { items: Array.from({ length: 25 }, (_, i) => blockItem(176 + i)), next_before: "176", next_after: null };
+      const updated = { ...blockItem(200), content: "updated", rev: 2, state: "streaming", main_assistant_text: true } as HistoryItem;
+      const snapshotPage = { items: [blockItem(199), updated, blockItem(201)], next_before: "199" };
+      const start = ev("block_started", { block_id: blockItem(202).id, rev: 0, kind: "text" }, "202");
+      const search = chat.focusAt(blockItem(195).id, "195");
+      const navigation = chat.navigation;
+      if (snapshotFirst) {
+        await deliver("201", snapshotPage, start);
+        expect(chat.blocks.has(blockItem(202).id)).toBe(false);
+      }
+      pages[0]!.resolve(around);
+      await search;
+      if (!snapshotFirst) await deliver("201", snapshotPage, start);
+      expect(chat.navigation).toBe(navigation);
+      expect(requests).toEqual([{ around: "195", limit: 80 }]);
+      expect(chat.timeline.entries.map((entry) => Number(entry.seq))).toEqual(Array.from({ length: 27 }, (_, i) => 176 + i));
+      expect(chat.blocks.get(updated.id)).toMatchObject({ text: "updated", rev: 2, mainAssistantText: true });
+      expect(chat.timeline.before).toBe("176");
+      expect(chat.timeline.tailDetached).toBe(false);
+      expect(chat.liveArrivalSerial).toBe(1);
+    });
+
+    it(`устаревший конец поиска не приклеивается через пропуск, ${order}`, async () => {
+      const { chat, requests, pages, deliver } = reconnect();
+      const search = chat.focusAt(blockItem(195).id, "195");
+      if (snapshotFirst) await deliver();
+      pages[0]!.resolve({ items: [blockItem(195), blockItem(200)], next_before: "195", next_after: null });
+      await search;
+      if (!snapshotFirst) await deliver();
+      expect(chat.timeline.entries.map((entry) => entry.seq)).toEqual(["195", "200"]);
+      expect(chat.timeline.tailDetached).toBe(true);
+      const forward = chat.loadNewer();
+      expect(requests[1]).toEqual({ after: "200" });
+      pages[1]!.resolve({ items: [blockItem(201)], next_after: "201" });
+      await forward;
+      expect(chat.timeline.newestSeq()).toBe("201");
+      expect(chat.timeline.tailDetached).toBe(true);
+    });
+
     it(`сохраняет одноразовый переход за край окна и продолжение ответа, ${order}`, async () => {
       const { chat, requests, pages, deliver, delta, live } = reconnect();
       const placed = read(chat);
@@ -1508,6 +1558,29 @@ describe("место чтения после переподключения", ()
       expect(chat.deltaSerial).toBe(1);
     });
   }
+
+  it("переполнение после снимка при поиске запрашивает одно восстановление", async () => {
+    const response = Promise.withResolvers<{ cursor: string; data: SnapshotData }>();
+    const page = Promise.withResolvers<HistoryPage>();
+    let resyncs = 0;
+    const chat = chatOf({ conversationSnapshot: () => response.promise, history: () => page.promise }, () => resyncs++);
+    chat.open();
+    const reconnect = chat.applier.loadSnapshot();
+    const search = chat.focusAt(blockItem(195).id, "195");
+    response.resolve({ cursor: "201", data: { history: { items: [blockItem(200), blockItem(201)], next_before: "200" } } });
+    const { data, cursor } = await reconnect;
+    chat.applier.applySnapshot(data, cursor);
+    for (let seq = 202; seq <= 2300; seq++)
+      apply(chat, ev("block_delta", { block_id: blockItem(201).id, rev: seq - 200, append: "x" }, String(seq)));
+    expect(resyncs).toBe(0);
+    page.resolve({ items: [blockItem(195), blockItem(200)], next_after: null });
+    await search;
+    expect(chat.timeline.newestSeq()).toBe("201");
+    expect(chat.deltaSerial).toBe(0);
+    expect(resyncs).toBe(1);
+    chat.close();
+    expect(resyncs).toBe(1);
+  });
 
   it("снимок уже вернул хвост, поздний отказ страницы не мешает доводке и событиям", async () => {
     const { chat, pages, deliver, delta, live } = reconnect();

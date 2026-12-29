@@ -713,12 +713,14 @@ export class ChatStore {
 
   #destination: "search" | "tail" | null = null;
   #tailReady?: () => void;
+  #pendingAround?: { snapshot?: HistoryPage };
   #compactionRefresh?: symbol;
 
   beginNavigation(destination: "search" | "tail" | null = null): number {
     this.#compactionRefresh = undefined;
     this.#tailReady?.();
     this.#tailReady = undefined;
+    this.#pendingAround = undefined;
     this.#destination = destination;
     this.navigation += 1;
     this.restoring = null;
@@ -1449,6 +1451,8 @@ export class ChatStore {
 
   async #focusAround(seq: string, navigation: number, reading?: ReadingPosition): Promise<void> {
     if (navigation !== this.navigation) return;
+    const pending: { snapshot?: HistoryPage } = {};
+    this.#pendingAround = pending;
     this.#holds += 1;
     try {
       const costClock = this.#costClock;
@@ -1460,10 +1464,12 @@ export class ChatStore {
       if (reading && !current) return;
       if (current && current.key !== reading?.key && !page.items.some((item) => seqOf(item) === current.seq))
         return;
-      this.#takeRunCosts(page.runs, costClock);
-      this.timeline.replaceWindow(this.#entriesFrom(page.items, false), page.next_before, page.next_after);
+      const window = pending.snapshot ? joinSearchPage(page, pending.snapshot) : page;
+      this.#takeRunCosts(window.runs, costClock);
+      this.timeline.replaceWindow(this.#entriesFrom(window.items, false), window.next_before, window.next_after);
       if (current) this.#restorePosition(current);
     } finally {
+      if (this.#pendingAround === pending) this.#pendingAround = undefined;
       this.#release(navigation);
     }
   }
@@ -3085,6 +3091,9 @@ export class ChatStore {
         this.#contextUnattributed = false;
       }
     }
+    // Курсор подписки уже учтёт снимок. Опоздавшая страница поиска
+    // не должна выбросить его хвост или перезаписать общие модели.
+    if (this.#pendingAround) this.#pendingAround.snapshot = data.history;
     this.#takeRunCosts(data.history?.runs);
     const items = data.history?.items ?? [];
     this.#takeTail(data.history ?? { items }, true, reading, destination === "search");
@@ -3470,6 +3479,28 @@ function seqOf(item: HistoryItem): string {
  */
 function floorOf(items: HistoryItem[]): string | null {
   return items.map(seqOf).filter(isSeq).sort(cmpSeq)[0] ?? null;
+}
+
+/** Стык подтверждает общая запись хаба. Соседние номера событий сами по себе его не доказывают. */
+function joinSearchPage(page: HistoryPage, snapshot: HistoryPage): HistoryPage {
+  const floor = floorOf(snapshot.items);
+  const end = page.items.map(seqOf).filter(isSeq).sort(cmpSeq).at(-1);
+  if (!floor || !end) return page;
+  const shared = new Set(snapshot.items.map(seqOf).filter(isSeq));
+  const runs = page.runs?.filter((run) => !snapshot.runs?.some((fresh) => fresh.run_id === run.run_id));
+  if (!page.items.some((item) => shared.has(seqOf(item)))) {
+    // Даже явный конец старой страницы мог устареть за время запроса.
+    return { ...page, runs, next_after: page.next_after ?? (cmpSeq(end, floor) < 0 ? end : null) };
+  }
+  const last = [...shared].sort(cmpSeq).at(-1)!;
+  const older = page.items.filter((item) => isSeq(seqOf(item)) && cmpSeq(seqOf(item), floor) < 0);
+  const newer = page.items.filter((item) => isSeq(seqOf(item)) && cmpSeq(seqOf(item), last) > 0);
+  return {
+    items: [...older, ...snapshot.items, ...newer],
+    next_before: older.length ? page.next_before : snapshot.next_before,
+    next_after: newer.length ? page.next_after : snapshot.next_after,
+    runs,
+  };
 }
 
 /** Строка смены модели из истории и из события одинакова: у обоих есть все факты. */
