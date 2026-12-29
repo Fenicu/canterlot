@@ -28,6 +28,9 @@ function patch(current: ChildNode, next: ChildNode): ChildNode {
     return current;
   }
   if (current instanceof Element && next instanceof Element) {
+    // Уведомление о копировании живёт до конца своего таймера на прежней кнопке.
+    if (current instanceof HTMLButtonElement && next instanceof HTMLButtonElement &&
+        current.dataset.copy === 'code' && next.dataset.copy === 'code') return current;
     // Край прокрутки принадлежит самому pre и не входит в разметку Markdown.
     if (current instanceof HTMLPreElement && next instanceof HTMLPreElement && current.dataset.fade) {
       next.dataset.fade = current.dataset.fade;
@@ -43,10 +46,10 @@ function patch(current: ChildNode, next: ChildNode): ChildNode {
   return next;
 }
 
-// Если при сверке всего документа добавились или пропали абзацы, находим
-// прежние блоки по тексту. Саму разметку в любом случае проверяет patch.
+// Статус кнопки не входит в текст кода. Саму разметку в любом случае проверяет patch.
 function blockKey(node: Element): string {
-  return `${node.tagName}:${node.textContent}`;
+  const content = node.classList.contains('code-block') ? node.querySelector('pre') : node;
+  return `${node.tagName}:${content?.textContent}`;
 }
 
 function reconcile(host: Element, first: ChildNode | null, fragment?: Element, whole = false): void {
@@ -56,9 +59,10 @@ function reconcile(host: Element, first: ChildNode | null, fragment?: Element, w
     cursor = extra.nextSibling;
     extra.remove();
   }
-  const shifted = whole && first && fragment && host.childElementCount !== fragment.childElementCount;
+  // В финале вставка и удаление могут компенсировать друг друга по числу блоков.
+  const align = whole && first && fragment;
   const blocks = new Map<string, Element[]>();
-  if (shifted) {
+  if (align) {
     for (const node of Array.from(host.children).reverse()) {
       const key = blockKey(node);
       if (!blocks.has(key)) blocks.set(key, []);
@@ -66,7 +70,7 @@ function reconcile(host: Element, first: ChildNode | null, fragment?: Element, w
     }
   }
   for (const child of Array.from(fragment?.childNodes ?? [])) {
-    if (shifted) {
+    if (align && (cursor instanceof Element || child instanceof Element)) {
       const match = child instanceof Element ? blocks.get(blockKey(child))?.pop() : undefined;
       if (match?.parentNode === host) {
         while (cursor !== match) discard();

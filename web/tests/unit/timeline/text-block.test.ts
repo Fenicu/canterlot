@@ -34,6 +34,21 @@ function ticker() {
   };
 }
 
+function expectFullMarkdown(target: HTMLElement, text: string): void {
+  const host = target.querySelector(".text")!.firstElementChild!;
+  for (const pre of host.querySelectorAll("pre")) {
+    pre.removeAttribute("role");
+    pre.removeAttribute("aria-label");
+    pre.removeAttribute("tabindex");
+    pre.closest(".code-block")!.replaceWith(pre);
+  }
+  expect(target.querySelector(".text")!.childElementCount).toBe(1);
+  const expected = new DOMParser().parseFromString(sharedMarkdown.render(text), "text/html").body;
+  const body = document.createElement("body");
+  body.append(...host.childNodes);
+  expect(body.isEqualNode(expected)).toBe(true);
+}
+
 describe("TextBlock", () => {
   let frames: ReturnType<typeof ticker>;
 
@@ -264,6 +279,45 @@ describe("TextBlock", () => {
     unmount(view);
   });
 
+  it.each(["equal-count shift", "copy status"])("keeps the original paragraph and wide fence on %s", (scenario) => {
+    const target = document.createElement("div");
+    document.body.appendChild(target);
+    const block = new BlockModel(scenario, "text");
+    const common = ["Абзац", "", "```text", "строка " + "x".repeat(300), "```"].join("\n");
+    const shift = scenario === "equal-count shift";
+    block.text = common + (shift ? "\n\n**Черновик**" : "\n\nИтог");
+    const view = mount(TextBlock, { target, props: { block } });
+    flushSync();
+    const host = target.querySelector(".text")!.firstElementChild!;
+    const p = host.querySelector("p")!;
+    const pre = host.querySelector("pre")!;
+    const code = pre.querySelector("code")!;
+    expect(host.childElementCount).toBe(shift ? 3 : 4);
+    if (!shift) {
+      const button = host.querySelector<HTMLButtonElement>(".code-block button")!;
+      button.dataset.copied = "done";
+      button.querySelector(".copy-status")!.textContent = "Скопировано";
+    }
+    pre.scrollLeft = 180;
+    const selection = document.getSelection()!;
+    selection.setBaseAndExtent(code.firstChild!, 10, code.firstChild!, 2);
+    expect(selection.toString()).toBe("рока xxx");
+
+    if (shift) block.text = "# Заголовок\n\n" + common;
+    block.state = "final";
+    flushSync();
+    frames.advance(200);
+    expect(host.childElementCount).toBe(3);
+    expect.soft(host.querySelector("p")).toBe(p);
+    expect.soft(host.querySelector("pre")).toBe(pre);
+    expect.soft(host.querySelector("code")).toBe(code);
+    expect.soft(host.querySelector("pre")!.scrollLeft).toBe(180);
+    expect.soft(selection.toString()).toBe("рока xxx");
+    if (!shift) expect.soft(host.querySelector(".copy-status")?.textContent).toBe("Скопировано");
+    expectFullMarkdown(target, block.text);
+    unmount(view);
+  });
+
   it.each([
     ["links", "[ссылка][id]\n\nТекст\n\n[id]: https://example.com/", ""],
     ["list", "- одно\n\n  продолжение\n\n- другое", ""],
@@ -281,18 +335,7 @@ describe("TextBlock", () => {
     block.state = "final";
     flushSync();
     frames.advance(200);
-    const host = target.querySelector(".text")!.firstElementChild!;
-    for (const pre of host.querySelectorAll("pre")) {
-      pre.removeAttribute("role");
-      pre.removeAttribute("aria-label");
-      pre.removeAttribute("tabindex");
-      pre.closest(".code-block")!.replaceWith(pre);
-    }
-    expect(target.querySelector(".text")!.childElementCount).toBe(1);
-    const expected = new DOMParser().parseFromString(sharedMarkdown.render(block.text), "text/html").body;
-    const body = document.createElement("body");
-    body.append(...host.childNodes);
-    expect(body.isEqualNode(expected)).toBe(true);
+    expectFullMarkdown(target, block.text);
     unmount(view);
   });
 

@@ -7,7 +7,8 @@ import { Feed } from '../../testing/fixtures/feed-cards';
 import { expect, test } from './fixtures';
 
 const code = 'const sample = "' + 'x'.repeat(320) + '";';
-const draft = ['Начало **важной** строки.', '', '```ts', code, '```', '', 'См. [пример][ref].'].join('\n');
+const common = ['Начало **важной** строки.', '', '```ts', code, '```'].join('\n');
+const draft = common + '\n\nСм. [пример][ref].';
 const final = draft + '\n\n[ref]: https://example.com/';
 
 async function stream(page: Page, content = draft) {
@@ -24,7 +25,12 @@ async function stream(page: Page, content = draft) {
   const scope = `conversation:${id}`;
   hub.reach(scope, String(feed.seq));
   await installChatRoutes(page, hub, api, '00000000-0000-4000-8000-0000000000d1');
-  await page.goto(`/c/${id}`);
+  // После загрузки страницы клиент ещё открывает чат и получает исходный снимок.
+  const [snapshot] = await Promise.all([
+    page.waitForResponse(`**/api/v1/conversations/${id}/snapshot`),
+    page.goto(`/c/${id}`)
+  ]);
+  expect(snapshot.ok()).toBe(true);
   await expect.poll(() => hub.subscribed(scope)).toBe(true);
   const root = page.locator(`.feed .text[data-block="${block.id}"]`);
   await expect(root.locator('.caret')).toBeAttached();
@@ -79,10 +85,16 @@ async function paste(page: Page, expected: string) {
   return copied;
 }
 
-for (const part of ['prose', 'code'] as const) {
+for (const part of ['prose', 'code', 'equal-count shift'] as const) {
   test(`selection survives final markdown and highlighting in ${part}`, async ({ page, browserName }, info) => {
-    const { root, finish } = await stream(page);
-    const expected = part === 'code' ? code.slice(2, 28) : 'ало важной стр';
+    const shift = part === 'equal-count shift';
+    const { root, finish } = await stream(page, shift ? common + '\n\n**Черновик**' : draft);
+    if (shift) {
+      await expect(root.locator('p:last-child .caret')).toHaveCount(1);
+      await root.getByRole('button', { name: 'Скопировать код' }).press('Enter');
+      await expect(root.locator('.copy-status')).not.toBeEmpty();
+    }
+    const expected = part !== 'prose' ? code.slice(2, 28) : 'ало важной стр';
     const original = await root.evaluateHandle(node => {
       const p = node.querySelector('p')!;
       const pre = node.querySelector('pre')!;
@@ -92,7 +104,7 @@ for (const part of ['prose', 'code'] as const) {
     });
     const select = () => original.evaluate(({ p, code }, part) => {
       const selection = getSelection()!;
-      if (part === 'code') selection.setBaseAndExtent(code.firstChild!, 28, code.firstChild!, 2);
+      if (part !== 'prose') selection.setBaseAndExtent(code.firstChild!, 28, code.firstChild!, 2);
       else selection.setBaseAndExtent(p.firstChild!, 3, p.lastChild!, 4);
     }, part);
     const read = () => root.evaluate((node, old) => ({
@@ -106,14 +118,21 @@ for (const part of ['prose', 'code'] as const) {
     const before = { ...await read(), copied: await copySelection(page, expected) };
     expect(before).toEqual({ selected: expected, copied: expected, offset: 180, same: true, highlighted: false, link: null });
     await select();
-    finish();
-    await expect(root.locator('a')).toHaveText('пример');
+    if (shift) {
+      finish('# Заголовок\n\n' + common);
+      await expect(root.locator('h1')).toHaveText('Заголовок');
+      await expect(root.locator('p')).toHaveCount(1);
+      await expect(root).not.toContainText('Черновик');
+    } else {
+      finish();
+      await expect(root.locator('a')).toHaveText('пример');
+    }
     await expect.soft(root.locator('code.hljs .hljs-keyword')).toHaveText('const');
     await expect.soft(root.locator('.caret, .reveal-word')).toHaveCount(0);
     const after = { ...await read(), copied: await copySelection(page, expected) };
     await info.attach('selection', { body: JSON.stringify({ part, before, after }), contentType: 'application/json' });
     await original.dispose();
-    expect(after).toEqual({ ...before, highlighted: true, link: 'https://example.com/' });
+    expect(after).toEqual({ ...before, highlighted: true, link: shift ? null : 'https://example.com/' });
     await expect(root.getByRole('region', { name: 'Код' })).toHaveAttribute('tabindex', '0');
     await expect(root.locator('pre code')).toHaveJSProperty('textContent', code + '\n');
     const button = root.getByRole('button', { name: 'Скопировать код' });
