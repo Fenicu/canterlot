@@ -1457,6 +1457,8 @@ pub trait Adapter: Send {
     /// Хаб подтвердил обычный корневой разговор владельца для этого запуска.
     /// Остальные адаптеры поле не используют.
     fn set_multiple_choice_scope(&mut self, _conversation_id: Uuid, _enabled: bool) {}
+    /// Включает локальный список Codex только при согласованном todo_v1.
+    fn set_todo_capability(&mut self, _enabled: bool) {}
     /// Обычный прямой ввод владельца для этой команды, переданный хабом.
     fn set_direct_owner_input(&mut self, _command_id: Uuid, _direct: bool) {}
     /// Согласованный хабом нативный форк ветки. Без бита адаптер не ищет точку

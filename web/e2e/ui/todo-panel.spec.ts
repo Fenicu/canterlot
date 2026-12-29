@@ -74,3 +74,47 @@ for (const [name, viewport] of [
     await expect(strip).toHaveAttribute('aria-expanded', 'false');
   });
 }
+
+test('список Codex и доска плана независимы после перезагрузки на телефоне', async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const hub = new FakeHub();
+  const api = new FakeHubApi(hub);
+  seedMachine(api, { id: 'workstation', name: 'workstation', harnesses: [] });
+  const id = seedConversation(api, {
+    title: 'Проверка отчёта',
+    model: 'gpt-6-luna',
+    harness: { id: 'codex', title: 'Codex', provider: 'codex' }
+  });
+  api.pushPlanTask({ orchestrator_id: id, title: 'Подготовить выпуск', state: 'in_review' });
+  await installChatRoutes(page, hub, api, OWNER);
+  await page.goto(`/c/${id}`);
+  const plan = page.locator('[data-dock="plan"]');
+  const todo = page.locator('[data-dock="todo"]');
+  await expect(plan).toContainText('0/1');
+  await expect(todo).toBeHidden();
+  api.pushTodo(id, [{ status: 'in_progress', text: 'Сверить итог' }]);
+  hub.flush();
+  await expect(todo).toContainText('0/1');
+  api.pushTodo(id, [
+    { status: 'completed', text: 'Сверить итог' },
+    { status: 'in_progress', text: 'Проверить строки' },
+    { status: 'cancelled', text: 'Повторить выгрузку' }
+  ]);
+  hub.flush();
+  await expect(todo).toContainText('1/2');
+  await page.reload();
+  await expect(todo).toContainText('1/2');
+  await expect(plan).toContainText('0/1');
+  await todo.click();
+  const sheet = page.getByRole('dialog', { name: 'Задачи' });
+  await expect(sheet.getByText('Сверить итог')).toBeVisible();
+  await expect(sheet.getByText('Проверить строки')).toBeVisible();
+  await expect(sheet.getByText('Повторить выгрузку')).toBeVisible();
+  await expect(sheet.getByText('Подготовить выпуск')).toHaveCount(0);
+  await sheet.getByRole('button', { name: 'Закрыть' }).click();
+  api.pushTodo(id, []);
+  hub.flush();
+  await expect(todo).toBeHidden();
+  await plan.click();
+  await expect(page.locator('[data-role="plan-tab"]')).toContainText('Подготовить выпуск');
+});

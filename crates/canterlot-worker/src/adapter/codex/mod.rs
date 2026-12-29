@@ -195,6 +195,7 @@ pub struct CodexAdapter {
     outbox: Outbox,
     limits: LimitTracker,
     broker: Option<Broker>,
+    tool_set: mcp::ToolSet,
     events: VecDeque<AdapterEvent>,
     hold: HeldTools,
     pending_writes: VecDeque<Value>,
@@ -434,6 +435,7 @@ impl CodexAdapter {
             outbox: Outbox::new(),
             limits: LimitTracker::default(),
             broker: None,
+            tool_set: mcp::ToolSet::LimitsOnly,
             events: VecDeque::new(),
             hold: HeldTools::default(),
             pending_writes: VecDeque::new(),
@@ -928,6 +930,10 @@ impl CodexAdapter {
         });
     }
 
+    fn server_instructions(&self) -> &'static str {
+        crate::adapter::canterlot_mcp::mcp::server_instructions(self.tool_set, "codex")
+    }
+
     /// Наблюдение статуса MCP: публикуется только после подтверждения треда и
     /// только для серверов, которые процесс этой сессии действительно держит.
     fn note_mcp_status(&mut self, method: &str, params: &Value) {
@@ -1176,6 +1182,26 @@ impl CodexAdapter {
                 .and_then(Value::as_str)
         {
             self.started_items.remove(id);
+            // Порядок относительно turn/plan/updated
+            // задаёт только поток app-server, а право на запись даёт брокер.
+            if mcp::is_todo(&params["item"])
+                && params["item"]["environmentId"].is_null()
+                && self
+                    .effective
+                    .as_ref()
+                    .is_some_and(|e| params["threadId"] == e.thread_id)
+                && self
+                    .outbox
+                    .active()
+                    .is_some_and(|a| params["turnId"] == a.turn_id)
+                && let Some(items) = self
+                    .broker
+                    .as_ref()
+                    .and_then(|b| b.finish_todo(&params["item"]))
+            {
+                self.events
+                    .push_back(AdapterEvent::TodoUpdated { lane: None, items });
+            }
         }
         match self.translator.as_mut() {
             Some(translator) => translator.feed(method, params),
@@ -1939,6 +1965,9 @@ impl CodexAdapter {
         self.clear_multiple_choice_turn();
         self.proof_echo = None;
         let was_active = self.outbox.on_turn_completed(&turn_id);
+        if was_active && let Some(broker) = &self.broker {
+            broker.end_todo_turn();
+        }
         if let Some(command) = command {
             self.unconfirmed.remove(&command);
         }
@@ -2367,7 +2396,7 @@ impl CodexAdapter {
         let (instructions, composed_inline) = thread::compose_developer_instructions_and_revision(
             &spec.instructions,
             &self.owner,
-            mcp::SERVER_INSTRUCTIONS,
+            self.server_instructions(),
             thread::ChangeNote::None,
             self.dil_hint,
             self.inline_revision,
@@ -2377,7 +2406,7 @@ impl CodexAdapter {
         let (without_inline, _) = thread::compose_developer_instructions_and_revision(
             &spec.instructions,
             &self.owner,
-            mcp::SERVER_INSTRUCTIONS,
+            self.server_instructions(),
             thread::ChangeNote::None,
             self.dil_hint,
             0,
@@ -2867,6 +2896,9 @@ impl CodexAdapter {
         }
         self.outbox.clear_adopted(&active.turn_id);
         self.outbox.on_turn_completed(&active.turn_id);
+        if let Some(broker) = &self.broker {
+            broker.end_todo_turn();
+        }
         self.hold.release_all(&mut self.events);
         self.completed_status.clear();
         self.turn_items.clear();
@@ -3049,7 +3081,7 @@ impl CodexAdapter {
         let (dev, _) = thread::compose_developer_instructions_and_revision(
             &next,
             &self.owner,
-            mcp::SERVER_INSTRUCTIONS,
+            self.server_instructions(),
             thread::change_note(&next),
             self.dil_hint,
             0,
@@ -3137,6 +3169,9 @@ impl CodexAdapter {
 
     /// Остановить текущий app-server и забыть состояние его соединения.
     async fn discard_server(&mut self) {
+        if let Some(broker) = &self.broker {
+            broker.retire_todo_relays();
+        }
         self.reset_catalog_process();
         self.reset_mcp_statuses();
         self.stop_old_server().await;
@@ -3204,7 +3239,7 @@ impl CodexAdapter {
         let dev = thread::compose_developer_instructions(
             &previous,
             &self.owner,
-            mcp::SERVER_INSTRUCTIONS,
+            self.server_instructions(),
             thread::ChangeNote::None,
             self.dil_hint,
         );
@@ -3270,6 +3305,7 @@ impl CodexAdapter {
         if self.isolate_mcp {
             home = home.isolated(mode == InstructionMode::Owner);
         }
+        // AGENTS.md общий с другими запусками, включая боковые чаты.
         let report = home
             .prepare_with(
                 mcp::SERVER_INSTRUCTIONS,
@@ -3360,6 +3396,9 @@ impl CodexAdapter {
         self.contradicted_turn = None;
         self.contradicted_pending_command = None;
         self.clear_multiple_choice_turn();
+        if let (Some(broker), Some(effective)) = (&self.broker, &self.effective) {
+            broker.begin_todo_turn(&effective.thread_id, turn_id);
+        }
         if let Some(translator) = self.translator.as_mut() {
             translator.begin_turn(turn_id, command_id);
         }
@@ -3415,7 +3454,7 @@ impl CodexAdapter {
         let (dev, _) = thread::compose_developer_instructions_and_revision(
             &self.instructions,
             &self.owner,
-            mcp::SERVER_INSTRUCTIONS,
+            self.server_instructions(),
             thread::change_note(&self.instructions),
             self.dil_hint,
             0,
@@ -4109,6 +4148,14 @@ impl Adapter for CodexAdapter {
         true
     }
 
+    fn set_todo_capability(&mut self, enabled: bool) {
+        self.tool_set = if enabled {
+            mcp::ToolSet::Codex
+        } else {
+            mcp::ToolSet::LimitsOnly
+        };
+    }
+
     fn set_multiple_choice_scope(&mut self, conversation_id: Uuid, enabled: bool) {
         let enabled = enabled && !conversation_id.is_nil();
         self.multiple_choice_root_allowed = enabled;
@@ -4284,12 +4331,8 @@ impl Adapter for CodexAdapter {
         self.mode = PermissionMode::parse(&spec.permission_mode)
             .map_err(|_| AdapterError::StartFailed("unknown_permission_mode"))?;
         self.effort = (!spec.effort.is_empty()).then(|| spec.effort.clone());
-        let broker = Broker::bind_with(
-            &self.exec_dir,
-            mcp::ToolSet::for_side(spec.fork.as_ref(), mcp::ToolSet::LimitsOnly),
-            "codex",
-        )
-        .await?;
+        self.tool_set = mcp::ToolSet::for_side(spec.fork.as_ref(), self.tool_set);
+        let broker = Broker::bind_with(&self.exec_dir, self.tool_set, "codex").await?;
         self.broker = Some(broker);
         let relay = self
             .relay_executable
@@ -4459,6 +4502,9 @@ impl Adapter for CodexAdapter {
             return InterruptOutcome::NotApplicable;
         };
         let dynamic_pending = self.requests.has_dynamic_pending();
+        if let Some(broker) = &self.broker {
+            broker.end_todo_turn();
+        }
         let (id, message) = self.rpc.request(
             "turn/interrupt",
             input::interrupt_params(&self.thread_id(), &active.turn_id),

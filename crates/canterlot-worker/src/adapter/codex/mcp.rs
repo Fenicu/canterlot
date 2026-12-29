@@ -300,8 +300,12 @@ fn canonical_status(raw: &str) -> &'static str {
     }
 }
 
+pub(super) fn is_todo(item: &Value) -> bool {
+    item["type"] == "mcpToolCall" && item["server"] == SERVER_NAME && item["tool"] == "todo_write"
+}
+
 pub fn handle_rpc(msg: &Value) -> canterlot_mcp::mcp::McpAction {
-    canterlot_mcp::mcp::handle_rpc_with_provider(msg, ToolSet::LimitsOnly, "codex")
+    canterlot_mcp::mcp::handle_rpc_with_provider(msg, ToolSet::Codex, "codex")
 }
 
 #[cfg(test)]

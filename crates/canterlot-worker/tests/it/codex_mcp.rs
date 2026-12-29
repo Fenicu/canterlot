@@ -1,4 +1,4 @@
-//! MCP canterlot для Codex (plan 2b Task 5): только canterlot_limits, launch -c, статус.
+//! MCP canterlot для Codex: наборы инструментов, флаги запуска и статус.
 
 #![forbid(unsafe_code)]
 
@@ -73,16 +73,27 @@ fn launch_overrides_point_relay_at_exec_socket() {
 
 #[test]
 fn server_instructions_go_to_initialize_and_developer_instructions() {
-    let init = mcp::handle_rpc(&json!({
+    let request = json!({
         "jsonrpc": "2.0",
         "id": 0,
         "method": "initialize",
         "params": {"protocolVersion": "2025-11-25"}
-    }));
+    });
+    let base = canterlot_worker::adapter::canterlot_mcp::mcp::handle_rpc_with_provider(
+        &request,
+        ToolSet::LimitsOnly,
+        "codex",
+    );
+    assert_eq!(
+        base.as_reply().unwrap()["result"]["instructions"],
+        SERVER_INSTRUCTIONS
+    );
+    let init = mcp::handle_rpc(&request);
     let instructions = init.as_reply().expect("init")["result"]["instructions"]
         .as_str()
         .expect("instructions");
-    assert_eq!(instructions, SERVER_INSTRUCTIONS);
+    assert!(instructions.starts_with(SERVER_INSTRUCTIONS));
+    assert!(instructions.contains("todo_write"));
     let lines: Vec<&str> = instructions.lines().collect();
     assert!((10..=15).contains(&lines.len()), "{instructions}");
 
@@ -98,12 +109,12 @@ fn server_instructions_go_to_initialize_and_developer_instructions() {
             title: String::new(),
         },
         &owner,
-        SERVER_INSTRUCTIONS,
+        instructions,
         ChangeNote::None,
         false,
     );
     assert!(dev.starts_with("Owner line."));
-    assert!(dev.ends_with(SERVER_INSTRUCTIONS));
+    assert!(dev.ends_with(instructions));
 }
 
 #[test]
@@ -259,4 +270,98 @@ fn limits_tool_says_a_passed_reset_is_stale() {
         unknown_age,
         "Codex API budget: weekly window: stale data, reset already passed."
     );
+}
+
+#[test]
+fn codex_todo_discovery_and_whole_list_validation() {
+    let list = mcp::handle_rpc(&json!({"id":1,"method":"tools/list"}));
+    let tools = list.as_reply().unwrap()["result"]["tools"]
+        .as_array()
+        .unwrap();
+    let todo = tools
+        .iter()
+        .find(|t| t["name"] == "todo_write")
+        .expect("Codex todo_write");
+    assert_eq!(todo["annotations"]["readOnlyHint"], true);
+    assert_eq!(todo["inputSchema"]["additionalProperties"], false);
+    assert_eq!(todo["inputSchema"]["properties"]["todos"]["maxItems"], 256);
+    assert!(todo["description"].as_str().unwrap().contains("plan_*"));
+    assert!(tools.iter().any(|t| t["name"] == "plan_add"));
+    assert!(!tools.iter().any(|t| t["name"] == "approve"));
+    let call = |arguments: Value| {
+        mcp::handle_rpc(&json!({
+            "id":2,"method":"tools/call","params":{"name":"todo_write","arguments":arguments,
+            "_meta":{"threadId":"main","callId":"step"}}
+        }))
+    };
+    let item = json!({"content":"ш".repeat(2048),"status":"pending"});
+    for args in [
+        json!({"todos":[]}),
+        json!({"todos":[item]}),
+        json!({"todos": vec![json!({"content":"x","status":"completed"}); 256]}),
+    ] {
+        let action = call(args);
+        assert!(
+            matches!(
+                action,
+                canterlot_worker::adapter::canterlot_mcp::mcp::McpAction::Todo { .. }
+            ),
+            "{action:?}"
+        );
+        assert!(!format!("{action:?}").contains("шш"));
+    }
+    for args in [
+        json!(null),
+        json!([]),
+        json!({}),
+        json!({"todos":null}),
+        json!({"todos":{}}),
+        json!({"todos":[],"session_id":"x"}),
+        json!({"todos":[],"execution_id":"x"}),
+        json!({"todos":[],"lane":null}),
+        json!({"todos":[item,{"content":"CANARY","status":"done"}]}),
+        json!({"todos":[{"content":"CANARY","status":"pending","extra":false}]}),
+        json!({"todos":[{"content":false,"status":"pending"}]}),
+        json!({"todos":[{"content":"x","status":0}]}),
+        json!({"todos":[{"content":" \u{85}\t","status":"pending"}]}),
+        json!({"todos":[{"content":"x\0","status":"pending"}]}),
+        json!({"todos":[{"content":"ш".repeat(2049),"status":"pending"}]}),
+        json!({"todos":vec![item;64]}),
+        json!({"todos":vec![json!({"content":"x","status":"completed"});257]}),
+    ] {
+        let action = call(args);
+        assert_eq!(action.as_reply().unwrap()["error"]["code"], -32602);
+        assert!(!format!("{action:?}").contains("CANARY"));
+    }
+}
+
+#[test]
+fn todo_is_absent_outside_the_codex_checklist_scope() {
+    use canterlot_worker::adapter::canterlot_mcp::mcp::handle_rpc_with_provider;
+    for (set, provider) in [
+        (ToolSet::LimitsOnly, "codex"),
+        (ToolSet::Side, "codex"),
+        (ToolSet::ApproveAndLimits, "claude"),
+        (ToolSet::LimitsOnly, "pi"),
+        (ToolSet::LimitsOnly, "opencode"),
+        (ToolSet::Codex, "opencode"),
+    ] {
+        for method in ["initialize", "tools/list"] {
+            let action = handle_rpc_with_provider(&json!({"id":1,"method":method}), set, provider);
+            assert!(
+                !action
+                    .as_reply()
+                    .unwrap()
+                    .to_string()
+                    .contains("todo_write")
+            );
+        }
+        let action = handle_rpc_with_provider(
+            &json!({"id":2,"method":"tools/call",
+            "params":{"name":"todo_write","arguments":{"todos":[]},"_meta":{"threadId":"main","callId":"step"}}}),
+            set,
+            provider,
+        );
+        assert!(action.as_reply().unwrap()["error"].is_object());
+    }
 }

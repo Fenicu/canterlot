@@ -106,6 +106,7 @@ pub enum BrokerEvent {
 /// может быть несколько, у каждого свой ответ и свои вызовы.
 #[derive(Default)]
 struct Gate {
+    todos: super::todo::Calls,
     single: bool,
     live: Option<u64>,
     armed: bool,
@@ -482,6 +483,28 @@ impl Broker {
         self.gate.lock().expect("mcp gate").live.is_some()
     }
 
+    pub(crate) fn begin_todo_turn(&self, thread: &str, turn: &str) {
+        self.gate
+            .lock()
+            .expect("mcp gate")
+            .todos
+            .begin(thread, turn);
+    }
+
+    pub(crate) fn end_todo_turn(&self) {
+        self.gate.lock().expect("mcp gate").todos.end();
+    }
+
+    pub(crate) fn retire_todo_relays(&self) {
+        let mut gate = self.gate.lock().expect("mcp gate");
+        let last = gate.next;
+        gate.todos.retire(last);
+    }
+
+    pub(crate) fn finish_todo(&self, item: &Value) -> Option<Vec<crate::adapter::TodoItem>> {
+        self.gate.lock().expect("mcp gate").todos.finish(item)
+    }
+
     pub async fn next(&mut self) -> BrokerEvent {
         loop {
             match self.events.recv().await {
@@ -623,6 +646,7 @@ impl Broker {
     }
 
     pub async fn shutdown(&mut self) {
+        self.retire_todo_relays();
         let pending = std::mem::take(&mut *self.pending.lock().await);
         for (_request_id, call) in pending {
             let reply = mcp::tool_call_reply(
@@ -687,6 +711,24 @@ async fn serve_conn(
         match mcp::handle_rpc_with_provider(&msg, tool_set, &provider) {
             mcp::McpAction::Reply(reply) => {
                 let _ = write_line(&writer, &reply).await;
+            }
+            mcp::McpAction::Todo { rpc_id, items } => {
+                // relay читает строку без потерь только при корректном UTF-8.
+                let receipt = std::str::from_utf8(&buf).ok().and_then(|_| {
+                    gate.lock().expect("mcp gate").todos.stage(
+                        conn,
+                        &rpc_id,
+                        &msg["params"]["_meta"],
+                        items,
+                    )
+                });
+                let reply = match receipt {
+                    Some(text) => mcp::tool_call_reply(&rpc_id, &Value::String(text)),
+                    None => rpc_error(&rpc_id, "todo_write requires a current main-thread call"),
+                };
+                if write_line(&writer, &reply).await.is_err() {
+                    break;
+                }
             }
             mcp::McpAction::ToolCall {
                 kind,
@@ -819,6 +861,10 @@ async fn serve_conn(
                 });
             }
             mcp::McpAction::Cancelled { request_id } => {
+                gate.lock()
+                    .expect("mcp gate")
+                    .todos
+                    .cancel(conn, Some(&request_id));
                 // Отмена агентского вызова: тихо отбрасываем, поздний итог проигнорируют.
                 if agent_pending
                     .lock()
@@ -843,6 +889,7 @@ async fn serve_conn(
     }
     {
         let mut gate = gate.lock().expect("mcp gate");
+        gate.todos.cancel(conn, None);
         if gate.live == Some(conn) {
             gate.live = None;
         }

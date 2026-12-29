@@ -113,9 +113,96 @@ def subset(spec, value):
     if isinstance(spec,dict):
         return isinstance(value,dict) and all(k in value and subset(v,value[k]) for k,v in spec.items())
     return type(spec) is type(value) and spec==value
+def todo_roundtrip(enabled):
+    import socket, tomllib
+    with socket.socket(socket.AF_UNIX) as ready:
+        ready.connect(str(d/'turn.sock'))
+        assert ready.recv(1) == b''
+    config = tomllib.loads('\n'.join(x for x in sys.argv if x.startswith('mcp_servers.canterlot.')))['mcp_servers']['canterlot']
+    sock = socket.socket(socket.AF_UNIX)
+    sock.connect(config['args'][-1])
+    sock.sendall(('canterlot-relay '+config['env']['CANTERLOT_MCP_SECRET']+'\n').encode())
+    reader = sock.makefile('rb')
+    def send(method, params, rid=None):
+        msg = dict(jsonrpc='2.0', method=method, params=params)
+        if rid is not None: msg['id'] = rid
+        sock.sendall((json.dumps(msg)+'\n').encode())
+        if rid is not None:
+            response = json.loads(reader.readline())
+            assert response['id'] == rid
+            return response
+    init = send('initialize', {'protocolVersion':'2025-11-25'}, 1)
+    assert ('todo_write' in init['result']['instructions']) == enabled
+    send('notifications/initialized', {})
+    tools = send('tools/list', {}, 2)['result']['tools']
+    assert sum(t['name']=='todo_write' for t in tools) == int(enabled)
+    def frame(method, **params):
+        print(json.dumps(dict(method=method, params=params)), flush=True)
+    def write(n, todos, thread='thread-mini', turn='turn-1', cancel=False, fail=False, reject=False):
+        item = dict(type='mcpToolCall', id='check-'+str(n), server='canterlot', tool='todo_write',
+                    status='inProgress', arguments=dict(todos=todos))
+        params = dict(threadId=thread, turnId=turn, item=item)
+        frame('item/started', **params)
+        reply = send('tools/call', dict(name=item['tool'], arguments=item['arguments'],
+                     _meta=dict(threadId=thread, sessionId='thread-mini', callId=item['id'])), n)
+        assert ('error' in reply) == reject
+        if cancel:
+            send('notifications/cancelled', dict(requestId=n))
+            send('ping', {}, 100)
+        item.update(status='failed' if fail or reject else 'completed', result=reply.get('result'))
+        return params
+    def complete(params):
+        frame('item/completed', **params)
+        frame('item/completed', **params)
+    # Codex 0.180.0: id запроса relay и callId элемента app-server различаются.
+    raw = {"jsonrpc":"2.0", "id":73, "method":"tools/call", "params":{
+        "name":"todo_write", "arguments":{"todos":[{"content":"one","status":"in_progress"}]},
+        "_meta":{"threadId":"thread-mini", "sessionId":"thread-mini", "callId":"call_first",
+                 "x-codex-turn-metadata":{"turn_id":"turn-1","codex_version":"0.180.0"}}}}
+    args = raw['params']['arguments']
+    meta = raw['params']['_meta']
+    if enabled:
+        missing = dict(name='todo_write', arguments=args)
+        stale = dict(meta, **{'x-codex-turn-metadata':{'turn_id':'old'}})
+        for rid, params in [('call_first', missing), (71, dict(missing, _meta=stale)),
+                            (72, dict(missing, arguments=dict(args, _meta=meta)))]:
+            assert send('tools/call', params, rid).get('error', {}).get('code') == -32602, rid
+        assert 'result' in send('ping', {}, 74)
+    item = dict(type='mcpToolCall', id='call_first', server='canterlot', tool='todo_write',
+                status='inProgress', arguments=args)
+    first = dict(threadId='thread-mini', turnId='turn-1', item=item)
+    frame('item/started', **first)
+    sock.sendall((json.dumps(raw)+'\n').encode())
+    reply = json.loads(reader.readline())
+    assert reply['id'] == 73 and ('result' in reply) == enabled
+    item.update(status='completed' if enabled else 'failed', result=reply.get('result'))
+    if enabled:
+        complete(dict(first, item=dict(item, id='73', status='failed')))
+        complete(write(4, first['item']['arguments']['todos'], thread='child', reject=True))
+        failed = dict(first['item'], status='failed')
+        complete(dict(first, threadId='child', item=failed))
+        for field in [dict(server='other'), dict(tool='other'), dict(environmentId='foreign')]:
+            complete(dict(first, item=dict(failed, **field)))
+        complete(first)
+        complete(write(5, [], turn='old'))
+        complete(write(6, [], cancel=True))
+        complete(write(7, [], fail=True))
+        complete(write(8, [dict(content='CANARY', status='unknown')], reject=True))
+        frame('turn/plan/updated', threadId='thread-mini', turnId='turn-1',
+              plan=[dict(step='native', status='pending')])
+        late = write(9, [dict(content='old', status='pending')])
+        complete(write(10, [dict(content='one', status='completed'), dict(content='two', status='cancelled')]))
+        complete(late)
+        complete(write(11, []))
+    else:
+        complete(first)
+    # До конца хода соединение живо, как у relay.
+    return sock, reader
 def out(w):
-    global pending_await
+    global pending_await, todo_connection
     dd = data(w)
+    if w.get('dir')=='todo':
+        todo_connection = todo_roundtrip(dd); return
     if w.get('dir')=='await':
         pending_await = dd; return
     if w.get('dir')=='sleep':
@@ -912,6 +999,75 @@ fn completed(item: Value) -> String {
         "item/completed",
         json!({"threadId": "thread-mini", "turnId": "turn-1", "completedAtMs": 1, "item": item}),
     )
+}
+
+#[tokio::test]
+async fn codex_checklist_roundtrip_on_start_and_resume_needs_todo_capability() {
+    use adapter::TodoStatus::{Cancelled, Completed, InProgress, Pending};
+    for (resume, enabled) in [(false, true), (true, true), (true, false)] {
+        let mut lines = if resume {
+            mc_resume_handshake("thread-mini", "synthetic.jsonl")
+        } else {
+            handshake("thread-mini")
+        };
+        lines.extend(turn_exchange(10, "thread-mini", "turn-1"));
+        lines.push(w("todo", json!(enabled)));
+        lines.push(turn_end("thread-mini", "turn-1", "completed"));
+        let mut fake = Fake::new(lines);
+        fake.spec.permission_mode = "read_only".into();
+        if resume {
+            fake.spec.native_conversation_id = Some("thread-mini".into());
+            fake.spec.generation = 2;
+        }
+        fake.adapter.set_todo_capability(enabled);
+        // Письмо в сокет может обогнать чтение turn/start из stdout.
+        let ready = tokio::net::UnixListener::bind(fake.dir.path().join("turn.sock")).unwrap();
+        fake.start().await;
+        let command = fake.start_turn("check").await;
+        drop(
+            tokio::time::timeout(WAIT, ready.accept())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        let events = fake.finish(command).await;
+        fake.close().await;
+        assert_eq!(fake.stdin_log().contains("todo_write"), enabled);
+        let mut updates = Vec::new();
+        for event in &events {
+            match event {
+                AdapterEvent::TodoUpdated { lane, items } => {
+                    assert!(lane.is_none());
+                    updates.push(
+                        items
+                            .iter()
+                            .map(|i| (i.text.as_str(), i.status))
+                            .collect::<Vec<_>>(),
+                    );
+                }
+                AdapterEvent::AgentCall { .. } => panic!("local tool reached the hub"),
+                AdapterEvent::BlockFinal { text, .. } => {
+                    assert!(!text.contains("CANARY"));
+                    assert!(!text.contains("Checklist validated"));
+                    assert!(!text.contains("todos"));
+                }
+                _ => {}
+            }
+        }
+        if enabled {
+            assert_eq!(
+                updates,
+                vec![
+                    vec![("one", InProgress)],
+                    vec![("native", Pending)],
+                    vec![("one", Completed), ("two", Cancelled)],
+                    vec![]
+                ]
+            );
+        } else {
+            assert!(updates.is_empty());
+        }
+    }
 }
 
 // Вывод команды и результат MCP приходят в завершённом элементе целиком, без потоковых
