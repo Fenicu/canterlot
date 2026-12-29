@@ -921,6 +921,10 @@ pub(crate) type DeliveryProbe = Box<dyn FnOnce() + Send>;
 pub(crate) static DELIVERY_PROBE: std::sync::Mutex<Option<DeliveryProbe>> =
     std::sync::Mutex::new(None);
 
+#[cfg(test)]
+pub(crate) static AFTER_FENCE: std::sync::Mutex<Option<DeliveryProbe>> =
+    std::sync::Mutex::new(None);
+
 /// Публикует файл поколения `generation`: забор первым, манифест последним.
 ///
 /// Отказ до записи забора оставляет диск нетронутым; отказ после — убирает
@@ -930,10 +934,6 @@ pub fn deliver(
     request: &SecretDeliver,
     live: &HashSet<Uuid>,
 ) -> Result<Written, Failure> {
-    #[cfg(test)]
-    if let Some(probe) = DELIVERY_PROBE.lock().unwrap().take() {
-        probe();
-    }
     let _operations = operations();
     if storage_disabled(config) {
         return Err(Failure::StorageDisabled);
@@ -986,10 +986,18 @@ pub fn deliver(
 
     // Забор раньше файла: падение между ними не даст доставке воскресить
     // отозванное поколение, а восстановление увидит несовпадение и уберёт файл.
+    #[cfg(test)]
+    if let Some(probe) = DELIVERY_PROBE.lock().unwrap().take() {
+        probe();
+    }
     fence.seen = generation;
     fence.updated_at = now_ms();
     fence.max_expires_at_ms = fence.max_expires_at_ms.max(request.expires_at_ms);
     write_fence(&fences, request_id, &fence)?;
+    #[cfg(test)]
+    if let Some(probe) = AFTER_FENCE.lock().unwrap().take() {
+        probe();
+    }
 
     let dir = match ConversationDir::ensure(&lock.base, &lock.root, conversation_id) {
         Ok(dir) => dir,
