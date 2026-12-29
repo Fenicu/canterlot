@@ -744,12 +744,14 @@ pub async fn sweep(pool: &PgPool, now: DateTime<Utc>) -> Result<(), sqlx::Error>
         ("stop_idle", stop_idle(pool, now).await),
         ("purge_orphans", purge_orphans(pool).await),
     ];
+    let mut first_error = None;
     for (phase, result) in phases {
         if let Err(error) = result {
             tracing::warn!(kind = "side_sweep_failed", phase, error = %crate::dberr::describe(&error), "side chat sweep phase failed");
+            first_error.get_or_insert(error);
         }
     }
-    Ok(())
+    first_error.map_or(Ok(()), Err)
 }
 
 async fn release_waiting(pool: &PgPool) -> Result<(), sqlx::Error> {

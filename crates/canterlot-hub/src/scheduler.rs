@@ -127,7 +127,10 @@ impl From<idempotency::IdempotencyConflict> for ScheduleError {
     }
 }
 
+#[derive(Default)]
 struct Service {
+    expire_failures: crate::notify::ServiceFailures,
+    side_failures: crate::notify::ServiceFailures,
     config: SchedulerConfig,
     notify: Arc<Notify>,
 }
@@ -154,12 +157,7 @@ fn service(pool: &PgPool) -> Arc<Service> {
         .unwrap_or_else(|e| e.into_inner())
         .get(&pool_key(pool))
         .and_then(Weak::upgrade)
-        .unwrap_or_else(|| {
-            Arc::new(Service {
-                config: SchedulerConfig::default(),
-                notify: Arc::new(Notify::new()),
-            })
-        })
+        .unwrap_or_default()
 }
 
 fn validate_key(key: &str) -> Result<(), ScheduleError> {
@@ -640,7 +638,11 @@ impl Scheduler {
             .and_then(Weak::upgrade)
             .map(|s| s.notify.clone())
             .unwrap_or_else(|| Arc::new(Notify::new()));
-        let service = Arc::new(Service { config, notify });
+        let service = Arc::new(Service {
+            config,
+            notify,
+            ..Default::default()
+        });
         services.insert(key, Arc::downgrade(&service));
         Self {
             pool,
@@ -798,8 +800,28 @@ impl Scheduler {
     }
 
     pub async fn tick(&self, now: DateTime<Utc>) -> Result<TickReport, sqlx::Error> {
-        crunch::expire_pending(&self.pool, now).await?;
-        crate::side::sweep(&self.pool, now).await?;
+        // Эти проходы независимы. Ошибка уборки не отменяет приём расписаний,
+        // доставку сообщений и подсчёт сбоев другого прохода.
+        for (step, failures, result) in [
+            (
+                "expire_pending",
+                &self.service.expire_failures,
+                crunch::expire_pending(&self.pool, now).await,
+            ),
+            (
+                "side_sweep",
+                &self.service.side_failures,
+                crate::side::sweep(&self.pool, now).await,
+            ),
+        ] {
+            match result {
+                Ok(()) => failures.reset(),
+                Err(error) => {
+                    tracing::warn!(kind = "scheduler_sweep_failed", step, error = %crate::dberr::describe(&error), "scheduler sweep failed; the tick goes on");
+                    failures.record(&self.pool, step).await;
+                }
+            }
+        }
         // Отчёты рутин: собрать ответы закончивших копий, оборвать зависшие, убрать копии.
         // Сбой отчётов не должен лишать тик заявления расписаний и обычных заданий.
         if let Err(error) = crate::routines::sweep(&self.pool, now).await {

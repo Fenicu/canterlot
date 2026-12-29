@@ -9,7 +9,10 @@
 
 use std::{
     collections::VecDeque,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -994,6 +997,51 @@ fn cloud_alert_text(payload: &Value) -> Option<(String, String)> {
     })
 }
 
+/// Одна серия сбоев одной службы. После второго сбоя владелец получает
+/// предупреждение через существующую очередь инфраструктурных оповещений.
+/// В базе остаются только статический код и имя службы, без текста ошибки.
+#[derive(Default)]
+pub(crate) struct ServiceFailures(AtomicU32);
+
+impl ServiceFailures {
+    pub fn reset(&self) {
+        self.0.store(0, Ordering::Relaxed);
+    }
+
+    pub async fn record(&self, pool: &PgPool, service: &'static str) {
+        let count = self.0.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        tracing::warn!(
+            kind = "service_failure",
+            service,
+            count,
+            "background operation failed"
+        );
+        if count != 2 {
+            return;
+        }
+        // Смена лидера не должна засыпать владельца повторами одного предупреждения.
+        let slot = Utc::now().timestamp().div_euclid(1800);
+        let key = format!("service_failure:{service}:{slot}");
+        let payload = json!({"code":"service_failure","service":service});
+        let enqueue = enqueue_auth(pool, KIND_CLOUD_ALERT, &key, &payload);
+        match tokio::time::timeout(Duration::from_secs(1), enqueue).await {
+            Ok(Ok(_)) => return,
+            Ok(Err(error)) => {
+                tracing::warn!(kind="service_alert_failed", service, error=%crate::dberr::describe(&error), "cannot queue owner alert")
+            }
+            Err(_) => tracing::warn!(
+                kind = "service_alert_timeout",
+                service,
+                "owner alert timed out"
+            ),
+        }
+        // Недоступность самой очереди не должна гасить дальнейшие попытки.
+        let _ = self
+            .0
+            .compare_exchange(2, 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+}
+
 /// Денежный пуш владельцу: ставится в очередь, если пуши включены. Ключ уникален: повторный
 /// вызов с тем же ключом пуш не повторяет; для повторов каждые 30 минут вызывающая сторона
 /// кладёт в ключ номер слота.
@@ -1476,6 +1524,18 @@ async fn compose_auth(
             (
                 format!("Расписание «{}» не запустилось", clip(name, TITLE_CHARS)),
                 format!("Причина: {}.", schedule_failure_text(reason)),
+                PRIORITY_FAILURE,
+            )
+        }
+        KIND_CLOUD_ALERT if row.payload["code"] == "service_failure" => {
+            let Some(service) = row.payload["service"].as_str() else {
+                return Ok(None);
+            };
+            (
+                "Повторный сбой фоновой службы".to_owned(),
+                format!(
+                    "Служба {service} в хабе несколько раз завершила работу с ошибкой. Хаб повторит попытку."
+                ),
                 PRIORITY_FAILURE,
             )
         }
