@@ -74,7 +74,7 @@ impl LoginState {
         }
     }
 
-    fn terminal(state: &'static str, reason: &'static str) -> Self {
+    pub(crate) fn terminal(state: &'static str, reason: &'static str) -> Self {
         Self {
             state,
             url: String::new(),
@@ -109,9 +109,23 @@ pub struct Login {
 #[derive(Default)]
 struct Shared {
     running: Option<Running>,
+    attempts: usize,
     /// Последнее состояние попытки: его переотправляет новое соединение.
     current: Option<Update>,
-    subscribers: Vec<mpsc::UnboundedSender<Update>>,
+    // Запоздалый повтор старого запроса не должен отменять его замену.
+    // Сохраняем только исходы без ссылки и кода устройства.
+    recent: std::collections::VecDeque<Update>,
+    subscribers: Vec<mpsc::Sender<Update>>,
+}
+
+impl Shared {
+    fn state(&self, id: &str) -> Option<&LoginState> {
+        self.current
+            .iter()
+            .chain(&self.recent)
+            .find(|update| update.request_id == id)
+            .map(|update| &update.state)
+    }
 }
 
 struct Running {
@@ -123,8 +137,10 @@ struct Running {
 
 /// Чем кончился запрос на новую попытку.
 pub enum Started {
-    /// Попытка с этим запросом уже идёт; состояние — последнее, что она сообщила.
+    /// Попытка с этим запросом уже принята, возвращаем её последнее состояние.
     Running(Option<LoginState>),
+    /// Замена уже ждёт остановки сервера или нет места для её ответов.
+    Busy,
     /// Открыта новая попытка; состояние придёт обновлением.
     Started,
 }
@@ -133,7 +149,7 @@ pub enum Started {
 pub struct Connection {
     /// Последнее состояние попытки: новое соединение переотправляет его хабу.
     pub current: Option<Update>,
-    updates: mpsc::UnboundedReceiver<Update>,
+    updates: mpsc::Receiver<Update>,
 }
 
 impl Connection {
@@ -166,8 +182,9 @@ impl Login {
 
     /// Подписка на попытку. Соединение забирает последнее состояние и все следующие.
     pub fn connect(&self) -> Connection {
-        let (sender, updates) = mpsc::unbounded_channel();
+        let (sender, updates) = mpsc::channel(16);
         let mut shared = self.shared.lock().expect("login lock");
+        shared.subscribers.retain(|tx| !tx.is_closed());
         shared.subscribers.push(sender);
         let current = shared.current.clone();
         drop(shared);
@@ -182,13 +199,40 @@ impl Login {
         cfg: OpenCodeConfig,
         data_dir: PathBuf,
     ) -> Started {
+        self.request_if_ready(request_id, cfg, data_dir, true)
+    }
+
+    pub(crate) fn request_if_ready(
+        self: &Arc<Self>,
+        request_id: &str,
+        cfg: OpenCodeConfig,
+        data_dir: PathBuf,
+        ready: bool,
+    ) -> Started {
         let mut shared = self.shared.lock().expect("login lock");
-        if let Some(running) = &shared.running
-            && running.request_id == request_id
-        {
-            let state = shared.current.as_ref().map(|update| update.state.clone());
-            return Started::Running(state);
+        if let Some(state) = shared.state(request_id) {
+            return Started::Running(Some(state.clone()));
         }
+        if shared
+            .running
+            .as_ref()
+            .is_some_and(|running| running.request_id == request_id)
+        {
+            return Started::Running(None);
+        }
+        // Одновременно живут сервер и максимум одна его замена. Под блокировкой
+        // оставляем место для pending и одного исхода. После replace обновления
+        // старой попытки отсечёт publish, даже если сервер ещё завершается.
+        if !ready
+            || shared.attempts >= 2
+            || shared
+                .subscribers
+                .iter()
+                .any(|tx| !tx.is_closed() && tx.capacity() < 2)
+        {
+            return Started::Busy;
+        }
+        shared.attempts += 1;
         let (cancel, cancel_rx) = watch::channel(false);
         let finished = Arc::new(tokio::sync::Notify::new());
         let previous = shared.running.replace(Running {
@@ -196,7 +240,12 @@ impl Login {
             cancel,
             finished: finished.clone(),
         });
-        shared.current = None;
+        if let Some(update) = shared.current.take()
+            && update.state.state != "pending"
+        {
+            shared.recent.push_front(update);
+            shared.recent.truncate(16);
+        }
         drop(shared);
         let login = Arc::clone(self);
         let id = request_id.to_owned();
@@ -230,11 +279,24 @@ impl Login {
 
     /// Отменить идущую попытку с этим запросом; исход она сообщит сама.
     pub fn cancel(&self, request_id: &str) -> bool {
+        self.cancel_or_reply(request_id).is_none()
+    }
+
+    pub(crate) fn cancel_or_reply(&self, request_id: &str) -> Option<LoginState> {
         let shared = self.shared.lock().expect("login lock");
-        match &shared.running {
-            Some(running) if running.request_id == request_id => running.cancel.send(true).is_ok(),
-            _ => false,
+        if let Some(state) = shared.state(request_id)
+            && state.state != "pending"
+        {
+            return Some(state.clone());
         }
+        if let Some(running) = &shared.running
+            && running.request_id == request_id
+        {
+            // Канал отмены может уже закрыться, пока исход ещё идёт из задачи.
+            let _ = running.cancel.send(true);
+            return None;
+        }
+        Some(LoginState::terminal("cancelled", "cancelled"))
     }
 
     fn publish(&self, request_id: &str, state: LoginState) {
@@ -261,11 +323,12 @@ impl Login {
         shared.current = Some(update.clone());
         shared
             .subscribers
-            .retain(|sender| sender.send(update.clone()).is_ok());
+            .retain(|sender| sender.try_send(update.clone()).is_ok());
     }
 
     fn finish(&self, request_id: &str) {
         let mut shared = self.shared.lock().expect("login lock");
+        shared.attempts -= 1;
         if shared
             .running
             .as_ref()
@@ -681,6 +744,28 @@ async fn attempt(
     .await;
     stop_and_wait(proc).await;
     state
+}
+
+#[cfg(all(test, feature = "fault-injection"))]
+impl Login {
+    // Без процесса и сети. Тест управляет моментом появления исхода у подписчиков.
+    pub(crate) fn begin_test_attempt(&self, id: &str) -> watch::Receiver<bool> {
+        let (cancel, rx) = watch::channel(false);
+        let mut shared = self.shared.lock().unwrap();
+        assert!(shared.running.is_none());
+        shared.attempts += 1;
+        shared.running = Some(Running {
+            request_id: id.into(),
+            cancel,
+            finished: Arc::default(),
+        });
+        rx
+    }
+
+    pub(crate) fn complete_test_attempt(&self, id: &str) {
+        self.publish(id, LoginState::complete("synthetic".into()));
+        self.finish(id);
+    }
 }
 
 #[cfg(test)]

@@ -1248,6 +1248,7 @@ struct Resend {
 }
 
 struct ResendSetup {
+    late_lost: Option<(Uuid, u64)>,
     sj_ack: bool,
     pilot: bool,
     cursors: HashMap<Uuid, u64>,
@@ -1281,6 +1282,16 @@ impl Resend {
             .iter()
             .map(|(journal, lost)| manager.test_actor(*journal, *lost))
             .collect();
+        if let Some((id, acked)) = setup.late_lost {
+            let shared = manager.shared();
+            let mut infos = shared.infos.lock().unwrap();
+            let info = infos
+                .values_mut()
+                .find(|i| i.sj_journal_id == Some(id))
+                .unwrap();
+            info.acked_seq = acked;
+            info.last_seq = acked + 2;
+        }
         let diagnostics = JournalDiagnostics::default();
         if let Some(journal) = setup.parked {
             diagnostics.withheld(journal);
@@ -1400,6 +1411,7 @@ fn records(range: std::ops::RangeInclusive<u64>) -> Vec<JournalRecord> {
 
 fn setup(cursors: &[(Uuid, u64)], actors: &[(Uuid, bool)]) -> ResendSetup {
     ResendSetup {
+        late_lost: None,
         sj_ack: true,
         pilot: true,
         cursors: cursors.iter().copied().collect(),
@@ -1543,6 +1555,24 @@ async fn withheld_records_get_no_answer_but_committed_ones_do() {
         actors[0].signals(),
         [TestSignal::Ack(3)],
         "committed anyway"
+    );
+    bench.close().await;
+}
+
+#[tokio::test]
+async fn omitted_lost_cursor_uses_confirmed_progress_for_the_new_data_window() {
+    let journal = Uuid::now_v7();
+    let (mut bench, mut actors) = Resend::start(ResendSetup {
+        late_lost: Some((journal, 7)),
+        ..setup(&[], &[(journal, true)])
+    })
+    .await;
+    bench.relay(journal, records(8..=9)).await;
+    let sent = seqs(&bench.settle().await);
+    assert_eq!(sent, [8, 9]);
+    assert_eq!(
+        signals_after_ack(&mut actors[0]).await,
+        [TestSignal::Ack(9)]
     );
     bench.close().await;
 }

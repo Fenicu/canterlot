@@ -102,6 +102,30 @@ impl IngestError {
     }
 }
 
+// При преобразовании ошибки в IngestError теряется SQLSTATE. Сохраняем
+// только безопасное описание на время обработки одного задания потока.
+// Отмена и смена задания уничтожают его вместе с областью текущего вызова.
+tokio::task_local! {
+    static INGEST_DATABASE: std::cell::Cell<Option<String>>;
+}
+
+pub(crate) async fn with_database_diagnostic<F: std::future::Future>(
+    operation: F,
+) -> (F::Output, Option<String>) {
+    INGEST_DATABASE
+        .scope(std::cell::Cell::new(None), async {
+            let result = operation.await;
+            (result, INGEST_DATABASE.with(std::cell::Cell::take))
+        })
+        .await
+}
+
+fn note_database(error: &sqlx::Error) {
+    let _ = INGEST_DATABASE.try_with(|slot| {
+        slot.set(Some(crate::dberr::summary(error).to_string()));
+    });
+}
+
 impl From<sqlx::Error> for IngestError {
     fn from(error: sqlx::Error) -> Self {
         if let sqlx::Error::Protocol(message) = &error
@@ -112,6 +136,7 @@ impl From<sqlx::Error> for IngestError {
         {
             return Self::Busy;
         }
+        note_database(&error);
         if crate::dberr::describe(&error).is_rejected_value() {
             Self::RejectedValue
         } else {
@@ -5526,6 +5551,7 @@ impl Ingest {
             .bind(machine_id)
             .fetch_one(&self.pool)
             .await
+            .inspect_err(note_database)
             .map_err(|_| tonic::Status::internal("machine_report_database"))?;
         let negotiated = match &origin {
             crate::machine_info::ReportOrigin::Control { registry, link } => {
@@ -5546,6 +5572,7 @@ impl Ingest {
             origin,
         )
         .await
+        .inspect_err(note_database)
         .map_err(|_| tonic::Status::internal("machine_report_database"))?;
         // Смена метки учётной записи сняла удержания: очереди этих разговоров снова идут.
         if let Some(dispatcher) = &self.dispatcher {

@@ -91,7 +91,7 @@ pub(super) fn closed_reason(exec_dir: &Path) -> Option<String> {
 struct Drain {
     journal: ReadOnlyJournal,
     journal_id: Uuid,
-    next: u64,
+    confirmed: u64,
     inflight: Option<u64>,
 }
 
@@ -433,7 +433,8 @@ impl Watch {
                     }
                     Some(Msg::Command(command)) => self.on_command(command).await?,
                     Some(Msg::SjAck(up_to)) => self.on_ack(up_to).await?,
-                    Some(Msg::Replay(committed)) => self.restart_from(committed).await?,
+                    // Запрос повтора описывает окно отправителя, а не квитанцию.
+                    Some(Msg::Replay(_)) => self.restart().await?,
                     Some(_) => {}
                     None => return Ok(()),
                 },
@@ -602,7 +603,7 @@ impl Watch {
         self.drain = Some(Drain {
             journal,
             journal_id,
-            next: acked + 1,
+            confirmed: acked,
             inflight: None,
         });
         self.on_hub().await
@@ -610,27 +611,29 @@ impl Watch {
 
     /// Новая сессия хаба называет свою точку продолжения; без сессии ждём её.
     async fn on_hub(&mut self) -> Result<(), ExecError> {
-        let Some(journal_id) = self.drain.as_ref().map(|drain| drain.journal_id) else {
+        let Some(drain) = &mut self.drain else {
             return Ok(());
         };
         let Some(map) = self.hub_rx.borrow_and_update().clone() else {
             return Ok(());
         };
-        let committed = map.get(&journal_id).copied();
-        let acked = self
-            .drain
-            .as_ref()
-            .map_or(0, |drain| drain.next.saturating_sub(1));
-        self.restart_from(committed.unwrap_or(acked)).await
+        // Снимок мог быть собран до объявления журнала. Очистка канала
+        // при перепривязке в таком случае уничтожила и первый пакет.
+        if let Some(&committed) = map.get(&drain.journal_id) {
+            drain.confirmed = committed;
+            self.shared.with_info(self.id, |info| {
+                info.acked_seq = info.acked_seq.max(committed)
+            });
+        }
+        self.restart().await
     }
 
-    async fn restart_from(&mut self, committed: u64) -> Result<(), ExecError> {
+    async fn restart(&mut self) -> Result<(), ExecError> {
         self.outbox.clear();
         let Some(drain) = &mut self.drain else {
             return Ok(());
         };
         drain.inflight = None;
-        drain.next = committed + 1;
         self.send_next().await
     }
 
@@ -638,13 +641,16 @@ impl Watch {
         let Some(drain) = &mut self.drain else {
             return Ok(());
         };
-        let acked = drain.inflight.is_some_and(|last| last <= up_to);
-        if acked {
-            drain.inflight = None;
-            drain.next = drain.next.max(up_to + 1);
+        // Data может разделить пакет. Промежуточная квитанция сохраняет
+        // прогресс, но не открывает окно следующему пакету.
+        if up_to > drain.confirmed && up_to <= drain.journal.last_seq() {
+            drain.confirmed = up_to;
             self.shared
                 .with_info(self.id, |info| info.acked_seq = info.acked_seq.max(up_to));
-            self.send_next().await?;
+            if drain.inflight.is_some_and(|last| last <= up_to) {
+                drain.inflight = None;
+                self.send_next().await?;
+            }
         }
         Ok(())
     }
@@ -657,10 +663,10 @@ impl Watch {
             return Ok(());
         }
         let last_seq = drain.journal.last_seq();
-        if drain.next > last_seq {
+        if drain.confirmed >= last_seq {
             return self.finish().await;
         }
-        let from = drain.next.max(drain.journal.first_seq());
+        let from = (drain.confirmed + 1).max(drain.journal.first_seq());
         let records = match read_batch(&drain.journal, drain.journal_id, from) {
             Ok(records) if !records.is_empty() => records,
             _ => {
@@ -670,7 +676,6 @@ impl Watch {
             }
         };
         let last = records.last().map_or(from, |record| record.seq);
-        drain.next = last + 1;
         drain.inflight = Some(last);
         let journal_id = drain.journal_id;
         manager::store_relayed(&self.shared, self.id, self.record.generation, &records).await?;
@@ -828,6 +833,141 @@ mod tests {
     /// Печать живёт в файле, а не только в памяти прошлого запуска: после рестарта
     /// объявление потерянного журнала снова помечает его запечатанным, иначе сессия
     /// приняла бы больший курсор хаба за расхождение и уронила воркер.
+    async fn omitted_snapshot(previous: u64, explicit: Option<u64>, partial: bool) {
+        use crate::{exec::ExecutionManager, session_store::StoreThread, store::WorkerStore};
+        use canterlot_journal::{JournalId, JournalOptions};
+
+        let root = tempfile::tempdir().unwrap();
+        let store = WorkerStore::open(&root.path().join("store")).unwrap();
+        let (sender, mut relay) = mpsc::channel(1);
+        let journal_id = Uuid::now_v7();
+        let end = previous + 2;
+        let dir = root.path().join("exec");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut journal = Journal::create(
+            &dir.join("sj"),
+            JournalId(journal_id),
+            JournalOptions::default(),
+        )
+        .unwrap();
+        let body = RecordBody {
+            body: Some(Body::BlockDelta(Default::default())),
+        }
+        .encode_to_vec();
+        journal
+            .append_batch(&vec![body.as_slice(); end as usize])
+            .unwrap();
+        drop(journal);
+
+        let thread = StoreThread::new(store);
+        let manager = ExecutionManager::new_with_runtime_dir(
+            Default::default(),
+            thread.client(),
+            sender.clone(),
+            Some(root.path().join("runtime")),
+        );
+        let shared = manager.shared();
+        let snapshot = std::collections::HashMap::new();
+        assert!(manager.journal_cursors().is_empty());
+        manager.on_hub_session(snapshot.clone());
+        let _actor = manager.test_actor(journal_id, true);
+        let id = *shared.infos.lock().unwrap().keys().next().unwrap();
+        let record = Ownership {
+            execution_id: id.to_string(),
+            generation: 1,
+            phase: OwnershipPhase::Attached as i32,
+            exec_dir: dir.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let saved = record.clone();
+        thread
+            .call(move |slot| {
+                open(slot)?.update_ownership(saved)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let (_tx, rx) = mpsc::unbounded_channel();
+        let mut watcher = Watch::new(&shared, id, record, rx, Some(SUPERVISOR_DIED));
+        watcher.start_drain().await.unwrap();
+        if previous != 0 {
+            let first = watcher.outbox.pop_front().unwrap();
+            assert_eq!(first.records.last().unwrap().seq, previous);
+            watcher.on_ack(previous).await.unwrap();
+        }
+        let queued = watcher.outbox.pop_front().unwrap();
+        assert_eq!(queued.records[0].seq, previous + 1);
+        sender.send(queued).await.unwrap();
+        // Между сбором курсоров и публикацией новой сессии наблюдатель
+        // успел передать пакет. При перепривязке Data очищает этот канал.
+        assert_eq!(relay.len(), 1);
+        if partial {
+            // Отправитель Data может разделить пакет наблюдателя.
+            watcher.on_ack(previous + 1).await.unwrap();
+            assert!(!watcher.done && watcher.outbox.is_empty());
+        }
+        let mut snapshot = snapshot;
+        if let Some(committed) = explicit {
+            snapshot.insert(journal_id, committed);
+        }
+        manager.reset_data_relay(&mut relay, &snapshot, true);
+        assert!(relay.try_recv().is_err());
+        watcher.on_hub().await.unwrap();
+        if explicit != Some(end) {
+            assert!(!watcher.done, "unacknowledged journal released");
+            assert_eq!(watcher.outbox.len(), 1);
+            let resumed = watcher.outbox.pop_front().unwrap();
+            assert_eq!(
+                resumed.records[0].seq,
+                explicit.unwrap_or(previous + u64::from(partial)) + 1
+            );
+            assert_eq!(resumed.records.last().unwrap().seq, end);
+            watcher.on_ack(previous).await.unwrap();
+            assert!(!watcher.done && watcher.outbox.is_empty());
+            watcher.on_ack(end).await.unwrap();
+        }
+        assert!(watcher.done);
+        watcher.on_ack(end).await.unwrap();
+        assert!(watcher.outbox.is_empty());
+        let (phase, count) = thread
+            .call(move |slot| {
+                let store = open(slot)?;
+                Ok((
+                    store.ownership().get(id).unwrap().phase,
+                    store.cj_last_seq(),
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(phase, OwnershipPhase::Released as i32);
+        assert_eq!(count, 1);
+        drop(watcher);
+        drop(shared);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn omitted_lost_cursor_replays_first_queued_batch() {
+        omitted_snapshot(0, None, false).await;
+    }
+
+    #[tokio::test]
+    async fn omitted_lost_cursor_preserves_the_previous_ack() {
+        omitted_snapshot(MAX_SJ_BATCH_RECORDS as u64, None, false).await;
+    }
+
+    #[tokio::test]
+    async fn omitted_lost_cursor_preserves_partial_batch_ack() {
+        omitted_snapshot(0, None, true).await;
+    }
+
+    #[tokio::test]
+    async fn explicit_lost_cursor_controls_partial_replay_and_release() {
+        omitted_snapshot(0, Some(1), false).await;
+        omitted_snapshot(0, Some(2), false).await;
+    }
+
     #[tokio::test]
     async fn announcing_a_sealed_lost_journal_marks_it_sealed_after_a_restart() {
         use crate::{exec::ExecutionManager, session_store::StoreThread, store::WorkerStore};

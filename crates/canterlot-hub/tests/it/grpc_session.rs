@@ -2537,3 +2537,217 @@ async fn readiness_delivery_orders_raw_copies_stop_renewal_and_cancellation() {
         previous = Some(delivery);
     }
 }
+
+#[tokio::test]
+async fn control_for_180_worker_filters_unnegotiated_frames_before_handoff() {
+    use control_down::Msg as Down;
+    let pool = canterlot_hub::testkit::db().await;
+    let host = Host::start(pool, timers()).await;
+    // 1.80.x разрывает соединение на незнакомой просьбе. Имитируем
+    // запоздавшие сообщения, минуя проверку у их отправителей.
+    let (tx, mut control) = host
+        .control(readiness_hello(&host, &["path_probe_v1"]))
+        .await;
+    assert_eq!(accepted(&mut control).await.capabilities, ["path_probe_v1"]);
+    let sender = host
+        .registry
+        .command_sender(host.machine.machine_id)
+        .unwrap();
+    let probe = ProbePath {
+        request_id: Uuid::now_v7().to_string(),
+        path: "/srv/example".into(),
+        ..Default::default()
+    };
+    let command = Command {
+        command_id: Uuid::now_v7().to_string(),
+        kind: Some(command::Kind::CancelInput(CancelInput::default())),
+        ..Default::default()
+    };
+    for frame in [
+        Down::RequestOpencodeCatalog(RequestOpenCodeCatalog {
+            request_id: Uuid::now_v7().to_string(),
+            ..Default::default()
+        }),
+        Down::OpencodeCatalogSetting(Default::default()),
+        Down::PollLimits(Default::default()),
+        Down::LimitsSnapshot(Default::default()),
+        Down::SuggestWorkdirs(Default::default()),
+        Down::ReadOwner(Default::default()),
+        Down::ListClaudeHistories(Default::default()),
+        Down::SecretDeliver(Default::default()),
+        Down::SchedulePrecheck(Default::default()),
+        Down::RunnersAssigned(Default::default()),
+        Down::RunnerToken(Default::default()),
+        Down::RunnerTokenRefused(Default::default()),
+        Down::OwnerJobAccepted(Default::default()),
+        Down::OwnerJobRefused(Default::default()),
+        Down::WriteOwner(Default::default()),
+        Down::ProjectInstructions(Default::default()),
+        Down::RequestMcpServers(Default::default()),
+        Down::McpConfig(Default::default()),
+        Down::RequestOpencodeLogin(Default::default()),
+        Down::CancelOpencodeLogin(Default::default()),
+        Down::RequestSessionCatalog(Default::default()),
+        Down::GoUsagePoll(Default::default()),
+        Down::GoLegacySuppression(Default::default()),
+        Down::GoLegacyDrain(Default::default()),
+        Down::GoNativeInputProbe(Default::default()),
+        Down::GoNativeInputDelivery(Default::default()),
+        Down::GoNativeInputReconcileRequest(Default::default()),
+        Down::ProbePath(probe.clone()),
+        Down::Command(command.clone()),
+    ] {
+        send(&sender, ControlDown { msg: Some(frame) }).await;
+    }
+    assert!(matches!(next(&mut control).await.msg, Some(Down::ProbePath(seen)) if seen == probe));
+    assert!(matches!(next(&mut control).await.msg, Some(Down::Command(seen)) if seen == command));
+    heartbeat(&tx, &mut control, 1).await;
+}
+
+#[derive(Clone, Default)]
+struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+impl std::io::Write for Capture {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(data);
+        Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[tokio::test]
+async fn control_admission_database_error_has_safe_correlation_site_and_sqlstate() {
+    let pool = canterlot_hub::testkit::db().await;
+    let host = Host::start(pool.clone(), timers()).await;
+    sqlx::raw_sql("create function fail_control_bind() returns trigger language plpgsql as $$
+        begin raise exception using message='private-db-value', detail='private-db-detail', errcode='23514', constraint='private-constraint'; end $$;
+        create trigger fail_control_bind before update of cj_journal_id on machines
+        for each row execute function fail_control_bind();")
+        .execute(&pool).await.unwrap();
+    let buffer = Capture::default();
+    let writer = buffer.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let hello = readiness_hello(&host, &[]);
+    let connection = hello.connection_id.clone();
+    let (_tx, mut control) = host.control(hello).await;
+    let status = timeout(WAIT, control.message()).await.unwrap().unwrap_err();
+    assert_eq!(status.code(), Code::Internal);
+    assert!(!format!("{status:?}").contains("private-"));
+    let correlation = status
+        .metadata()
+        .get("x-correlation-id")
+        .expect("correlation trailer")
+        .to_str()
+        .unwrap();
+    assert!(!Uuid::parse_str(correlation).unwrap().is_nil());
+    let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    assert!(!log.contains("private-"));
+    assert!(log.lines().any(|line| line.contains("control_bind_journal")
+        && line.contains("23514")
+        && line.contains(correlation)
+        && line.contains(&connection)));
+    assert!(!host.registry.is_reconciled(host.machine.machine_id));
+}
+
+async fn lane_error(pool: PgPool, site: &str) {
+    let host = Host::start(pool.clone(), timers()).await;
+    let buffer = Capture::default();
+    let writer = buffer.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let hello = readiness_hello(&host, &["exec_v1", "pilot_v1"]);
+    let connection = hello.connection_id.clone();
+    let journal_id = hello.cj_journal_id.clone();
+    let (tx, mut control) = host.control(hello).await;
+    accepted(&mut control).await;
+    let (ddl, msg, code) = match site {
+        "control_machine_report_commit" => (
+            "create trigger fault before update of reported_at on machines for each row execute function lane_failure()",
+            control_up::Msg::MachineReport(MachineReport {
+                worker_version: "private-version".into(),
+                ..Default::default()
+            }),
+            "23514",
+        ),
+        "control_reconcile" => (
+            "alter table queue_state rename to private_queue",
+            control_up::Msg::ReconcileReport(ReconcileReport::default()),
+            "42P01",
+        ),
+        "control_cj_ingest" => (
+            "create trigger fault before insert on journal_cursors for each row execute function lane_failure()",
+            control_up::Msg::CjRecords(JournalRecords {
+                journal_id,
+                records: vec![JournalRecord {
+                    seq: 1,
+                    body: Some(RecordBody {
+                        body: Some(record_body::Body::CommandStored(CommandStored {
+                            command_id: Uuid::now_v7().to_string(),
+                            ..Default::default()
+                        })),
+                    }),
+                }],
+            }),
+            "23514",
+        ),
+        _ => unreachable!(),
+    };
+    sqlx::raw_sql("create function lane_failure() returns trigger language plpgsql as $$
+        begin raise exception using message='private-db-value', detail='private-db-detail', errcode='23514', constraint='private-constraint'; end $$;")
+        .execute(&pool).await.unwrap();
+    sqlx::raw_sql(ddl).execute(&pool).await.unwrap();
+    send(&tx, ControlUp { msg: Some(msg) }).await;
+    let status = timeout(WAIT, control.message()).await.unwrap().unwrap_err();
+    assert_eq!(status.code(), Code::Internal);
+    assert!(!format!("{status:?}").contains("private-"));
+    let id = status
+        .metadata()
+        .get("x-correlation-id")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(!Uuid::parse_str(id).unwrap().is_nil());
+    let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    assert!(!log.contains("private-"));
+    let matched: Vec<_> = log
+        .lines()
+        .filter(|l| l.contains(id) && l.contains(&connection))
+        .collect();
+    assert!(
+        matched.iter().any(|l| l.contains(site)),
+        "wrong site for {site}"
+    );
+    assert!(
+        matched.iter().any(|l| l.contains(site) && l.contains(code)),
+        "missing SQLSTATE for {site}"
+    );
+    assert!(!host.registry.is_reconciled(host.machine.machine_id));
+}
+
+#[tokio::test]
+async fn ingest_lane_machine_report_failure() {
+    let pool = canterlot_hub::testkit::db().await;
+    lane_error(pool, "control_machine_report_commit").await;
+}
+
+#[tokio::test]
+async fn ingest_lane_reconciliation_failure() {
+    let pool = canterlot_hub::testkit::db().await;
+    lane_error(pool, "control_reconcile").await;
+}
+
+#[tokio::test]
+async fn ingest_lane_journal_failure() {
+    let pool = canterlot_hub::testkit::db().await;
+    lane_error(pool, "control_cj_ingest").await;
+}

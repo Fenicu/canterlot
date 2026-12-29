@@ -5,7 +5,6 @@ use uuid::Uuid;
 use super::{
     HubGrpc, IngestLane, ReplyStream,
     auth::{self, AuthenticatedMachine},
-    checked,
 };
 use crate::go_native_approval::compact::{self as native_compact, DequeueDecision};
 use crate::go_usage::legacy_drain::shutdown;
@@ -23,6 +22,68 @@ fn accepted_secret_v2(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid) ->
                 .iter()
                 .any(|capability| capability == crate::session::CAPABILITY_SECRET_REQUESTS_V2)
         })
+}
+
+/// Последняя проверка очереди перед выдачей. У 1.80.x несогласованная
+/// просьба обрывает Control. Команды проходят собственный допуск и учёт
+/// outbox, а приватные кадры требуют ещё и проверки билета в цикле.
+fn compatible_with_worker(frame: &control_down::Msg, caps: &[String]) -> bool {
+    use crate::session::*;
+    use canterlot_proto::limits::{
+        CAPABILITY_GO_LEGACY_SHUTDOWN_V1, CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1,
+    };
+    use control_down::Msg as Down;
+
+    let has = |name: &str| caps.iter().any(|cap| cap == name);
+    match frame {
+        Down::Command(_) => true,
+        // Эти кадры выдаёт сам поток, вне очереди.
+        Down::HelloReply(_) | Down::CjAck(_) | Down::HeartbeatAck(_) => false,
+        Down::PollLimits(_) | Down::LimitsSnapshot(_) => has(CAPABILITY_PILOT_V1),
+        Down::SuggestWorkdirs(_) => has(CAPABILITY_WORKDIR_SUGGEST_V1),
+        Down::ReadOwner(_) => has(CAPABILITY_OWNER_INSTRUCTIONS_V1),
+        Down::ListClaudeHistories(_) => has(CAPABILITY_CLAUDE_HISTORIES_V1),
+        Down::ProbePath(_) => has(CAPABILITY_PATH_PROBE_V1),
+        Down::SecretDeliver(_) => has(CAPABILITY_SECRET_REQUESTS_V2),
+        Down::SchedulePrecheck(_) => has(CAPABILITY_SCHEDULE_PRECHECK_V1),
+        Down::RunnersAssigned(_)
+        | Down::RunnerToken(_)
+        | Down::RunnerTokenRefused(_)
+        | Down::OwnerJobAccepted(_)
+        | Down::OwnerJobRefused(_) => has(CAPABILITY_RUNNERS_V1),
+        Down::WriteOwner(_) | Down::ProjectInstructions(_) => has(CAPABILITY_INSTRUCTIONS_WRITE_V1),
+        Down::RequestMcpServers(_) => has(CAPABILITY_MCP_SERVERS_V1),
+        Down::McpConfig(_) => has(CAPABILITY_MCP_CONFIG_V1),
+        Down::OpencodeCatalogSetting(_) | Down::RequestOpencodeCatalog(_) => {
+            has(CAPABILITY_OPENCODE_CATALOG_V1)
+        }
+        Down::RequestOpencodeLogin(_) | Down::CancelOpencodeLogin(_) => {
+            has(CAPABILITY_OPENCODE_LOGIN_V1)
+        }
+        Down::RequestSessionCatalog(request) => {
+            session_catalog_capability(&request.harness).is_some_and(has)
+        }
+        Down::GoUsagePoll(_) => has(CAPABILITY_GO_USAGE_POLL_V1),
+        Down::GoLegacySuppression(_) => has(CAPABILITY_GO_LEGACY_SUPPRESSION_V1),
+        Down::GoLegacyDrain(request) => {
+            has(CAPABILITY_GO_LEGACY_SUPPRESSION_V1)
+                && has(CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1)
+                && (!request.machine_shutdown || has(CAPABILITY_GO_LEGACY_SHUTDOWN_V1))
+        }
+        Down::GoNativeInputProbe(_) | Down::GoNativeInputDelivery(_) => {
+            has(canterlot_proto::go_native_input_readiness::CAPABILITY_GO_NATIVE_INPUT_READY_V1)
+        }
+        Down::GoNativeInputReconcileRequest(_) => {
+            #[cfg(feature = "testkit")]
+            {
+                has(canterlot_proto::go_native_input_reconcile::CAPABILITY_GO_NATIVE_INPUT_RECONCILE_V1)
+            }
+            #[cfg(not(feature = "testkit"))]
+            {
+                false
+            }
+        }
+    }
 }
 
 fn negotiated(state: &HubGrpc, machine_id: Uuid, connection_id: Uuid, wanted: &str) -> bool {
@@ -449,7 +510,7 @@ async fn legacy_resync_snapshot(
         Ok(Ok(())) => {}
         Ok(Err(error)) => tracing::warn!(
             kind = "legacy_snapshot_resync_failed",
-            error = %crate::dberr::describe(&error),
+            site = "legacy_snapshot", %connection_id, error = %crate::dberr::summary(&error),
             machine_id = %machine_id,
             "legacy OpenCode snapshot resync failed"
         ),
@@ -634,7 +695,7 @@ async fn settle_command(
         {
             tracing::warn!(
                 kind = "poll_claim_release_failed",
-                error = %crate::dberr::describe(&error),
+                site = "poll_release", %connection_id, error = %crate::dberr::summary(&error),
                 machine_id = %machine_id,
                 "dropped poll reservation release failed"
             );
@@ -654,7 +715,7 @@ async fn settle_command(
 // Команды растут с аддитивными полями; ожидание живёт на стеке один шаг.
 #[allow(clippy::large_enum_variant)]
 enum Next {
-    Ack(Option<Result<Option<JournalRangeAck>, Status>>),
+    Ack(Option<super::IngestReply>),
     Inbound(Result<Option<ControlUp>, Status>),
     Command(Option<(ControlDown, crate::session::CommandFrameKind)>),
     /// Пора сверить то, что хаб шлёт по изменению: раннеры несущей и настройку OpenCode.
@@ -733,7 +794,7 @@ impl GoUsageReplyTasks {
             if let Some(Err(error)) = result {
                 tracing::warn!(
                     kind = "go_usage_reply_database",
-                    error = %crate::dberr::describe(&error),
+                    site = "go_usage_reply", error = %crate::dberr::summary(&error),
                     machine_id = %machine_id,
                     connection_id = %connection_id,
                     "go usage reply store failed"
@@ -776,7 +837,7 @@ impl Drop for GoUsageDisconnectGuard {
             {
                 tracing::warn!(
                     kind = "go_usage_disconnect_database",
-                    error = %crate::dberr::describe(&error),
+                    site = "go_usage_disconnect", error = %crate::dberr::summary(&error),
                     machine_id = %machine_id,
                     connection_id = %connection_id,
                     "go usage disconnect invalidation failed"
@@ -795,8 +856,9 @@ impl WorkerControl for HubGrpc {
         &self,
         mut request: Request<Streaming<ControlUp>>,
     ) -> Result<Response<Self::ControlStream>, Status> {
-        if let Err(error) = auth::intercept(&self.pool, &mut request).await {
-            tracing::warn!(kind = "session_rejected", reason = ?error.code(), machine_id = %uuid::Uuid::nil(), connection_id = %uuid::Uuid::nil(), stream = "control", "session authentication rejected");
+        if let Err(mut error) = auth::intercept(&self.pool, &mut request).await {
+            let correlation_id = super::diagnostics::correlate(&mut error);
+            tracing::warn!(kind = "session_rejected", %correlation_id, site = "control_auth", reason = ?error.code(), machine_id = %uuid::Uuid::nil(), connection_id = %uuid::Uuid::nil(), stream = "control", "session authentication rejected");
             return Err(error);
         }
         let authenticated = request
@@ -815,11 +877,11 @@ impl WorkerControl for HubGrpc {
                 _ = state.shutdown.cancelled() => return,
                 first = tokio::time::timeout(state.timers.handshake, inbound.message()) => first,
             }
-                .map_err(|_| session_log.error(Status::deadline_exceeded("stream handshake timed out")))?
-                .map_err(|error| session_log.error(error))?
-                .ok_or_else(|| session_log.error(Status::invalid_argument("missing stream handshake")))?;
+                .map_err(|_| session_log.error("control_hello_timeout", Status::deadline_exceeded("stream handshake timed out")))?
+                .map_err(|error| session_log.error("control_hello_receive", Status::new(error.code(), "stream receive failed")))?
+                .ok_or_else(|| session_log.error("control_hello_missing", Status::invalid_argument("missing stream handshake")))?;
             let Some(control_up::Msg::Hello(hello)) = first.msg else {
-                Err(session_log.error(Status::invalid_argument("first control message must be hello")))?;
+                Err(session_log.error("control_hello_frame", Status::invalid_argument("first control message must be hello")))?;
                 return;
             };
             #[cfg(feature = "fault-injection")]
@@ -829,10 +891,10 @@ impl WorkerControl for HubGrpc {
                 Ok(id) => id,
                 Err(rejected) => {
                     session_log.reason = super::rejection_kind(rejected.reason);
-                    tracing::warn!(kind = "session_rejected", reason = super::rejection_kind(rejected.reason),
+                    tracing::warn!(kind = "session_rejected", site = "control_hello_reject", reason = super::rejection_kind(rejected.reason),
                         machine_id = %machine_id, connection_id = ?uuid::Uuid::parse_str(&hello.connection_id).ok(), stream = "control", "handshake rejected");
                     let reply = HelloReply { result: Some(hello_reply::Result::Rejected(rejected)) };
-                    yield checked(ControlDown { msg: Some(control_down::Msg::HelloReply(reply)) })?;
+                    yield session_log.checked(ControlDown { msg: Some(control_down::Msg::HelloReply(reply)) })?;
                     return;
                 }
             };
@@ -842,14 +904,14 @@ impl WorkerControl for HubGrpc {
                 && !caps.iter().any(|cap| cap == crate::session::CAPABILITY_GO_LEGACY_SUPPRESSION_V1);
             let (owner_id, lease, commands) = match state.admit_control(machine_id, connection_id,
                 Uuid::parse_str(&hello.cj_journal_id).expect("validated journal"), authenticated.credential.clone(), unsuppressible_legacy,
-                caps.iter().any(|c| c==canterlot_proto::limits::CAPABILITY_GO_LEGACY_SHUTDOWN_V1)).await.map_err(|error| session_log.error(error))? {
+                caps.iter().any(|c| c==canterlot_proto::limits::CAPABILITY_GO_LEGACY_SHUTDOWN_V1)).await.map_err(|error| session_log.error("control_admission", error))? {
                 Ok(session) => session,
                 Err(rejected) => {
                     session_log.reason = super::rejection_kind(rejected.reason);
-                    tracing::warn!(kind = "session_rejected", reason = super::rejection_kind(rejected.reason), machine_id = %machine_id,
+                    tracing::warn!(kind = "session_rejected", site = "control_hello_reject", reason = super::rejection_kind(rejected.reason), machine_id = %machine_id,
                         connection_id = %connection_id, stream = "control", "handshake rejected");
                     let reply = HelloReply { result: Some(hello_reply::Result::Rejected(rejected)) };
-                    yield checked(ControlDown { msg: Some(control_down::Msg::HelloReply(reply)) })?;
+                    yield session_log.checked(ControlDown { msg: Some(control_down::Msg::HelloReply(reply)) })?;
                     return;
                 }
             };
@@ -860,20 +922,20 @@ impl WorkerControl for HubGrpc {
             if !lease.is_current() {
                 return;
             }
-            let mut accepted = reply?;
+            let mut accepted = reply.map_err(|error| session_log.error("control_cursors", error))?;
             // Старый воркер копирует эту точку в Data и повторяет её при
             // переподключении. Её учитывает только управляющий поток.
             if !hello.truncated.is_empty() {
                 #[cfg(feature = "fault-injection")]
                 state.faults.pause(crate::fault_injection::Point::BeforeControlTruncationWrite).await;
                 let mut tx = crate::db::begin(&state.pool).await
-                    .map_err(|_| Status::internal("database"))?;
+                    .map_err(|error| super::diagnostics::database("truncate_begin", Some(connection_id), &error, "database"))?;
                 // Допуск замены берёт ту же строку до регистрации нового ключа.
                 sqlx::query("select id from machines where id = $1 for no key update")
                     .bind(machine_id)
                     .fetch_one(&mut *tx)
                     .await
-                    .map_err(|_| Status::internal("database"))?;
+                    .map_err(|error| super::diagnostics::database("truncate_lock", Some(connection_id), &error, "database"))?;
                 // Терминальная запись может взять счётчик событий до удаления стопа.
                 // Дожидаемся ingest до записи стопов, в порядке ротации credentials.
                 let active = sqlx::query("select machine_id from machine_credentials
@@ -882,22 +944,22 @@ impl WorkerControl for HubGrpc {
                     .bind(&authenticated.credential)
                     .fetch_optional(&mut *tx)
                     .await
-                    .map_err(|_| Status::internal("database"))?;
+                    .map_err(|error| super::diagnostics::database("truncate_credential", Some(connection_id), &error, "database"))?;
                 if active.is_none() {
-                    Err(Status::unauthenticated("credential_revoked"))?;
+                    Err(session_log.error("truncate_revoked", Status::unauthenticated("credential_revoked")))?;
                 }
                 if !lease.is_current() {
                     return;
                 }
                 crate::ingest::note_truncated_journals(&mut tx, machine_id, &hello, &accepted.committed)
                     .await
-                    .map_err(|error| Status::internal(error.to_string()))?;
+                    .map_err(|error| session_log.error("truncate_record", Status::internal(error.to_string())))?;
                 #[cfg(feature = "fault-injection")]
                 state.faults.pause(crate::fault_injection::Point::BeforeControlTruncationCommit).await;
                 if !lease.is_current() {
                     return;
                 }
-                tx.commit().await.map_err(|_| Status::internal("database"))?;
+                tx.commit().await.map_err(|error| super::diagnostics::database("truncate_commit", Some(connection_id), &error, "database"))?;
                 #[cfg(feature = "fault-injection")]
                 state.faults.pause(crate::fault_injection::Point::AfterControlTruncationCommit).await;
             }
@@ -907,6 +969,7 @@ impl WorkerControl for HubGrpc {
             #[cfg(feature = "testkit")]
             state.registry.remember_proof_control(&lease, &hello, &accepted);
             accepted.data_incarnation = acceptance.data_incarnation.map(|id| id.to_string());
+            let peer_caps = accepted.capabilities.clone();
             let reply = HelloReply { result: Some(hello_reply::Result::Accepted(accepted)) };
             let go_usage_enabled = negotiated(
                 &state,
@@ -944,14 +1007,14 @@ impl WorkerControl for HubGrpc {
                     if let Err(error) = crate::secrets::on_hub_session_established(&pool, &registry, machine_id, connection_id).await {
                         tracing::error!(
                             kind = "secret_epoch_error",
-                            error = %crate::dberr::describe(&error),
+                            site = "secret_epoch", %connection_id, error = %crate::dberr::summary(&error),
                             "secret epoch reconciliation failed"
                         );
                     }
                 });
             }
             state.registry.observe_clock(machine_id,hello.machine_time_ms,chrono::Utc::now());
-            let reply = checked(ControlDown { msg: Some(control_down::Msg::HelloReply(reply)) })?;
+            let reply = session_log.checked(ControlDown { msg: Some(control_down::Msg::HelloReply(reply)) })?;
             #[cfg(feature = "fault-injection")]
             let mut failures = state.faults.failures();
             #[cfg(not(feature = "fault-injection"))]
@@ -1107,7 +1170,7 @@ impl WorkerControl for HubGrpc {
                                             Some(control_down::Msg::GoLegacySuppression(s))
                                                 if !s.suppressed
                                         );
-                                        yield checked(status)?;
+                                        yield session_log.checked(status)?;
                                         if allows {
                                             state.registry.mark_legacy_go_status_allowed(&lease);
                                         }
@@ -1115,7 +1178,7 @@ impl WorkerControl for HubGrpc {
                                     Ok(None) => {}
                                     Err(error) => tracing::warn!(
                                         kind = "go_legacy_suppression_database",
-                                        error = %crate::dberr::describe(&error),
+                                        site = "legacy_status", %connection_id, error = %crate::dberr::summary(&error),
                                         machine_id = %machine_id,
                                         "legacy Go suppression status load failed"
                                     ),
@@ -1148,19 +1211,19 @@ impl WorkerControl for HubGrpc {
                     Next::Periodic => {
                         if runners_enabled {
                             match state.runners_assigned_if_changed(machine_id, &mut runners_sent).await {
-                                Ok(Some(list)) => { yield checked(list)?; }
+                                Ok(Some(list)) => { yield session_log.checked(list)?; }
                                 Ok(None) => {}
                                 Err(error) => tracing::warn!(kind = "runners_assigned_database",
-                                    error = %crate::dberr::describe(&error), machine_id = %machine_id,
+                                    site = "runners_assigned", %connection_id, error = %crate::dberr::summary(&error), machine_id = %machine_id,
                                     "runner list check failed"),
                             }
                         }
                         if opencode_enabled {
                             match opencode_setting_if_changed(&state, machine_id, &mut opencode_sent).await {
-                                Ok(Some(setting)) => { yield checked(setting)?; }
+                                Ok(Some(setting)) => { yield session_log.checked(setting)?; }
                                 Ok(None) => {}
                                 Err(error) => tracing::warn!(kind = "opencode_setting_database",
-                                    error = %crate::dberr::describe(&error), machine_id = %machine_id,
+                                    site = "opencode_setting", %connection_id, error = %crate::dberr::summary(&error), machine_id = %machine_id,
                                     "OpenCode catalog setting check failed"),
                             }
                         }
@@ -1180,7 +1243,7 @@ impl WorkerControl for HubGrpc {
                                         Some(control_down::Msg::GoLegacySuppression(s))
                                             if !s.suppressed
                                     );
-                                    yield checked(status)?;
+                                    yield session_log.checked(status)?;
                                     if allows {
                                         state.registry.mark_legacy_go_status_allowed(&lease);
                                     }
@@ -1188,7 +1251,7 @@ impl WorkerControl for HubGrpc {
                                 Ok(None) => {}
                                 Err(error) => tracing::warn!(
                                     kind = "go_legacy_suppression_database",
-                                    error = %crate::dberr::describe(&error),
+                                    site = "legacy_resync", %connection_id, error = %crate::dberr::summary(&error),
                                     machine_id = %machine_id,
                                     "legacy Go suppression status load failed"
                                 ),
@@ -1208,11 +1271,11 @@ impl WorkerControl for HubGrpc {
                         let Some(ack) = ack else { break; };
                         let ack = match ack {
                             Ok(ack) => ack,
-                            Err(error) => {
+                            Err((site, error)) => {
                                 let error = state
                                     .revoked_by_ingest(machine_id, connection_id, lease.key, error)
                                     .await;
-                                Err(session_log.error(error))?
+                                Err(session_log.error(site, error))?
                             }
                         };
                         let Some(ack) = ack else {
@@ -1226,10 +1289,10 @@ impl WorkerControl for HubGrpc {
                         if !lease.is_current() {
                             break;
                         }
-                        yield checked(ControlDown { msg: Some(control_down::Msg::CjAck(ack)) })?;
+                        yield session_log.checked(ControlDown { msg: Some(control_down::Msg::CjAck(ack)) })?;
                     }
                     Next::Inbound(next) => {
-                        let Some(message) = next.map_err(|error| session_log.error(error))? else { break; };
+                        let Some(message) = next.map_err(|error| session_log.error("control_receive", Status::new(error.code(), "stream receive failed")))? else { break; };
                         match message.msg {
                             Some(control_up::Msg::GoNativeInputReconcileReply(_reply)) => {
                                 #[cfg(feature = "testkit")]
@@ -1243,19 +1306,19 @@ impl WorkerControl for HubGrpc {
                             Some(control_up::Msg::Heartbeat(Heartbeat { seq, machine_time_ms, .. })) => {
                                 state.registry.observe_clock(machine_id,machine_time_ms,chrono::Utc::now());
                                 if !state.registry.heartbeat(machine_id, lease.key) { break; }
-                                yield checked(ControlDown { msg: Some(control_down::Msg::HeartbeatAck(HeartbeatAck { seq })) })?;
+                                yield session_log.checked(ControlDown { msg: Some(control_down::Msg::HeartbeatAck(HeartbeatAck { seq })) })?;
                             }
                             Some(control_up::Msg::MachineReport(report)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
-                                lane.submit_report(report).map_err(|error|session_log.error(error))?;
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error("control_cap_machine_report", Status::invalid_argument("capability_missing")))?;}
+                                lane.submit_report(report).map_err(|error|session_log.error("control_machine_report_queue", error))?;
                             }
                             Some(control_up::Msg::MachineMetrics(metrics)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error("control_cap_machine_metrics", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.observe_clock(machine_id,metrics.machine_time_ms,chrono::Utc::now());
                                 lane.submit_metrics(metrics);
                             }
                             Some(control_up::Msg::LimitsReport(report)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error("control_cap_limits_report", Status::invalid_argument("capability_missing")))?;}
                                 let intake = crate::ingest::capture_limits_intake(
                                     Some(&state.registry),
                                     machine_id,
@@ -1266,98 +1329,98 @@ impl WorkerControl for HubGrpc {
                                 lane.submit_limits(intake);
                             }
                             Some(control_up::Msg::LeaseState(lease_state)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_RESOURCE_LEASE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_RESOURCE_LEASE_V1){Err(session_log.error("control_cap_lease_state", Status::invalid_argument("capability_missing")))?;}
                                 lane.submit_lease(lease_state);
                             }
                             Some(control_up::Msg::JobsReport(report)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_JOBS_INPLACE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
-                                lane.submit_jobs_report(report).map_err(|error| session_log.error(error))?;
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_JOBS_INPLACE_V1){Err(session_log.error("control_cap_jobs_report", Status::invalid_argument("capability_missing")))?;}
+                                lane.submit_jobs_report(report).map_err(|error| session_log.error("control_jobs_report_queue", error))?;
                             }
                             Some(control_up::Msg::JobLogChunk(chunk)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_JOBS_INPLACE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_JOBS_INPLACE_V1){Err(session_log.error("control_cap_job_log_chunk", Status::invalid_argument("capability_missing")))?;}
                                 lane.submit_job_chunk(chunk);
                             }
                             Some(control_up::Msg::WorkdirSuggestions(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_WORKDIR_SUGGEST_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_WORKDIR_SUGGEST_V1){Err(session_log.error("control_cap_workdir_suggestions", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_suggest(machine_id, reply);
                             }
                             Some(control_up::Msg::ClaudeHistories(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_CLAUDE_HISTORIES_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_CLAUDE_HISTORIES_V1){Err(session_log.error("control_cap_claude_histories", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_histories(machine_id, reply);
                             }
                             Some(control_up::Msg::MachineWatch(watch)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_WATCHDOG_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_WATCHDOG_V1){Err(session_log.error("control_cap_machine_watch", Status::invalid_argument("capability_missing")))?;}
                                 lane.submit_watch(watch);
                             }
                             Some(control_up::Msg::PathProbe(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PATH_PROBE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PATH_PROBE_V1){Err(session_log.error("control_cap_path_probe", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_probe(machine_id, reply);
                             }
                             Some(control_up::Msg::PrecheckResult(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_SCHEDULE_PRECHECK_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_SCHEDULE_PRECHECK_V1){Err(session_log.error("control_cap_precheck_result", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_precheck(machine_id, connection_id, reply);
                             }
                             Some(control_up::Msg::SessionCatalog(reply)) => {
                                 let harness = reply.request.as_ref().map(|request| request.harness.as_str()).unwrap_or("");
-                                if !state.registry.has_session_catalog_capability(machine_id, harness){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_session_catalog_capability(machine_id, harness){Err(session_log.error("control_cap_session_catalog", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_session_catalog(machine_id, connection_id, reply);
                             }
                             Some(control_up::Msg::OwnerOverview(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OWNER_INSTRUCTIONS_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OWNER_INSTRUCTIONS_V1){Err(session_log.error("control_cap_owner_overview", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_owner_overview(machine_id, reply);
                             }
                             Some(control_up::Msg::OwnerFile(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OWNER_INSTRUCTIONS_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OWNER_INSTRUCTIONS_V1){Err(session_log.error("control_cap_owner_file", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_owner_file(machine_id, reply);
                             }
                             Some(control_up::Msg::OwnerWrite(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_INSTRUCTIONS_WRITE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_INSTRUCTIONS_WRITE_V1){Err(session_log.error("control_cap_owner_write", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_owner_write(machine_id, reply);
                             }
                             Some(control_up::Msg::ProjectInstructions(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_INSTRUCTIONS_WRITE_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_INSTRUCTIONS_WRITE_V1){Err(session_log.error("control_cap_project_instructions", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_project_instructions(machine_id, reply);
                             }
                             Some(control_up::Msg::McpServers(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_MCP_SERVERS_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_MCP_SERVERS_V1){Err(session_log.error("control_cap_mcp_servers", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_mcp_servers(machine_id, reply);
                             }
                             Some(control_up::Msg::OpencodeCatalog(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OPENCODE_CATALOG_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OPENCODE_CATALOG_V1){Err(session_log.error("control_cap_opencode_catalog", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_opencode_catalog(machine_id, reply);
                             }
                             Some(control_up::Msg::OpencodeLogin(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OPENCODE_LOGIN_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_OPENCODE_LOGIN_V1){Err(session_log.error("control_cap_opencode_login", Status::invalid_argument("capability_missing")))?;}
                                 if let Err(error) = crate::opencode_login::apply_state(&state.pool, machine_id, &reply, chrono::Utc::now()).await {
-                                    tracing::warn!(kind = "opencode_login_database", error = %crate::dberr::describe(&error), machine_id = %machine_id, "login state store failed");
+                                    tracing::warn!(kind = "opencode_login_database", site = "opencode_login", %connection_id, error = %crate::dberr::summary(&error), machine_id = %machine_id, "login state store failed");
                                 }
                             }
                             Some(control_up::Msg::McpConfigResult(reply)) => {
-                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_MCP_CONFIG_V1){Err(session_log.error(Status::invalid_argument("capability_missing")))?;}
+                                if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_MCP_CONFIG_V1){Err(session_log.error("control_cap_mcp_config_result", Status::invalid_argument("capability_missing")))?;}
                                 state.registry.finish_mcp_config(machine_id, reply);
                             }
                             Some(control_up::Msg::CjRecords(records)) => {
                                 if Uuid::parse_str(&records.journal_id).ok() != cj_journal {
-                                    Err(session_log.error(Status::invalid_argument("invalid_record")))?;
+                                    Err(session_log.error("control_cj_record", Status::invalid_argument("invalid_record")))?;
                                 }
-                                lane.submit(records).map_err(|error| session_log.error(error))?;
+                                lane.submit(records).map_err(|error| session_log.error("control_cj_queue", error))?;
                             }
                             Some(control_up::Msg::RunnerTokenRequest(request)) => {
-                                if !runners_enabled { Err(session_log.error(Status::invalid_argument("capability_missing")))?; }
-                                let reply = state.runner_token_reply(machine_id, &request).await.map_err(|error| session_log.error(error))?;
-                                yield checked(reply)?;
+                                if !runners_enabled { Err(session_log.error("control_cap_runner_token_request", Status::invalid_argument("capability_missing")))?; }
+                                let reply = state.runner_token_reply(machine_id, &request).await.map_err(|error| session_log.error("control_runner_token", error))?;
+                                yield session_log.checked(reply)?;
                             }
                             Some(control_up::Msg::RunnerObservation(observation)) => {
-                                if !runners_enabled { Err(session_log.error(Status::invalid_argument("capability_missing")))?; }
-                                state.runner_observation(machine_id, &observation).await.map_err(|error| session_log.error(error))?;
+                                if !runners_enabled { Err(session_log.error("control_cap_runner_observation", Status::invalid_argument("capability_missing")))?; }
+                                state.runner_observation(machine_id, &observation).await.map_err(|error| session_log.error("control_runner_observation", error))?;
                             }
                             Some(control_up::Msg::OwnerJobSubmit(submit)) => {
-                                if !runners_enabled { Err(session_log.error(Status::invalid_argument("capability_missing")))?; }
-                                let reply = state.owner_job_reply(machine_id, &submit).await.map_err(|error| session_log.error(error))?;
-                                yield checked(reply)?;
+                                if !runners_enabled { Err(session_log.error("control_cap_owner_job_submit", Status::invalid_argument("capability_missing")))?; }
+                                let reply = state.owner_job_reply(machine_id, &submit).await.map_err(|error| session_log.error("control_owner_job", error))?;
+                                yield session_log.checked(reply)?;
                             }
                             Some(control_up::Msg::ReconcileReport(report)) => {
-                                lane.submit_reconcile(report).map_err(|error| session_log.error(error))?;
+                                lane.submit_reconcile(report).map_err(|error| session_log.error("control_reconcile_queue", error))?;
                             }
                             Some(control_up::Msg::GoUsagePollResult(result)) => {
                                 if !negotiated(
@@ -1366,7 +1429,7 @@ impl WorkerControl for HubGrpc {
                                     connection_id,
                                     crate::session::CAPABILITY_GO_USAGE_POLL_V1,
                                 ) {
-                                    Err(session_log.error(Status::invalid_argument("capability_missing")))?;
+                                    Err(session_log.error("control_cap_go_usage_poll_result", Status::invalid_argument("capability_missing")))?;
                                 }
                                 let received_at = chrono::Utc::now();
                                 if !state.registry.go_usage_poll_current(
@@ -1398,7 +1461,7 @@ impl WorkerControl for HubGrpc {
                                     connection_id,
                                     crate::session::CAPABILITY_GO_EXECUTION_V1,
                                 ) {
-                                    Err(session_log.error(Status::invalid_argument("capability_missing")))?;
+                                    Err(session_log.error("control_cap_named_go_command_outcome", Status::invalid_argument("capability_missing")))?;
                                 }
                                 if !state.registry.go_usage_poll_current(
                                     machine_id,
@@ -1448,7 +1511,7 @@ impl WorkerControl for HubGrpc {
                                         Err(error) => {
                                             tracing::warn!(
                                                 kind = "named_go_outcome_database",
-                                                error = %crate::dberr::describe(&error),
+                                                site = "named_go_outcome", %connection_id, error = %crate::dberr::summary(&error),
                                                 machine_id = %machine_id,
                                                 "named go outcome store failed"
                                             );
@@ -1462,13 +1525,13 @@ impl WorkerControl for HubGrpc {
                                 )).await {
                                     continue;
                                 }
-                                Err(session_log.error(Status::invalid_argument("capability_missing")))?;
+                                Err(session_log.error("control_cap_native_go_command_outcome", Status::invalid_argument("capability_missing")))?;
                             }
                             Some(control_up::Msg::GoLegacySuppressionAck(ack)) => {
                                 if !negotiated(&state, machine_id, connection_id,
                                     canterlot_proto::limits::CAPABILITY_GO_LEGACY_SUPPRESSION_ACK_V1)
                                 {
-                                    Err(session_log.error(Status::invalid_argument("capability_missing")))?;
+                                    Err(session_log.error("control_cap_go_legacy_suppression_ack", Status::invalid_argument("capability_missing")))?;
                                 }
                                 if let Some(request) = ack.request
                                     && !go_suppression_disputed
@@ -1499,7 +1562,7 @@ impl WorkerControl for HubGrpc {
                             }
                             Some(control_up::Msg::GoLegacyAccount(announcement)) => {
                                 if !go_suppression_enabled {
-                                    Err(session_log.error(Status::invalid_argument("capability_missing")))?;
+                                    Err(session_log.error("control_cap_go_legacy_account", Status::invalid_argument("capability_missing")))?;
                                 }
                                 let supports_shutdown = negotiated(&state, machine_id, connection_id,
                                     canterlot_proto::limits::CAPABILITY_GO_LEGACY_SHUTDOWN_V1);
@@ -1528,7 +1591,7 @@ impl WorkerControl for HubGrpc {
                                                 tokio::time::timeout(std::time::Duration::from_millis(250),
                                                     shutdown::record_interruption(&state.pool,owner_id,&lease,account))
                                                     .await.ok().and_then(Result::ok)
-                                                    .ok_or_else(|| session_log.error(Status::unavailable("legacy_interruption_unavailable")))?;
+                                                    .ok_or_else(|| session_log.error("control_legacy_interruption", Status::unavailable("legacy_interruption_unavailable")))?;
                                             }
                                             interrupted_account = interrupted;
                                             state.registry.announce_legacy_go(&lease, &announcement.account, interrupted_account.as_deref()).await;
@@ -1552,7 +1615,7 @@ impl WorkerControl for HubGrpc {
                                                         Some(control_down::Msg::GoLegacySuppression(s))
                                                             if !s.suppressed
                                                     );
-                                                    yield checked(status)?;
+                                                    yield session_log.checked(status)?;
                                                     if allows {
                                                         state.registry.mark_legacy_go_status_allowed(&lease);
                                                     }
@@ -1560,7 +1623,7 @@ impl WorkerControl for HubGrpc {
                                                 Ok(None) => {}
                                                 Err(error) => tracing::warn!(
                                                     kind = "go_legacy_suppression_database",
-                                                    error = %crate::dberr::describe(&error),
+                                                    site = "legacy_interruption_status", %connection_id, error = %crate::dberr::summary(&error),
                                                     machine_id = %machine_id,
                                                     "legacy Go suppression status load failed"
                                                 ),
@@ -1587,12 +1650,19 @@ impl WorkerControl for HubGrpc {
                                     );
                                 }
                             }
-                            _ => Err(session_log.error(Status::invalid_argument("unexpected control message")))?,
+                            _ => Err(session_log.error("control_unexpected_frame", Status::invalid_argument("unexpected control message")))?,
                         }
                     }
                     Next::Command(command) => {
                         let Some((command, _kind)) = command else { break; };
-                        if command.msg.is_none() { session_log.reason = "command_stored_timeout"; break; }
+                        let Some(frame) = &command.msg else { session_log.reason = "command_stored_timeout"; break; };
+                        if !compatible_with_worker(frame, &peer_caps) {
+                            let meta = take_quota_meta(&state, machine_id, connection_id, &command);
+                            settle_command(&state, machine_id, connection_id, &command, meta, false, false).await;
+                            tracing::debug!(site = "control_peer_capability", %connection_id,
+                                "unnegotiated control frame suppressed");
+                            continue;
+                        }
                         #[cfg(feature = "fault-injection")]
                         {
                             tokio::select! {
@@ -1625,7 +1695,7 @@ impl WorkerControl for HubGrpc {
                                 {
                                     #[cfg(feature = "fault-injection")]
                                     state.faults.command(_start.clone(), connection_id);
-                                    yield checked(command)?;
+                                    yield session_log.checked(command)?;
                                 }
                             }
                             continue;
@@ -1649,7 +1719,7 @@ impl WorkerControl for HubGrpc {
                                 if current && decision == DequeueDecision::Authorized {
                                     #[cfg(feature = "fault-injection")]
                                     state.faults.command(compact.clone(), connection_id);
-                                    yield checked(command)?;
+                                    yield session_log.checked(command)?;
                                 } else {
                                     let refused = current && decision == DequeueDecision::Refused;
                                     if refused || cfg!(feature = "fault-injection") {
@@ -1679,7 +1749,7 @@ impl WorkerControl for HubGrpc {
                                 ).await
                                 && !state.shutdown.is_cancelled() && lease.is_current()
                             {
-                                yield checked(command)?;
+                                yield session_log.checked(command)?;
                             }
                             continue;
                         }
@@ -1744,7 +1814,7 @@ impl WorkerControl for HubGrpc {
                                 | crate::session::CommandFrameKind::Ordinary => false,
                             };
                             if delivered {
-                                yield checked(command)?;
+                                yield session_log.checked(command)?;
                             }
                             continue;
                         }
@@ -1752,7 +1822,7 @@ impl WorkerControl for HubGrpc {
                             if state.go_native_execution
                                 && state.registry.mark_readiness_probe_sent(&lease, &authenticated.credential, probe)
                             {
-                                yield checked(command)?;
+                                yield session_log.checked(command)?;
                             }
                             continue;
                         }
@@ -1789,7 +1859,7 @@ impl WorkerControl for HubGrpc {
                                             state.faults.command(value.clone(), connection_id);
                                         }
                                         let delivered = meta.is_some().then(|| command.clone());
-                                        yield checked(command)?;
+                                        yield session_log.checked(command)?;
                                         if let Some(delivered) = delivered {
                                             settle_command(&state, machine_id, connection_id, &delivered, meta, true, false).await;
                                         }
@@ -1874,7 +1944,7 @@ impl WorkerControl for HubGrpc {
                                                 state.faults.command(value.clone(), connection_id);
                                             }
                                             let delivered = meta.is_some().then(|| command.clone());
-                                            yield checked(command)?;
+                                            yield session_log.checked(command)?;
                                             if let Some(delivered) = delivered {
                                                 settle_command(&state, machine_id, connection_id, &delivered, meta, true, false).await;
                                             }
@@ -1902,12 +1972,12 @@ impl WorkerControl for HubGrpc {
                             tokio::time::Instant::now() + std::time::Duration::from_millis(10);
                     }
                     #[cfg(feature = "fault-injection")]
-                    Next::Fault(code) => Err(session_log.error(Status::new(code, "injected transport failure")))?,
+                    Next::Fault(code) => Err(session_log.error("control_fault", Status::new(code, "injected transport failure")))?,
                 }
             }
             if lease.is_revoked() {
                 session_log.reason = "credential_revoked";
-                Err(session_log.error(Status::unauthenticated("credential_revoked")))?;
+                Err(session_log.error("control_revoked", Status::unauthenticated("credential_revoked")))?;
             }
         };
         Ok(Response::new(Box::pin(output)))

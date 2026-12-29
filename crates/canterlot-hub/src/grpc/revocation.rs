@@ -9,28 +9,29 @@ pub(super) async fn start(pool: PgPool, registry: Registry) -> AbortOnDropHandle
     let task = AbortOnDropHandle::new(tokio::spawn(async move {
         let mut ready = Some(ready);
         loop {
-            let mut listener =
-                match PgListener::connect_with(&crate::db::listener_pool(&pool)).await {
-                    Ok(mut listener) => {
-                        if listener.listen("canterlot_revoke").await.is_err() {
-                            tracing::warn!(
-                                kind = "revocation_listener_database",
-                                "revocation listener retry"
-                            );
-                            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-                            continue;
-                        }
-                        listener
-                    }
-                    Err(_) => {
+            let mut listener = match PgListener::connect_with(&crate::db::listener_pool(&pool))
+                .await
+            {
+                Ok(mut listener) => {
+                    if let Err(error) = listener.listen("canterlot_revoke").await {
                         tracing::warn!(
-                            kind = "revocation_listener_database",
+                            site = "revocation_listen", error = %crate::dberr::summary(&error), kind = "revocation_listener_database",
                             "revocation listener retry"
                         );
                         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
                         continue;
                     }
-                };
+                    listener
+                }
+                Err(error) => {
+                    tracing::warn!(
+                        site = "revocation_connect", error = %crate::dberr::summary(&error), kind = "revocation_listener_database",
+                        "revocation listener retry"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                    continue;
+                }
+            };
             if let Some(ready) = ready.take() {
                 let _ = ready.send(());
             }
@@ -39,7 +40,7 @@ pub(super) async fn start(pool: PgPool, registry: Registry) -> AbortOnDropHandle
                 let machine = tokio::select! {
                     notification = listener.recv() => match notification {
                         Ok(notification) => Uuid::parse_str(notification.payload()).ok(),
-                        Err(_) => break,
+                        Err(error) => { tracing::warn!(site = "revocation_receive", error = %crate::dberr::summary(&error), "revocation listener disconnected"); break; },
                     },
                     _ = sweep.tick() => None,
                 };
@@ -59,8 +60,8 @@ pub(super) async fn start(pool: PgPool, registry: Registry) -> AbortOnDropHandle
                                 .await
                         }
                         Ok(true) => {}
-                        Err(_) => {
-                            tracing::warn!(kind = "revocation_check_database", machine_id = %id, "revocation check failed")
+                        Err(error) => {
+                            tracing::warn!(site = "revocation_credential", error = %crate::dberr::summary(&error), %connection, kind = "revocation_check_database", machine_id = %id, "revocation check failed")
                         }
                     }
                 }
@@ -81,7 +82,12 @@ pub(super) struct SessionLog {
 }
 
 impl SessionLog {
-    pub fn error(&mut self, status: tonic::Status) -> tonic::Status {
+    pub fn checked<T: prost::Message>(&mut self, message: T) -> Result<T, tonic::Status> {
+        super::checked(message).map_err(|status| self.error("outbound_size", status))
+    }
+
+    pub fn error(&mut self, site: &'static str, mut status: tonic::Status) -> tonic::Status {
+        let correlation_id = super::diagnostics::correlate(&mut status);
         self.reason = match status.code() {
             tonic::Code::Unauthenticated => "credential_revoked",
             tonic::Code::DeadlineExceeded => "deadline_exceeded",
@@ -94,11 +100,14 @@ impl SessionLog {
             tonic::Code::Unavailable => "unavailable",
             _ => "transport_error",
         };
-        if !self.accepted {
-            tracing::warn!(kind = "session_rejected", reason = self.reason,
-                machine_id = %self.machine_id, connection_id = %self.connection_id,
-                stream = self.stream, "session rejected");
-        }
+        let kind = if self.accepted {
+            "session_error"
+        } else {
+            "session_rejected"
+        };
+        tracing::warn!(kind, site, %correlation_id, reason = self.reason,
+            machine_id = %self.machine_id, connection_id = %self.connection_id,
+            stream = self.stream, "session operation failed");
         status
     }
 }

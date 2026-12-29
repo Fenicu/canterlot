@@ -2,7 +2,7 @@ use std::{
     future::Future,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread,
 };
@@ -14,13 +14,34 @@ use crate::{
     store::{StoreError, WorkerStore},
 };
 
-type Job = Box<dyn FnOnce(&mut Option<WorkerStore>) + Send>;
+/// Поток владеет одним CJ до закрытия. Пока выполняется следующая операция,
+/// цикл соединения видит конец последней завершённой записи без ожидания диска.
+struct CjTail {
+    journal: Option<uuid::Uuid>,
+    last: AtomicU64,
+}
+
+impl CjTail {
+    fn publish(&self, slot: Option<&WorkerStore>) {
+        let last = slot
+            .filter(|store| {
+                store
+                    .cj_journal_id()
+                    .is_ok_and(|id| Some(id) == self.journal)
+            })
+            .map_or(0, WorkerStore::cj_last_seq);
+        self.last.store(last, Ordering::Release);
+    }
+}
+
+type Job = Box<dyn FnOnce(&mut Option<WorkerStore>, &CjTail) + Send>;
 
 pub struct StoreThread {
     sender: mpsc::Sender<Job>,
     thread: thread::JoinHandle<()>,
     failed: Arc<AtomicBool>,
     cj_grown: Arc<Notify>,
+    tail: Arc<CjTail>,
 }
 
 #[derive(Clone)]
@@ -39,8 +60,11 @@ async fn submit<T: Send + 'static>(
 ) -> Result<T, WorkerError> {
     let (reply, result) = oneshot::channel();
     sender
-        .send(Box::new(move |store| {
-            let _ = reply.send(operation(store));
+        .send(Box::new(move |store, tail| {
+            let result = operation(store);
+            // До пробуждения вызывающего, даже если он уже отменил ожидание.
+            tail.publish(store.as_ref());
+            let _ = reply.send(result);
         }))
         .await
         .map_err(|_| WorkerError::StoreThread)?;
@@ -63,11 +87,16 @@ impl StoreThread {
         let thread_failed = failed.clone();
         let cj_grown = Arc::new(Notify::new());
         let thread_grown = cj_grown.clone();
+        let tail = Arc::new(CjTail {
+            journal: store.cj_journal_id().ok(),
+            last: AtomicU64::new(store.cj_last_seq()),
+        });
+        let thread_tail = tail.clone();
         let thread = thread::spawn(move || {
             let mut store = Some(store);
             while let Some(job) = receiver.blocking_recv() {
                 let before = store.as_ref().map(WorkerStore::cj_last_seq);
-                job(&mut store);
+                job(&mut store, &thread_tail);
                 // Факты пишут и задачи вне цикла сеанса: без сигнала они ждали бы его
                 // следующего повода, в худшем случае heartbeat.
                 if store.as_ref().map(WorkerStore::cj_last_seq) > before {
@@ -87,7 +116,15 @@ impl StoreThread {
             thread,
             failed,
             cj_grown,
+            tail,
         }
+    }
+
+    pub(crate) fn covers_cj_ack(&self, journal: &str, up_to: u64) -> bool {
+        self.tail
+            .journal
+            .is_some_and(|id| uuid::Uuid::parse_str(journal).is_ok_and(|value| value == id))
+            && up_to <= self.tail.last.load(Ordering::Acquire)
     }
 
     /// Журнал управления вырос: сеансу пора собрать следующий пакет.

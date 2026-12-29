@@ -45,6 +45,7 @@ mod attachments;
 mod auth;
 mod control;
 mod data;
+mod diagnostics;
 mod enroll;
 mod media;
 mod revocation;
@@ -292,12 +293,25 @@ enum IngestJob {
     JobLogChunk(JobLogChunk),
 }
 
-/// Метрики и опрос лимитов теряются без остановки потока: следующий образец заменит их.
-fn volatile(result: Result<(), Status>) {
-    if result.is_err() {
-        tracing::warn!(kind = "volatile_ingest_failed", "volatile ingest failed");
+impl IngestJob {
+    fn site(&self, lane: LaneKind) -> &'static str {
+        match self {
+            Self::Records(_) => match lane {
+                LaneKind::Cj(_) => "control_cj_ingest",
+                LaneKind::Sj => "data_sj_ingest",
+            },
+            Self::Reconcile(_) => "control_reconcile",
+            Self::MachineReport(_) => "control_machine_report_commit",
+            Self::MachineMetrics(_) => "control_metrics",
+            Self::MachineWatch(_) => "control_watch",
+            Self::LeaseState(_) => "control_lease",
+            Self::JobsReport(_) => "control_jobs_report",
+            Self::JobLogChunk(_) => "control_job_chunk",
+        }
     }
 }
+
+type IngestReply = Result<Option<JournalRangeAck>, (&'static str, Status)>;
 
 type LimitsReportKey = Vec<(String, String, String, i32)>;
 
@@ -401,7 +415,7 @@ impl LimitsSlot {
 /// а цикл потока продолжает обслуживать heartbeat и команды.
 struct IngestLane {
     batches: mpsc::Sender<IngestJob>,
-    acks: mpsc::Receiver<Result<Option<JournalRangeAck>, Status>>,
+    acks: mpsc::Receiver<IngestReply>,
     _stop: DropGuard,
     limits: Arc<LimitsSlot>,
     leases: tokio::sync::watch::Sender<Option<LeaseState>>,
@@ -501,7 +515,7 @@ impl IngestLane {
                                 tracing::warn!(
                                     kind = "machine_report_snapshot_retry_failed",
                                     machine_id = %machine_id,
-                                    error = ?error.code(),
+                                    site = "snapshot_retry", %connection_id, error = ?error.code(),
                                     "machine report snapshot retry failed"
                                 );
                             }
@@ -523,7 +537,7 @@ impl IngestLane {
                         tracing::warn!(
                             kind = "machine_report_snapshot_failed",
                             machine_id = %machine_id,
-                            error = ?error.code(),
+                            site = "snapshot_sync", %connection_id, error = ?error.code(),
                             "machine report snapshot sync failed"
                         );
                         if snapshot_ingest.machine_report_snapshot_pending(machine_id, link) {
@@ -547,6 +561,14 @@ impl IngestLane {
                 };
                 let Some(job) = job else {
                     break;
+                };
+                let site = job.site(kind);
+                // Сбой непостоянного сообщения не завершает поток.
+                let volatile = |result: Result<(), Status>| {
+                    if let Err(error) = result {
+                        tracing::warn!(kind = "volatile_ingest_failed", site, %machine_id,
+                            %connection_id, code = ?error.code(), "volatile ingest failed");
+                    }
                 };
                 let applied = async {
                     match job {
@@ -604,14 +626,22 @@ impl IngestLane {
                         }
                     }
                 };
-                let result = tokio::select! {
+                let (result, database) = tokio::select! {
                     biased;
                     _ = cancelled.cancelled() => break,
-                    result = applied => result,
+                    result = crate::ingest::with_database_diagnostic(applied) => result,
                 };
                 let Some(result) = result else {
                     continue;
                 };
+                let result = result.map_err(|mut status| {
+                    if let Some(error) = database {
+                        let correlation_id = diagnostics::correlate(&mut status);
+                        tracing::warn!(site, %connection_id, %machine_id, %correlation_id,
+                            %error, "ingest database operation failed");
+                    }
+                    (site, status)
+                });
                 let failed = result.is_err();
                 if reply.send(result).await.is_err() || failed {
                     break;
@@ -669,7 +699,7 @@ impl IngestLane {
         self.limits.submit(intake);
     }
 
-    async fn next_ack(&mut self) -> Option<Result<Option<JournalRangeAck>, Status>> {
+    async fn next_ack(&mut self) -> Option<IngestReply> {
         self.acks.recv().await
     }
 }
@@ -878,9 +908,9 @@ impl HubGrpc {
         >,
         Status,
     > {
-        let mut tx = crate::db::begin(&self.pool)
-            .await
-            .map_err(|_| Status::internal("database"))?;
+        let mut tx = crate::db::begin(&self.pool).await.map_err(|error| {
+            diagnostics::database("control_begin", Some(connection_id), &error, "database")
+        })?;
         let (owner_id, previous): (Uuid, Option<Uuid>) = match sqlx::query_as(
             "select owner_id, cj_journal_id from machines where id = $1 for no key update",
         )
@@ -889,17 +919,27 @@ impl HubGrpc {
         .await
         {
             Ok(row) => row,
-            Err(_) => {
+            Err(error) => {
                 let _ = tx.rollback().await;
-                return Err(Status::internal("database"));
+                return Err(diagnostics::database(
+                    "control_lock_machine",
+                    Some(connection_id),
+                    &error,
+                    "database",
+                ));
             }
         };
         let credential_active =
             match crate::machines::credential_active(&mut tx, machine_id, &credential).await {
                 Ok(active) => active,
-                Err(_) => {
+                Err(error) => {
                     let _ = tx.rollback().await;
-                    return Err(Status::internal("database"));
+                    return Err(diagnostics::database(
+                        "control_credential",
+                        Some(connection_id),
+                        &error,
+                        "database",
+                    ));
                 }
             };
         if !credential_active {
@@ -918,20 +958,32 @@ impl HubGrpc {
                 correlation_id: Uuid::now_v7(),
             }).await {
                 Ok(_) => {},
-                Err(_) => {
+                Err(error) => {
                     let _ = tx.rollback().await;
-                    return Err(Status::internal("database"));
+                    return Err(diagnostics::database("control_reset_event", Some(connection_id), &error, "database"));
                 }
             }
-            tx.commit()
-                .await
-                .map_err(|_| Status::internal("database"))?;
+            tx.commit().await.map_err(|error| {
+                diagnostics::database(
+                    "control_reset_commit",
+                    Some(connection_id),
+                    &error,
+                    "database",
+                )
+            })?;
             return Ok(Err(rejection(RejectReason::LocalStateReset)));
         }
         if !shutdown_capable
             && crate::go_usage::legacy_drain::shutdown::closed(&mut tx, machine_id)
                 .await
-                .map_err(|_| Status::internal("legacy shutdown store failed"))?
+                .map_err(|error| {
+                    diagnostics::database(
+                        "control_shutdown",
+                        Some(connection_id),
+                        &error,
+                        "legacy shutdown store failed",
+                    )
+                })?
         {
             let mut denied = rejection(RejectReason::ProtocolIncompatible);
             denied.detail = "This machine requires persistent OpenCode polling shutdown".into();
@@ -942,28 +994,44 @@ impl HubGrpc {
                 &mut tx, owner_id, machine_id,
             )
             .await
-            .map_err(|_| Status::internal("legacy Go admission store failed"))?
+            .map_err(|error| {
+                diagnostics::database(
+                    "control_legacy_admission",
+                    Some(connection_id),
+                    &error,
+                    "legacy Go admission store failed",
+                )
+            })?
         {
-            tx.rollback()
-                .await
-                .map_err(|_| Status::internal("database"))?;
+            tx.rollback().await.map_err(|error| {
+                diagnostics::database(
+                    "control_legacy_rollback",
+                    Some(connection_id),
+                    &error,
+                    "database",
+                )
+            })?;
             let mut denied = rejection(RejectReason::ProtocolIncompatible);
             denied.detail = "Legacy Go polling requires a worker that supports suppression".into();
             return Ok(Err(denied));
         }
         // Замена управляющего соединения инвалидирует старые попытки опроса
         // этой машины до допуска нового потока; следующий опрос получит новый номер.
-        if crate::go_usage::replace_connection_invalidate_in_tx(
+        if let Err(error) = crate::go_usage::replace_connection_invalidate_in_tx(
             &mut tx,
             machine_id,
             connection_id,
             chrono::Utc::now(),
         )
         .await
-        .is_err()
         {
             let _ = tx.rollback().await;
-            return Err(Status::internal("database"));
+            return Err(diagnostics::database(
+                "control_invalidate",
+                Some(connection_id),
+                &error,
+                "database",
+            ));
         }
         let Some(session) = self
             .registry
@@ -983,14 +1051,19 @@ impl HubGrpc {
         .await
         {
             Ok(_) => {}
-            Err(_) => {
+            Err(error) => {
                 let _ = tx.rollback().await;
-                return Err(Status::internal("database"));
+                return Err(diagnostics::database(
+                    "control_bind_journal",
+                    Some(connection_id),
+                    &error,
+                    "database",
+                ));
             }
         }
-        tx.commit()
-            .await
-            .map_err(|_| Status::internal("database"))?;
+        tx.commit().await.map_err(|error| {
+            diagnostics::database("control_commit", Some(connection_id), &error, "database")
+        })?;
         let (lease, commands) = session;
         Ok(Ok((owner_id, lease, commands)))
     }
@@ -1150,7 +1223,7 @@ impl HubGrpc {
         let cursors: Vec<(Uuid, i64)> = sqlx::query_as(
             "select named.journal_id, coalesce(c.committed_seq, 0) from unnest($2::uuid[]) as named(journal_id)
              left join journal_cursors c on c.journal_id = named.journal_id and c.machine_id = $1 order by named.journal_id",
-        ).bind(machine_id).bind(&named).fetch_all(&self.pool).await.map_err(|_| Status::internal("journal cursors unavailable"))?;
+        ).bind(machine_id).bind(&named).fetch_all(&self.pool).await.map_err(|error| diagnostics::database("hello_journal_cursors", Uuid::parse_str(&hello.connection_id).ok(), &error, "journal cursors unavailable"))?;
         let committed: Vec<_> = cursors
             .into_iter()
             .map(|(journal_id, seq)| {

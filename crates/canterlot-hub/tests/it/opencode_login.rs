@@ -208,6 +208,16 @@ async fn a_pending_attempt_shows_the_link_and_complete_erases_it() -> TestResult
         ..Default::default()
     };
     opencode_login::apply_state(&fx.pool, fx.machine, &complete, Utc::now()).await?;
+    // Первый итог окончателен даже при запоздалой отмене или отказе.
+    for (state, reason) in [("cancelled", "cancelled"), ("failed", "not_ready")] {
+        let late = OpenCodeLoginState {
+            request_id: request_id.to_string(),
+            state: state.into(),
+            reason: reason.into(),
+            ..Default::default()
+        };
+        opencode_login::apply_state(&fx.pool, fx.machine, &late, Utc::now()).await?;
+    }
     let view = fx.get().await;
     assert_eq!(view.state.as_deref(), Some("complete"));
     assert_eq!(view.url, None);

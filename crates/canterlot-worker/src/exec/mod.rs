@@ -2317,6 +2317,30 @@ impl ExecutionManager {
         list
     }
 
+    /// Перед публикацией курсоров убираем пакеты прежнего потока. Наблюдатели
+    /// заново соберут всё, что не подтверждено к моменту перепривязки.
+    pub(crate) fn reset_data_relay(
+        &self,
+        relay: &mut mpsc::Receiver<SjRelay>,
+        committed: &HashMap<Uuid, u64>,
+        active: bool,
+    ) {
+        while relay.try_recv().is_ok() {}
+        if active {
+            self.on_hub_session(committed.clone());
+        }
+    }
+
+    pub(crate) fn lost_acknowledged(&self, journal_id: Uuid) -> Option<u64> {
+        self.shared
+            .infos
+            .lock()
+            .expect("infos lock")
+            .values()
+            .find(|info| info.lost_journal && info.sj_journal_id == Some(journal_id))
+            .map(|info| info.acked_seq)
+    }
+
     pub fn on_hub_session(&self, committed: HashMap<Uuid, u64>) {
         self.shared.hub.send_replace(Some(Arc::new(committed)));
     }
@@ -2338,14 +2362,7 @@ impl ExecutionManager {
     /// хаб уже зафиксировал, и без ответа ждал бы вечно. Живому журналу повтор не нужен: его
     /// актор слышал ответ сам, а лишний дошёл бы до сопровождения.
     pub fn on_sj_resend_committed(&self, journal_id: Uuid, up_to: u64) {
-        let lost = self
-            .shared
-            .infos
-            .lock()
-            .expect("infos lock")
-            .values()
-            .any(|info| info.lost_journal && info.sj_journal_id == Some(journal_id));
-        if lost {
+        if self.lost_acknowledged(journal_id).is_some() {
             self.send_journal(journal_id, Msg::SjAck(up_to));
         }
     }

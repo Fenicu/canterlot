@@ -2462,3 +2462,36 @@ async fn a_pending_inline_revision_is_rechecked_before_send()
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn failed_claim_release_logs_site_and_sqlstate_without_details_or_payload() {
+    let pool = canterlot_hub::testkit::db().await;
+    sqlx::raw_sql("create function fail_release() returns trigger language plpgsql as $$
+        begin raise exception using message='private-release', detail='private-db-detail', errcode='23514', constraint='private-constraint'; end $$;
+        create trigger fail_release before update of dispatch_claimed_at on commands
+        for each statement execute function fail_release();")
+        .execute(&pool).await.unwrap();
+    let row = outbox::CommandRow {
+        id: Uuid::now_v7(),
+        machine_id: Uuid::now_v7(),
+        conversation_id: None,
+        execution_id: None,
+        execution_generation: None,
+        kind: "stop_execution".into(),
+        dispatch_attempt: 1,
+        payload: json!({"note": "private-payload"}),
+    };
+    let buffer = LogBuffer(Default::default());
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(buffer.clone())
+            .finish(),
+    );
+    outbox::test_release_claim(&pool, &row).await;
+    let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    assert!(!log.contains("private-"));
+    assert!(log.lines().any(|line| line.contains("outbox_release_claim")
+        && line.contains(&row.id.to_string())
+        && line.contains("23514")));
+}
