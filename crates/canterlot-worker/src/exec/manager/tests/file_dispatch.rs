@@ -190,3 +190,57 @@ async fn superseded_forced_removal_cannot_run_from_a_replay_snapshot() {
         .unwrap();
     thread.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn queued_worktree_commands_survive_shutdown_without_releasing_slots() {
+    let (root, thread, manager, _relay) = catalog_environment().await;
+    let slots = manager.shared.file_slots.clone();
+    let held = slots.acquire_many(4).await.unwrap();
+    let mut commands = Vec::new();
+    for _ in 0..40 {
+        let command = forced_removal(root.path());
+        let stored = command.clone();
+        let accept = thread
+            .call(move |slot| Ok(open(slot)?.accept_command(&stored)?))
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), manager.handle(command.clone(), accept))
+            .await
+            .expect("queued command waited for a slot")
+            .unwrap();
+        commands.push(command);
+    }
+    assert!(manager.shared.tasks.lock().unwrap().len() <= 1);
+    tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+        .await
+        .expect("shutdown waited for file capacity");
+    drop(held);
+    thread.close().await.unwrap();
+
+    let data = root.path().join("store");
+    let store = WorkerStore::open(&data).unwrap();
+    assert_eq!(store.stored_commands().unwrap(), commands);
+    let thread = StoreThread::new(store);
+    let (relay, _rx) = mpsc::channel(1);
+    let manager = ExecutionManager::new_with_runtime_dir(
+        ExecutionConfig::default(),
+        thread.client(),
+        relay,
+        Some(root.path().join("runtime")),
+    );
+    let grown = thread.cj_grown();
+    manager.startup_verify().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while thread
+            .call(|slot| Ok(!open(slot)?.stored_commands()?.is_empty()))
+            .await
+            .unwrap()
+        {
+            grown.notified().await;
+        }
+    })
+    .await
+    .expect("worktree queue did not drain after restart");
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+}
