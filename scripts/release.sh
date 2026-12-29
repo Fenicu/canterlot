@@ -775,6 +775,14 @@ installer_ctl_sha256() {
     bash -c 'source "$1/scripts/deploy/deploy.conf"; printf "%s" "${INSTALLER_CTL_SHA256:-}"' _ "$repo"
 }
 
+# Обе схемы выпуска принимают только полный набор текущего коммита.
+scroll_attested() {
+    local expected
+    expected=$(paste -sd, "$repo/scripts/gate/scroll-cases.txt") || return 1
+    [[ -n "$expected" && "$(grep '^web_exit=' "$1")" == web_exit=0 &&
+        "$(grep '^scroll_passed=' "$1")" == "scroll_passed=$expected" ]]
+}
+
 preconditions() {
     local branch head ver att key value bad=() deny dir free tool missing=() user gh_note="" pinned
     [[ $(git rev-parse --absolute-git-dir) == "$(cd "$(git rev-parse --git-common-dir)" && pwd)" ]] \
@@ -805,6 +813,7 @@ preconditions() {
             refuse "the gate attestation $att records $key=$value"
         fi
     done <"$att"
+    scroll_attested "$att" || refuse "the gate attestation lacks consistent web_exit and scroll_passed evidence"
     while IFS='=' read -r key value; do
         if [[ $key == SITE_ORIGIN ]]; then SITE_ORIGIN_EFF=$value; fi
         for deny in "${EXAMPLE_DENYLIST[@]}"; do

@@ -164,6 +164,11 @@ rm -f "${RDIR}/release-${RVER}.result"
 ATTEST_WEB_EXIT=skipped attest_head
 run_release ship "${RVER}"
 assert_refused "records web_exit=skipped"
+rm -f "${RDIR}/release-${RVER}.result"
+attest_head
+sed -i '/^scroll_passed=/d' "${RREPO}/.superpowers/gate/$(git -C "${RREPO}" rev-parse HEAD).ok"
+run_release ship "${RVER}"
+assert_refused "scroll_passed"
 teardown_case
 case_end
 

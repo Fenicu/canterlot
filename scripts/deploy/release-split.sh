@@ -239,6 +239,7 @@ split_check_gate() {
     for key in npm_ci_exit check_exit web_exit deploy_exit stress_exit; do
         [[ -n ${have[$key]:-} ]] || split_refuse "the gate attestation has no $key field"
     done
+    scroll_attested "$file" || split_refuse "the gate attestation lacks consistent web_exit and scroll_passed evidence"
     split_gate_hash >/dev/null
     [[ -z $(state_get gate_sha256) || $(state_get gate_sha256) == "$SPLIT_GATE_HASH" ]] \
         || split_refuse "the gate attestation changed since the preparation was pinned"

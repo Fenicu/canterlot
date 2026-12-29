@@ -1,12 +1,11 @@
 #!/usr/bin/env bash
 # Проверка веба.
 #   scripts/check-web.sh                 сверка геометрии значков Lucide, сгенерированных типов API,
-#                                        svelte-check, eslint, токены, vitest и проверки собранных артефактов;
+#                                        svelte-check, eslint, токены, vitest, проверки сборки и прокрутка в Chromium;
 #   scripts/check-web.sh --fast          то же, vitest только по изменённым файлам;
 #                                        проверки собранных артефактов — только если была сборка;
 #   scripts/check-web.sh --fast --base REF  сравнивать с REF (по умолчанию main)
-#   scripts/check-web.sh --stack         аргумент принимается, но ничего не меняет: браузерные
-#                                        сценарии удалены 22.11.2026 по решению владельца.
+#   scripts/check-web.sh --stack         аргумент принимается, но ничего не меняет.
 # Прогон встаёт в очередь тяжёлых задач воркера: build.
 set -euo pipefail
 
@@ -27,7 +26,7 @@ while (($#)); do
     shift
 done
 if ((stack)); then
-    echo 'check-web.sh: --stack больше не запускает браузерные сценарии (удалены 22.11.2026)' >&2
+    echo 'check-web.sh: --stack не меняет состав проверок' >&2
 fi
 # shellcheck source=scripts/lease.sh
 source ../scripts/lease.sh
@@ -112,7 +111,8 @@ background tokens npm run lint:tokens
 background unit "${unit[@]}"
 
 if ((!fast)); then
-    VITE_UI_TESTS=1 npm run build
+    build_version="gate-${logs##*/}"
+    PWA_BUILD_DIR=build PWA_VERSION="$build_version" VITE_UI_TESTS=1 npm run build
     built=1
 fi
 join_background
@@ -122,6 +122,8 @@ join_background
 if ((built)); then
     printf '\n==> проверки собранных артефактов\n'
     npx --no-install vitest run --config vitest.build.config.ts
+    printf '\n==> прокрутка в Chromium (FakeHub)\n'
+    python3 -I ../scripts/gate/scroll.py "$build_version" "$logs"
 else
     printf '\n==> проверки собранных артефактов пропущены: сборка не запускалась\n'
 fi

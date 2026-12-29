@@ -589,9 +589,11 @@ case_end
 case_begin "the split gate check demands the full attestation and no test seams"
 setup_split gate-fields
 attestation="${RREPO}/.superpowers/gate/$(git -C "${RREPO}" rev-parse HEAD).ok"
-for variant in missing-deploy seam; do
+for variant in missing-deploy seam missing-scroll partial-scroll; do
     cp "${attestation}" "${FAKE_ROOT}/gate.backup"
     case "${variant}" in
+        missing-scroll) grep -v '^scroll_passed=' "${FAKE_ROOT}/gate.backup" >"${attestation}" ;;
+        partial-scroll) sed 's/^scroll_passed=.*/scroll_passed=return-touch/' "${FAKE_ROOT}/gate.backup" >"${attestation}" ;;
         missing-deploy) grep -v '^deploy_exit=' "${FAKE_ROOT}/gate.backup" >"${attestation}" ;;
         seam) { cat "${FAKE_ROOT}/gate.backup"; printf 'test_seams=1\n'; } >"${attestation}" ;;
     esac

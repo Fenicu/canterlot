@@ -134,6 +134,16 @@ RUN export PATH="/usr/local/cargo/bin:${PATH}" \
 RUN apt-get update && apt-get install -y --no-install-recommends acl \
     && rm -rf /var/lib/apt/lists/*
 
+# Контекст сборки ограничен docker/gate. Версию из web/package-lock.json
+# сверяет gate-coverage.sh, изменение ARG меняет тег образа на всех раннерах.
+# Во время гейта у произвольного uid есть только чтение общего браузера.
+ARG PLAYWRIGHT_VERSION=1.64.1
+ENV PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright
+RUN npm exec --yes --registry=https://registry.npmjs.org/ --package="playwright@${PLAYWRIGHT_VERSION}" -- \
+        playwright install --with-deps --only-shell chromium \
+    && chmod -R a+rX "${PLAYWRIGHT_BROWSERS_PATH}" \
+    && rm -rf /root/.npm /var/lib/apt/lists/*
+
 # HOME произвольного uid: npm, git и тесты пишут сюда. ~/.cargo/env нужен
 # scripts/check.sh (`source ~/.cargo/env`), ~/.gitconfig — тестам, которые
 # коммитят (identity и доверие к рабочей копии на смонтированном каталоге).
