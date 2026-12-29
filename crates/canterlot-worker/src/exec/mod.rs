@@ -53,6 +53,7 @@ pub(crate) use manager::{install_paired_actor, install_probe_test_actor};
 mod procfs;
 pub(crate) mod retired;
 mod spawn;
+mod worktree_queue;
 
 use manager::{Msg, Start};
 
@@ -555,8 +556,8 @@ pub(crate) struct Shared {
     /// Ожидания каталога исполнения: ключ — `request_id`, значение — исполнение.
     pub session_catalogs: Mutex<HashMap<String, PendingSessionCatalog>>,
     pub tasks: Mutex<Vec<JoinHandle<()>>>,
-    /// Уборки рабочих копий в работе: повтор той же команды не запускает вторую.
-    pub worktree_jobs: Mutex<HashSet<String>>,
+    worktrees: Mutex<worktree_queue::Queue>,
+    forget_jobs: Mutex<HashSet<String>>,
     pub secret_slot: Arc<tokio::sync::Semaphore>,
     pub(crate) file_slots: Arc<tokio::sync::Semaphore>,
     pub runtime_dir: Option<PathBuf>,
@@ -1887,7 +1888,8 @@ impl ExecutionManager {
                 actors: Mutex::default(),
                 session_catalogs: Mutex::default(),
                 tasks: Mutex::default(),
-                worktree_jobs: Mutex::default(),
+                worktrees: Mutex::default(),
+                forget_jobs: Mutex::default(),
                 secret_slot: Arc::new(tokio::sync::Semaphore::new(1)),
                 file_slots: Arc::new(tokio::sync::Semaphore::new(4)),
                 runtime_dir,
@@ -2196,9 +2198,15 @@ impl ExecutionManager {
     /// Останавливает только акторов; процессы исполнений не затрагиваются.
     pub async fn shutdown(self) {
         let _ = self.shutdown.send(true);
-        let tasks = std::mem::take(&mut *self.shared.tasks.lock().expect("tasks lock"));
-        for task in tasks {
-            let _ = task.await;
+        // Диспетчер мог передать последний слот актору одновременно с остановкой.
+        loop {
+            let tasks = std::mem::take(&mut *self.shared.tasks.lock().expect("tasks lock"));
+            if tasks.is_empty() {
+                break;
+            }
+            for task in tasks {
+                let _ = task.await;
+            }
         }
     }
 
@@ -2887,23 +2895,16 @@ impl ExecutionManager {
             return self.start_named(command, go).await;
         }
         if let Kind::StartExecution(start) = kind {
-            if self.shared.machine_shutdown.load(Ordering::SeqCst) {
-                tracing::info!(
-                    execution_id = %command.execution_id,
-                    kind = "start_held",
-                    "machine is shutting down; start waits for the next boot"
-                );
-                let mut held = self.shared.held_starts.lock().expect("held starts lock");
-                if !held
-                    .iter()
-                    .any(|known| known.command_id == command.command_id)
-                {
-                    held.push(command);
-                }
-                return Ok(());
-            }
             let start = start.clone();
-            return self.start(command, start).await;
+            let permit = if start.worktree.is_some() {
+                let Some(permit) = self.shared.reserve_worktree(&command).await? else {
+                    return Ok(());
+                };
+                Some(permit)
+            } else {
+                None
+            };
+            return Self::start(&self.shared, command, start, permit).await;
         }
         // Команда остаётся в хранилище неподтверждённой: сеанс доиграет её после перезапуска.
         if matches!(kind, Kind::StartInPlaceJob(_))
@@ -2997,8 +2998,42 @@ impl ExecutionManager {
         }
     }
 
-    async fn start(&self, command: Command, start: StartExecution) -> Result<(), ExecError> {
-        let shared = &self.shared;
+    async fn start(
+        shared: &Arc<Shared>,
+        command: Command,
+        start: StartExecution,
+        permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    ) -> Result<(), ExecError> {
+        if permit.is_some() {
+            let check = command.clone();
+            if !shared
+                .store
+                .call(move |slot| {
+                    Ok(open(slot)?
+                        .inbox_command(&check.command_id, check.dispatch_attempt)?
+                        .as_ref()
+                        == Some(&check))
+                })
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        if shared.machine_shutdown.load(Ordering::SeqCst) {
+            tracing::info!(
+                execution_id = %command.execution_id,
+                kind = "start_held",
+                "machine is shutting down; start waits for the next boot"
+            );
+            let mut held = shared.held_starts.lock().expect("held starts lock");
+            if !held
+                .iter()
+                .any(|known| known.command_id == command.command_id)
+            {
+                held.push(command);
+            }
+            return Ok(());
+        }
         let (Ok(id), Ok(conversation_id)) = (
             Uuid::parse_str(&command.execution_id),
             Uuid::parse_str(&start.conversation_id),
@@ -3062,7 +3097,8 @@ impl ExecutionManager {
                 },
             );
         }
-        self.spawn_actor(
+        manager::spawn_with_permit(
+            shared,
             id,
             Start::Spawn(Box::new(manager::SpawnRequest {
                 command,
@@ -3073,6 +3109,7 @@ impl ExecutionManager {
                 named: None,
                 native: None,
             })),
+            permit,
         );
         Ok(())
     }
@@ -3203,11 +3240,17 @@ impl ExecutionManager {
         )
     }
 
-    /// Отзыв остаётся в порядке команд и доставок. Долгие независимые работы
-    /// занимают слот до запуска задачи, очередь уже ограничена в сеансе.
+    /// Отзыв остаётся в порядке команд и доставок. Удаление рабочей копии
+    /// при занятых слотах не задерживает следующие команды сеанса.
     async fn file_command(&self, command: Command) -> Result<(), ExecError> {
         if let Some(Kind::RevokeSecret(request)) = &command.kind {
             return manager::revoke_secret(&self.shared, &command, request).await;
+        }
+        if matches!(command.kind, Some(Kind::RemoveWorktree(_))) {
+            if let Some(permit) = self.shared.reserve_worktree(&command).await? {
+                self.shared.launch_removal(&command, permit);
+            }
+            return Ok(());
         }
         let shared = self.shared.clone();
         let permit = shared
@@ -3218,9 +3261,9 @@ impl ExecutionManager {
             .map_err(|_| ExecError::Shutdown)?;
         let key = command.command_id.clone();
         if !shared
-            .worktree_jobs
+            .forget_jobs
             .lock()
-            .expect("worktree jobs lock")
+            .expect("forget jobs lock")
             .insert(key.clone())
         {
             return Ok(());
@@ -3228,9 +3271,6 @@ impl ExecutionManager {
         let task = tokio::spawn(async move {
             let _permit = permit;
             let result = match &command.kind {
-                Some(Kind::RemoveWorktree(request)) => {
-                    manager::remove_worktree(&shared, &command, request).await
-                }
                 Some(Kind::ForgetConversation(request)) => {
                     manager::forget_conversation(&shared, &command, request).await
                 }
@@ -3240,9 +3280,9 @@ impl ExecutionManager {
                 tracing::warn!(error_kind = ?std::mem::discriminant(&error), "file operation failed");
             }
             shared
-                .worktree_jobs
+                .forget_jobs
                 .lock()
-                .expect("worktree jobs lock")
+                .expect("forget jobs lock")
                 .remove(&key);
         });
         self.shared.track_task(task);

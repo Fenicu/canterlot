@@ -204,10 +204,13 @@ async fn queued_worktree_commands_survive_shutdown_without_releasing_slots() {
             .call(move |slot| Ok(open(slot)?.accept_command(&stored)?))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), manager.handle(command.clone(), accept))
-            .await
-            .expect("queued command waited for a slot")
-            .unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            manager.handle(command.clone(), accept),
+        )
+        .await
+        .expect("queued command waited for a slot")
+        .unwrap();
         commands.push(command);
     }
     assert!(manager.shared.tasks.lock().unwrap().len() <= 1);

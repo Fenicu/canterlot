@@ -3437,6 +3437,31 @@ impl WorkerStore {
         &self.data_dir
     }
 
+    /// Диспетчер читает по одной записи, не задерживая квитанции за всем
+    /// диапазоном. Устаревший номер после повтора или сжатия пропускается.
+    pub(crate) fn pending_command_at(&self, seq: u64) -> Result<Option<Command>, StoreError> {
+        self.ensure_open()?;
+        if seq < self.inbox.first_seq() {
+            return Ok(None);
+        }
+        let Some(record) = self.inbox.read_from(seq, 0)?.into_iter().next() else {
+            return Ok(None);
+        };
+        if record.seq != seq {
+            return Ok(None);
+        }
+        let command = Command::decode(record.payload.as_slice())?;
+        Ok(self
+            .command_state(&command.command_id)?
+            .filter(|state| {
+                !state.terminal
+                    && state.class == ReceiptClass::Stored
+                    && state.inbox_seq == Some(seq)
+                    && state.attempt == command.dispatch_attempt
+            })
+            .map(|_| command))
+    }
+
     /// Непогашенные сохранённые команды в порядке inbox.
     pub fn stored_commands(&self) -> Result<Vec<Command>, StoreError> {
         self.ensure_open()?;

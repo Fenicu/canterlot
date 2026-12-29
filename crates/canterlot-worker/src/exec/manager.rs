@@ -463,6 +463,15 @@ pub(super) async fn store_relayed(
 
 /// Регистрирует актор исполнения; новый отправитель заменяет прежний.
 pub(super) fn spawn_actor(shared: &Arc<Shared>, id: Uuid, start: Start) {
+    spawn_with_permit(shared, id, start, None);
+}
+
+pub(super) fn spawn_with_permit(
+    shared: &Arc<Shared>,
+    id: Uuid,
+    start: Start,
+    permit: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
     let generation = shared
         .infos
         .lock()
@@ -471,6 +480,7 @@ pub(super) fn spawn_actor(shared: &Arc<Shared>, id: Uuid, start: Start) {
         .map_or(0, |info| info.generation);
     let (sender, receiver) = mpsc::unbounded_channel();
     let mut actor = Actor::new(shared.clone(), id, generation, receiver);
+    actor.worktree_permit = permit;
     actor.registration = Some(sender.downgrade());
     shared
         .actors
@@ -2045,6 +2055,7 @@ pub(super) struct Actor {
     /// Канонический репозиторий-источник, прошедший проверку при запуске: из него собрана
     /// копия, и его же supervisor сообщает хабу, без второго разбора исходной записи.
     validated_source: Option<PathBuf>,
+    worktree_permit: Option<tokio::sync::OwnedSemaphorePermit>,
     cli_started: bool,
     handed: HashSet<(Uuid, u32)>,
     cancelled_local: HashSet<(Uuid, u32)>,
@@ -2115,6 +2126,7 @@ impl Actor {
             start: None,
             start_cli_sent: false,
             validated_source: None,
+            worktree_permit: None,
             cli_started: false,
             handed: HashSet::new(),
             cancelled_local: HashSet::new(),
@@ -2638,13 +2650,16 @@ impl Actor {
             }
         }
         if let (Some(spec), Some(source)) = (&start.worktree, &source) {
-            let permit = self
-                .shared
-                .file_slots
-                .clone()
-                .acquire_owned()
-                .await
-                .map_err(|_| ExecError::Shutdown)?;
+            let permit = match self.worktree_permit.take() {
+                Some(permit) => permit,
+                None => self
+                    .shared
+                    .file_slots
+                    .clone()
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ExecError::Shutdown)?,
+            };
             let (target, source, spec) = (workdir.clone(), source.clone(), spec.clone());
             let Some(result) = crate::worktree::run(self.shutdown.clone(), async move {
                 let _permit = permit;
