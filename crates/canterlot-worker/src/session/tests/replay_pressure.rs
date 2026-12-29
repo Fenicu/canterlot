@@ -306,18 +306,18 @@ async fn saturated_file_slots_keep_ack_heartbeat_and_ordinary_commands_moving() 
     let (command, _, target) = cancel_command();
     send(&hub, Down::Command(command)).await;
     let progress = timeout(Duration::from_secs(4), async {
-        let mut won = None;
+        let mut won = 0;
         let mut beats = 0;
         loop {
-            if let Observed::Control(frame) = hub.event().await {
+            if let Observed::Control(frame) = hub.events.recv().await.unwrap() {
                 match frame.msg {
-                    Some(Up::Heartbeat(_)) if won.is_some() => {
+                    Some(Up::Heartbeat(_)) if won > 0 => {
                         beats += 1;
                         let cursor = client
                             .call(|slot| Ok(store_mut(slot)?.cj_cursor()?))
                             .await
                             .unwrap();
-                        if beats >= 3 && cursor.acked_seq_known_to_worker >= won.unwrap() {
+                        if beats >= 3 && cursor.acked_seq_known_to_worker >= won {
                             break;
                         }
                     }
@@ -325,7 +325,7 @@ async fn saturated_file_slots_keep_ack_heartbeat_and_ordinary_commands_moving() 
                         for record in batch.records {
                             match record.body.and_then(|body| body.body) {
                                 Some(Body::CancelWon(f)) if f.command_id == target => {
-                                    won = Some(record.seq)
+                                    won = record.seq;
                                 }
                                 Some(Body::WorktreeRemoved(_)) => {
                                     panic!("file work escaped the limit")
