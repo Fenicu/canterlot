@@ -2076,6 +2076,8 @@ pub(super) struct Actor {
     native_received: HashSet<(Uuid, u32)>,
     native_unwritten: HashSet<(Uuid, u32)>,
     registration: Option<mpsc::WeakUnboundedSender<Msg>>,
+    #[cfg(test)]
+    stop_at_ownership: bool,
     retry_unprepared_native: bool,
     native_start_aborted: bool,
     native_stops_sent: HashSet<(Uuid, u32)>,
@@ -2140,6 +2142,8 @@ impl Actor {
             native_received: HashSet::new(),
             native_unwritten: HashSet::new(),
             registration: None,
+            #[cfg(test)]
+            stop_at_ownership: false,
             retry_unprepared_native: false,
             native_start_aborted: false,
             native_stops_sent: HashSet::new(),
@@ -2801,6 +2805,12 @@ impl Actor {
         if !owned {
             self.retry_unprepared_native = true;
             return Ok(false);
+        }
+        // Проверка повторной подготовки проходит до записи владения включительно,
+        // но не запускает вместо сопровождения исполняемый файл тестов.
+        #[cfg(test)]
+        if self.stop_at_ownership {
+            return Ok(true);
         }
         // Сопровождение идёт из того же бинарника, что воркер; детям для аренды отдаётся
         // путь, который переживёт выкатку (`current/bin`, если воркер запущен по нему).

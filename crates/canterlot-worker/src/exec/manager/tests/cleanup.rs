@@ -530,3 +530,177 @@ async fn saturated_listener_cannot_stall_cleanup_or_store() {
     manager.shutdown().await;
     thread.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn repeated_native_preparation_with_pending_bin() {
+    repeat_preparation(false, false).await;
+}
+
+#[tokio::test]
+async fn repeated_native_preparation_with_persisted_marker() {
+    repeat_preparation(true, false).await;
+}
+
+#[tokio::test]
+async fn repeated_native_preparation_preserves_replacement() {
+    repeat_preparation(true, true).await;
+}
+
+async fn repeat_preparation(purge_first: bool, replace: bool) {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("store");
+    let id = Uuid::now_v7();
+    let dir = data.join("executions").join(id.to_string());
+    let command = native_route_command(&Uuid::now_v7().to_string(), id, 1);
+    let Some(Kind::GoNativeStart(operation)) = command.kind.clone() else {
+        unreachable!()
+    };
+    let binding = operation.binding.unwrap();
+    let start = operation.start.unwrap();
+    let generation = binding.restore_generation.parse().unwrap();
+    let mut admitted = 0;
+    for attempt in 1..=3 {
+        let mut store = WorkerStore::open(&data).unwrap();
+        assert!(store.ownership().get(id).is_none());
+        if attempt == 1 {
+            store.set_restore_generation(generation).unwrap();
+        }
+        let admission = store
+            .activate_native_go_local_opt_in(crate::store::NativeGoLocalOptInAuthorized::for_test())
+            .unwrap()
+            .admission()
+            .unwrap();
+        let thread = StoreThread::new(store);
+        let manager = gc_manager(root.path(), &thread);
+        let mut link = Some(manager.native_hub_link(Uuid::now_v7(), Some(admission)));
+        let dispatch = link.as_ref().unwrap().dispatch.clone().unwrap();
+        assert!(!dispatch.permits(&command));
+        let issued = command.clone();
+        let authority = dispatch.clone();
+        let before = thread
+            .call(move |slot| {
+                let store = open(slot)?;
+                let result = authority.admit(store, &issued, true)?;
+                if attempt == 1 {
+                    assert!(matches!(result, crate::store::Accept::Stored { .. }));
+                } else {
+                    assert_eq!(result, crate::store::Accept::Duplicate);
+                }
+                Ok(store.cj_cursor()?.last_seq)
+            })
+            .await
+            .unwrap();
+        assert!(dispatch.permits(&command));
+        let (tx, rx) = mpsc::unbounded_channel();
+        manager.shared.actors.lock().unwrap().insert(id, tx);
+        let mut actor = Actor::new(manager.shared.clone(), id, 1, rx);
+        actor.stop_at_ownership = true;
+        let request = SpawnRequest {
+            command: command.clone(),
+            conversation_id: start.conversation_id.parse().unwrap(),
+            start: start.clone(),
+            named: None,
+            source: None,
+            workdir: root.path().to_owned(),
+            native: Some(NativeSpawn {
+                spec: crate::supervisor::NativeGoSpec {
+                    machine_id: binding.target_machine_id.parse().unwrap(),
+                    restore_generation: generation,
+                    go_profiles: std::collections::BTreeMap::from([(
+                        binding.profile_name.clone(),
+                        crate::config::NativeGoProfileConfig {
+                            opencode_worker_data: false,
+                            opencode_home: Some(root.path().to_owned()),
+                            pi_home: None,
+                            revision: binding.native_revision.clone(),
+                            usage_source: binding.usage_source.clone(),
+                        },
+                    )]),
+                },
+                binding: binding.clone(),
+                dispatch: dispatch.clone(),
+            }),
+        };
+        let success = if attempt < 3 {
+            let (reached, prepared) = tokio::sync::oneshot::channel();
+            let (resume, wait) = tokio::sync::oneshot::channel();
+            *manager.shared.native_preparation_barrier.lock().unwrap() = Some((reached, wait));
+            let (result, ()) = tokio::join!(actor.spawn_sequence(request), async {
+                tokio::time::timeout(Duration::from_secs(5), prepared)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(dir.join("spec.toml").exists());
+                drop(link.take());
+                assert!(!dispatch.permits(&command));
+                resume.send(()).unwrap();
+            });
+            assert!(actor.retry_unprepared_native);
+            result.unwrap()
+        } else {
+            actor.spawn_sequence(request).await.unwrap()
+        };
+        drop(actor);
+        manager.shared.actors.lock().unwrap().remove(&id);
+        admitted += usize::from(success);
+        assert_eq!(success, attempt == 3 && !replace, "dispatch {attempt}");
+        let checked = command.clone();
+        thread
+            .call(move |slot| {
+                let store = open(slot)?;
+                assert_eq!(store.ownership().get(id).is_some(), success);
+                if attempt < 3 || success {
+                    assert!(!store.command_state(&checked.command_id)?.unwrap().terminal);
+                    assert_eq!(store.native_start_preparation_only(&checked), success);
+                    assert_eq!(store.cj_cursor()?.last_seq, before);
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+        if attempt == 2 {
+            if purge_first {
+                cleanup_requested(&manager.shared, id).await.unwrap();
+                assert!(
+                    data.join(".retired")
+                        .join(format!("{id}.preparation"))
+                        .exists()
+                );
+            } else {
+                assert!(
+                    dir.with_file_name(crate::exec::retired::bin_name(id, 0))
+                        .exists()
+                );
+            }
+            if replace {
+                let other = dir.with_file_name("original");
+                fs::rename(&dir, &other).unwrap();
+                fs::create_dir(&dir).unwrap();
+                fs::copy(other.join("spec.toml"), dir.join("spec.toml")).unwrap();
+                fs::write(dir.join("sentinel"), "keep").unwrap();
+                age_tree(&dir);
+            }
+        }
+        if attempt == 3 {
+            sweep_runtime(&manager.shared).await.unwrap();
+            if replace {
+                assert_eq!(fs::read(dir.join("sentinel")).unwrap(), b"keep");
+            }
+            assert!(dir.join("spec.toml").exists());
+            assert!(
+                !dir.with_file_name(crate::exec::retired::bin_name(id, 0))
+                    .exists()
+            );
+        }
+        drop(link);
+        manager.shutdown().await;
+        thread.close().await.unwrap();
+    }
+    let store = WorkerStore::open(&data).unwrap();
+    assert_eq!(admitted, usize::from(!replace));
+    if !replace {
+        let record = store.ownership().get(id).unwrap();
+        assert_eq!(record.phase, OwnershipPhase::Spawning as i32);
+        assert!(store.native_start_matches_owner(&command, record));
+    }
+}
