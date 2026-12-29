@@ -315,13 +315,14 @@ async fn deliveries(input: Deliveries<'_>) {
             if let Ok(conversations) = queued_conversations(pool, machine).await {
                 #[cfg(test)]
                 crate::background::tests::checkpoint("dispatch_scan");
-                for chat in conversations {
-                    yield chat;
-                }
+                yield conversations;
             }
         }
     };
     tokio::pin!(scans);
+    // Пока обход держит соединение или блокировку, выдачи могут ждать именно
+    // его. Свободное место нужно лишь для приёма чата из готового результата.
+    let mut scanned = VecDeque::new();
     while !*shutdown.borrow() && shutdown.has_changed().is_ok() {
         while work.active.len() < PARALLEL
             && let Some(chat) = work.next_ready()
@@ -355,7 +356,8 @@ async fn deliveries(input: Deliveries<'_>) {
                 #[cfg(test)]
                 crate::background::tests::checkpoint("dispatch_received");
             },
-            Some(chat) = scans.next(), if room => work.wake(chat),
+            Some(chats) = scans.next(), if scanned.is_empty() => scanned = chats.into(),
+            Some(chat) = async { scanned.pop_front() }, if room => work.wake(chat),
         }
     }
 }
@@ -390,16 +392,26 @@ async fn dispatch(
     // Без ожидающего ввода и неприменённых настроек выдача ничего не изменит.
     // Не занимаем очередь этим запуском: иначе чтение квоты под очередью задержит
     // журнальные квитанции, пока внешняя блокировка держит таблицу пар.
-    let work: Result<(Uuid, bool), _> = sqlx::query_as(
-        "select c.machine_id,
+    let read_work = || async {
+        sqlx::query_as::<_, (Uuid, bool)>(
+            "select c.machine_id,
                 exists(select 1 from inputs i where i.conversation_id = c.id and i.state = 'queued')
                 or c.pending_settings <> '{}'::jsonb
            from conversations c where c.id = $1",
-    )
-    .bind(conversation)
-    .fetch_one(pool)
-    .await;
-    if let Ok((machine, true)) = work {
+        )
+        .bind(conversation)
+        .fetch_optional(pool)
+        .await
+        .inspect_err(|error| report_dispatch_error(conversation, error))
+    };
+    // Обход не восстановит сигнал только о настройках. При разовом сбое
+    // повторяем лишь чтение, пока за разговором закреплено место выдачи.
+    let work = match read_work().await {
+        Err(sqlx::Error::PoolClosed) => return,
+        Err(_) => read_work().await,
+        result => result,
+    };
+    if let Ok(Some((machine, true))) = work {
         let restore_generation: Option<Uuid> =
             sqlx::query_scalar("select restore_generation from installation")
                 .fetch_optional(pool)
