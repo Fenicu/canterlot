@@ -149,12 +149,19 @@ describe("пузырь владельца и откат", () => {
   }
   const labelled = (target: HTMLElement, label: string) => target.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
 
-  it("кнопка стоит рядом с веткой и зовёт действие с номером сообщения", async () => {
+  it("пункт меню стоит рядом с веткой и зовёт действие с номером сообщения", async () => {
     const onRewind = vi.fn();
     const target = await bubble(words(), onRewind);
-    labelled(target, "Откатить сюда")!.click();
+    expect(labelled(target, "Откатить сюда")).toBeNull();
+    const opener = labelled(target, "Действия с сообщением")!;
+    opener.click();
+    await settle();
+    const items = [...target.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')];
+    expect(items.slice(0, 2).map(item => item.textContent?.trim())).toEqual(["Откатить сюда", "Ветка отсюда"]);
+    expect(document.activeElement).toBe(items[0]);
+    items[0]!.click();
     expect(onRewind).toHaveBeenCalledWith(INPUT);
-    expect(labelled(target, "Ветка отсюда")).not.toBeNull();
+    expect(document.activeElement).toBe(opener);
   });
 
   it("откаченное сообщение только для чтения", async () => {

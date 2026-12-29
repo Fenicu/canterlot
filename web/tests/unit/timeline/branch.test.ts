@@ -262,8 +262,11 @@ describe("пузырь владельца и строка ветки", () => {
     return target;
   }
 
-  const labelled = (target: HTMLElement, label: string) =>
-    target.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`);
+  function branchItem(target: HTMLElement) {
+    target.querySelector<HTMLButtonElement>("[data-bubble-more]")?.click();
+    flushSync();
+    return [...target.querySelectorAll<HTMLButtonElement>('[role="menuitem"]')].find((item) => item.textContent?.trim() === "Ветка отсюда");
+  }
 
   function accepted(): InputView {
     const input = freshInput("k1", WORDS, 0);
@@ -274,21 +277,22 @@ describe("пузырь владельца и строка ветки", () => {
     return input;
   }
 
-  it("кнопка ветки зовёт действие с номером сообщения", () => {
+  it("пункт меню ветки зовёт действие с номером сообщения", () => {
     const onBranch = vi.fn();
     const target = bubble(accepted(), onBranch);
-    labelled(target, "Ветка отсюда")!.click();
+    expect(target.querySelector('[aria-label="Ветка отсюда"]')).toBeNull();
+    branchItem(target)!.click();
     expect(onBranch).toHaveBeenCalledWith(INPUT);
   });
 
-  it("без обработчика и у ожидающего сообщения кнопки нет", () => {
-    expect(labelled(bubble(accepted()), "Ветка отсюда")).toBeNull();
+  it("без обработчика и у ожидающего сообщения пункта нет", () => {
+    expect(branchItem(bubble(accepted()))).toBeUndefined();
     void unmount(instance!);
     instance = undefined;
     const queued = accepted();
     queued.state = "queued";
     queued.feedSeq = null;
-    expect(labelled(bubble(queued, vi.fn()), "Ветка отсюда")).toBeNull();
+    expect(branchItem(bubble(queued, vi.fn()))).toBeUndefined();
   });
 
   it("история первого ввода свёрнута, сообщение видно как обычное", () => {

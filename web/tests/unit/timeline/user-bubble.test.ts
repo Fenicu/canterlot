@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { flushSync, mount, unmount } from "svelte";
+import { flushSync, mount, tick, unmount } from "svelte";
 import UserBubble from "#lib/timeline/UserBubble.svelte";
 import { freshInput } from "#lib/stores/inputs.js";
 import type { ChatStore } from "#lib/stores/chat.svelte.js";
@@ -173,15 +173,25 @@ describe("timeline/UserBubble optimistic", () => {
     expect(toggle).not.toHaveBeenCalled();
   });
 
-  it("the_menu_bookmark_item_toggles_the_bookmark", () => {
+  it("the_menu_bookmark_item_toggles_the_bookmark", async () => {
     const toggle = vi.fn();
     const target = renderAccepted({ toggle, bookmarked: false });
     moreButton(target)!.click();
     flushSync();
+    await tick();
     [...target.querySelectorAll<HTMLElement>('[role="menuitem"]')].find((item) => item.textContent?.trim() === "В избранное")!.click();
     flushSync();
     expect(toggle).toHaveBeenCalledWith("input", INPUT_ID);
+    expect(document.activeElement).toBe(moreButton(target));
     expect(menuItems(target)).toEqual([]);
+  });
+
+  it("keeps the bookmark disabled while the store is unavailable", () => {
+    const target = renderAccepted();
+    moreButton(target)!.click();
+    flushSync();
+    expect(menuItems(target)).toEqual(["В избранное"]);
+    expect(target.querySelector('[role="menuitem"]')?.getAttribute("aria-disabled")).toBe("true");
   });
 
   it("escape_closes_the_menu_and_returns_focus_to_the_trigger", async () => {
@@ -271,7 +281,7 @@ describe("timeline/UserBubble optimistic", () => {
     }
   });
 
-  it("a_long_press_in_a_wide_feed_container_does_not_open_an_invisible_menu", () => {
+  it("a_long_press_in_a_wide_feed_container_preserves_native_selection", () => {
     vi.useFakeTimers();
     try {
       const wide = document.createElement("div");

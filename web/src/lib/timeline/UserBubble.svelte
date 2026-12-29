@@ -251,9 +251,6 @@
       (stampAt !== null || hasActions)
   );
 
-  // Узкая лента: постоянная обойма действий съедала отдельную строку ради трёх значков,
-  // поэтому там одна кнопка «⋯» открывает то же меню. Кнопка и ожидание живут здесь,
-  // а видна эта пара только в узком контейнере ленты (см. стили ниже).
   let menuOpen = $state(false);
   let menuPos = $state<{ left: number; top: number; maxHeight: number } | null>(null);
   let host = $state<HTMLElement | undefined>(undefined);
@@ -351,6 +348,8 @@
 
   function pick(action: () => void) {
     closeMenu();
+    // Лист запоминает активный элемент при открытии. Пункт меню к возврату уже исчезнет.
+    moreButton?.focus({ preventScroll: true });
     action();
   }
 
@@ -559,7 +558,7 @@
     pressTimer = undefined;
   }
 
-  /** Та же граница, что у контейнерного запроса ниже: шире 40rem кнопка «⋯» скрыта. */
+  /** В широкой ленте долгим нажатием выделяют текст. */
   function narrowFeed(): boolean {
     const wrap = host?.closest('.feed-wrap');
     if (!wrap) return true;
@@ -675,12 +674,6 @@
 {#snippet messageActions()}
   {#if hasActions}
     <div class="actions message-actions" data-role="bubble-actions">
-      {#if canRewind}
-        <IconButton icon="undo" label={REWIND_LABEL} onclick={() => onRewind?.(input.id!)} />
-      {/if}
-      {#if canBranch}
-        <IconButton icon="branch" label={BRANCH_LABEL} onclick={() => onBranch?.(input.id!)} />
-      {/if}
       {#if canBookmark}
         <IconButton
           icon="bookmark"
@@ -692,19 +685,20 @@
           onclick={() => bookmarks && void bookmarks.toggle('input', input.id!)}
         />
       {/if}
+      <button
+        type="button"
+        class="bubble-more"
+        class:bookmark-only={!canRewind && !canBranch}
+        data-bubble-more
+        bind:this={moreButton}
+        aria-label="Действия с сообщением"
+        aria-haspopup="menu"
+        aria-expanded={menuOpen}
+        onclick={() => (menuOpen ? closeMenu() : openMenu())}
+      >
+        <Icon name="more" />
+      </button>
     </div>
-    <button
-      type="button"
-      class="bubble-more"
-      data-bubble-more
-      bind:this={moreButton}
-      aria-label="Действия с сообщением"
-      aria-haspopup="menu"
-      aria-expanded={menuOpen}
-      onclick={() => (menuOpen ? closeMenu() : openMenu())}
-    >
-      <Icon name="more" />
-    </button>
     {#if menuOpen}
       <div
         class="bubble-menu"
@@ -941,9 +935,9 @@
   /* Значок держит цель касания, но не делает строку статуса выше: поле съедается отрицательным отступом.
      Обойма не сжимается: иначе последняя кнопка отрывалась бы от пары и вставала отдельной строкой. */
   .message-actions { flex: none; align-items: center; margin-left: auto; margin-block: calc((var(--target) - var(--fs-sm) * var(--lh-body)) / -2); }
-  /* Кнопка «⋯» живёт только в узкой ленте; на широкой оболочка действий остаётся как была.
-     Сама кнопка прячется, а не её значок: скрытая цель не попадает в порядок табуляции. */
-  .bubble-more { display: none; min-width: var(--target); min-height: var(--target); align-items: center; justify-content: center; border: var(--s0); border-radius: var(--radius-round); background: var(--transparent); color: var(--secondary); padding: var(--s0); flex: none; }
+  /* Если доступна только закладка, на широкой ленте достаточно её собственной кнопки. */
+  .bubble-more.bookmark-only { display: none; }
+  .bubble-more { display: inline-flex; min-width: var(--target); min-height: var(--target); align-items: center; justify-content: center; border: var(--s0); border-radius: var(--radius-round); background: var(--transparent); color: var(--secondary); padding: var(--s0); flex: none; }
   /* Покой прозрачен, как в макете: круг выделяется только нажатием и открытым меню. */
   .bubble-more:active, .bubble-more[aria-expanded='true'] { background: var(--raised); }
   /* Меню неподвижно у кнопки в координатах окна и вписано в видимую часть ленты при открытии;
@@ -959,10 +953,10 @@
     /* Подпись дорожки держит тот же кегль и интервал, что и время: футер не меняет высоту,
        когда идущая доставка сменяется итогом. */
     .status-row :global(.st-status) { font-size: var(--fs-sm); line-height: var(--lh-body); }
-    /* Постоянную обойму в узкой ленте заменяет одна кнопка «⋯»: три цели по --target
-       больше не занимают свою строку под каждым сообщением. */
-    .bubble .message-actions { display: none; }
-    .bubble-more { display: inline-flex; align-self: flex-end; }
+    /* В узкой ленте закладка доступна из меню, а кнопка меню делит строку со временем. */
+    .bubble .message-actions { display: contents; }
+    .message-actions > :global(.press-icon) { display: none; }
+    .bubble .bubble-more { display: inline-flex; align-self: flex-end; }
     /* Принятое сообщение без вложений в узкой ленте собирается в одну строку: текст, время
        и кнопка «⋯» подряд, пузырь обнимает их по содержимому. Вертикальное поле ужато до --s3,
        поэтому высота строки держится на честной цели кнопки в 44 px без отрицательных полей:

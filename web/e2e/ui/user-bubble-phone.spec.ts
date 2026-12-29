@@ -149,6 +149,15 @@ test('меню «⋯» открывается касанием и долгой �
 	await expect(page.getByRole('dialog', { name: 'Ветка отсюда' })).toBeVisible({ timeout: 15_000 });
 	await page.keyboard.press('Escape');
 	await expect(page.getByRole('dialog', { name: 'Ветка отсюда' })).toBeHidden();
+	await expect(more).toBeFocused();
+
+	await more.tap();
+	await menu.getByRole('menuitem', { name: 'В избранное' }).tap();
+	await expect(more).toBeFocused();
+	await more.tap();
+	await expect(menu.getByRole('menuitem', { name: 'Убрать из избранного' })).toBeVisible();
+	await page.keyboard.press('Escape');
+	await expect(more).toBeFocused();
 
 	// Долгая выдержка на тексте: настоящее касание через CDP, меню приходит само, без второго касания.
 	const textBox = (await bubble.locator('.text').boundingBox())!;
@@ -263,7 +272,7 @@ test('тёмная тема: короткое принятое сообщени�
 	await page.screenshot({ path: 'e2e/tmp/task285-dark.png' });
 });
 
-test('на рабочем столе действия остаются значками, «⋯» скрыта, подписи успеха нет', async ({ page }) => {
+test('на рабочем столе закладка рядом с меню, откат с клавиатуры требует подтверждения', async ({ page }) => {
 	test.skip(test.info().project.name !== 'desktop', 'проверка рабочего стола');
 	await boot(page, (api, conversation) => {
 		seedInput(api, conversation, input(api, '2', 'тест подсказок'));
@@ -271,8 +280,20 @@ test('на рабочем столе действия остаются знач�
 	const bubble = bubbleFor(page, 'тест подсказок').first();
 	await expect(bubble).toBeVisible();
 	await expect(bubble.locator('.status')).not.toContainText('Принято');
-	await expect(bubble.getByRole('button', { name: 'Действия с сообщением' })).toBeHidden();
-	await expect(bubble.getByRole('button', { name: 'Ветка отсюда' })).toBeVisible();
+	const more = bubble.getByRole('button', { name: 'Действия с сообщением' });
+	await expect(more).toBeVisible();
+	await expect(bubble.getByRole('button', { name: /Ветка отсюда|Откатить сюда/ })).toHaveCount(0);
+	await expect(bubble.getByRole('button', { name: 'В избранное' })).toBeVisible();
+	await more.press('Enter');
+	const rewind = bubble.getByRole('menuitem', { name: 'Откатить сюда' });
+	await expect(rewind).toBeFocused();
+	await expect(bubble.getByRole('menuitem', { name: 'Ветка отсюда' })).toBeVisible();
+	await page.keyboard.press('Enter');
+	const sheet = page.getByRole('dialog', { name: 'Откатить сюда' });
+	await expect(sheet.getByRole('button', { name: 'Откатить', exact: true })).toBeVisible();
+	await page.keyboard.press('Escape');
+	await expect(sheet).toBeHidden();
+	await expect(more).toBeFocused();
 	await page.screenshot({ path: 'e2e/tmp/task285-desktop.png' });
 });
 
@@ -802,10 +823,9 @@ test('долгая выдержка с движением не открывае�
 	await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
 	await expect(page.locator('.bubble-menu')).toHaveCount(0);
 
-	// Широкая лента (десктопная раскладка): «⋯» скрыта, и выдержка меню не открывает —
-	// нативное выделение и подсказка времени остаются у текста.
+	// В широкой ленте меню доступно по кнопке, а долгая выдержка оставлена выделению текста.
 	await resizeViewport(page, { width: 1280, height: 800 });
-	await expect(bubble.getByRole('button', { name: 'Действия с сообщением' })).toBeHidden();
+	await expect(bubble.getByRole('button', { name: 'Действия с сообщением' })).toBeVisible();
 	await bubble.locator('.text').evaluate((el) => {
 		const box = el.getBoundingClientRect();
 		const opts = { bubbles: true, cancelable: true, pointerType: 'touch', pointerId: 9, clientX: box.left + 5, clientY: box.top + 5 };
