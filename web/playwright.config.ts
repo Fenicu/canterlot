@@ -1,8 +1,6 @@
 import { defineConfig, devices } from '@playwright/test';
 
-// Браузерные тесты удалены 22.11.2026 по решению владельца. Обвязка осталась
-// для разовых проверок экрана и снимков: см. «Разовая проверка экрана в браузере»
-// в docs/development.md. Скриншоты README снимаются отдельным режимом.
+// Полный гейт выбирает только прокрутку на телефоне. Снимки README идут отдельно.
 const screenshots = process.env.PW_SCREENSHOTS === '1';
 const origin = `http://127.0.0.1:${Number(process.env.PORT ?? 4173)}`;
 

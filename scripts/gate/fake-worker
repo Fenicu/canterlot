@@ -48,9 +48,11 @@ mkdir -p "$dir/.gate-out"
     printf 'check_exit\t%s\ncheck_duration_s\t7\n' "${FAKE_WORKER_CHECK:-0}"
     printf 'stress_exit\t%s\nstress_duration_s\t4\n' "${FAKE_WORKER_STRESS:-0}"
     printf 'deploy_exit\t0\ndeploy_duration_s\t3\n'
-    printf 'web_exit\t0\nweb_duration_s\t9\n'
+    printf 'web_exit\t0\nweb_duration_s\t9\nweb_failed\tok\n'
+    printf 'scroll_passed\t%s\n' "${FAKE_WORKER_SCROLL:-$SCROLL_CASES}"
     printf 'runner\trunner-a\n'
 } >"$dir/.gate-out/state.tsv"
+printf 'scroll_passed=%s\n' "$SCROLL_CASES" >"$dir/.gate-out/web.log"
 [[ -z "${FAKE_WORKER_DIRTY:-}" ]] || : >"$FAKE_WORKER_DIRTY/stray"
 [[ -z "${FAKE_WORKER_COMMIT:-}" ]] || git -C "$FAKE_WORKER_COMMIT" commit -q --allow-empty -m moved
 

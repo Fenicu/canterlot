@@ -243,7 +243,7 @@ async function returnToBottom(
   expect(eventMaxAgainst, 'нет рывков против жеста на сотни пикселей').toBeLessThanOrEqual(300);
 }
 
-test('возврат к идущему хвосту касанием: низ достижим без рывков', async ({ page }, testInfo) => {
+test('возврат к идущему хвосту касанием: низ достижим без рывков', { tag: '@return-touch' }, async ({ page }, testInfo) => {
   test.setTimeout(120_000);
   test.skip(page.context().browser()?.browserType().name() !== 'chromium', 'касание с инерцией едет через CDP');
   const live = await bootLiveFeed(page, { width: 390, height: 844 });
@@ -276,7 +276,7 @@ test('возврат к идущему хвосту касанием: низ д�
   expect(settled.pinned, 'низ прижат').toBe(true);
 });
 
-test('возврат к идущему хвосту колесом: низ достижим без рывков', async ({ page }, testInfo) => {
+test('возврат к идущему хвосту колесом: низ достижим без рывков', { tag: '@return-wheel' }, async ({ page }, testInfo) => {
   test.setTimeout(120_000);
   const live = await bootLiveFeed(page, { width: 1440, height: 900 });
   try {
@@ -403,7 +403,7 @@ async function bootCollapsingTail(page: import('@playwright/test').Page, viewpor
 }
 
 for (const direction of [1, -1]) {
-  test(`${direction > 0 ? 'спуск к низу' : 'подъём'} во время хода: рост и схлопывание выше сохраняют строку`, async ({ page }) => {
+  test(`${direction > 0 ? 'спуск к низу' : 'подъём'} во время хода: рост и схлопывание выше сохраняют строку`, { tag: direction > 0 ? '@collapse-down' : '@collapse-up' }, async ({ page }) => {
     const tail = await bootCollapsingTail(page, { width: 1440, height: 900 });
     const { feed } = tail;
     const windows = feed.locator('[data-role="reasoning-window"]');
@@ -554,7 +554,7 @@ async function reachEdge(page: Page, feed: Locator, direction: number) {
 }
 
 for (const grouped of [false, true]) {
-  test(grouped ? 'страница внутри одного ответа сохраняет строку' : 'замер старых строк сохраняет движение', async ({ page }) => {
+  test(grouped ? 'страница внутри одного ответа сохраняет строку' : 'замер старых строк сохраняет движение', { tag: grouped ? '@prepend-answer' : '@prepend-rows' }, async ({ page }) => {
     const { feed, total } = await history(page, grouped);
     await wheel(page, -100);
     await expect(feed).not.toHaveAttribute('data-pinned', '');
@@ -583,8 +583,10 @@ for (const grouped of [false, true]) {
   });
 }
 
-for (const mode of ['въезд', 'покой', 'без движения'] as const) {
-  test(`слежение после касания или колеса вниз: ${mode}`, async ({ page, browserName }) => {
+for (const [mode, tag] of [
+  ['въезд', '@follow-entry'], ['покой', '@follow-idle'], ['без движения', '@follow-reduced']
+] as const) {
+  test(`слежение после касания или колеса вниз: ${mode}`, { tag }, async ({ page, browserName }) => {
     if (mode !== 'без движения') await page.emulateMedia({ reducedMotion: 'no-preference' });
     const { feed, append } = await history(page, false);
     const box = (await feed.boundingBox())!;

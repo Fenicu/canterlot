@@ -5,7 +5,7 @@
 #   1. npm ci в web/ — один раз на весь прогон;
 #   2. scripts/check.sh --all --no-web — версия, fmt, clippy, nextest, речь;
 #   3. scripts/check-web.sh — вся веб-половина (статические проверки, vitest,
-#      сборка PWA и vitest.build). Браузерные тесты удалены 22.11.2026.
+#      сборка PWA, vitest.build и прокрутка в Chromium).
 #
 #   scripts/gate.sh                  полный гейт с аттестацией .superpowers/gate/<full sha>.ok;
 #                                    по умолчанию --runner prefer: первый доступный раннер,
@@ -235,6 +235,23 @@ unique_state_value() {
 }
 runner_state() { awk -F '\t' -v k="$2" '$1==k{print $2;exit}' "$1"; }
 
+# Веб-шаг печатает список только после проверки отчёта Playwright. При импорте
+# и повторе сверяем его с состоянием и сводкой того же прохода.
+scroll_cases=$(paste -sd, scripts/gate/scroll-cases.txt)
+[[ -n "$scroll_cases" ]] || die 'empty scroll case list'
+scroll_log_ok() {
+    [[ -f "$1" && ! -L "$1" ]] &&
+        [[ "$(grep -a '^scroll_passed=' "$1")" == "scroll_passed=$scroll_cases" ]]
+}
+scroll_evidence_ok() {
+    local state="$1/state.tsv"
+    scroll_log_ok "$1/web.log" &&
+        [[ "$(unique_state_value "$state" web_exit)" == 0 ]] &&
+        [[ "$(unique_state_value "$state" web_failed)" == ok ]] &&
+        [[ "$(grep '^scroll_passed' "$state")" == $'scroll_passed\t'"$scroll_cases" ]] &&
+        [[ "$(awk 'NR==1 {for(i=1;i<=NF;i++) if($i~/^web=/) print $i}' "$1/result.txt")" == web=0 ]]
+}
+
 # Причина, по которой собранный результат гейта раннера не доказывает коммит <sha>; пустой
 # вывод — доказывает. Общая для --runner и --from-job.
 #   runner_result_reason <каталог .gate-out> <полный sha>
@@ -264,6 +281,9 @@ runner_result_reason() {
                 return 0
             fi
         done
+        if ! scroll_evidence_ok "$1"; then
+            printf 'invalid scroll_passed evidence for Chromium\n'
+        fi
     fi
 }
 
@@ -282,6 +302,7 @@ write_runner_attestation() {
             printf '%s_exit=%s\n' "$key" "$(runner_state "$state" "${key}_exit")"
             printf '%s_duration_s=%s\n' "$key" "$(runner_state "$state" "${key}_duration_s")"
         done
+        printf 'scroll_passed=%s\n' "$scroll_cases"
         printf 'logs=%s\n' "$6"
         printf 'runner=%s\n' "$7"
         shift 7
@@ -759,6 +780,7 @@ if ((rerun)); then
         deploy_action=full
     fi
     if [[ "$web_status" == 0 ]]; then
+        scroll_evidence_ok "$log_dir" || die 'invalid scroll_passed evidence, run a full gate'
         web_action=skip
     else
         web_action=full
@@ -1227,6 +1249,10 @@ if [[ "$web_action" != skip ]]; then
     s=$SECONDS
     web_status=0
     run_gate_step web "$step_web" "$web_action" >"$log_dir/web.log" 2>&1 || web_status=$?
+    if [[ "$web_status" == 0 ]] && ! scroll_log_ok "$log_dir/web.log"; then
+        printf 'missing or inconsistent scroll_passed evidence for Chromium\n' >&2
+        web_status=1
+    fi
     web_s=$((SECONDS - s))
     printf '    check-web.sh: %ds, код %s\n' "$web_s" "$web_status"
 else
@@ -1280,6 +1306,7 @@ state_add release_build_duration_s "$release_build_s"
 state_add release_build_failed "$(step_failure_kind "$release_build_exit")"
 [[ -z "$release_build_reason" ]] || state_add release_build_reason "$release_build_reason"
 state_add web_exit "$web_status"
+if [[ "$web_status" == 0 ]]; then state_add scroll_passed "$scroll_cases"; fi
 state_add web_duration_s "$web_s"
 state_add web_failed "$(step_failure_kind "$web_status")"
 for id in "${done_ids[@]}" "${to_rerun[@]}"; do state_add rerun_done "$id"; done
@@ -1399,6 +1426,7 @@ tmp="$attestation.tmp.$$"
     printf 'release_build_duration_s=%s\n' "$release_build_s"
     [[ -z "$release_build_reason" ]] || printf 'release_build_note=%s\n' "$release_build_reason"
     printf 'web_exit=%s\n' "$web_status"
+    printf 'scroll_passed=%s\n' "$scroll_cases"
     printf 'web_duration_s=%s\n' "$web_s"
     printf 'logs=%s\n' "$log_dir"
     if ((seams_active)); then printf 'test_seams=1\n'; fi

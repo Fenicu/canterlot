@@ -1,0 +1,9 @@
+collapse-down
+collapse-up
+follow-entry
+follow-idle
+follow-reduced
+prepend-answer
+prepend-rows
+return-touch
+return-wheel

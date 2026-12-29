@@ -8,12 +8,14 @@ import { ChaosController, decodeWsFrame, encodeWsFrame } from './chaos.mjs';
 
 const root = resolve(process.env.WEB_BUILD ?? 'build');
 const port = Number(process.env.PORT ?? 4173);
-const hubUrlStr = process.env.HUB_URL ?? 'http://127.0.0.1:8080';
+// В гейте даже пропущенный маршрут FakeHub не должен дойти до настоящего хаба.
+const fakeOnly = process.env.FAKE_HUB_ONLY === '1';
+const hubUrlStr = (!fakeOnly && process.env.HUB_URL) || 'http://127.0.0.1:8080';
 const hubUrl = new URL(hubUrlStr);
 // Имя хоста в адресе страницы: стенд работает на localhost, потому что WebAuthn не принимает IP-адрес.
 const edgeHost = process.env.EDGE_HOST ?? '127.0.0.1';
 let proxySecret = process.env.PROXY_SECRET ?? '';
-if (!proxySecret && process.env.PROXY_SECRET_FILE && existsSync(process.env.PROXY_SECRET_FILE)) {
+if (!fakeOnly && !proxySecret && process.env.PROXY_SECRET_FILE && existsSync(process.env.PROXY_SECRET_FILE)) {
   proxySecret = readFileSync(process.env.PROXY_SECRET_FILE, 'utf8').trim();
 }
 
@@ -67,6 +69,11 @@ const server = createServer(async (request, response) => {
 
     // Reverse proxy for /api/* and /healthz /readyz
     if (url.pathname.startsWith('/api/') || url.pathname === '/healthz' || url.pathname === '/readyz') {
+      if (fakeOnly) {
+        response.writeHead(502);
+        response.end('Unhandled FakeHub request');
+        return;
+      }
       const isDropMatch = chaos.dropResponsePattern && request.method === chaos.dropResponseMethod && chaos.dropResponsePattern.test(url.pathname);
       if (isDropMatch) {
         chaos.dropResponsePattern = null;
@@ -195,7 +202,7 @@ server.on('connection', (socket) => {
 
 server.on('upgrade', (req, clientSocket, head) => {
   const url = new URL(req.url, `http://127.0.0.1:${port}`);
-  if (!url.pathname.startsWith('/api/')) {
+  if (fakeOnly || !url.pathname.startsWith('/api/')) {
     clientSocket.destroy();
     return;
   }

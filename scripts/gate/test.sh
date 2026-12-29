@@ -308,7 +308,8 @@ grep -q 'сумма не сходится' "$out" || { cat "$out" >&2; fail 'х�
 # Гейт проверяет чистоту копии до аренды, а аренду — до npm ci: это проверяется
 # в пустом репозитории, без единого реального шага.
 scratch="$tmp/scratch"
-mkdir -p "$scratch/scripts"
+mkdir -p "$scratch/scripts/gate"
+cp scripts/gate/scroll-cases.txt "$scratch/scripts/gate/"
 cp scripts/gate.sh scripts/lease.sh "$scratch/scripts/"
 chmod 0755 "$scratch/scripts/gate.sh"
 (
@@ -336,6 +337,8 @@ run 0 bash "$scratch/scripts/gate.sh" --help
 # --- машиночитаемое состояние полного прогона ---
 # Шаги подменены короткими командами: они пишут те же отчёты, что настоящие шаги,
 # и Notes в журнал вызовов, чтобы тест видел, что именно перезапускалось.
+export SCROLL_CASES
+SCROLL_CASES=$(paste -sd, scripts/gate/scroll-cases.txt)
 new_gate_repo() {
     local dir=$1
     mkdir -p "$dir/scripts/gate"
@@ -345,6 +348,7 @@ print("fixture advisories")
 raise SystemExit(int(os.getenv("FAKE_ADVISORIES", "0")))
 PYTHON
     cp scripts/gate.sh scripts/lease.sh "$dir/scripts/"
+    cp scripts/gate/scroll-cases.txt "$dir/scripts/gate/"
     chmod 0755 "$dir/scripts/gate.sh"
     (
         cd "$dir"
@@ -369,7 +373,7 @@ fake_check='mkdir -p target/nextest/default; printf "%s\n" "<testsuites><testsui
 # shellcheck disable=SC2016
 fake_deploy='echo "deploy $GATE_STEP_MODE" >>"$GATE_FAKE_CALLS"; exit 0'
 # shellcheck disable=SC2016
-fake_web='echo "web $GATE_STEP_MODE" >>"$GATE_FAKE_CALLS"; exit 0'
+fake_web='echo "web $GATE_STEP_MODE" >>"$GATE_FAKE_CALLS"; echo "scroll_passed=$SCROLL_CASES"'
 gate2_env=(
     env CANTERLOT_NO_LEASE=1 CANTERLOT_GATE_DEPLOY_NEEDED=0
     CANTERLOT_GATE_STEP_NPM="$fake_npm" CANTERLOT_GATE_STEP_CHECK="$fake_check"
@@ -615,7 +619,7 @@ done
 # shellcheck disable=SC2016
 fake_web_fail='
 echo "web $GATE_STEP_MODE [$GATE_STEP_SELECTION]" >>"$GATE_FAKE_CALLS"
-[[ "$FAKE_WEB_FAIL" == none ]]
+[[ "$FAKE_WEB_FAIL" == none ]] && echo "scroll_passed=$SCROLL_CASES"
 '
 web_env=(
     env CANTERLOT_NO_LEASE=1 CANTERLOT_GATE_DEPLOY_NEEDED=1
@@ -637,8 +641,7 @@ if grep -qE '^(npm|check|web) ' "$GATE_FAKE_CALLS"; then fail 'перезапу�
 grep -qF 'deploy tests [release]' "$GATE_FAKE_CALLS" || fail 'deploy не перезапустил только упавший набор'
 grep -qF "$(printf 'flaky\tdeploy|release')" "$state6" || fail 'нет отметки flaky для deploy|release'
 
-# Падение веба без идентичностей тестов: браузерных тестов больше нет, поэтому
-# такой провал не «тесты» — гейт повторяет весь веб-шаг, а не отдельные тесты.
+# Веб-шаг после падения повторяется целиком.
 g8="$tmp/g8"
 new_gate_repo "$g8"
 cp scripts/gate/fake-check-web.sh "$g8/scripts/check-web.sh"
@@ -656,6 +659,34 @@ grep -qF $'web_failed\tother' "$state8" || fail 'падение веба без 
 run 1 "${web_real_env[@]}" bash "$g8/scripts/gate.sh" --rerun-failed --no-attest
 grep -qF 'check-web full' "$GATE_FAKE_CALLS" || fail 'перезапуск не повторил весь веб'
 if grep -qE '^(npm|check) ' "$GATE_FAKE_CALLS"; then fail 'перезапуск задел прошедшие шаги npm/check'; fi
+
+# Один нулевой код веба не доказывает запуск браузера. После исправления
+# повторяется весь веб, а для переиспользования нужны согласованные результаты.
+gscroll="$tmp/scroll"
+new_gate_repo "$gscroll"
+scroll_sha=$(git -C "$gscroll" rev-parse HEAD)
+scroll_dir="$gscroll/.superpowers/gate/${scroll_sha:0:8}"
+scroll_att="$gscroll/.superpowers/gate/$scroll_sha.ok"
+scroll_gate=(bash "$gscroll/scripts/gate.sh" --runner local)
+run 1 "${web_real_env[@]}" CANTERLOT_GATE_STEP_WEB=true "${scroll_gate[@]}"
+[[ ! -e "$scroll_att" ]] || fail 'нулевой код без Chromium дал аттестацию'
+: >"$GATE_FAKE_CALLS"
+run 0 "${web_real_env[@]}" CANTERLOT_GATE_STEP_WEB="$fake_web" "${scroll_gate[@]}" --rerun-failed
+grep -qx 'web full' "$GATE_FAKE_CALLS" || fail 'нет полного повтора веба после пропуска Chromium'
+grep -qxF "scroll_passed=$SCROLL_CASES" "$scroll_att" || fail 'нет списка проверок Chromium'
+rm -f "$scroll_att"
+cp "$scroll_dir/state.tsv" "$tmp/scroll-state"
+for fault in missing duplicate incomplete log; do
+    cp "$tmp/scroll-state" "$scroll_dir/state.tsv"
+    case "$fault" in
+        missing) sed -i '/^scroll_passed/d' "$scroll_dir/state.tsv" ;;
+        duplicate) printf 'scroll_passed\tfailed\n' >>"$scroll_dir/state.tsv" ;;
+        incomplete) sed -i 's/^scroll_passed.*/scroll_passed\treturn-touch/' "$scroll_dir/state.tsv" ;;
+        log) rm "$scroll_dir/web.log" ;;
+    esac
+    run 1 "${web_real_env[@]}" CANTERLOT_GATE_STEP_WEB="$fake_web" "${scroll_gate[@]}" --rerun-failed
+    [[ ! -e "$scroll_att" ]] || fail "переиспользован веб без доказательства ($fault)"
+done
 
 # --- логи проходов, причины падений и отчёт о нестабильных тестах ---
 # Подмена check печатает вывод nextest, как он ложится в check.log: заголовок FAIL, блоки
@@ -1142,6 +1173,7 @@ fail_cases=(
     "FAKE_WORKER_STATE_SHA=deadbeefdeadbeefdeadbeefdeadbeefdeadbeef|sha"
     "FAKE_WORKER_ADVISORIES=2|advisories_exit"
     "FAKE_WORKER_CHECK=1|check_exit"
+    "FAKE_WORKER_SCROLL=skipped|scroll_passed"
     "FAKE_WORKER_TREE=dirty|tree"
     "FAKE_WORKER_CODE=1|код задачи"
     "FAKE_WORKER_NO_OUTPUTS=1|каталог результатов"
@@ -1294,9 +1326,11 @@ put_job_outputs() {
         printf 'check_exit\t0\ncheck_duration_s\t7\n'
         printf 'stress_exit\tskipped\nstress_duration_s\t0\n'
         printf 'deploy_exit\tskipped\ndeploy_duration_s\t0\n'
-        printf 'web_exit\t0\nweb_duration_s\t9\n'
+        printf 'web_exit\t0\nweb_duration_s\t9\nweb_failed\tok\n'
+        printf 'scroll_passed\t%s\n' "$SCROLL_CASES"
         printf 'runner\trunner-a\n'
     } >"$out_dir/state.tsv"
+    printf 'scroll_passed=%s\n' "$SCROLL_CASES" >"$out_dir/web.log"
     printf 'лог\n' >"$out_dir/gate.log"
 }
 fj="$tmp/fj"
@@ -1311,7 +1345,7 @@ fj_gate=("${job_env[@]}" bash "$fj/scripts/gate.sh" --from-job "$job_id")
 put_job_outputs "$fjout" "$fjsha"
 run 0 "${fj_gate[@]}"
 [[ -s "$fjatt" ]] || { cat "$out" >&2; fail '--from-job не записал аттестацию'; }
-for line in "sha=$fjsha" source=job "job=$job_id" runner=runner-a advisories_exit=0 check_exit=0 web_exit=0 \
+for line in "sha=$fjsha" source=job "job=$job_id" "scroll_passed=$SCROLL_CASES" runner=runner-a advisories_exit=0 check_exit=0 web_exit=0 \
     deploy_exit=skipped stress_exit=skipped duration_s=270 started=2026-01-01T10:00:00Z \
     finished=2026-01-01T10:04:30Z; do
     grep -qxF -- "$line" "$fjatt" || { cat "$fjatt" >&2; fail "аттестация --from-job: нет строки $line"; }
@@ -1346,6 +1380,13 @@ job_cases=(
     'sed -i "s/^stress_exit\t.*/stress_exit\t1/" state.tsv|stress_exit=1'
     'sed -i "s/^deploy_exit\t.*/deploy_exit\t1/" state.tsv|deploy_exit=1'
     'sed -i "/^web_exit\t/d" state.tsv|web_exit=нет'
+    'sed -i "/^scroll_passed/d" state.tsv|scroll_passed'
+    'sed -i "s/^scroll_passed.*/scroll_passed\treturn-wheel/" state.tsv|scroll_passed'
+    'printf "scroll_passed\tskipped\n" >>state.tsv|scroll_passed'
+    'sed -i "s/web=0/web=1/" result.txt|scroll_passed'
+    'sed -i "s/^web_failed.*/web_failed\tother/" state.tsv|scroll_passed'
+    'printf "scroll_passed=failed\n" >>web.log|scroll_passed'
+    'rm web.log|scroll_passed'
     'sed -i "/^runner\t/d" state.tsv|имени раннера'
     'sed -i "/^started\t/d" state.tsv|started'
     'rm state.tsv|state.tsv'
@@ -1560,6 +1601,8 @@ rm -rf "$rwt/.gate-out"
 run 0 "${rg_env[@]}" FAKE_DOCKER_IMAGE_RC=1 bash "$rwt/scripts/gate/runner-gate.sh" "$rsha"
 build_line=$(grep '^build ' "$FAKE_DOCKER_CALLS") || fail 'runner-gate: образ не собран'
 grep -qF -- "-f $rwt/docker/gate/Dockerfile" <<<"$build_line" || fail "runner-gate: Dockerfile не из этой рабочей копии: $build_line"
+image_tag=$(cat "$rwt/docker/gate/Dockerfile" "$rwt/rust-toolchain.toml" | sha256sum | cut -c1-12)
+grep -qF -- "-t canterlot-gate:$image_tag " <<<"$build_line" || fail 'тег раннера не учитывает Dockerfile'
 grep -qF -- 'RUST_VERSION=1.99.1' <<<"$build_line" || fail 'runner-gate: нет версии Rust из rust-toolchain.toml'
 # Без прокси сетевые аргументы docker не меняются.
 if grep -q -- '--network host' <<<"$build_line"; then fail 'runner-gate: без прокси сборка получила хостовую сеть'; fi
@@ -1772,6 +1815,7 @@ if grep -q '^tmp ' "$FAKE_DOCKER_CALLS"; then fail 'gate-remote --local: на /t
 # --- быстрый прогон ветки: scripts/gate/fast-job.sh и runner-fast.sh ---
 bash scripts/gate/test-fast-output.sh
 python3 -I scripts/gate/test_advisories.py
+python3 -I scripts/gate/test-scroll.py
 # Синтетические git-репозитории во временном каталоге и fake docker: настоящих
 # машин, сети и контейнера нет. Seed с тремя коммитами: base, head (обычный файл),
 # dockerhead (файл в docker/compose/web).

@@ -82,12 +82,23 @@ web_steps=(
     'npx --no-install vitest run'
     'VITE_UI_TESTS=1 npm run build'
     'npx --no-install vitest run --config vitest.build.config.ts'
+    'python3 -I ../scripts/gate/scroll.py'
 )
 for step in "${rust_steps[@]}"; do
     has "$check_code" -F -- "$step" || fail "check.sh: пропал шаг «$step»"
 done
 for step in "${web_steps[@]}"; do
     has "$web_code" -F -- "$step" || fail "check-web.sh: пропал шаг «$step»"
+done
+
+[[ $(grep -cF 'python3 -I ../scripts/gate/scroll.py' <<<"$web_code") == 1 ]] \
+    || fail 'check-web.sh должен запускать прокрутку ровно один раз'
+# shellcheck disable=SC2016 # сверяем вызовы при запуске, импорте и повторе
+for step in 'scroll_log_ok "$log_dir/web.log"' 'scroll_evidence_ok "$1"' 'scroll_evidence_ok "$log_dir"'; do
+    has "$code" -F -- "$step" || fail "gate.sh: пропала сверка Chromium «$step»"
+done
+for step in 'node_modules/.bin/playwright' 'scroll-live-tail' '--project=phone' '--workers=1' 'FAKE_HUB_ONLY="1"'; do
+    has "$(uncommented scripts/gate/scroll.py)" -F -- "$step" || fail "scroll.py: пропал шаг «$step»"
 done
 
 # --- контейнерный путь (gate-remote.sh, runner-gate.sh) = те же шаги ---
@@ -140,6 +151,23 @@ for tool in shellcheck zstd openssh-client openssh-server rsync; do
     grep -qE "^[[:space:]]+$tool( |\\\\|$)" "$dockerfile" \
         || fail "docker/gate/Dockerfile: нет пакета $tool, нужного наборам scripts/deploy/tests и тестам носителя"
 done
+# Dockerfile входит в тег образа и передаётся отдельно от web/. Обновление
+# зафиксированной версии должно менять и этот файл, иначе останется старый браузер.
+pw_version=$(sed -n 's/^ARG PLAYWRIGHT_VERSION=//p' "$dockerfile")
+[[ -n "$pw_version" ]] || fail 'Dockerfile: пропала версия Playwright'
+python3 -I - "$pw_version" <<'PYTHON' || fail 'версия Playwright в образе не совпадает с web/package-lock.json'
+import json
+import sys
+from pathlib import Path
+packages = json.loads(Path("web/package-lock.json").read_text())["packages"]
+for name in ("@playwright/test", "playwright", "playwright-core"):
+    if packages["node_modules/" + name]["version"] != sys.argv[1]:
+        sys.exit(1)
+PYTHON
+# shellcheck disable=SC2016 # проверяем подстановку в Dockerfile
+for step in 'ENV PLAYWRIGHT_BROWSERS_PATH=' 'playwright@${PLAYWRIGHT_VERSION}' 'playwright install --with-deps --only-shell chromium'; do
+    has "$(uncommented "$dockerfile")" -F -- "$step" || fail "Dockerfile: пропала установка Chromium ($step)"
+done
 # runner-gate.sh гоняет именно in-container.sh из той же рабочей копии, а gate.sh
 # --runner — именно runner-gate.sh на полном sha.
 has "$runner_code" 'bash /build/in-container.sh' \
@@ -179,7 +207,7 @@ has "$fast_job_code" -F '"outputs": [".fast-out"]' \
 
 printf 'Состав гейта:\n'
 printf '  версия, fmt, clippy, nextest, речь, эта сверка      %s\n' "$check"
-printf '  статические проверки, vitest, сборки, vitest.build  %s\n' "$web_check"
+printf '  статика, vitest, сборка, vitest.build, Chromium    %s\n' "$web_check"
 printf '  --no-web снимает только веб-этап, Rust и речь целы: да\n'
 printf '  OSV, один npm ci, check.sh --all --no-web, профиль stress, наборы выката, check-web.sh: да\n'
 printf '  контейнерный путь (gate-remote.sh, runner-gate.sh) = scripts/gate.sh, наборы выката включены: да\n'

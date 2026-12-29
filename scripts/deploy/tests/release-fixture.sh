@@ -331,6 +331,8 @@ make_release_repo() {
     write_version_files 1.0.0 "${RREPO}"
     { printf 'История изменений\n=================\n\n'; changes_entry 1.0.0; } >"${RREPO}/CHANGES.rst"
     printf '.superpowers/\n' >"${RREPO}/.gitignore"
+    mkdir -p "${RREPO}/scripts/gate"
+    cp "${REPO_ROOT}/scripts/gate/scroll-cases.txt" "${RREPO}/scripts/gate/"
     cp "${REPO_ROOT}/scripts/release.sh" "${REPO_ROOT}/scripts/check-version.sh" "${RREPO}/scripts/"
     cp "${REPO_ROOT}/scripts/deploy/deploy.conf" "${REPO_ROOT}/scripts/deploy/traps.sh" \
         "${REPO_ROOT}/scripts/deploy/lib.sh" "${REPO_ROOT}/scripts/deploy/release-split.sh" "${RREPO}/scripts/deploy/"
@@ -388,8 +390,9 @@ release_bump_commit() {
 attest_head() {
     local sha="${1:-$(git -C "${RREPO}" rev-parse HEAD)}" content_sha="${2:-}"
     mkdir -p "${RREPO}/.superpowers/gate"
-    printf 'sha=%s\nnpm_ci_exit=0\ncheck_exit=0\nstress_exit=%s\ndeploy_exit=%s\nrelease_build_exit=%s\nweb_exit=%s\nsummary=fixture\n' \
+    printf 'sha=%s\nnpm_ci_exit=0\ncheck_exit=0\nstress_exit=%s\ndeploy_exit=%s\nrelease_build_exit=%s\nweb_exit=%s\nscroll_passed=%s\nsummary=fixture\n' \
         "${content_sha:-${sha}}" "${ATTEST_STRESS_EXIT:-0}" "${ATTEST_DEPLOY_EXIT:-0}" "${ATTEST_RELEASE_BUILD_EXIT:-0}" "${ATTEST_WEB_EXIT:-0}" \
+        "$(paste -sd, "${RREPO}/scripts/gate/scroll-cases.txt")" \
         >"${RREPO}/.superpowers/gate/${sha}.ok"
 }
 cutover_plan() { printf '%s\n' "$@" >"${FAKE_ROOT}/state/cutover-plan"; rm -f "${FAKE_ROOT}/state/cutover-n"; }
