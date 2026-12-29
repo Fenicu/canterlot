@@ -115,15 +115,64 @@ fn empty(fd: &OwnedFd, depth: usize) -> io::Result<()> {
     Ok(())
 }
 
+// После удаления корзины и уплотнения владения исходное имя всё ещё нельзя
+// считать ничейным. Пустая отметка не зависит от формата журнала. Подготовка
+// до записи владения может предшествовать первому настоящему запуску того же id.
+const RECEIPTS: &str = ".retired";
+
+fn receipt(id: Uuid, generation: u64) -> String {
+    if generation == 0 {
+        format!("{id}.preparation")
+    } else {
+        id.to_string()
+    }
+}
+
+fn retired(data: &OwnedFd, id: Uuid, generation: u64) -> io::Result<bool> {
+    let Some(dir) = optional(child(data, RECEIPTS))? else {
+        return Ok(false);
+    };
+    let preparation = (generation == 0).then(|| receipt(id, 0));
+    for name in std::iter::once(id.to_string()).chain(preparation) {
+        match statat(&dir, name.as_str(), AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(_) => return Ok(true),
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(false)
+}
+
 pub(super) struct Batch {
+    data: OwnedFd,
     root: OwnedFd,
     name: String,
     bin: OwnedFd,
+    marker: String,
 }
 
 impl Batch {
+    // Дорогие сбросы идут уже вне хранилища. До появления отметки и её
+    // сохранения непустая корзина сама запрещает повторный захват.
+    fn persist(&self) -> io::Result<()> {
+        match mkdirat(&self.data, RECEIPTS, Mode::from_raw_mode(0o700)) {
+            Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        let dir = child(&self.data, RECEIPTS)?;
+        check(fstat(&dir)?.st_mode & 0o077 == 0)?;
+        match nofollow::create_file(&dir, &self.marker) {
+            Ok(_) | Err(rustix::io::Errno::EXIST) => {}
+            Err(error) => return Err(error.into()),
+        }
+        nofollow::sync_dir(&dir)?;
+        nofollow::sync_dir(&self.data)?;
+        Ok(())
+    }
+
     pub(super) fn purge(self) -> io::Result<()> {
         check(inode(&child(&self.root, &self.name)?)? == inode(&self.bin)?)?;
+        same(Some(&child(&self.data, "executions")?), Some(&self.root))?;
         let mut entries = Dir::read_from(&self.bin)?;
         while let Some(entry) = entries.read() {
             let entry = entry?;
@@ -133,6 +182,9 @@ impl Batch {
             }
             let dir = directory(&self.bin, name)?;
             check(name.to_bytes() == inode(&dir)?.to_string().as_bytes())?;
+            nofollow::sync_dir(&self.bin)?;
+            nofollow::sync_dir(&self.root)?;
+            self.persist()?;
             empty(&dir, 0)?;
             check(inode(&directory(&self.bin, name)?)? == inode(&dir)?)?;
             unlinkat(&self.bin, name, AtFlags::REMOVEDIR)?;
@@ -143,29 +195,48 @@ impl Batch {
     }
 }
 
-pub(super) fn resume(root: OwnedFd, name: String) -> io::Result<Option<Batch>> {
+pub(super) fn resume(
+    data: &Path,
+    identity: (u64, u64),
+    id: Uuid,
+    generation: u64,
+) -> io::Result<Option<Batch>> {
+    let data = data_root(data, identity)?;
+    let Some(root) = optional(child(&data, "executions"))? else {
+        return Ok(None);
+    };
+    let name = bin_name(id, generation);
     let Some(bin) = optional(child(&root, &name))? else {
         return Ok(None);
     };
     check(fstat(&bin)?.st_mode & 0o077 == 0)?;
-    Ok(Some(Batch { root, name, bin }))
+    Ok(Some(Batch {
+        data,
+        root,
+        name,
+        bin,
+        marker: receipt(id, generation),
+    }))
 }
 
-fn stage(root: OwnedFd, dir: OwnedFd, id: Uuid, generation: u64) -> io::Result<Batch> {
+fn stage(
+    data: OwnedFd,
+    root: OwnedFd,
+    dir: OwnedFd,
+    id: Uuid,
+    generation: u64,
+) -> io::Result<Batch> {
+    same(Some(&child(&data, "executions")?), Some(&root))?;
+    check(!retired(&data, id, generation)?)?;
     let name = bin_name(id, generation);
     let source = id.to_string();
     let target = inode(&dir)?.to_string();
     check(inode(&child(&root, &source)?)? == inode(&dir)?)?;
-    match mkdirat(&root, name.as_str(), Mode::from_raw_mode(0o700)) {
-        Ok(()) | Err(rustix::io::Errno::EXIST) => {}
-        Err(error) => return Err(error.into()),
-    }
+    mkdirat(&root, name.as_str(), Mode::from_raw_mode(0o700))?;
     let bin = child(&root, &name)?;
     check(fstat(&bin)?.st_mode & 0o077 == 0)?;
-    let mut entries = Dir::read_from(&bin)?;
-    while let Some(entry) = entries.read() {
-        check(matches!(entry?.file_name().to_bytes(), b"." | b".."))?;
-    }
+    check(!retired(&data, id, generation)?)?;
+    check(inode(&child(&root, &source)?)? == inode(&dir)?)?;
     renameat_with(
         &root,
         source.as_str(),
@@ -174,7 +245,13 @@ fn stage(root: OwnedFd, dir: OwnedFd, id: Uuid, generation: u64) -> io::Result<B
         RenameFlags::NOREPLACE,
     )?;
     check(inode(&child(&bin, &target)?)? == inode(&dir)?)?;
-    Ok(Batch { root, name, bin })
+    Ok(Batch {
+        data,
+        root,
+        name,
+        bin,
+        marker: receipt(id, generation),
+    })
 }
 
 /// Открытый inode не может достаться новому сокету до конца проверки.
@@ -251,6 +328,7 @@ fn same(a: Option<&OwnedFd>, b: Option<&OwnedFd>) -> io::Result<()> {
 }
 
 pub(super) struct Candidate {
+    pending: Option<Batch>,
     root: Option<OwnedFd>,
     external: Option<Socket>,
     inner: Option<Socket>,
@@ -279,33 +357,42 @@ impl Candidate {
                 && Path::new(&record.exec_dir) == path
                 && Path::new(&record.ipc_socket) == expected,
         )?;
+        // Повтор не открывает старое имя и не проверяет сокеты его нового владельца.
+        if let Some(batch) = resume(data, identity, id, record.generation)? {
+            return Ok(Some(Self {
+                pending: Some(batch),
+                root: None,
+                dir: None,
+                external: None,
+                inner: None,
+                id,
+                generation: record.generation,
+                runtime,
+            }));
+        }
+        if retired(&data_root(data, identity)?, id, record.generation)? {
+            return Ok(None);
+        }
         let mut candidate = Self::capture(data, identity, runtime, id)?;
         candidate.generation = record.generation;
         if candidate.dir.is_none() && candidate.external.is_none() {
-            let Some(parent) = &candidate.root else {
-                return Ok(None);
-            };
-            if optional(child(parent, &bin_name(id, record.generation)))?.is_none() {
-                return Ok(None);
-            }
+            return Ok(None);
         }
         if let Some(fd) = &candidate.dir {
-            // Старый remove_dir_all мог уже удалить спецификацию. Если она осталась,
-            // противоречие блокирует уборку; выбирать путь по ней нельзя.
-            if let Some(file) = optional(nofollow::open_file(fd, "spec.toml").map_err(Into::into))?
-            {
-                let meta = file.metadata()?;
-                check(meta.is_file() && meta.nlink() == 1 && meta.len() <= 4 * 1024 * 1024)?;
-                let mut text = String::new();
-                file.take(4 * 1024 * 1024 + 1).read_to_string(&mut text)?;
-                let spec: crate::supervisor::PersistedSpec =
-                    toml::from_str(&text).map_err(|_| io::ErrorKind::InvalidData)?;
-                check(
-                    spec.execution_id == id
-                        && spec.generation == record.generation
-                        && spec.ipc_socket.unwrap_or_else(|| path.join("ipc.sock")) == expected,
-                )?;
-            }
+            // Отсутствие спецификации после старой частичной уборки не позволяет
+            // отличить остаток от подмены. Путь задаёт конфигурация, не спецификация.
+            let file = nofollow::open_file(fd, "spec.toml")?;
+            let meta = file.metadata()?;
+            check(meta.is_file() && meta.nlink() == 1 && meta.len() <= 4 * 1024 * 1024)?;
+            let mut text = String::new();
+            file.take(4 * 1024 * 1024 + 1).read_to_string(&mut text)?;
+            let spec: crate::supervisor::PersistedSpec =
+                toml::from_str(&text).map_err(|_| io::ErrorKind::InvalidData)?;
+            check(
+                spec.execution_id == id
+                    && spec.generation == record.generation
+                    && spec.ipc_socket.unwrap_or_else(|| path.join("ipc.sock")) == expected,
+            )?;
         }
         Ok(Some(candidate))
     }
@@ -324,6 +411,7 @@ impl Candidate {
             )?;
         }
         Ok(Self {
+            pending: None,
             external: external_socket(runtime.as_deref(), id)?,
             inner: inner_socket(dir.as_ref())?,
             root,
@@ -386,8 +474,7 @@ impl Checked {
         identity: (u64, u64),
         record: &Ownership,
     ) -> io::Result<Option<Batch>> {
-        self.verify(data, identity)?;
-        let saved = self.0;
+        let saved = &self.0;
         check(
             saved.generation != 0
                 && saved.generation == record.generation
@@ -395,6 +482,16 @@ impl Checked {
                 && record.phase == OwnershipPhase::Released as i32
                 && procfs::exited(record.supervisor_pid, record.supervisor_start_ticks),
         )?;
+        if self.0.pending.is_some() {
+            return Ok(self.0.pending);
+        }
+        self.verify(data, identity)?;
+        let saved = self.0;
+        check(!retired(
+            &data_root(data, identity)?,
+            saved.id,
+            saved.generation,
+        )?)?;
         if let Some(socket) = saved.external {
             socket.remove()?;
         }
@@ -402,9 +499,16 @@ impl Checked {
             return Ok(None);
         };
         if let Some(dir) = saved.dir {
-            stage(root, dir, saved.id, saved.generation).map(Some)
+            stage(
+                data_root(data, identity)?,
+                root,
+                dir,
+                saved.id,
+                saved.generation,
+            )
+            .map(Some)
         } else {
-            resume(root, bin_name(saved.id, saved.generation))
+            Ok(None)
         }
     }
 
@@ -430,6 +534,6 @@ impl Checked {
         {
             return Ok(None);
         }
-        stage(root, dir, saved.id, 0).map(Some)
+        stage(data_root(data, identity)?, root, dir, saved.id, 0).map(Some)
     }
 }

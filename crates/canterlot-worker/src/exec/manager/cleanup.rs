@@ -47,13 +47,9 @@ pub(in crate::exec) async fn cleanup_requested(
             ))
         })
         .await?;
-    let old = tokio::task::spawn_blocking(move || match retired::root(&data, identity) {
-        Ok(root) => retired::resume(root, retired::bin_name(id, 0)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(e),
-    })
-    .await
-    .map_err(|_| ExecError::Shutdown)?;
+    let old = tokio::task::spawn_blocking(move || retired::resume(&data, identity, id, 0))
+        .await
+        .map_err(|_| ExecError::Shutdown)?;
     purge(id, old).await?;
     if let Some(record) = record.filter(|record| record.phase == OwnershipPhase::Released as i32) {
         cleanup_one(shared, record, identity).await?;

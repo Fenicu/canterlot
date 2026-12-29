@@ -241,8 +241,6 @@ async fn detached_tree_survives_compaction_and_cleanup_never_retargets_its_old_n
         .unwrap()
         .append(owner.clone())
         .unwrap();
-    // После сбоя старой версии спецификации могло уже не остаться.
-    fs::remove_file(dir.join("spec.toml")).unwrap();
     let candidate = Candidate::inspect(&data, identity, runtime, &owner)
         .unwrap()
         .unwrap();

@@ -6039,6 +6039,15 @@ mod tests {
         let exec_dir = data.join("executions").join(id.to_string());
         fs::create_dir_all(&exec_dir).unwrap();
         let socket = runtime.join("canterlot").join(format!("{id}.sock"));
+        // Подготовка записывает спецификацию до перехода в Spawning.
+        fs::write(
+            exec_dir.join("spec.toml"),
+            format!(
+                "execution_id = '{id}'\ngeneration = 1\nipc_socket = '{}'\n",
+                socket.display()
+            ),
+        )
+        .unwrap();
         fs::create_dir_all(socket.parent().unwrap()).unwrap();
         drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
         let command = Command {

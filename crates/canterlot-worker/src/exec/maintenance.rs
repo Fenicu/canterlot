@@ -117,7 +117,7 @@ pub(super) fn stage_stale(
         {
             return Ok(None);
         }
-        return super::retired::resume(root, name);
+        return super::retired::resume(data, identity, execution.id, 0);
     }
     checked
         .ok_or(io::ErrorKind::InvalidData)?
