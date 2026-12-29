@@ -2603,3 +2603,53 @@ async fn control_for_180_worker_filters_unnegotiated_frames_before_handoff() {
     assert!(matches!(next(&mut control).await.msg, Some(Down::Command(seen)) if seen == command));
     heartbeat(&tx, &mut control, 1).await;
 }
+
+#[tokio::test]
+async fn control_admission_database_error_has_safe_correlation_site_and_sqlstate() {
+    let pool = canterlot_hub::testkit::db().await;
+    let host = Host::start(pool.clone(), timers()).await;
+    sqlx::raw_sql("create function fail_control_bind() returns trigger language plpgsql as $$
+        begin raise exception using message='private-db-value', detail='private-db-detail', errcode='23514', constraint='private-constraint'; end $$;
+        create trigger fail_control_bind before update of cj_journal_id on machines
+        for each row execute function fail_control_bind();")
+        .execute(&pool).await.unwrap();
+    #[derive(Clone, Default)]
+    struct Capture(Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Capture {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(data);
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let buffer = Capture::default();
+    let writer = buffer.clone();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let hello = readiness_hello(&host, &[]);
+    let connection = hello.connection_id.clone();
+    let (_tx, mut control) = host.control(hello).await;
+    let status = timeout(WAIT, control.message()).await.unwrap().unwrap_err();
+    assert_eq!(status.code(), Code::Internal);
+    assert!(!format!("{status:?}").contains("private-"));
+    let correlation = status
+        .metadata()
+        .get("x-correlation-id")
+        .expect("correlation trailer")
+        .to_str()
+        .unwrap();
+    assert!(!Uuid::parse_str(correlation).unwrap().is_nil());
+    let log = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+    assert!(!log.contains("private-"));
+    assert!(log.lines().any(|line| line.contains("control_bind_journal")
+        && line.contains("23514")
+        && line.contains(correlation)
+        && line.contains(&connection)));
+    assert!(!host.registry.is_reconciled(host.machine.machine_id));
+}

@@ -541,3 +541,94 @@ async fn drain_ack_requires_current_scope_and_completed_poll() {
     }).await.expect("ACK after quiescence");
     stop_worker(stop, join).await;
 }
+
+#[tokio::test]
+async fn control_and_data_failures_link_only_valid_correlation_and_local_sites() {
+    let logs = Logs::default();
+    let _capture = logs.capture();
+    let (mut hub, hello, stop, mut state, join) = connected().await;
+    let id = Uuid::now_v7().to_string();
+    let mut status = tonic::Status::internal("private-driver-detail");
+    status
+        .metadata_mut()
+        .insert("x-correlation-id", id.parse().unwrap());
+    status
+        .metadata_mut()
+        .insert("x-error-site", "private-remote-site".parse().unwrap());
+    hub.fail_data(status).await;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Observed::Hello(retry, _) = hub.event().await {
+                assert_eq!(retry.connection_id, hello.connection_id);
+                assert_eq!(retry.stream_kind, StreamKind::Data as i32);
+                break;
+            }
+        }
+    })
+    .await
+    .expect("data reattach");
+    wait_state(&mut state, SessionState::Live).await;
+    let mut status = tonic::Status::internal("private-frame-detail");
+    status
+        .metadata_mut()
+        .insert("x-correlation-id", "private-invalid-id".parse().unwrap());
+    hub.fail(status).await;
+    wait_backoff(&mut state).await;
+    stop_worker(stop, join).await;
+    let log = logs.text();
+    assert!(!log.contains("private-"));
+    assert!(
+        log.lines()
+            .any(|line| line.contains("data_receive") && line.contains(&id))
+    );
+    assert!(
+        log.lines()
+            .any(|line| line.contains("control_receive") && line.contains("Internal"))
+    );
+    assert!(log.contains(&hello.connection_id));
+}
+
+#[tokio::test]
+async fn handshake_status_does_not_expose_unknown_message_in_log_or_error() {
+    let logs = Logs::default();
+    let _capture = logs.capture();
+    let (hub, store) = ProtocolHub::start(Behavior {
+        status: Some((tonic::Code::Unauthenticated, "private-handshake-detail")),
+        ..Default::default()
+    })
+    .await;
+    let (_stop, _, join) = start(hub.config.clone(), store);
+    let error = timeout(Duration::from_secs(5), join)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(error.kind(), ErrorKind::Hub(tonic::Code::Unauthenticated));
+    assert!(!format!("{error} {error:?}").contains("private-"));
+    let log = logs.text();
+    assert!(!log.contains("private-"));
+    assert!(log.contains("control_open") || log.contains("control_hello_receive"));
+}
+
+#[tokio::test]
+async fn protocol_diagnostics_identify_foreign_journal_without_logging_input() {
+    let logs = Logs::default();
+    let _capture = logs.capture();
+    let (hub, hello, stop, mut state, join) = connected().await;
+    send(
+        &hub,
+        Down::CjAck(JournalRangeAck {
+            journal_id: "private-journal".into(),
+            up_to_seq: 1,
+        }),
+    )
+    .await;
+    wait_backoff(&mut state).await;
+    stop_worker(stop, join).await;
+    let log = logs.text();
+    assert!(!log.contains("private-"));
+    assert!(
+        log.lines()
+            .any(|line| line.contains("cj_ack_journal") && line.contains(&hello.connection_id))
+    );
+}
