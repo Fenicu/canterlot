@@ -521,6 +521,158 @@ describe("страница на границе окна", () => {
   });
 });
 
+describe("карточки на краях полной страницы", () => {
+  function withCards() {
+    const history = longHistory(3049);
+    const requests: Parameters<ChatApi["history"]>[1][] = [];
+    let offline = false;
+    const chat = chatOf({
+      history: async (id, query) => {
+        requests.push(query);
+        if (offline) throw new Error("offline");
+        return history(id, query);
+      },
+    });
+    snapshot(chat, { history: {
+      items: Array.from({ length: 3000 }, (_, i) => blockItem(50 + i)), next_before: "50",
+    } });
+    function card(seq: number) {
+      apply(chat, ev("secret_request_changed", {
+        id: `card-${seq}`, conversation_id: CONV, name: "Запрос", purpose: "Проверка",
+        state: "open", revision: 1, created_at: "2026-10-28T12:00:00.000Z", updated_at: "2026-10-28T12:00:00.000Z",
+      }, String(seq)));
+    }
+    function check(first: number, last: number, cards: number[], local = false) {
+      const entries = chat.timeline.entries;
+      const rows = entries.filter((entry) => entry.kind === "block");
+      expect(rows).toHaveLength(last - first + 1);
+      expect(rows.findIndex((entry, index) => Number(entry.seq) !== first + index)).toBe(-1);
+      expect(entries.filter((entry) => entry.kind === "secret_request").map((entry) => Number(entry.seq))).toEqual(cards);
+      expect(entries.filter((entry) => entry.seq === LOCAL_SEQ)).toHaveLength(local ? 1 : 0);
+      expect(new Set(entries.map((entry) => entry.key)).size).toBe(entries.length);
+      expect(entries).toHaveLength(3000);
+      expect(chat.blocks.size).toBe(rows.length);
+      expect(chat.timeline.hasOlder).toBe(first > 1);
+      expect(chat.timeline.tailDetached).toBe(last < 3049);
+    }
+    return { chat, requests, card, check, setOffline: (value: boolean) => { offline = value; } };
+  }
+
+  function crowdedWindow(firstState = "expired") {
+    const requests: Parameters<ChatApi["history"]>[1][] = [];
+    const chat = chatOf({
+      history: async (_id, query = {}) => {
+        requests.push(query);
+        const first = query.around ? 109 : query.before ? Number(query.before) - 4 : Number(query.after) + 1;
+        const last = first + (query.around ? 6 : 3);
+        return {
+          items: Array.from({ length: last - first + 1 }, (_, i) => blockItem(first + i)),
+          next_before: query.after ? null : String(first),
+          next_after: query.before || last === 121 ? null : String(last),
+        };
+      },
+    });
+    // Малое окно воспроизводит давление архива без тысяч отдельных событий.
+    Object.defineProperty(chat.timeline, "maxLoaded", { value: 12 });
+    function card(seq: number, state = "expired") {
+      apply(chat, ev("secret_request_changed", {
+        id: `card-${seq}`, conversation_id: CONV, name: "Запрос", purpose: "Проверка",
+        state, revision: 1, created_at: "2026-10-28T12:00:00.000Z", updated_at: "2026-10-28T12:00:00.000Z",
+      }, String(seq)));
+    }
+    card(1, "open");
+    card(2, "lost");
+    card(3, firstState);
+    for (let seq = 4; seq <= 10; seq++) card(seq);
+    chat.timeline.upsert({ kind: "input", key: "input:local", seq: LOCAL_SEQ, input: freshInput("local", "Текст", 0) });
+    function check(history: number[], cards: number[]) {
+      const entries = chat.timeline.entries;
+      expect(entries).toHaveLength(12);
+      expect(new Set(entries.map((entry) => entry.key)).size).toBe(12);
+      expect(entries.filter((entry) => entry.kind === "block").map((entry) => Number(entry.seq))).toEqual(history);
+      expect(entries.filter((entry) => entry.kind === "secret_request").map((entry) => Number(entry.seq)))
+        .toEqual([1, 2, ...cards]);
+      expect(entries.at(-1)?.key).toBe("input:local");
+      expect(chat.blocks.size).toBe(history.length);
+      expect(chat.secretRequests.get("card-3")?.state).toBe(firstState);
+    }
+    return { chat, requests, card, check };
+  }
+
+  it("архив карточек без истории ограничен, открытые запросы и местный ввод остаются", () => {
+    const { chat, card, check } = crowdedWindow();
+    for (let seq = 11; seq <= 15; seq++) card(seq, "declined");
+    check([], [7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    expect(chat.secretRequests.items.size).toBe(15);
+    expect(chat.timeline.oldestSeq()).toBeNull();
+    expect(chat.timeline.newestSeq()).toBeNull();
+    expect(chat.timeline.hasOlder).toBe(false);
+    expect(chat.timeline.tailDetached).toBe(false);
+  });
+
+  it("завершённые карточки уступают место той, которую ещё можно отозвать", async () => {
+    const { chat, check } = crowdedWindow("delivered");
+    await chat.focusAt(blockItem(111).id, "111");
+    check([109, 110, 111, 112, 113, 114, 115], [3, 10]);
+  });
+
+  it("архив уступает место цели поиска и соседним страницам в обе стороны", async () => {
+    const { chat, requests, check } = crowdedWindow();
+    await chat.focusAt(blockItem(111).id, "111");
+    expect(chat.timeline.entries.some((entry) => entry.seq === "111")).toBe(true);
+    check([109, 110, 111, 112, 113, 114, 115], [9, 10]);
+    await chat.loadOlder();
+    check([105, 106, 107, 108, 109, 110, 111, 112, 113], []);
+    await chat.loadNewer();
+    check([109, 110, 111, 112, 113, 114, 115, 116, 117], []);
+    await chat.loadNewer();
+    check([113, 114, 115, 116, 117, 118, 119, 120, 121], []);
+    expect(chat.timeline.tailDetached).toBe(false);
+    await chat.loadOlder();
+    check([109, 110, 111, 112, 113, 114, 115, 116, 117], []);
+    expect(chat.timeline.tailDetached).toBe(true);
+    expect(requests).toEqual([
+      { around: "111", limit: 80 }, { before: "109" }, { after: "113" }, { after: "117" }, { before: "113" },
+    ]);
+  });
+
+  it("карточка 3050 после обрезки не заменяет последний номер истории при повторе", async () => {
+    const { chat, requests, card, check, setOffline } = withCards();
+    card(3050);
+    check(51, 3049, [3050]);
+    await chat.loadOlder();
+    expect(requests[0]).toEqual({ before: "51" });
+    const last = chat.timeline.entries.findLast((entry) => entry.kind === "block")!.seq;
+    setOffline(true);
+    await expect(chat.loadNewer()).rejects.toThrow("offline");
+    expect(requests[1]).toEqual({ after: last });
+    check(1, 2999, [3050]);
+    setOffline(false);
+    await chat.loadNewer();
+    expect(requests[2]).toEqual({ after: "2999" });
+    check(51, 3049, [3050]);
+  });
+
+  it("карточки до и внутри окна и местный ввод переживают обрезку с обеих сторон", async () => {
+    const { chat, requests, card, check, setOffline } = withCards();
+    card(0);
+    card(100);
+    chat.timeline.upsert({ kind: "input", key: "input:local", seq: LOCAL_SEQ, input: freshInput("local", "Текст", 0) });
+    setOffline(true);
+    await expect(chat.loadOlder()).rejects.toThrow("offline");
+    expect(requests[0]).toEqual({ before: "53" });
+    check(53, 3049, [0, 100], true);
+    setOffline(false);
+    await chat.loadOlder();
+    check(1, 2997, [0, 100], true);
+    await chat.loadNewer();
+    check(53, 3049, [0, 100], true);
+    await chat.loadOlder();
+    check(1, 2997, [0, 100], true);
+    expect(requests.slice(1)).toEqual([{ before: "53" }, { after: "2997" }, { before: "53" }]);
+  });
+});
+
 describe("лента дальше 3000 записей", () => {
   it("пока хвост оторван, очередь, активность, исполнение и ввод применяются сразу", async () => {
     const chat = chatOf({ history: longHistory(3300) });
@@ -1365,19 +1517,28 @@ describe("место чтения после переподключения", ()
     const { chat, requests, pages } = pendingHistory(() => response.promise);
     const live = { ...blockItem(500), state: "streaming", content: "a", content_bytes: 1 } as HistoryItem;
     const subscribed = Promise.withResolvers<string | undefined>();
+    let subscription = "";
     const scope = new ScopeSync(`conversation:${CONV}`, chat.applier, {
       now: () => 0, rng: () => 0, schedule: () => () => undefined,
       send: (op) => {
-        if (op.op === "subscribe") subscribed.resolve(op.after);
+        if (op.op === "subscribe") {
+          subscription = op.id;
+          subscribed.resolve(op.after);
+        }
         return true;
       },
     });
     scope.onTransportOpen();
     scope.start();
-    async function deliver() {
-      response.resolve({ cursor: "500", data: { ...gap, history: { ...gap.history, items: [live] } } });
-      expect(await subscribed.promise).toBe("500");
-      expect(scope.cursor).toBe("500");
+    async function deliver(cursor = "500", history: HistoryPage = { ...gap.history, items: [live] }, event?: HubEvent) {
+      response.resolve({ cursor, data: { ...gap, history } });
+      expect(await subscribed.promise).toBe(cursor);
+      expect(scope.cursor).toBe(cursor);
+      if (event) {
+        scope.onFrame({ op: "event", id: subscription, event });
+        scope.flushNow();
+        expect(scope.cursor).toBe(event.scope_seq);
+      }
       expect(chat.detail?.title).toBe("Новая тема");
       scope.stop();
     }
@@ -1456,6 +1617,47 @@ describe("место чтения после переподключения", ()
 
   for (const snapshotFirst of [true, false]) {
     const order = snapshotFirst ? "снимок первым" : "снимок последним";
+    it(`поиск до 200 сохраняет хвост снимка и событие 202, ${order}`, async () => {
+      const { chat, requests, pages, deliver } = reconnect();
+      const around = { items: Array.from({ length: 25 }, (_, i) => blockItem(176 + i)), next_before: "176", next_after: null };
+      const updated = { ...blockItem(200), content: "updated", rev: 2, state: "streaming", main_assistant_text: true } as HistoryItem;
+      const snapshotPage = { items: [blockItem(199), updated, blockItem(201)], next_before: "199" };
+      const start = ev("block_started", { block_id: blockItem(202).id, rev: 0, kind: "text" }, "202");
+      const search = chat.focusAt(blockItem(195).id, "195");
+      const navigation = chat.navigation;
+      if (snapshotFirst) {
+        await deliver("201", snapshotPage, start);
+        expect(chat.blocks.has(blockItem(202).id)).toBe(false);
+      }
+      pages[0]!.resolve(around);
+      await search;
+      if (!snapshotFirst) await deliver("201", snapshotPage, start);
+      expect(chat.navigation).toBe(navigation);
+      expect(requests).toEqual([{ around: "195", limit: 80 }]);
+      expect(chat.timeline.entries.map((entry) => Number(entry.seq))).toEqual(Array.from({ length: 27 }, (_, i) => 176 + i));
+      expect(chat.blocks.get(updated.id)).toMatchObject({ text: "updated", rev: 2, mainAssistantText: true });
+      expect(chat.timeline.before).toBe("176");
+      expect(chat.timeline.tailDetached).toBe(false);
+      expect(chat.liveArrivalSerial).toBe(1);
+    });
+
+    it(`устаревший конец поиска не приклеивается через пропуск, ${order}`, async () => {
+      const { chat, requests, pages, deliver } = reconnect();
+      const search = chat.focusAt(blockItem(195).id, "195");
+      if (snapshotFirst) await deliver();
+      pages[0]!.resolve({ items: [blockItem(195), blockItem(200)], next_before: "195", next_after: null });
+      await search;
+      if (!snapshotFirst) await deliver();
+      expect(chat.timeline.entries.map((entry) => entry.seq)).toEqual(["195", "200"]);
+      expect(chat.timeline.tailDetached).toBe(true);
+      const forward = chat.loadNewer();
+      expect(requests[1]).toEqual({ after: "200" });
+      pages[1]!.resolve({ items: [blockItem(201)], next_after: "201" });
+      await forward;
+      expect(chat.timeline.newestSeq()).toBe("201");
+      expect(chat.timeline.tailDetached).toBe(true);
+    });
+
     it(`сохраняет одноразовый переход за край окна и продолжение ответа, ${order}`, async () => {
       const { chat, requests, pages, deliver, delta, live } = reconnect();
       const placed = read(chat);
@@ -1508,6 +1710,29 @@ describe("место чтения после переподключения", ()
       expect(chat.deltaSerial).toBe(1);
     });
   }
+
+  it("переполнение после снимка при поиске запрашивает одно восстановление", async () => {
+    const response = Promise.withResolvers<{ cursor: string; data: SnapshotData }>();
+    const page = Promise.withResolvers<HistoryPage>();
+    let resyncs = 0;
+    const chat = chatOf({ conversationSnapshot: () => response.promise, history: () => page.promise }, () => resyncs++);
+    chat.open();
+    const reconnect = chat.applier.loadSnapshot();
+    const search = chat.focusAt(blockItem(195).id, "195");
+    response.resolve({ cursor: "201", data: { history: { items: [blockItem(200), blockItem(201)], next_before: "200" } } });
+    const { data, cursor } = await reconnect;
+    chat.applier.applySnapshot(data, cursor);
+    for (let seq = 202; seq <= 2300; seq++)
+      apply(chat, ev("block_delta", { block_id: blockItem(201).id, rev: seq - 200, append: "x" }, String(seq)));
+    expect(resyncs).toBe(0);
+    page.resolve({ items: [blockItem(195), blockItem(200)], next_after: null });
+    await search;
+    expect(chat.timeline.newestSeq()).toBe("201");
+    expect(chat.deltaSerial).toBe(0);
+    expect(resyncs).toBe(1);
+    chat.close();
+    expect(resyncs).toBe(1);
+  });
 
   it("снимок уже вернул хвост, поздний отказ страницы не мешает доводке и событиям", async () => {
     const { chat, pages, deliver, delta, live } = reconnect();

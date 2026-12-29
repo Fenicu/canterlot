@@ -1,7 +1,7 @@
 import type { BlockModel } from './blocks';
 import type { InputView } from './inputs';
 import type { RequestItem } from './requests.svelte';
-import type { SecretRequestView } from '#lib/requests/secretRequest.js';
+import { isSecretRequestDocked, type SecretRequestView } from '#lib/requests/secretRequest.js';
 import { untrack } from 'svelte';
 import type { ModelDirection } from '#lib/format/modelResolution.js';
 import type { RewindModel } from './rewinds.svelte';
@@ -129,6 +129,11 @@ export function isLocalEntry(entry: TimelineEntry): boolean {
 	return entry.seq === LOCAL_SEQ;
 }
 
+/** Хаб не отдаёт карточки секретов и местные вводы страницами истории. */
+export function isHistoryEntry(entry: TimelineEntry): boolean {
+	return !isLocalEntry(entry) && entry.kind !== 'secret_request';
+}
+
 export function cmpSeq(a: string, b: string): number {
 	const left = BigInt(a);
 	const right = BigInt(b);
@@ -148,7 +153,7 @@ export function nearestPosition(entries: TimelineEntry[], position: ReadingPosit
 	let nearest: TimelineEntry | undefined;
 	let distance: bigint | undefined;
 	for (const entry of entries) {
-		if (isLocalEntry(entry) || entry.kind === 'secret_request') continue;
+		if (!isHistoryEntry(entry)) continue;
 		if (entry.key === position.key) return position;
 		const delta = BigInt(entry.seq) - BigInt(position.seq);
 		const gap = delta < 0n ? -delta : delta;
@@ -160,6 +165,10 @@ export function nearestPosition(entries: TimelineEntry[], position: ReadingPosit
 	}
 	return nearest ? { key: nearest.key, seq: nearest.seq, offset: 0 } : null;
 }
+
+// Две страницы предельного размера хаба покрывают окно поиска вместе со снимком
+// и оставляют стык при подгрузке с любого края.
+const HISTORY_RESERVE = 2 * 200;
 
 export class TimelineModel {
 	reader?: {
@@ -227,97 +236,80 @@ export class TimelineModel {
 	}
 
 	applyHistoryPage(items: TimelineEntry[], dir: 'older' | 'newer' | 'tail'): void {
-		const locals = this.entries.filter(isLocalEntry);
-		const secrets = this.entries.filter((entry) => entry.kind === 'secret_request');
-		this.#applyPage(items, dir);
-		this.#restorePersistent(secrets, locals);
-	}
-
-	/**
-	 * Секретные запросы не приходят страницами истории: их место в ленте держится
-	 * отдельно и не должно пропадать при перечитывании окна.
-	 */
-	#restorePersistent(secrets: TimelineEntry[], locals: TimelineEntry[]): void {
-		if (secrets.length === 0 && locals.length === 0) return;
-		const present = new Set(this.entries.map((entry) => entry.key));
-		const missingSecrets = secrets.filter((entry) => !present.has(entry.key));
-		const missingLocals = locals.filter((entry) => !present.has(entry.key));
-		if (missingSecrets.length === 0 && missingLocals.length === 0) return;
-		const merged = [...this.entries.filter((entry) => !isLocalEntry(entry)), ...missingSecrets, ...missingLocals];
-		merged.sort((a, b) => {
-			const localA = isLocalEntry(a);
-			const localB = isLocalEntry(b);
-			if (localA !== localB) return localA ? 1 : -1;
-			return cmpSeq(a.seq, b.seq);
-		});
-		this.#entries.set(merged);
-	}
-
-	#applyPage(items: TimelineEntry[], dir: 'older' | 'newer' | 'tail'): void {
-		this.#entries.set(this.entries.filter((entry) => !isLocalEntry(entry)));
+		const history = this.entries.filter(isHistoryEntry);
 		const incoming = items.toSorted((a, b) => cmpSeq(a.seq, b.seq));
 		if (dir === 'tail') {
 			const oldest = incoming[0]?.seq;
-			const kept = oldest ? this.entries.filter((entry) => cmpSeq(entry.seq, oldest) < 0) : [];
-			const combined = dedupe([...kept, ...incoming]);
-			const trimmed = combined.length > this.maxLoaded;
-			if (trimmed) {
-				combined.splice(0, combined.length - this.maxLoaded);
-				this.before = null;
-				this.hasOlder = true;
-			}
-			this.#entries.set(combined);
+			const kept = oldest ? history.filter((entry) => cmpSeq(entry.seq, oldest) < 0) : [];
 			this.after = null;
 			this.tailDetached = false;
 			this.newerCount = 0;
-			// Хвост заменён целиком: даже без обрезки окна блоки вне его больше не нужны.
-			this.#onTrim();
+			this.#setWindow(this.#withPersistent(dedupe([...kept, ...incoming])), 'oldest', true);
 			return;
 		}
-		const merged =
-			dir === 'older' ? dedupe([...incoming, ...this.entries]) : dedupe([...this.entries, ...incoming]);
-		const trimmed = merged.length > this.maxLoaded;
-		if (trimmed) {
-			if (dir === 'newer') {
-				merged.splice(0, merged.length - this.maxLoaded);
-				this.before = null;
-				this.hasOlder = true;
-			} else {
-				merged.splice(this.maxLoaded);
-				this.after = null;
-				this.tailDetached = true;
+		const merged = dir === 'older' ? dedupe([...incoming, ...history]) : dedupe([...history, ...incoming]);
+		this.#setWindow(this.#withPersistent(merged), dir === 'older' ? 'newest' : 'oldest');
+	}
+
+	// Подтверждённый ввод с тем же ключом занимает место местного.
+	#withPersistent(history: TimelineEntry[]): TimelineEntry[] {
+		const persistent = this.entries.filter((entry) => !isHistoryEntry(entry));
+		if (!persistent.length) return history;
+		const present = new Set(history.map((entry) => entry.key));
+		return [...history, ...persistent.filter((entry) => !present.has(entry.key))]
+			.sort((a, b) => cmpSeq(a.seq, b.seq));
+	}
+
+	// Старые карточки остаются в SecretRequestsModel. Когда они вытесняют даже
+	// соседние страницы, убираем из ленты сначала их, не трогая запросы у поля ввода.
+	#setWindow(entries: TimelineEntry[], end: 'oldest' | 'newest', replaced = false): void {
+		if (entries.length > this.maxLoaded) {
+			const history = entries.filter(isHistoryEntry);
+			let count = entries.length - this.maxLoaded;
+			const pressure = count - Math.max(0, history.length - HISTORY_RESERVE);
+			if (pressure > 0) {
+				const closed: TimelineEntry[] = [];
+				const active: TimelineEntry[] = [];
+				for (const entry of entries) {
+					if (entry.kind !== 'secret_request' || isSecretRequestDocked(entry.view)) continue;
+					if (['expired', 'declined', 'cancelled', 'revoked'].includes(entry.view.state)) closed.push(entry);
+					else active.push(entry);
+				}
+				const removed = new Set([...closed, ...active].slice(0, pressure));
+				entries = entries.filter((entry) => !removed.has(entry));
+				count -= removed.size;
+			}
+			if (count > 0) {
+				const removed = new Set(end === 'oldest' ? history.slice(0, count) : history.slice(-count));
+				entries = entries.filter((entry) => !removed.has(entry));
+				if (end === 'oldest') {
+					this.before = null;
+					this.hasOlder = true;
+				} else {
+					this.after = null;
+					this.tailDetached = true;
+				}
+				replaced = true;
 			}
 		}
-		this.#entries.set(merged);
-		if (trimmed) this.#onTrim();
+		this.#entries.set(entries);
+		if (replaced) this.#onTrim();
 	}
 
 	trimNewestEnd(): void {
-		if (this.entries.length <= this.maxLoaded) return;
-		this.#entries.set(this.entries.slice(0, this.maxLoaded));
-		this.after = null;
-		this.tailDetached = true;
-		this.#onTrim();
+		if (this.entries.length > this.maxLoaded) this.#setWindow(this.entries, 'newest');
 	}
 
 	/** Прыжок вдаль заменяет окно куском вокруг цели: между ним и хвостом остаётся дыра. */
 	replaceWindow(items: TimelineEntry[], before?: string | null, after?: string | null): void {
 		this.#window += 1;
-		const locals = this.entries.filter(isLocalEntry);
-		const secrets = this.entries.filter((entry) => entry.kind === 'secret_request');
 		const incoming = dedupe(items.toSorted((a, b) => cmpSeq(a.seq, b.seq)));
-		const present = new Set(incoming.map((entry) => entry.key));
-		const keptSecrets = secrets.filter((entry) => !present.has(entry.key));
-		const keptLocals = locals.filter((entry) => !present.has(entry.key));
-		const merged = [...incoming, ...keptSecrets];
-		merged.sort((a, b) => cmpSeq(a.seq, b.seq));
-		this.#entries.set([...merged, ...keptLocals]);
 		this.before = before ?? null;
 		this.after = after ?? null;
 		this.hasOlder = Boolean(before);
 		this.tailDetached = Boolean(after);
 		this.newerCount = 0;
-		this.#onTrim();
+		this.#setWindow(this.#withPersistent(incoming), 'oldest', true);
 	}
 
 	upsert(entry: TimelineEntry): void {
@@ -355,14 +347,7 @@ export class TimelineModel {
 		const last = without[without.length - 1];
 		without.push(entry);
 		if (last && cmpSeq(last.seq, entry.seq) > 0) without.sort((a, b) => cmpSeq(a.seq, b.seq));
-		const trimmed = without.length > this.maxLoaded;
-		if (trimmed) {
-			without.splice(0, without.length - this.maxLoaded);
-			this.before = null;
-			this.hasOlder = true;
-		}
-		this.#entries.set(without);
-		if (trimmed) this.#onTrim();
+		this.#setWindow(without, 'oldest');
 	}
 
 	/** Записи без собственной реактивности меняются заменой: лента видит новый объект. */
@@ -382,11 +367,11 @@ export class TimelineModel {
 	}
 
 	newestSeq(): string | null {
-		return this.entries.findLast((entry) => !isLocalEntry(entry))?.seq ?? null;
+		return this.entries.findLast(isHistoryEntry)?.seq ?? null;
 	}
 
 	oldestSeq(): string | null {
-		return this.entries.find((entry) => !isLocalEntry(entry))?.seq ?? null;
+		return this.entries.find(isHistoryEntry)?.seq ?? null;
 	}
 }
 

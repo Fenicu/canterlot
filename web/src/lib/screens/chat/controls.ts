@@ -76,12 +76,17 @@ export function bindCompactExecution(conversationId: string, current: () => stri
   };
 }
 
+// forget сравнивает префиксы. Разделитель замыкает и пустой номер исполнения.
+export function compactScope(conversationId: string, execution?: string | null): string {
+  return `compact:${conversationId}:${execution ?? ""}:`;
+}
+
 export async function compactSessionContext(
   conversationId: string,
   key?: string,
 ) {
   const execution = compactExecutions.get(conversationId)?.();
-  return once(`compact:${conversationId}:${execution ?? ""}`, key, (used) =>
+  return once(compactScope(conversationId, execution), key, (used) =>
     client.compact(conversationId, used),
   );
 }

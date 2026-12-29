@@ -10,6 +10,7 @@ import { intents, RETRY_WINDOW_MS } from "#lib/ops/intent.js";
 import {
   bindCompactExecution,
   compactSessionContext,
+  compactScope,
   cancelResumeAtReset,
   resumeAtReset,
 } from "#lib/screens/chat/controls.js";
@@ -25,8 +26,10 @@ import {
 } from "../chat/support/manual-pi.js";
 
 const CONV = "00000000-0000-4000-8000-0000000000ab";
+const E1 = "00000000-0000-4000-8000-0000000000e1";
+const E2 = "00000000-0000-4000-8000-0000000000e2";
 
-function ev(kind: string, payload: unknown, seq: string, id = CONV): HubEvent {
+function ev(kind: string, payload: unknown, seq: string, id = CONV, execution: string | null = E1): HubEvent {
   return {
     v: 1,
     id: `00000000-0000-4000-8000-${seq.padStart(12, "0")}`,
@@ -37,16 +40,16 @@ function ev(kind: string, payload: unknown, seq: string, id = CONV): HubEvent {
     committed_at: "2026-10-28T12:00:00.000Z",
     committed_at_from: "2026-10-28T12:00:00.000Z",
     conversation_id: id,
-    execution_id: "00000000-0000-4000-8000-0000000000e1",
+    execution_id: execution,
     kind,
     payload,
   } as HubEvent;
 }
 
-function chat(id = CONV): ChatStore {
+function chat(id = CONV, history: ChatApi["history"] = async () => ({ items: [] })): ChatStore {
   const api: ChatApi = {
     conversationSnapshot: async () => ({ cursor: "0", data: {} }),
-    history: async () => ({ items: [] }),
+    history,
     events: async () => ({ events: [], head: "0" }),
     markRead: async () => undefined,
   };
@@ -93,16 +96,16 @@ describe("исход команды в потоке событий", () => {
 
   it("начало сжатия отпускает ключ потерянного «Сжать»", async () => {
     const store = chat();
-    const lost = await lostKey(`compact:${CONV}`);
+    const lost = await lostKey(compactScope(CONV, E1));
     store.applier.applyEvents([
       { event: ev("compaction_started", { id: "00000000-0000-4000-8000-0000000000c1", trigger: "manual" }, "3"), overlap: false },
     ]);
-    expect(await nextKey(`compact:${CONV}`)).not.toBe(lost);
+    expect(await nextKey(compactScope(CONV, E1))).not.toBe(lost);
   });
 
   it("does not restore the retry key when a manual event precedes the lost HTTP reply", async () => {
     const store = chat();
-    const unbind = bindCompactExecution(CONV, () => "exec-1");
+    const unbind = bindCompactExecution(CONV, () => E1);
     const first = Promise.withResolvers<Response>();
     const post = vi.fn<(path: string, init: RequestInit) => Promise<Response>>()
       .mockReturnValueOnce(first.promise).mockResolvedValueOnce(Response.json({}));
@@ -126,6 +129,124 @@ describe("исход команды в потоке событий", () => {
     } finally {
       unbind();
       vi.unstubAllGlobals();
+    }
+  });
+
+  function heldCompaction() {
+    const page = Promise.withResolvers<{ items: [] }>();
+    const store = chat(CONV, (_id, query) => query?.before ? page.promise : Promise.resolve({ items: [] }));
+    store.timeline.before = "1";
+    const send = (kind: string, execution_id: string | null, seq: string, payload: unknown) =>
+      store.applier.applyEvents([{ event: ev(kind, payload, seq, CONV, execution_id), overlap: false }]);
+    const running = (execution: string, generation: number, seq: string) =>
+      send("execution_state_changed", execution, seq, { state: "running", generation });
+    const episode = (kind: "started" | "finished", execution: string | null, seq: string, id: string, trigger = "manual") =>
+      send(`compaction_${kind}`, execution, seq, { id, trigger, ...(kind === "finished" && { ok: true }) });
+    running(E1, 1, "1");
+    const older = store.loadOlder();
+    return {
+      store, episode, switchToE2: () => running(E2, 2, "4"),
+      release: async () => { page.resolve({ items: [] }); await older; },
+    };
+  }
+
+  for (const owner of [E1, null]) {
+    it(`keeps E2 retry through a held finish from ${owner ? "E1" : "an unattributed episode"}`, async () => {
+      const { store, episode, switchToE2, release } = heldCompaction();
+      const unbind = bindCompactExecution(CONV, () => store.execution?.execution_id);
+      const post = vi.fn<(path: string, init: RequestInit) => Promise<Response>>()
+        .mockRejectedValueOnce(new Error("lost")).mockRejectedValueOnce(new Error("lost"))
+        .mockResolvedValueOnce(Response.json({}));
+      vi.stubGlobal("fetch", post);
+      try {
+        episode("finished", owner, "3", "first");
+        switchToE2();
+        expect(store.execution?.execution_id).toBe(E2);
+        await expect(compactSessionContext(CONV)).rejects.toBeInstanceOf(NetworkError);
+        await release();
+        expect(store.timeline.entries).toMatchObject([{ key: "compaction:first", compaction: { ok: true } }]);
+        await expect(compactSessionContext(CONV)).rejects.toBeInstanceOf(NetworkError);
+        episode("finished", E2, "5", "second");
+        await compactSessionContext(CONV);
+        const keys = post.mock.calls.map(([, init]) => new Headers(init.headers).get("Idempotency-Key"));
+        expect(keys).toEqual([expect.any(String), expect.any(String), expect.any(String)]);
+        expect(keys[1]).toBe(keys[0]);
+        expect(keys[2]).not.toBe(keys[1]);
+      } finally {
+        store.dispose();
+        unbind();
+        vi.unstubAllGlobals();
+      }
+    });
+  }
+
+  it("retires only the named execution key when the event itself arrives late", async () => {
+    const { store, episode, switchToE2, release } = heldCompaction();
+    switchToE2();
+    const first = await lostKey(compactScope(CONV, E1));
+    const second = await lostKey(compactScope(CONV, E2));
+    episode("started", E1, "5", "first");
+    episode("finished", E1, "6", "first");
+    episode("started", null, "7", "unknown");
+    episode("started", E2, "8", "automatic", "auto");
+    await release();
+    expect(await nextKey(compactScope(CONV, E1))).not.toBe(first);
+    expect(await nextKey(compactScope(CONV, E2))).toBe(second);
+    store.dispose();
+  });
+
+  it("settles E2 when its HTTP success arrives between the held event and replay", async () => {
+    const { store, episode, switchToE2, release } = heldCompaction();
+    try {
+      switchToE2();
+      episode("finished", E2, "5", "second");
+      store.noteCompactionRequested("4");
+      await release();
+      expect(store.timeline.entries).toMatchObject([{ key: "compaction:second", compaction: { ok: true } }]);
+      expect(store.compacting).toBe(false);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it("keeps the E2 indicator through an E1 start and finish, including late delivery", async () => {
+    const { store, episode, switchToE2, release } = heldCompaction();
+    try {
+      episode("started", E1, "2", "first");
+      switchToE2();
+      store.noteCompactionRequested("4");
+      await release();
+      expect(store.timeline.entries).toMatchObject([{ key: "compaction:first", compaction: { ok: null } }]);
+      expect(store.compactRequested).toBe(true);
+      episode("finished", E1, "5", "first");
+      expect(store.timeline.entries).toMatchObject([{ key: "compaction:first", compaction: { ok: true } }]);
+      expect(store.compactRequested).toBe(true);
+      episode("finished", E2, "6", "second");
+      // Уточнение первого финиша держит ленту до ответа истории.
+      await vi.waitFor(() => expect(store.timeline.entries.at(-1)).toMatchObject({
+        key: "compaction:second", compaction: { ok: true },
+      }));
+      expect(store.compactRequested).toBe(false);
+    } finally {
+      store.dispose();
+    }
+  });
+
+  it("does not carry E1 optimism or use its delayed episode to suppress the E2 HTTP success", async () => {
+    const { store, episode, switchToE2, release } = heldCompaction();
+    try {
+      store.noteCompactionRequested("1");
+      switchToE2();
+      expect(store.compacting).toBe(false);
+      episode("started", E1, "5", "first");
+      await release();
+      expect(store.compacting).toBe(false);
+      store.noteCompactionRequested("4");
+      expect(store.compactRequested).toBe(true);
+      episode("started", E2, "6", "second");
+      expect(store.compactRequested).toBe(false);
+    } finally {
+      store.dispose();
     }
   });
 
