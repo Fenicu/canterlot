@@ -4273,3 +4273,121 @@ pub(crate) mod native_go_protocol_tests {
 mod native_go_receipt_tests;
 
 mod replay_pressure;
+
+#[cfg(feature = "test-seams")]
+#[tokio::test(flavor = "current_thread")]
+async fn secret_delivery_off_thread_preserves_progress_and_revocation_order() {
+    use canterlot_proto::worker::v1::{RevokeSecret, SecretDeliver, record_body::Body};
+    let (mut hub, store) = support::ProtocolHub::start(support::Behavior {
+        capabilities: vec!["exec_v1".into(), CAPABILITY_SECRET_REQUESTS_V2.into()],
+        ..Default::default()
+    })
+    .await;
+    let conversation = Uuid::now_v7();
+    let mut worker = Worker::new(hub.config.clone(), store);
+    worker.install_test_actor = Some(Box::new(move |manager| {
+        manager.shared().infos.lock().unwrap().insert(
+            Uuid::now_v7(),
+            crate::exec::ExecInfo {
+                conversation_id: conversation,
+                generation: 1,
+                state: "running".into(),
+                outcome: String::new(),
+                attached: true,
+                attachment_epoch: 1,
+                sj_journal_id: None,
+                last_seq: 0,
+                acked_seq: 0,
+                retired: false,
+                cj_terminal_seq: None,
+                native_conversation_id: None,
+                lost_journal: false,
+            },
+        );
+    }));
+    let mut state = worker.state();
+    let (stop, shutdown) = watch::channel(false);
+    let task = tokio::spawn(worker.run(shutdown));
+    wait_live(&mut state).await;
+    let (entered, started) = tokio::sync::oneshot::channel();
+    let (resume, gate) = std::sync::mpsc::channel();
+    let control = std::thread::current().id();
+    *crate::secret::DELIVERY_PROBE.lock().unwrap() = Some(Box::new(move || {
+        let background = control != std::thread::current().id();
+        entered.send(background).unwrap();
+        if background {
+            gate.recv_timeout(Duration::from_secs(15)).unwrap();
+        }
+    }));
+    let id = Uuid::now_v7().to_string();
+    let request = SecretDeliver {
+        conversation_id: conversation.to_string(),
+        request_id: id.clone(),
+        generation: 1,
+        value: b"synthetic-delivery-probe".to_vec(),
+        expires_at_ms: i64::MAX as u64,
+    };
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::SecretDeliver(request.clone())),
+    })
+    .await;
+    assert!(
+        timeout(STATE_WAIT, started).await.unwrap().unwrap(),
+        "file publication blocked Control"
+    );
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::Command(Command {
+            command_id: Uuid::now_v7().to_string(),
+            dispatch_attempt: 1,
+            kind: Some(command::Kind::RevokeSecret(RevokeSecret {
+                conversation_id: conversation.to_string(),
+                request_id: id.clone(),
+                up_to: 1,
+                max_expires_at_ms: request.expires_at_ms,
+                reason: "revoked".into(),
+            })),
+            ..Default::default()
+        })),
+    })
+    .await;
+    hub.send(ControlDown {
+        msg: Some(control_down::Msg::SecretDeliver(request)),
+    })
+    .await;
+    timeout(STATE_WAIT, async {
+        let mut beats = 0;
+        while beats < 3 {
+            if let support::Observed::Control(message) = hub.event().await
+                && matches!(message.msg, Some(control_up::Msg::Heartbeat(_)))
+            {
+                beats += 1;
+            }
+        }
+        resume.send(()).unwrap();
+        let mut facts = Vec::new();
+        let mut file = None;
+        while facts.len() < 3 {
+            if let support::Observed::Control(message) = hub.event().await
+                && let Some(control_up::Msg::CjRecords(batch)) = message.msg
+            {
+                for record in batch.records {
+                    match record.body.and_then(|body| body.body) {
+                        Some(Body::SecretDelivered(f)) if f.request_id == id => {
+                            facts.push("delivered");
+                            file = Some(PathBuf::from(f.path));
+                        }
+                        Some(Body::SecretRemoved(f)) if f.request_id == id => facts.push("removed"),
+                        Some(Body::SecretFailed(f)) if f.request_id == id => facts.push("failed"),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        assert_eq!(facts, ["delivered", "removed", "failed"]);
+        assert!(!file.unwrap().exists());
+    })
+    .await
+    .unwrap();
+    stop.send_replace(true);
+    task.await.unwrap().unwrap();
+}

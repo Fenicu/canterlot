@@ -914,6 +914,13 @@ pub fn epoch(config: &SecretConfig, boot_id: &str) -> String {
     format!("{boot_id}:{inode}")
 }
 
+#[cfg(test)]
+pub(crate) type DeliveryProbe = Box<dyn FnOnce() + Send>;
+
+#[cfg(test)]
+pub(crate) static DELIVERY_PROBE: std::sync::Mutex<Option<DeliveryProbe>> =
+    std::sync::Mutex::new(None);
+
 /// Публикует файл поколения `generation`: забор первым, манифест последним.
 ///
 /// Отказ до записи забора оставляет диск нетронутым; отказ после — убирает
@@ -923,6 +930,10 @@ pub fn deliver(
     request: &SecretDeliver,
     live: &HashSet<Uuid>,
 ) -> Result<Written, Failure> {
+    #[cfg(test)]
+    if let Some(probe) = DELIVERY_PROBE.lock().unwrap().take() {
+        probe();
+    }
     let _operations = operations();
     if storage_disabled(config) {
         return Err(Failure::StorageDisabled);
