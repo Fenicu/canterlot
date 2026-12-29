@@ -226,7 +226,7 @@ async fn ninth_catalog_request_is_refused_without_displacing_eight_replies_or_bl
     })
     .await;
     let probe = SessionProbe::default();
-    probe.hold_catalog(true);
+    probe.hold_optional_replies(true);
     hub.config.timers.heartbeat_ack = Duration::from_secs(2);
     let worker = Worker::new(hub.config.clone(), store).with_session_probe(probe.clone());
     let (stop, mut state, join) = start_worker(worker, hub.config.data_dir.join("runtime"));
@@ -246,7 +246,7 @@ async fn ninth_catalog_request_is_refused_without_displacing_eight_replies_or_bl
         .await;
     }
     assert_eq!(command_receipt(&mut hub).await, 1);
-    probe.hold_catalog(false);
+    probe.hold_optional_replies(false);
     timeout(Duration::from_secs(5), async {
         for (index, id) in ids.iter().enumerate() {
             loop {
@@ -631,4 +631,143 @@ async fn protocol_diagnostics_identify_foreign_journal_without_logging_input() {
         log.lines()
             .any(|line| line.contains("cj_ack_journal") && line.contains(&hello.connection_id))
     );
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn login_overflow_refuses_start_and_keeps_cancellations_correlated() {
+    use canterlot_proto::worker::v1::{CancelOpenCodeLogin, RequestOpenCodeLogin};
+    use canterlot_worker::{config::OpenCodeConfig, fault_injection::SessionProbe};
+    use std::os::unix::fs::PermissionsExt;
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["opencode_login_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    let root = hub.config.data_dir.clone();
+    let exe = root.join("version-only");
+    fs::write(&exe, "#!/bin/sh\nprintf '%s\\n' 'opencode v2.4.6'\n").unwrap();
+    fs::set_permissions(&exe, fs::Permissions::from_mode(0o700)).unwrap();
+    canterlot_worker::adapter::opencode::version::check(&exe, &[])
+        .await
+        .unwrap();
+    hub.config.opencode = Some(OpenCodeConfig {
+        executable: exe,
+        data_root: Some(root.join("synthetic-data")),
+        owner_config: Some(root.join("synthetic-config")),
+        account: "owner".into(),
+        ..Default::default()
+    });
+    let probe = SessionProbe::default();
+    probe.hold_optional_replies(true);
+    let worker = Worker::new(hub.config.clone(), store).with_session_probe(probe.clone());
+    let (stop, mut state, join) = start_worker(worker, root.join("runtime"));
+    wait_state(&mut state, SessionState::Live).await;
+    let Observed::Hello(hello, _) = hub.event().await else {
+        panic!("missing hello")
+    };
+    assert!(
+        hello
+            .optional_capabilities
+            .iter()
+            .any(|c| c == "opencode_login_v1")
+    );
+    assert!(matches!(hub.event().await, Observed::Hello(..)));
+    let ids: Vec<_> = (0..10).map(|_| Uuid::now_v7().to_string()).collect();
+    for (index, id) in ids.iter().enumerate() {
+        let request_id = id.clone();
+        let frame = if index == 8 {
+            Down::RequestOpencodeLogin(RequestOpenCodeLogin { request_id })
+        } else {
+            Down::CancelOpencodeLogin(CancelOpenCodeLogin { request_id })
+        };
+        send(&hub, frame).await;
+    }
+    assert_eq!(command_receipt(&mut hub).await, 1);
+    probe.hold_optional_replies(false);
+    timeout(Duration::from_secs(3), async {
+        for (index, id) in ids.iter().enumerate() {
+            loop {
+                let Observed::Control(message) = hub.event().await else {
+                    panic!("unexpected reconnect")
+                };
+                match message.msg {
+                    Some(Up::Heartbeat(_)) => continue,
+                    Some(Up::OpencodeLogin(reply)) => {
+                        assert_eq!(&reply.request_id, id);
+                        if index == 8 {
+                            assert_eq!(reply.state, "failed");
+                            assert_eq!(reply.reason, "not_ready");
+                        } else {
+                            assert_eq!(reply.state, "cancelled");
+                        }
+                        assert!(reply.url.is_empty() && reply.user_code.is_empty());
+                        break;
+                    }
+                    _ => panic!("unexpected reply"),
+                }
+            }
+        }
+    })
+    .await
+    .expect("missing correlated login result");
+    assert_eq!(command_receipt(&mut hub).await, 2);
+    stop_worker(stop, join).await;
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn mcp_overflow_preserves_completed_reply_and_correlates_busy() {
+    use canterlot_proto::worker::v1::McpConfigRequest;
+    use canterlot_worker::fault_injection::SessionProbe;
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["mcp_config_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    let probe = SessionProbe::default();
+    probe.hold_optional_replies(true);
+    let worker = Worker::new(hub.config.clone(), store).with_session_probe(probe.clone());
+    let (stop, mut state, join) = start_worker(worker, hub.config.data_dir.join("runtime"));
+    wait_state(&mut state, SessionState::Live).await;
+    for _ in 0..2 {
+        assert!(matches!(hub.event().await, Observed::Hello(..)));
+    }
+    let ids: Vec<_> = (0..11).map(|_| Uuid::now_v7().to_string()).collect();
+    for id in &ids {
+        // Пустое имя отвергается до доступа к файлам.
+        send(
+            &hub,
+            Down::McpConfig(McpConfigRequest {
+                request_id: id.clone(),
+                ..Default::default()
+            }),
+        )
+        .await;
+    }
+    assert_eq!(command_receipt(&mut hub).await, 1);
+    probe.hold_optional_replies(false);
+    let mut seen = std::collections::HashSet::new();
+    timeout(Duration::from_secs(5), async {
+        while seen.len() < ids.len() {
+            let Observed::Control(message) = hub.event().await else {
+                panic!("unexpected reconnect")
+            };
+            if let Some(Up::McpConfigResult(reply)) = message.msg {
+                let index = ids.iter().position(|id| *id == reply.request_id).unwrap();
+                assert!(seen.insert(index));
+                assert_eq!(
+                    reply.code,
+                    if index < 9 {
+                        "invalid_arguments"
+                    } else {
+                        "busy"
+                    }
+                );
+            }
+        }
+    })
+    .await
+    .expect("MCP reply lost");
+    stop_worker(stop, join).await;
 }

@@ -4738,9 +4738,9 @@ impl Worker {
                 }
             });
             #[cfg(feature = "fault-injection")]
-            let catalog_send = !self.probe.catalog_held();
+            let optional_send = !self.probe.optional_replies_held();
             #[cfg(not(feature = "fault-injection"))]
-            let catalog_send = true;
+            let optional_send = true;
             let can_send = heartbeat_outbound.is_some()
                 || go_drain_ready
                 || legacy_go_account_outbound.is_some()
@@ -4754,9 +4754,9 @@ impl Worker {
                 || !owner_write_outbound.is_empty()
                 || !project_outbound.is_empty()
                 || mcp_outbound.is_some()
-                || (catalog_send && !opencode_outbound.is_empty())
-                || !login_outbound.is_empty()
-                || !mcp_config_outbound.is_empty()
+                || (optional_send && !opencode_outbound.is_empty())
+                || (optional_send && !login_outbound.is_empty())
+                || (optional_send && !mcp_config_outbound.is_empty())
                 || !probe_outbound.is_empty()
                 || !precheck_outbound.is_empty()
                 || !catalog_outbound.is_empty()
@@ -5034,9 +5034,9 @@ impl Worker {
                     else if let Some(message)=owner_write_outbound.pop_front() {selected=Some(message);}
                     else if let Some(message)=project_outbound.pop_front() {selected=Some(message);}
                     else if let Some(message)=mcp_outbound.take() {selected=Some(message);}
-                    else if catalog_send && let Some(message)=opencode_outbound.pop_front() {selected=Some(message);}
-                    else if let Some(message)=login_outbound.pop_front() {selected=Some(message);}
-                    else if let Some(message)=mcp_config_outbound.pop_front() {selected=Some(message);}
+                    else if optional_send && let Some(message)=opencode_outbound.pop_front() {selected=Some(message);}
+                    else if optional_send && let Some(message)=login_outbound.pop_front() {selected=Some(message);}
+                    else if optional_send && let Some(message)=mcp_config_outbound.pop_front() {selected=Some(message);}
                     else if let Some(message)=probe_outbound.pop_front() {selected=Some(message);}
                     else if let Some(message)=precheck_outbound.pop_front() {selected=Some(message);}
                     else if let Some(message)=pop_catalog_outbound(&mut catalog_outbound, &|binding| manager.session_catalog_binding_current(binding)) {selected=Some(message);}
