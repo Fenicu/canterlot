@@ -175,32 +175,39 @@ test('selection inside a revealing word survives animation cleanup and finalizat
   expect(await copySelection(page, 'вая втор')).toBe('вая втор');
 });
 
-for (const backwards of [false, true]) {
-  test(`plain paragraph keeps ${backwards ? 'backwards' : 'forward'} selection after whitespace removal`, async ({ page }) => {
-    const text = 'Alpha beta\n\nAlpha beta ';
-    const { root, finish } = await stream(page, text);
-    const last = root.locator('p').last();
-    await expect(last).toHaveJSProperty('textContent', 'Alpha beta ');
-    const original = await last.evaluateHandle((p, backwards) => {
-      const node = p.firstChild!;
-      getSelection()!.setBaseAndExtent(node, backwards ? 5 : 0, node, backwards ? 0 : 5);
-      return node;
-    }, backwards);
-    expect(await page.evaluate(() => getSelection()?.toString())).toBe('Alpha');
-    finish(text);
-    await expect(root.locator('.caret, .reveal-word')).toHaveCount(0);
-    await expect(root.locator('p')).toHaveCount(2);
-    await expect(last).toHaveJSProperty('textContent', 'Alpha beta');
-    const after = await last.evaluate((p, node) => {
-      const selection = getSelection()!;
-      return {
-        same: p.firstChild === node && selection.anchorNode === node && selection.focusNode === node,
-        selected: selection.toString(),
-        offsets: [selection.anchorOffset, selection.focusOffset]
-      };
-    }, original);
-    await original.dispose();
-    expect(after).toEqual({ same: true, selected: 'Alpha', offsets: backwards ? [5, 0] : [0, 5] });
-    expect(await copySelection(page, 'Alpha')).toBe('Alpha');
-  });
+for (const phase of ['last', 'final', 'delta'] as const) {
+  for (const backwards of [false, true]) {
+    const direction = backwards ? 'backwards' : 'forward';
+    test(`plain paragraph keeps ${direction} selection after whitespace removal (${phase})`, async ({ page }) => {
+      const text = 'Alpha beta\n\nAlpha beta ';
+      const { root, append, finish } = await stream(page, text);
+      const paragraph = root.locator('p').nth(1);
+      await expect(paragraph).toHaveJSProperty('textContent', 'Alpha beta ');
+      const original = await paragraph.evaluateHandle((p, backwards) => {
+        const node = p.firstChild!;
+        getSelection()!.setBaseAndExtent(node, backwards ? 5 : 0, node, backwards ? 0 : 5);
+        return node;
+      }, backwards);
+      expect(await page.evaluate(() => getSelection()?.toString())).toBe('Alpha');
+      const suffix = phase === 'last' ? '' : '\n\nGamma';
+      if (phase === 'delta') append(suffix);
+      else finish(text + suffix);
+      await expect(root.locator('p')).toHaveCount(suffix ? 3 : 2);
+      if (suffix) await expect(root.locator('p').last()).toHaveText('Gamma');
+      if (phase === 'delta') await expect(root.locator('.caret')).toHaveCount(1);
+      else await expect(root.locator('.caret, .reveal-word')).toHaveCount(0);
+      await expect(paragraph).toHaveJSProperty('textContent', 'Alpha beta');
+      const after = await paragraph.evaluate((p, node) => {
+        const selection = getSelection()!;
+        return {
+          same: p.firstChild === node && selection.anchorNode === node && selection.focusNode === node,
+          selected: selection.toString(),
+          offsets: [selection.anchorOffset, selection.focusOffset]
+        };
+      }, original);
+      await original.dispose();
+      expect(after).toEqual({ same: true, selected: 'Alpha', offsets: backwards ? [5, 0] : [0, 5] });
+      expect(await copySelection(page, 'Alpha')).toBe('Alpha');
+    });
+  }
 }
