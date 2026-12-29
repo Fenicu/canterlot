@@ -2,21 +2,33 @@ use super::*;
 use std::os::unix::fs::{PermissionsExt, symlink};
 
 fn fixture(root: &Path) -> (WorkerStore, Ownership, PathBuf) {
+    release_fixture(root, false)
+}
+
+fn release_fixture(root: &Path, prepare: bool) -> (WorkerStore, Ownership, PathBuf) {
     let data = root.join("store");
     let store = WorkerStore::open(&data).unwrap();
     let id = Uuid::now_v7();
     let dir = data.join("executions").join(id.to_string());
     let socket = root.join(format!("runtime/canterlot/{id}.sock"));
-    fs::create_dir_all(&dir).unwrap();
-    fs::create_dir_all(socket.parent().unwrap()).unwrap();
-    fs::write(
-        dir.join("spec.toml"),
-        format!(
-            "execution_id = '{id}'\ngeneration = 1\nipc_socket = '{}'\n",
-            socket.display()
-        ),
-    )
-    .unwrap();
+    let spec = format!(
+        "execution_id = '{id}'\ngeneration = 1\nipc_socket = '{}'\n",
+        socket.display()
+    );
+    if prepare {
+        spawn::prepare(
+            &data,
+            store.data_identity,
+            id,
+            Some(&root.join("runtime")),
+            &spec,
+        )
+        .unwrap();
+    } else {
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir_all(socket.parent().unwrap()).unwrap();
+        fs::write(dir.join("spec.toml"), spec).unwrap();
+    }
     let owner = Ownership {
         execution_id: id.to_string(),
         conversation_id: Uuid::now_v7().to_string(),
@@ -27,6 +39,83 @@ fn fixture(root: &Path) -> (WorkerStore, Ownership, PathBuf) {
         ..Default::default()
     };
     (store, owner, dir)
+}
+
+#[tokio::test]
+async fn released_preparation_rejects_a_copy_before_first_inspection_and_after_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = release_fixture(root.path(), true);
+    let data = store.data_dir().to_owned();
+    let socket = PathBuf::from(&owner.ipc_socket);
+    store.ownership_mut().unwrap().append(owner).unwrap();
+    let original = root.path().join("original");
+    fs::rename(&dir, &original).unwrap();
+    fs::create_dir(&dir).unwrap();
+    for name in ["spec.toml", ".attempt"] {
+        fs::copy(original.join(name), dir.join(name)).unwrap();
+    }
+    fs::write(dir.join("sentinel"), "keep").unwrap();
+    let pinned = fs::File::open(&dir).unwrap();
+    pinned
+        .set_permissions(fs::Permissions::from_mode(0o500))
+        .unwrap();
+    age_tree(&dir);
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+
+    let thread = StoreThread::new(store);
+    let manager = gc_manager(root.path(), &thread);
+    cleanup_released(&manager.shared).await.unwrap();
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+    let thread = StoreThread::new(WorkerStore::open(&data).unwrap());
+    let manager = gc_manager(root.path(), &thread);
+    sweep_runtime(&manager.shared).await.unwrap();
+    manager.shutdown().await;
+    thread.close().await.unwrap();
+    assert_eq!(
+        (
+            dir.exists(),
+            socket.exists(),
+            pinned.metadata().unwrap().permissions().mode() & 0o777
+        ),
+        (true, true, 0o500)
+    );
+    assert_eq!(fs::read(dir.join("sentinel")).unwrap(), b"keep");
+    assert!(original.join(".attempt").exists());
+    pinned
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn released_preparation_rechecks_attempt_before_unlinking_socket() {
+    use crate::exec::retired::Candidate;
+    let root = tempfile::tempdir().unwrap();
+    let (mut store, owner, dir) = release_fixture(root.path(), true);
+    store
+        .ownership_mut()
+        .unwrap()
+        .append(owner.clone())
+        .unwrap();
+    let data = store.data_dir();
+    let identity = store.data_identity;
+    let socket = PathBuf::from(&owner.ipc_socket);
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let checked = Candidate::inspect(data, identity, Some(root.path().join("runtime")), &owner)
+        .unwrap()
+        .unwrap()
+        .probe()
+        .await
+        .unwrap();
+    // Оставляем тот же inode каталога и обе ссылки на исходный файл попытки.
+    let saved = root.path().join("saved");
+    fs::rename(dir.join(".attempt"), &saved).unwrap();
+    fs::copy(saved, dir.join(".attempt")).unwrap();
+    fs::write(dir.join("sentinel"), "keep").unwrap();
+    let claimed = checked.claim(data, identity, &owner);
+    assert!(socket.exists(), "socket removed after witness substitution");
+    assert!(!matches!(claimed, Ok(Some(_))));
+    assert_eq!(fs::read(dir.join("sentinel")).unwrap(), b"keep");
 }
 
 #[tokio::test]
@@ -417,15 +506,25 @@ async fn retired_name_stays_protected_after_restart_and_compaction() {
 
 #[tokio::test]
 async fn interrupted_purge_resumes_only_the_detached_tree() {
+    interrupted_purge(false).await;
+}
+
+#[tokio::test]
+async fn released_preparation_resumes_detached_purge_without_witness() {
+    interrupted_purge(true).await;
+}
+
+async fn interrupted_purge(prepare: bool) {
     use std::os::unix::fs::MetadataExt;
     let root = tempfile::tempdir().unwrap();
-    let (mut store, owner, dir) = fixture(root.path());
+    let (mut store, owner, dir) = release_fixture(root.path(), prepare);
     let data = store.data_dir().to_owned();
     let id = Uuid::parse_str(&owner.execution_id).unwrap();
     let bin = dir.with_file_name(crate::exec::retired::bin_name(id, 1));
-    let blocked = bin
-        .join(fs::metadata(&dir).unwrap().ino().to_string())
-        .join("blocked");
+    let inode = fs::metadata(&dir).unwrap().ino();
+    let blocked = bin.join(inode.to_string()).join("blocked");
+    let witness = data.join(".retired").join(format!("{id}.attempt-{inode}"));
+    assert_eq!(witness.exists(), prepare);
     let spec = fs::read(dir.join("spec.toml")).unwrap();
     fs::create_dir(dir.join("blocked")).unwrap();
     fs::set_permissions(dir.join("blocked"), fs::Permissions::from_mode(0o000)).unwrap();
@@ -434,6 +533,7 @@ async fn interrupted_purge_resumes_only_the_detached_tree() {
     let manager = gc_manager(root.path(), &thread);
     cleanup_released(&manager.shared).await.unwrap();
     assert!(!dir.exists() && blocked.exists());
+    assert!(!witness.exists());
     manager.shutdown().await;
     thread.close().await.unwrap();
     fs::set_permissions(blocked, fs::Permissions::from_mode(0o700)).unwrap();
