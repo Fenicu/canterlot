@@ -1079,8 +1079,8 @@ pub(super) async fn revoke_secret(
     let terminal = terminal_self(command);
     let config = shared.secrets.get().cloned();
     let request = request.clone();
-    crate::secret::ordered(shared, terminal, move |_| {
-        revoke_fact(config.as_ref(), &request)
+    crate::secret::ordered(shared, terminal, move |_, _| {
+        Some(revoke_fact(config.as_ref(), &request))
     })
     .await?;
     Ok(())
@@ -5759,9 +5759,11 @@ fn install_attached_actor(
 #[cfg(test)]
 mod tests {
     mod cleanup;
+    mod file_dispatch;
     mod native_input_control;
     mod native_input_readiness;
     mod native_stop_relink;
+    mod publication;
 
     use super::*;
     use crate::{

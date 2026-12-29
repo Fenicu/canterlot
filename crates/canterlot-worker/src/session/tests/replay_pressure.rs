@@ -248,3 +248,116 @@ async fn finished_id_cannot_restart_after_the_attempt_task_has_exited() {
     assert_eq!(current.request_id, id);
     assert_eq!(current.state.state, "complete");
 }
+
+#[cfg(feature = "test-seams")]
+#[tokio::test]
+async fn saturated_file_slots_keep_ack_heartbeat_and_ordinary_commands_moving() {
+    use canterlot_proto::worker::v1::{RemoveWorktree, record_body::Body};
+    let (mut hub, store) = ProtocolHub::start(Behavior {
+        capabilities: vec!["exec_v1".into()],
+        ..Default::default()
+    })
+    .await;
+    hub.config.timers.heartbeat_ack = Duration::from_secs(5);
+    hub.config.timers.range_ack = Duration::from_secs(10);
+    let mut worker = Worker::new(hub.config.clone(), store);
+    let client = worker.store.client();
+    let (held, slots) = tokio::sync::oneshot::channel();
+    worker.install_test_actor = Some(Box::new(move |manager| {
+        let permit = manager
+            .shared()
+            .file_slots
+            .clone()
+            .try_acquire_many_owned(4)
+            .unwrap();
+        assert!(held.send(permit).is_ok());
+    }));
+    let mut state = worker.state();
+    let (stop, shutdown) = watch::channel(false);
+    let join = tokio::spawn(worker.run(shutdown));
+    wait_live(&mut state).await;
+    let permits = slots.await.unwrap();
+    let mut pending = std::collections::HashSet::new();
+    for _ in 0..48 {
+        let command_id = Uuid::now_v7().to_string();
+        pending.insert(command_id.clone());
+        send(
+            &hub,
+            Down::Command(Command {
+                command_id,
+                dispatch_attempt: 1,
+                kind: Some(command::Kind::RemoveWorktree(RemoveWorktree {
+                    source_workdir: hub.config.data_dir.display().to_string(),
+                    path: hub
+                        .config
+                        .data_dir
+                        .join("worktrees")
+                        .join(Uuid::now_v7().to_string())
+                        .display()
+                        .to_string(),
+                    branch: "canterlot/synthetic".into(),
+                    force: true,
+                })),
+                ..Default::default()
+            }),
+        )
+        .await;
+    }
+    let (command, _, target) = cancel_command();
+    send(&hub, Down::Command(command)).await;
+    let progress = timeout(Duration::from_secs(4), async {
+        let mut won = 0;
+        let mut beats = 0;
+        loop {
+            if let Observed::Control(frame) = hub.events.recv().await.unwrap() {
+                match frame.msg {
+                    Some(Up::Heartbeat(_)) if won > 0 => {
+                        beats += 1;
+                        let cursor = client
+                            .call(|slot| Ok(store_mut(slot)?.cj_cursor()?))
+                            .await
+                            .unwrap();
+                        if beats >= 3 && cursor.acked_seq_known_to_worker >= won {
+                            break;
+                        }
+                    }
+                    Some(Up::CjRecords(batch)) => {
+                        for record in batch.records {
+                            match record.body.and_then(|body| body.body) {
+                                Some(Body::CancelWon(f)) if f.command_id == target => {
+                                    won = record.seq;
+                                }
+                                Some(Body::WorktreeRemoved(_)) => {
+                                    panic!("file work escaped the limit")
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await;
+    drop(permits);
+    timeout(STATE_WAIT, async {
+        while !pending.is_empty() {
+            if let Observed::Control(frame) = hub.event().await
+                && let Some(Up::CjRecords(batch)) = frame.msg
+            {
+                for record in batch.records {
+                    if let Some(Body::WorktreeRemoved(f)) = record.body.and_then(|body| body.body) {
+                        assert!(pending.remove(&f.command_id));
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("admitted file commands did not drain");
+    drop(client);
+    stop.send_replace(true);
+    join.await.unwrap().unwrap();
+    progress.expect("file slots blocked ordinary CJ or ACK progress");
+}

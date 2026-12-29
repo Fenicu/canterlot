@@ -558,7 +558,7 @@ pub(crate) struct Shared {
     /// Уборки рабочих копий в работе: повтор той же команды не запускает вторую.
     pub worktree_jobs: Mutex<HashSet<String>>,
     pub secret_slot: Arc<tokio::sync::Semaphore>,
-    file_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) file_slots: Arc<tokio::sync::Semaphore>,
     pub runtime_dir: Option<PathBuf>,
     cleanup: mpsc::Sender<Uuid>,
     cleanup_rx: Mutex<Option<mpsc::Receiver<Uuid>>>,

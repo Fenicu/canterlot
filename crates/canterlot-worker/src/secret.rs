@@ -17,7 +17,7 @@
 //! что не выше `max(seen, dead)`.
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashSet,
     fmt,
     io::{Read as _, Write as _},
     os::fd::OwnedFd,
@@ -921,6 +921,10 @@ pub(crate) type DeliveryProbe = Box<dyn FnOnce() + Send>;
 pub(crate) static DELIVERY_PROBE: std::sync::Mutex<Option<DeliveryProbe>> =
     std::sync::Mutex::new(None);
 
+#[cfg(test)]
+pub(crate) static AFTER_FENCE: std::sync::Mutex<Option<DeliveryProbe>> =
+    std::sync::Mutex::new(None);
+
 /// Публикует файл поколения `generation`: забор первым, манифест последним.
 ///
 /// Отказ до записи забора оставляет диск нетронутым; отказ после — убирает
@@ -930,10 +934,15 @@ pub fn deliver(
     request: &SecretDeliver,
     live: &HashSet<Uuid>,
 ) -> Result<Written, Failure> {
-    #[cfg(test)]
-    if let Some(probe) = DELIVERY_PROBE.lock().unwrap().take() {
-        probe();
-    }
+    deliver_while(config, request, |id| live.contains(&id), || true)
+}
+
+fn deliver_while(
+    config: &SecretConfig,
+    request: &SecretDeliver,
+    live: impl Fn(Uuid) -> bool,
+    begin: impl FnOnce() -> bool,
+) -> Result<Written, Failure> {
     let _operations = operations();
     if storage_disabled(config) {
         return Err(Failure::StorageDisabled);
@@ -949,7 +958,7 @@ pub fn deliver(
         // просроченные байты нельзя — иначе уборка забора воскресила бы файл.
         return Err(Failure::Expired);
     }
-    if !live.contains(&conversation_id) {
+    if !live(conversation_id) {
         return Err(Failure::UnknownConversation);
     }
     if is_removal_pending(request_id) {
@@ -972,6 +981,9 @@ pub fn deliver(
         return Err(Failure::StaleAttempt);
     }
     if generation == fence.seen {
+        if !live(conversation_id) {
+            return Err(Failure::UnknownConversation);
+        }
         // Повтор уже опубликованного поколения: файл не перезаписывается и срок
         // не продлевается. Иначе повтор после частичного сбоя дал бы новый срок.
         return match published(&lock, conversation_id, request_id, generation) {
@@ -989,7 +1001,26 @@ pub fn deliver(
     fence.seen = generation;
     fence.updated_at = now_ms();
     fence.max_expires_at_ms = fence.max_expires_at_ms.max(request.expires_at_ms);
+    #[cfg(test)]
+    if let Some(probe) = DELIVERY_PROBE.lock().unwrap().take() {
+        probe();
+    }
+    // Ожидание уборки, flock и чтение забора могли пережить соединение,
+    // беседу или срок. Точка принятия решения — после всех этих ожиданий.
+    if request.expires_at_ms <= now_ms() {
+        return Err(Failure::Expired);
+    }
+    if !live(conversation_id) {
+        return Err(Failure::UnknownConversation);
+    }
+    if !begin() {
+        return Err(Failure::Io);
+    }
     write_fence(&fences, request_id, &fence)?;
+    #[cfg(test)]
+    if let Some(probe) = AFTER_FENCE.lock().unwrap().take() {
+        probe();
+    }
 
     let dir = match ConversationDir::ensure(&lock.base, &lock.root, conversation_id) {
         Ok(dir) => dir,
@@ -1529,7 +1560,10 @@ pub fn remove_failed_fact(
 pub(crate) async fn ordered(
     shared: &Arc<crate::exec::Shared>,
     terminal: Vec<(String, u32)>,
-    operation: impl FnOnce(&crate::exec::Shared) -> canterlot_proto::worker::v1::record_body::Body
+    operation: impl FnOnce(
+        &crate::exec::Shared,
+        &dyn Fn() -> bool,
+    ) -> Option<canterlot_proto::worker::v1::record_body::Body>
     + Send
     + 'static,
 ) -> Result<(), crate::session::WorkerError> {
@@ -1545,18 +1579,23 @@ pub(crate) async fn ordered(
     shared.track_task(tokio::spawn(async move {
         let _permit = permit;
         let worker = state.clone();
-        let fact = tokio::task::spawn_blocking(move || operation(&worker)).await;
-        let outcome = match fact {
-            Ok(body) => state.store.call(move |slot| {
+        let Ok((reply, Some(body))) = tokio::task::spawn_blocking(move || {
+            let fact = operation(&worker, &|| reply.is_closed());
+            (reply, fact)
+        }).await else {
+            return;
+        };
+        let outcome = state
+            .store
+            .call(move |slot| {
                 let store = crate::exec::open(slot)?;
                 store.append_cj_fact(body)?;
                 for (id, attempt) in terminal {
                     store.mark_terminal(&id, attempt)?;
                 }
                 Ok(())
-            }).await,
-            Err(_) => Err(WorkerError::Execution),
-        };
+            })
+            .await;
         if let Err(Err(error)) = reply.send(outcome) {
             tracing::warn!(error_kind=?std::mem::discriminant(&error), "secret fact after disconnect failed");
         }
@@ -1570,16 +1609,29 @@ pub(crate) async fn publish(
     request: SecretDeliver,
 ) -> Result<(), crate::session::WorkerError> {
     use canterlot_proto::worker::v1::record_body::Body;
-    ordered(shared, Vec::new(), move |shared| {
-        let live = shared
-            .infos
-            .lock()
-            .ok()
-            .map(|infos| live_conversations(&infos))
-            .unwrap_or_default()
-            .into_iter()
-            .collect();
-        match deliver(&config, &request, &live) {
+    ordered(shared, Vec::new(), move |shared, disconnected| {
+        if disconnected() {
+            return None;
+        }
+        let live = |id| {
+            shared.infos.lock().is_ok_and(|infos| {
+                infos.values().any(|info| {
+                    info.conversation_id == id
+                        && !info.retired
+                        && !matches!(info.state.as_str(), "stopped" | "failed" | "owner_lost")
+                })
+            })
+        };
+        let mut started = false;
+        let result = deliver_while(&config, &request, live, || {
+            started = !disconnected();
+            started
+        });
+        // После начала публикации разрыв уже не отменяет запись факта.
+        if !started && disconnected() {
+            return None;
+        }
+        Some(match result {
             Ok(written) => Body::SecretDelivered(delivered_fact(&request, &written)),
             Err(failure) => {
                 tracing::warn!(
@@ -1589,20 +1641,9 @@ pub(crate) async fn publish(
                 );
                 Body::SecretFailed(failed_fact(&request, failure))
             }
-        }
+        })
     })
     .await
-}
-
-/// Живые разговоры: списанные и остановленные исполнения не принимают доставку.
-pub(crate) fn live_conversations(infos: &HashMap<Uuid, crate::exec::ExecInfo>) -> Vec<Uuid> {
-    infos
-        .values()
-        .filter(|info| {
-            !info.retired && !matches!(info.state.as_str(), "stopped" | "failed" | "owner_lost")
-        })
-        .map(|info| info.conversation_id)
-        .collect()
 }
 
 /// Уборка при старте и раз в 10 минут, без ожидания хаба: просроченный файл и
