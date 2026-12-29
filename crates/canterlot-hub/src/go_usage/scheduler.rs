@@ -363,16 +363,19 @@ impl GoUsageScheduler {
     }
 
     /// Фоновый цикл до остановки хаба.
-    pub async fn run(self, mut stopped: watch::Receiver<bool>) {
+    pub async fn run(self, stopped: watch::Receiver<bool>) {
         if *stopped.borrow() {
             return;
         }
-        let mut demand = subscribe_poll_demand();
-        let mut invalidate = self.config.startup_invalidate;
-        crate::singleton::local(&self.pool, "go_usage_poll", stopped.clone(), async |_| {
+        // Курсор уведомлений и стартовая инвалидация живут до остановки хаба.
+        let state =
+            tokio::sync::Mutex::new((subscribe_poll_demand(), self.config.startup_invalidate));
+        crate::singleton::local(&self.pool, "go_usage_poll", stopped.clone(), |_| async {
+            let mut stopped = stopped.clone();
+            let (demand, invalidate) = &mut *state.lock().await;
             let mut tick = tokio::time::interval(self.config.tick);
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            if std::mem::take(&mut invalidate)
+            if std::mem::take(invalidate)
                 && let Err(error) = self.startup_invalidate(Utc::now()).await
             {
                 tracing::warn!(

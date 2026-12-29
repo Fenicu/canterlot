@@ -3,9 +3,11 @@ use crate::{cloud::*, config::*, singleton, testkit};
 use std::{cell::RefCell, collections::HashMap, sync::Arc, time::Duration};
 use tokio::time::timeout;
 
+type Faults = HashMap<&'static str, (usize, watch::Sender<usize>)>;
+
 // Тесты работают на однопоточном runtime. Каждая точка сообщает и о повторном входе.
 thread_local! {
-    static FAULTS: RefCell<HashMap<&'static str, (usize, watch::Sender<usize>)>> = RefCell::default();
+    static FAULTS: RefCell<Faults> = RefCell::default();
 }
 
 pub(crate) fn arm(point: &'static str, failures: usize) -> watch::Receiver<usize> {

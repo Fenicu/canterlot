@@ -423,12 +423,9 @@ pub async fn close_aged_episodes(pool: &PgPool, now: DateTime<Utc>) -> Result<u6
 }
 
 /// Фоновая уборка попыток и эпизодов.
-pub async fn run(
-    pool: PgPool,
-    registry: Registry,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
-) {
-    crate::singleton::local(&pool, "opencode_login", shutdown.clone(), async |_| {
+pub async fn run(pool: PgPool, registry: Registry, shutdown: tokio::sync::watch::Receiver<bool>) {
+    crate::singleton::local(&pool, "opencode_login", shutdown.clone(), |_| async {
+        let mut shutdown = shutdown.clone();
         let mut tick = tokio::time::interval(std::time::Duration::from_secs(15));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {

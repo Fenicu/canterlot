@@ -179,18 +179,18 @@ pub async fn run_with_limits_and_authority(
 ) {
     // Вне перезапуска остаются приёмник и уже снятое с него пробуждение.
     // Обход очереди ввода не увидит разговор только с новыми настройками.
-    let mut rx = rx;
-    let mut pending = None;
+    let inbox = tokio::sync::Mutex::new((rx, None));
     let due = Notify::new();
-    crate::singleton::local(&pool, "dispatcher", shutdown.clone(), async |_| {
+    crate::singleton::local(&pool, "dispatcher", shutdown.clone(), |_| async {
+        let (rx, pending) = &mut *inbox.lock().await;
         // Отложенные запуски могут ждать строку провайдера отдельно от выдачи.
         tokio::join!(
             restarts(&pool, timers.dispatch_sweep, shutdown.clone(), &due),
             deliveries(Deliveries {
                 pool: &pool,
                 registry: registry.clone(),
-                rx: &mut rx,
-                pending: &mut pending,
+                rx,
+                pending,
                 timers: timers.clone(),
                 stale_after: limits.stale_after,
                 authority: authority.clone(),

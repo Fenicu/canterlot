@@ -1825,25 +1825,27 @@ impl Scheduler {
             crate::singleton::Mode::Leader,
             Default::default(),
             shutdown,
-            async |children| {
+            |children| {
                 // Отменённая проба не должна оставаться занятой в следующем заходе.
                 let leader = Self {
                     children,
                     probes: Default::default(),
                     ..self.clone()
                 };
-                if let Err(e) = leader.recover_schedules_at_startup().await {
-                    log_error(&e);
-                }
-                loop {
-                    let next = match leader.tick(Utc::now()).await {
-                        Ok(r) => r.next_due,
-                        Err(e) => {
-                            log_error(&e);
-                            None
-                        }
-                    };
-                    leader.wait_for_due(next, Utc::now()).await;
+                async move {
+                    if let Err(e) = leader.recover_schedules_at_startup().await {
+                        log_error(&e);
+                    }
+                    loop {
+                        let next = match leader.tick(Utc::now()).await {
+                            Ok(r) => r.next_due,
+                            Err(e) => {
+                                log_error(&e);
+                                None
+                            }
+                        };
+                        leader.wait_for_due(next, Utc::now()).await;
+                    }
                 }
             },
         )

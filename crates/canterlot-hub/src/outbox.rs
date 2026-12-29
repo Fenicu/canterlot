@@ -2151,7 +2151,7 @@ pub async fn run_with_limits_and_authority(
     shutdown: watch::Receiver<bool>,
 ) {
     let restarts = Arc::new(Mutex::new(HashMap::new()));
-    crate::singleton::local(&pool, "outbox", shutdown.clone(), async |children| {
+    crate::singleton::local(&pool, "outbox", shutdown.clone(), |children| {
         run_senders(SenderContext {
             pool: pool.clone(),
             registry: registry.clone(),
@@ -2162,7 +2162,6 @@ pub async fn run_with_limits_and_authority(
             authority: authority.clone(),
             children,
         })
-        .await;
     })
     .await;
 }

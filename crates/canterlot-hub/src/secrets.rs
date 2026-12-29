@@ -1490,13 +1490,14 @@ pub async fn recover_after_restart(pool: &PgPool, registry: &Registry) -> Result
 pub async fn run(
     pool: PgPool,
     registry: Registry,
-    mut stopped: tokio::sync::watch::Receiver<bool>,
+    stopped: tokio::sync::watch::Receiver<bool>,
     ready: Option<tokio::sync::watch::Sender<bool>>,
 ) {
-    let mut startup = true;
-    let mut ready = ready;
-    crate::singleton::local(&pool, "secret_requests", stopped.clone(), async |_| {
-        if std::mem::take(&mut startup)
+    let startup = tokio::sync::Mutex::new((true, ready));
+    crate::singleton::local(&pool, "secret_requests", stopped.clone(), |_| async {
+        let mut stopped = stopped.clone();
+        let mut initial = startup.lock().await;
+        if std::mem::take(&mut initial.0)
             && let Err(error) = recover_after_restart(&pool, &registry).await
         {
             tracing::error!(
@@ -1506,9 +1507,10 @@ pub async fn run(
             );
         }
         tick_logged(&pool, &registry).await;
-        if let Some(ready) = ready.take() {
+        if let Some(ready) = initial.1.take() {
             let _ = ready.send(true);
         }
+        drop(initial);
         let period = Duration::from_secs(60);
         let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

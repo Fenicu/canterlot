@@ -51,7 +51,7 @@ impl EventBus {
         let mut bus = Self::local();
         let notices = bus.clone();
         bus.listener = Some(Arc::new(Mutex::new(Some(tokio::spawn(async move {
-            crate::singleton::local(&pool, "event_bus", shutdown.clone(), async |_| {
+            crate::singleton::local(&pool, "event_bus", shutdown.clone(), |_| async {
                 listen(pool.clone(), notices.clone(), shutdown.clone()).await;
             })
             .await;

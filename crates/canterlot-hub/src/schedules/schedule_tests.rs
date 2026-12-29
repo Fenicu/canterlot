@@ -3435,9 +3435,11 @@ async fn sweep_progress(expire: bool, side: bool) -> TestResult {
     use crate::scheduler::{NewScheduled, schedule_message, sweep_faults};
 
     let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
-    sqlx::query("insert into push_settings(waiting,turn_finished,failures) values(false,false,true)")
-        .execute(&f.pool)
-        .await?;
+    sqlx::query(
+        "insert into push_settings(waiting,turn_finished,failures) values(false,false,true)",
+    )
+    .execute(&f.pool)
+    .await?;
     let id = create(
         &f,
         ScheduleTarget::ExistingSession {

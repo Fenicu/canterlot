@@ -164,8 +164,8 @@ pub(crate) async fn supervise<F, Fut>(
     shutdown: watch::Receiver<bool>,
     work: F,
 ) where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = ()>,
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = ()> + Send,
 {
     supervise_with(pool, service, Backoff::default(), shutdown, work).await
 }
@@ -177,8 +177,8 @@ pub(crate) async fn supervise_with<F, Fut>(
     shutdown: watch::Receiver<bool>,
     mut work: F,
 ) where
-    F: FnMut() -> Fut,
-    Fut: Future<Output = ()>,
+    F: FnMut() -> Fut + Send,
+    Fut: Future<Output = ()> + Send,
 {
     run(pool, service, Mode::Leader, pauses, shutdown, |_| work()).await;
 }
@@ -188,11 +188,11 @@ pub(crate) enum Mode {
     Local,
 }
 
-pub(crate) async fn local(
+pub(crate) async fn local<Fut: Future<Output = ()> + Send>(
     pool: &PgPool,
     service: &'static str,
     shutdown: watch::Receiver<bool>,
-    work: impl AsyncFnMut(Children),
+    work: impl FnMut(Children) -> Fut + Send,
 ) {
     run(
         pool,
@@ -280,13 +280,13 @@ async fn monitor(
     }
 }
 
-pub(crate) async fn run(
+pub(crate) async fn run<Fut: Future<Output = ()> + Send>(
     pool: &PgPool,
     service: &'static str,
     mode: Mode,
     pauses: Backoff,
     mut shutdown: watch::Receiver<bool>,
-    mut work: impl AsyncFnMut(Children),
+    mut work: impl FnMut(Children) -> Fut + Send,
 ) {
     let health = Health(Arc::new(AtomicBool::new(false)));
     let map = HEALTH.get_or_init(Default::default);
@@ -314,8 +314,8 @@ pub(crate) async fn run(
                 let children = Children::default();
                 let _abort = children.stop.clone().drop_guard();
                 let started = tokio::time::Instant::now();
-                health.0.store(true, Ordering::Release);
                 let ended = monitor(lock.as_deref_mut(), &mut shutdown, &children, async {
+                    health.0.store(true, Ordering::Release);
                     #[cfg(test)]
                     crate::background::tests::checkpoint(service);
                     work(children.clone()).await;

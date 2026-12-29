@@ -641,10 +641,11 @@ pub async fn run(
     presence: Presence,
     interval: Duration,
     startup_grace: Duration,
-    mut stopped: tokio::sync::watch::Receiver<bool>,
+    stopped: tokio::sync::watch::Receiver<bool>,
 ) {
     let grace = StartupGrace::new(Instant::now(), startup_grace);
-    crate::singleton::local(&pool, "hibernate", stopped.clone(), async |_| {
+    crate::singleton::local(&pool, "hibernate", stopped.clone(), |_| async {
+        let mut stopped = stopped.clone();
         let mut ticker = tokio::time::interval(interval.max(Duration::from_millis(10)));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
