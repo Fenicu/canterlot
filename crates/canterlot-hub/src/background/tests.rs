@@ -447,3 +447,130 @@ async fn outbox_recovers_before_handoff() {
 async fn outbox_recovers_after_handoff() {
     outbox_handoff("after_handoff", 1).await;
 }
+
+#[tokio::test]
+async fn blocked_local_secret_sweep_stops_before_database_unlock() {
+    let pool = testkit::db().await;
+    let mut gate = pool.begin().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *gate)
+        .await
+        .unwrap();
+    sqlx::query("lock table secret_requests in access exclusive mode")
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    let (stop, stopped) = watch::channel(false);
+    let task = tokio::spawn(crate::secrets::run(
+        pool.clone(),
+        Registry::new(Default::default()),
+        stopped,
+        None,
+    ));
+    timeout(Duration::from_secs(5), async {
+        while !sqlx::query_scalar::<_, bool>(
+            "select exists(select from pg_stat_activity where datname=current_database() and $1=any(pg_blocking_pids(pid)))",
+        ).bind(pid).fetch_one(&pool).await.unwrap() {}
+    }).await.unwrap();
+    stop.send(true).unwrap();
+    timeout(Duration::from_secs(4), task)
+        .await
+        .expect("local service still waiting for the database")
+        .unwrap();
+    gate.rollback().await.unwrap();
+    assert!(singleton::down_services(&pool).is_empty());
+}
+
+#[tokio::test]
+async fn child_alert_retry_after_temporary_insert_failure() {
+    let pool = testkit::db().await;
+    sqlx::query(
+        "insert into push_settings(waiting,turn_finished,failures) values(false,false,true)",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let failures = crate::notify::ServiceFailures::default();
+    failures.record(&pool, "scheduler").await;
+    sqlx::query("alter table owner_pushes add constraint unavailable check (false)")
+        .execute(&pool)
+        .await
+        .unwrap();
+    failures.record(&pool, "scheduler").await;
+    sqlx::query("alter table owner_pushes drop constraint unavailable")
+        .execute(&pool)
+        .await
+        .unwrap();
+    failures.record(&pool, "scheduler").await;
+    failures.record(&pool, "scheduler").await;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from owner_pushes where payload->>'service'='scheduler'"
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn sibling_sender_panic_preserves_other_machine_receipt_wait() {
+    use canterlot_proto::worker::v1::control_down;
+    let pool = testkit::db().await;
+    let timers = HubTimers {
+        dispatch_sweep: Duration::from_secs(3600),
+        command_stored_receipt: Duration::from_secs(60),
+        ..Default::default()
+    };
+    let registry = Registry::new(timers.clone());
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let seed = testkit::seed(&pool).await;
+        testkit::seed_catalog(&pool, seed.machine_id).await;
+        let connection = Uuid::now_v7();
+        let (control, rx) = registry
+            .register(seed.machine_id, connection, seed.credential_digest())
+            .unwrap();
+        registry
+            .accept_control(&control, &["instructions_v1".into()])
+            .unwrap();
+        let data = registry
+            .attach_data(seed.machine_id, connection, &seed.credential_digest())
+            .unwrap();
+        peers.push((seed, control, data, rx));
+    }
+    let (a, _ca, _da, mut first) = peers.remove(0);
+    let (b, _cb, _db, mut second) = peers.remove(0);
+    let (stop, stopped) = watch::channel(false);
+    crate::executions::start(&pool, a.owner_id, a.conversation_id, Uuid::now_v7())
+        .await
+        .unwrap();
+    let task = tokio::spawn(outbox::run(pool.clone(), registry, timers, stopped));
+    let frame = timeout(Duration::from_secs(5), first.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame.msg, Some(control_down::Msg::Command(_))));
+    let mut hits = arm("before_handoff", 1);
+    crate::executions::start(&pool, b.owner_id, b.conversation_id, Uuid::now_v7())
+        .await
+        .unwrap();
+    sqlx::query("select pg_notify('canterlot_outbox',$1)")
+        .bind(b.machine_id.to_string())
+        .execute(&pool)
+        .await
+        .unwrap();
+    reached(&mut hits, 2).await;
+    let frame = timeout(Duration::from_secs(5), second.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(frame.msg, Some(control_down::Msg::Command(_))));
+    stop.send(true).unwrap();
+    task.await.unwrap();
+    assert!(
+        first.try_recv().is_err(),
+        "healthy machine lost its receipt wait"
+    );
+}

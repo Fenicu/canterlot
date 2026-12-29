@@ -74,6 +74,11 @@ fn stop(skip: Skip, from: RunState) -> AdmitEnd {
 pub async fn admit(scheduler: &Scheduler, claimed: ClaimedRun) {
     // Точка управляемой остановки тестов: заявка есть, приёмка ещё не начата.
     super::fault::stall(claimed.schedule.id).await;
+    #[cfg(feature = "testkit")]
+    assert!(
+        !super::fault::hit(claimed.schedule.id, super::fault::Fault::PanicAdmission),
+        "synthetic admission failure"
+    );
     let _guard = super::AdmittingGuard::insert(claimed.run.id);
     #[cfg(test)]
     crate::background::tests::checkpoint("admission");
@@ -2105,9 +2110,15 @@ async fn dispatch_named_new(dispatch: NamedNewDispatch<'_>) -> AdmitResult {
         })
         .await?;
         let enqueued = !context.registry.is_shutting_down() && ticket.enqueue().is_ok();
+        #[cfg(feature = "testkit")]
+        let wait_for_stop = super::fault::hit(schedule.id, super::fault::Fault::WaitForNativeStop);
         scheduler
             .children
             .track("schedule_native_input", async move {
+                #[cfg(feature = "testkit")]
+                if wait_for_stop {
+                    context.shutdown.cancelled().await;
+                }
                 launch.submit(&context, notices, enqueued).await;
             });
         return Ok(AdmitOk);

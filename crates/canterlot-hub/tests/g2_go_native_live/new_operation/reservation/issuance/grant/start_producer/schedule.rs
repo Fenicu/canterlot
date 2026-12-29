@@ -1455,3 +1455,129 @@ async fn native_auto_schedule_create_compares_owner_preview_before_saving() {
     assert_eq!(members.len(), 1);
     assert_eq!(members[0]["choice"]["account"], MAIN.1);
 }
+
+async fn supervised_native_start(pool: PgPool, manual: bool) -> OwnerInput {
+    use schedules::fault::{self, Fault};
+
+    let (mut worker, _) = ready(pool, "pi").await;
+    let f = &mut worker.f;
+    let schedule = save(f, "pi", MODEL).await;
+    let conversation = if manual {
+        // Пока нет подтверждения запуска, остановка должна передать отмену до отправки задания.
+        fault::arm(schedule.id, Fault::WaitForNativeStop);
+        let owner = http::client(f, ReleaseGates::tests_with_go_native_execution()).as_owner();
+        let reply = owner
+            .send(
+                Method::POST,
+                &format!("/api/v1/schedules/{}/run", schedule.id),
+                Some("manual-native-stop"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(reply.status.as_u16(), 200);
+        let run: ScheduleRun = reply.json();
+        assert_eq!(run.state, RunState::Started, "{}", run.detail);
+        run.session_id.unwrap()
+    } else {
+        supervised_due(f, schedule.id, 30).await;
+        timeout(WAIT, async {
+            loop {
+                if let Some(id) = sqlx::query_scalar::<_, Uuid>(
+                    "select session_id from schedule_runs where schedule_id=$1 and state='started'",
+                )
+                .bind(schedule.id)
+                .fetch_optional(&f.pool)
+                .await
+                .unwrap()
+                {
+                    break id;
+                }
+            }
+        })
+        .await
+        .expect("background native start")
+    };
+    let end = marker(f, conversation);
+    let frames = drain_until_marker(&mut f.peer, end).await;
+    assert!(
+        frames
+            .iter()
+            .all(|frame| !is_input_frame(frame.msg.as_ref()))
+    );
+    let [start]: [pb::Command; 1] = starts(frames).try_into().expect("single native Start");
+    let start_operation = sqlx::query_scalar(
+        "select operation_id from go_native_reservations where conversation_id=$1 and start_anchor",
+    )
+    .bind(conversation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    if !manual {
+        fault::arm(schedule.id, Fault::PanicAdmission);
+        supervised_due(f, schedule.id, 10).await;
+        timeout(WAIT, async {
+            while fault::armed(schedule.id, Fault::PanicAdmission)
+                || !canterlot_hub::singleton::down_services(&f.pool).contains(&"scheduler")
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("sibling failure observed");
+    }
+    OwnerInput {
+        worker,
+        conversation,
+        execution: start.execution_id.parse().unwrap(),
+        start_operation,
+        start,
+    }
+}
+
+async fn supervised_due(f: &Fixture, id: Uuid, seconds: i32) {
+    sqlx::query(
+        "update schedules set next_fire_at=clock_timestamp()-make_interval(secs=>$2) where id=$1",
+    )
+    .bind(id)
+    .bind(f64::from(seconds))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.hub.app().scheduler.notify();
+}
+
+#[tokio::test]
+async fn sibling_admission_panic_preserves_native_start() {
+    let pool = testkit::db().await;
+    let mut native = supervised_native_start(pool, false).await;
+    native.establish().await;
+    let command = native
+        .deliver()
+        .await
+        .command
+        .expect("native input after sibling panic");
+    delegate::finish_input(&mut native, &command.command_id, 2, 3).await;
+    assert_eq!(native.counts().await, (1, 1, 1, 1, 1));
+    native.assert_no_input_frame().await;
+}
+
+#[tokio::test]
+async fn manual_native_start_is_held_before_background_stop_returns() {
+    let pool = testkit::db().await;
+    let native = supervised_native_start(pool.clone(), true).await;
+    let child = native.conversation;
+    let GrantFixture { f, .. } = native.worker;
+    let Fixture { hub, peer, .. } = f;
+    drop(peer);
+    hub.shutdown.send(()).unwrap();
+    timeout(WAIT, hub.join).await.unwrap().unwrap().unwrap();
+    let result: (String, i64) = sqlx::query_as(
+        "select state,(select count(*) from inputs where conversation_id=$1)
+         from go_native_delegate_tasks where conversation_id=$1",
+    )
+    .bind(child)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(result, ("held".to_owned(), 0));
+}

@@ -5,6 +5,10 @@ use uuid::Uuid;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Fault {
+    #[cfg(feature = "testkit")]
+    PanicAdmission,
+    #[cfg(feature = "testkit")]
+    WaitForNativeStop,
     /// Гибель до commit dispatch: транзакция откатывается, строка остаётся `claimed`.
     BeforeDispatchCommit,
     /// Гибель после commit dispatch, до ответа клиенту «Запустить сейчас».

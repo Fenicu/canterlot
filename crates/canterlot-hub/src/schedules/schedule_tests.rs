@@ -3590,3 +3590,93 @@ async fn supervised_admission_recovers_lease_after_child_panic() -> TestResult {
 async fn supervised_admission_drops_guard_before_stop_returns() -> TestResult {
     supervised_admission(false).await
 }
+
+#[tokio::test]
+async fn sibling_admission_panic_preserves_precheck_reply() -> TestResult {
+    use crate::background::tests::{arm, reached};
+    use canterlot_proto::worker::v1::{
+        PrecheckFinished, PrecheckResult, control_down, precheck_result,
+    };
+
+    let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
+    let target = || ScheduleTarget::ExistingSession {
+        conversation_id: f.seed.conversation_id,
+    };
+    let a = create(&f, target(), ScheduleGoIntent::Absent, false).await?;
+    let b = create(&f, target(), ScheduleGoIntent::Absent, false).await?;
+    sqlx::query("update schedules set next_fire_at=$2, precheck='synthetic' where id=$1")
+        .bind(a)
+        .bind(at(0))
+        .execute(&f.pool)
+        .await?;
+    let registry = Registry::new(Default::default());
+    let mut session = testkit::fake_session(
+        &registry,
+        f.machine(),
+        &["pilot_v1", "instructions_v1", "schedule_precheck_v1"],
+        true,
+    );
+    let scheduler = f
+        .scheduler
+        .clone()
+        .with_limits(registry.clone(), Default::default());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(scheduler.clone().run(stopped));
+    let request = tokio::time::timeout(Duration::from_secs(8), async {
+        while let Some(frame) = session.commands.recv().await {
+            if let Some(control_down::Msg::SchedulePrecheck(request)) = frame.msg {
+                return request;
+            }
+        }
+        panic!("no precheck");
+    })
+    .await?;
+    let run: Uuid = sqlx::query_scalar(
+        "select id from schedule_runs where schedule_id=$1 and state='prechecking'",
+    )
+    .bind(a)
+    .fetch_one(&f.pool)
+    .await?;
+    assert!(is_admitting(&run));
+    let mut fail = arm("admission", 1);
+    sqlx::query("update schedules set next_fire_at=$2 where id=$1")
+        .bind(b)
+        .bind(at(0))
+        .execute(&f.pool)
+        .await?;
+    scheduler.notify();
+    reached(&mut fail, 1).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !crate::singleton::down_services(&f.pool).contains(&"scheduler") {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    assert!(
+        is_admitting(&run),
+        "sibling panic abandoned an outstanding precheck"
+    );
+    registry.finish_precheck(
+        f.machine(),
+        registry.connection_id(f.machine()).unwrap(),
+        PrecheckResult {
+            attempt_id: request.attempt_id,
+            outcome: Some(precheck_result::Outcome::Finished(PrecheckFinished {
+                exit_code: 0,
+                timed_out: false,
+                output_tail: String::new(),
+            })),
+        },
+    );
+    wait_state(&f.pool, run, "started").await;
+    stop.send(true).unwrap();
+    task.await?;
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from inputs where conversation_id=$1")
+            .bind(f.seed.conversation_id)
+            .fetch_one(&f.pool)
+            .await?,
+        1
+    );
+    Ok(())
+}
