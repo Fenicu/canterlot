@@ -2822,7 +2822,7 @@ pub async fn machine_headroom(
     const BYTES_PER_GB: f64 = 1024.0 * 1024.0 * 1024.0;
     let row: Option<(i32, i32, i64, Value, DateTime<Utc>)> = sqlx::query_as(
         "select cpu_cores,load1_centi,mem_available_bytes,disks,observed_at
-          from machine_metrics where machine_id=$1",
+          from machine_metrics where machine_id=$1 and observed_at is not null and not invalidated",
     )
     .bind(machine)
     .fetch_optional(conn)

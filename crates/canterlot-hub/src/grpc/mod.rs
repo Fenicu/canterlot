@@ -175,6 +175,7 @@ pub trait Ingest: Send + Sync {
         &self,
         _machine_id: Uuid,
         _metrics: MachineMetrics,
+        _sample: crate::machine_info::SampleTime,
     ) -> Result<(), Status> {
         Ok(())
     }
@@ -286,7 +287,7 @@ enum IngestJob {
     Records(JournalRecords),
     Reconcile(ReconcileReport),
     MachineReport(MachineReport),
-    MachineMetrics(MachineMetrics),
+    MachineMetrics(MachineMetrics, crate::machine_info::SampleTime),
     MachineWatch(MachineWatch),
     LeaseState(LeaseState),
     JobsReport(JobsReport),
@@ -302,7 +303,7 @@ impl IngestJob {
             },
             Self::Reconcile(_) => "control_reconcile",
             Self::MachineReport(_) => "control_machine_report_commit",
-            Self::MachineMetrics(_) => "control_metrics",
+            Self::MachineMetrics(..) => "control_metrics",
             Self::MachineWatch(_) => "control_watch",
             Self::LeaseState(_) => "control_lease",
             Self::JobsReport(_) => "control_jobs_report",
@@ -602,8 +603,8 @@ impl IngestLane {
                                 Err(error) => Some(Err(error)),
                             }
                         }
-                        IngestJob::MachineMetrics(metrics) => {
-                            volatile(ingest.machine_metrics(machine_id, metrics).await);
+                        IngestJob::MachineMetrics(metrics, sample) => {
+                            volatile(ingest.machine_metrics(machine_id, metrics, sample).await);
                             None
                         }
                         IngestJob::MachineWatch(watch) => {
@@ -677,8 +678,10 @@ impl IngestLane {
             .try_send(IngestJob::MachineReport(report))
             .map_err(|_| Status::resource_exhausted("ingest_backlog"))
     }
-    fn submit_metrics(&self, metrics: MachineMetrics) {
-        let _ = self.batches.try_send(IngestJob::MachineMetrics(metrics));
+    fn submit_metrics(&self, metrics: MachineMetrics, sample: crate::machine_info::SampleTime) {
+        let _ = self
+            .batches
+            .try_send(IngestJob::MachineMetrics(metrics, sample));
     }
     #[allow(clippy::result_large_err)]
     fn submit_jobs_report(&self, report: JobsReport) -> Result<(), Status> {

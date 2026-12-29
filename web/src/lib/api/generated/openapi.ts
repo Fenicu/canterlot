@@ -6555,7 +6555,9 @@ export interface components {
             /** Format: int64 */
             mem_total_bytes: number;
             /** Format: date-time */
-            observed_at: string;
+            observed_at?: string | null;
+            /** Format: date-time */
+            received_at?: string | null;
         };
         /** @description CLI, обещанный образом контейнера и не установленный на машине. */
         MissingHarnessView: {

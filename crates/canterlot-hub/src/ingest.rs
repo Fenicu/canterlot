@@ -5703,6 +5703,7 @@ impl crate::grpc::Ingest for Ingest {
         &self,
         machine_id: Uuid,
         metrics: canterlot_proto::worker::v1::MachineMetrics,
+        sample: crate::machine_info::SampleTime,
     ) -> Result<(), tonic::Status> {
         let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
             .bind(machine_id)
@@ -5715,6 +5716,7 @@ impl crate::grpc::Ingest for Ingest {
             machine_id,
             &metrics,
             self.registry.as_ref(),
+            sample,
             Uuid::now_v7(),
         )
         .await

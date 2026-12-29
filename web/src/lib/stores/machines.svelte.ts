@@ -175,10 +175,10 @@ export class MachinesStore {
 		const machine = this.items.get(id);
 		if (!machine) return false;
 		if (machine.warnings.includes('metrics_stale')) return true;
-		if (!machine.metrics?.observed_at) return false;
+		if (!machine.metrics?.observed_at) return !!machine.metrics;
 		const observed = Date.parse(machine.metrics.observed_at);
 		if (Number.isNaN(observed)) return true;
-		return this.deps.clock.now() - observed > (this.deps.staleAfterMs ?? 90_000);
+		return this.deps.clock.now() - observed >= (this.deps.staleAfterMs ?? 90_000);
 	}
 
 	#apply(event: HubEvent): void {
@@ -199,7 +199,7 @@ export class MachinesStore {
 				this.items.set(machine.id, { ...machine, availability, observed_at: event.payload.observed_at ?? null, availability_since: event.committed_at, ...(availability === 'online' ? {} : { lease: null }) });
 				return;
 			}
-			this.items.set(machine.id, { ...machine, availability: event.payload.availability, availability_since: event.committed_at, ...(event.payload.availability === 'unavailable' ? { lease: null } : {}) });
+			this.items.set(machine.id, { ...machine, availability: event.payload.availability, availability_since: event.committed_at, ...(event.payload.availability === 'unavailable' ? { lease: null, warnings: [...new Set([...machine.warnings, 'metrics_stale'])] } : {}) });
 			return;
 		}
 		if (kind === 'machine_report_updated' && event.kind === 'machine_report_updated') {
@@ -228,11 +228,10 @@ export class MachinesStore {
 				...event.payload,
 				disks: event.payload.disks.filter((disk): disk is components['schemas']['DiskView'] => 'label' in disk && typeof disk.label === 'string' && 'total_bytes' in disk && typeof disk.total_bytes === 'number' && 'free_bytes' in disk && typeof disk.free_bytes === 'number'),
 				executions: [],
-				observed_at: event.committed_at
+				observed_at: event.payload.observed_at ?? null
 			};
 			machine.warnings = machine.warnings.filter(warning => warning !== 'metrics_stale');
-			machine.heartbeat_age_ms = 0;
-			machine.heartbeat_received_at = this.deps.clock.now();
+			if (this.metricsStale(machine.id)) machine.warnings.push('metrics_stale');
 			this.items.set(machine.id, { ...machine });
 			return;
 		}

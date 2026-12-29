@@ -1314,8 +1314,9 @@ impl WorkerControl for HubGrpc {
                             }
                             Some(control_up::Msg::MachineMetrics(metrics)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error("control_cap_machine_metrics", Status::invalid_argument("capability_missing")))?;}
-                                state.registry.observe_clock(machine_id,metrics.machine_time_ms,chrono::Utc::now());
-                                lane.submit_metrics(metrics);
+                                // Отложенная выборка не калибрует часы; смещение фиксируем до очереди.
+                                let sample = crate::machine_info::SampleTime::capture(Some((&state.registry, lease.report_link())), machine_id, metrics.machine_time_ms);
+                                lane.submit_metrics(metrics, sample);
                             }
                             Some(control_up::Msg::LimitsReport(report)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error("control_cap_limits_report", Status::invalid_argument("capability_missing")))?;}

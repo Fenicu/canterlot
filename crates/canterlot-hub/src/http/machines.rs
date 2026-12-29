@@ -278,8 +278,7 @@ async fn claude_histories(
     Ok(Json(ClaudeHistoryList { histories }))
 }
 
-/// `registry` нужен только раннеру: его доступность считается по сеансам воркеров. Без реестра
-/// (снимок без живого хаба) раннер `unknown`.
+/// Только живой реестр знает возраст heartbeat и текущие возможности. Без него раннер `unknown`.
 pub(crate) async fn load_stored(
     conn: &mut PgConnection,
     config: &crate::config::MachinesConfig,
@@ -374,12 +373,14 @@ pub(crate) async fn load_stored(
     .collect::<Result<_, _>>()?;
 
     let sessions=sqlx::query("select c.id,c.title,coalesce(d.activity_state,'idle') activity_state from conversations c left join conversation_derived d on d.conversation_id=c.id where c.machine_id=$1 and c.owner_id=$2 and c.trashed_at is null and c.side_of is null order by c.id").bind(id).bind(owner).fetch_all(&mut *conn).await?.into_iter().map(|p|->Result<SessionView,sqlx::Error>{Ok(SessionView{conversation_id:p.try_get("id")?,title:p.try_get("title")?,activity_state:p.try_get("activity_state")?})}).collect::<Result<_,_>>()?;
-    let metrics=sqlx::query("select to_jsonb(mm)-'machine_id' value, observed_at from machine_metrics mm where machine_id=$1").bind(id).fetch_optional(&mut *conn).await?;
+    let metrics=sqlx::query("select to_jsonb(mm)-'machine_id'-'sample_link'-'invalidated' value, observed_at,received_at,invalidated from machine_metrics mm where machine_id=$1").bind(id).fetch_optional(&mut *conn).await?;
     let mut warnings = Vec::new();
     let metrics = if let Some(m) = metrics {
         let mut v: Value = m.try_get("value")?;
-        let at: DateTime<Utc> = m.try_get("observed_at")?;
-        v["observed_at"] = json!(conversations::time(at));
+        let at: Option<DateTime<Utc>> = m.try_get("observed_at")?;
+        let received: Option<DateTime<Utc>> = m.try_get("received_at")?;
+        v["observed_at"] = json!(at.map(conversations::time));
+        v["received_at"] = json!(received.map(conversations::time));
         let disk_low = v["disks"].as_array().is_some_and(|ds| {
             ds.iter().any(|d| {
                 d["total_bytes"].as_u64().unwrap_or(0) > 0
@@ -389,9 +390,12 @@ pub(crate) async fn load_stored(
         if disk_low {
             warnings.push(MachineWarning::DiskUsageHigh)
         }
-        if (Utc::now() - at)
-            .to_std()
-            .is_ok_and(|age| age >= config.metrics_stale_after)
+        if m.try_get::<bool, _>("invalidated")?
+            || at.is_none_or(|at| {
+                (Utc::now() - at)
+                    .to_std()
+                    .is_ok_and(|age| age >= config.metrics_stale_after)
+            })
         {
             warnings.push(MachineWarning::MetricsStale)
         }
@@ -469,8 +473,13 @@ pub(crate) async fn load_stored(
         is_carrier: r.try_get("is_carrier")?,
         observed_at,
         offline_since,
-        heartbeat_age_ms: None,
-        capabilities: r.try_get("capabilities")?,
+        heartbeat_age_ms: registry
+            .and_then(|r| r.session_info(id))
+            .map(|i| i.last_heartbeat.elapsed().as_millis().min(u64::MAX as u128) as u64),
+        capabilities: match registry.filter(|r| r.connection_id(id).is_some()) {
+            Some(r) => r.capabilities(id),
+            None => r.try_get("capabilities")?,
+        },
         os: r.try_get("os")?,
         allowed_roots: roots.0,
         home_dir: r.try_get("home_dir")?,
@@ -496,17 +505,12 @@ async fn load(
     owner: Uuid,
     id: Uuid,
 ) -> Result<MachineView, ApiError> {
-    let mut view = load_stored(conn, &s.machines, Some(&s.registry), owner, id)
+    load_stored(conn, &s.machines, Some(&s.registry), owner, id)
         .await
         .map_err(|e| match e {
             sqlx::Error::RowNotFound => ApiError::new(ErrorCode::NotFound),
             e => ApiError::from(e),
-        })?;
-    view.heartbeat_age_ms = s
-        .registry
-        .session_info(id)
-        .map(|i| i.last_heartbeat.elapsed().as_millis().min(u64::MAX as u128) as u64);
-    Ok(view)
+        })
 }
 #[utoipa::path(get,path="/api/v1/machines",tag="machines",responses((status=200,description="Машины владельца",body=Vec<MachineView>)))]
 async fn list(State(s): State<AppState>, o: Owner) -> Result<Json<Vec<MachineView>>, ApiError> {
@@ -1557,7 +1561,8 @@ pub struct ModelView {
 }
 #[derive(ToSchema)]
 pub struct MetricsView {
-    pub observed_at: DateTime<Utc>,
+    pub observed_at: Option<DateTime<Utc>>,
+    pub received_at: Option<DateTime<Utc>>,
     pub machine_time_ms: i64,
     pub cpu_cores: i32,
     pub cpu_permille: i32,
