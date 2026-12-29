@@ -1,7 +1,9 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { flushSync, mount, unmount } from "svelte";
 import type { BlockModel, BlockPage } from "#lib/stores/blocks.js";
 import { BlockModel as Model } from "#lib/stores/blocks.js";
+import { InterruptControl } from "#lib/composer/interrupt.svelte.js";
+import type { RunCost } from "#lib/stores/chat.svelte.js";
 import type { RequestItem } from "#lib/stores/requests.svelte.js";
 import type { TimelineEntry } from "#lib/stores/timeline.js";
 import AnswerCard from "#lib/timeline/AnswerCard.svelte";
@@ -54,7 +56,11 @@ describe("AnswerCard folds by meaning", () => {
     document.body.textContent = "";
   });
 
-  function render(all: TimelineEntry[]) {
+  function render(all: TimelineEntry[], controls: {
+    interrupt?: InterruptControl;
+    costs?: Map<string, RunCost>;
+    onInfo?: (run: string) => void;
+  } = {}) {
     const folds = new FeedFolds();
     const run = liveRun("run");
     const target = document.createElement("div");
@@ -73,6 +79,7 @@ describe("AnswerCard folds by meaning", () => {
         },
         load,
         markable: false,
+        ...controls,
       },
     });
     flushSync();
@@ -81,6 +88,32 @@ describe("AnswerCard folds by meaning", () => {
 
   /** Ключи строк карточки верхнего уровня: группы и одиночные строки. */
   const rowKeys = (target: HTMLElement) => [...target.querySelectorAll<HTMLElement>(".card > .entry")].map((row) => row.dataset.key);
+
+  it("switches_from_interrupt_to_the_run_total_without_losing_details", () => {
+    const interrupt = new InterruptControl({ conversationId: "c" });
+    const stop = vi.spyOn(interrupt, "interrupt").mockResolvedValue();
+    const onInfo = vi.fn();
+    const usage = {
+      model: "opus", input_tokens: 1000, output_tokens: 500,
+      cache_read_tokens: 0, cache_write_tokens: 0, cost_micro_usd: 250_000,
+    };
+    const costs = new Map([["run", {
+      run_id: "run", usage: [usage, { ...usage, model: "haiku", cost_complete: false }],
+    }]]);
+    const { target, run } = render([block("text", { text: "Готово." })], { interrupt, costs, onInfo });
+    const footer = target.querySelector("footer")!;
+    expect(target.querySelector('[data-role="run-cost"]')).toBeNull();
+    target.querySelector<HTMLButtonElement>("[data-interrupt]")!.click();
+    expect(stop).toHaveBeenCalledOnce();
+    run.stop();
+    flushSync();
+    expect(target.querySelector("[data-interrupt]")).toBeNull();
+    const cost = footer.querySelector<HTMLButtonElement>('[data-role="run-cost"]')!;
+    expect(cost.textContent).toContain("≥ $0,50");
+    expect(cost.title).toContain("токенов");
+    cost.click();
+    expect(onInfo).toHaveBeenCalledWith("run");
+  });
 
   it("a_running_tool_search_after_reasoning_is_exactly_one_row", () => {
     const search = block("tool_call", { tool: "ToolSearch", text: JSON.stringify({ query: "agent-f browser tab navigate" }), summary: "agent-f browser tab navigate" });

@@ -2,7 +2,7 @@
   import { blockEndLabel } from '#lib/format/labels.js';
   import { fmt } from '#lib/format/ru.js';
   import { ticker } from '#lib/ticker.svelte.js';
-  import { cacheHintText, costLine } from '#lib/format/cost.js';
+  import { cacheHintText, costLine, costMoney } from '#lib/format/cost.js';
   import type { RunCost } from '#lib/stores/chat.svelte.js';
   import type { BlockModel, BlockPage } from '#lib/stores/blocks.js';
   import RequestCard from '#lib/requests/RequestCard.svelte';
@@ -110,6 +110,14 @@
   const phase = $derived(line.phase);
   const cost = $derived(run && !live && !notLast ? costs?.get(run) : undefined);
   const costText = $derived(cost ? costLine(cost.usage, cost.limit) : '');
+  // В подписи помещается сумма всех моделей. Неизвестная часть делает её нижней границей.
+  const price = $derived.by(() => {
+    if (!cost) return '';
+    const known = cost.usage.filter(item => item.cost_micro_usd != null);
+    const total = known.reduce((sum, item) => sum + (item.cost_micro_usd ?? 0), 0);
+    const complete = known.length === cost.usage.length && known.every(item => item.cost_complete !== false);
+    return costMoney(known.length ? total : null, complete);
+  });
   const hintText = $derived(cost ? cacheHintText(cost.cache_hint) : null);
   // Рассуждение само показывает «Рассуждает» с часами: строка хода не повторяет текст, но остаётся с «Прервать».
   const ownReasoning = $derived(active?.kind === 'reasoning' && shownInCard(active));
@@ -197,12 +205,19 @@
     {/if}
     {@render itemRow(item)}
   {/each}
-  {#if live && head}
-    <LiveLine {phase} tool={line.tool} startedAt={line.startedAt} {now} {interrupt} waiting={working ? leaseWait : null} quiet={quietLiveLine} />
-  {/if}
   {#if head}
     <footer class="byline" data-role="answer-footer">
-      <p><strong>{agent}</strong><time class="tap-target" datetime={new Date(head.createdAt).toISOString()} use:timeTip={head.createdAt}>{fmt.messageTime(head.createdAt, today)}</time></p>
+      {#if live}
+        <LiveLine inFooter {phase} tool={line.tool} startedAt={line.startedAt} {now} {interrupt} waiting={working ? leaseWait : null} quiet={quietLiveLine} />
+      {:else}
+        <div class="signature">
+          <strong>{agent}</strong>
+          <time class="tap-target" datetime={new Date(head.createdAt).toISOString()} use:timeTip={head.createdAt}>{fmt.messageTime(head.createdAt, today)}</time>
+          {#if costText && run}
+            <button type="button" class="cost" data-role="run-cost" title={costText} aria-label={`Расход за ход ${price}. ${costText}`} onclick={() => onInfo?.(run)}>{price}</button>
+          {/if}
+        </div>
+      {/if}
       <div class="footer-actions">
         {#if anchor && markable}
           <IconButton
@@ -227,8 +242,8 @@
         {/if}
       </div>
     </footer>
-    {#if costText && run}
-      <button type="button" class="cost" data-role="run-cost" onclick={() => onInfo?.(run)}>{costText}{#if hintText}<span class="hint" data-role="cache-hint">{hintText}</span>{/if}</button>
+    {#if costText && hintText}
+      <span class="hint" data-role="cache-hint">{hintText}</span>
     {/if}
   {/if}
 </article>
@@ -247,14 +262,13 @@
   .byline { display: flex; justify-content: space-between; align-items: center; gap: var(--s2); margin-top: var(--s2); margin-right: calc(var(--s3) * -1); min-height: var(--target); }
   /* В ветке у подписи нет кнопок: пустая полоса высотой с кнопку делала карточку перегруженной снизу. */
   .byline:not(:has(.footer-actions > *)) { min-height: var(--s0); }
-  .byline p { display: flex; align-items: baseline; gap: var(--s4); min-width: 0; margin: 0; }
+  .signature { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s0) var(--s4); min-width: 0; overflow-wrap: anywhere; }
   strong { font-weight: var(--weight-semibold); }
   time { color: var(--time); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
-  .byline :global(button) { color: var(--secondary); }
-  /* Строка цены: тихая, под подписью; нажатие открывает сведения о ходе. */
-  .cost { align-self: flex-start; background: none; max-width: 100%; min-height: var(--target); padding: var(--s0); text-align: left; color: var(--time); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
+  .footer-actions :global(button) { color: var(--secondary); }
+  .cost { min-width: var(--target); background: none; max-width: 100%; min-height: var(--target); padding: var(--s0); text-align: left; color: var(--time); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
   /* Подсказка о кеше: своя строка под цифрами, на узком экране обрезается многоточием, а не ломает строку. */
-  .hint { display: block; max-width: 100%; margin-top: var(--s0); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hint { color: var(--time); font-size: var(--fs-sm); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .footer-actions { display: flex; align-items: center; gap: var(--s1); }
   .entry { min-width: 0; }
   /* Строки, расплющенные из скрипта Pi: тот же зазор, что у строк карточки, без своей плашки. */
@@ -274,7 +288,7 @@
     .nested { gap: var(--s0); margin-top: var(--s0); }
     .entry:has(> :global(.text)) { margin-block: var(--s3); }
     .byline { min-height: var(--row-footer); margin-top: var(--s0); }
-    .byline :global(button) { min-width: var(--row-footer); min-height: var(--row-footer); }
+    .footer-actions :global(button), .cost { min-width: var(--row-footer); min-height: var(--row-footer); }
     .more { min-height: var(--row); }
   }
 </style>

@@ -15,7 +15,7 @@ test.use({ reducedMotion: 'reduce' });
 const OWNER = '00000000-0000-4000-8000-0000000000d1';
 
 /** Касание с инерцией через CDP: есть только в Chromium. */
-async function swipe(page: import('@playwright/test').Page, direction: 'up' | 'down', distance = 1100, during?: () => void): Promise<void> {
+async function swipe(page: import('@playwright/test').Page, direction: 'up' | 'down', distance = 1100, during?: () => void | Promise<void>): Promise<void> {
   const cdp = await page.context().newCDPSession(page);
   try {
     const box = await page.locator('.feed').boundingBox();
@@ -30,7 +30,7 @@ async function swipe(page: import('@playwright/test').Page, direction: 'up' | 'd
         type: 'touchMove',
         touchPoints: [{ x, y: startY + ((endY - startY) * i) / steps, id: 1 }]
       });
-      if (i === steps / 2) during?.();
+      if (i === steps / 2) await during?.();
       await frames(page, 1);
     }
     await cdp.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
@@ -294,9 +294,9 @@ test('возврат к идущему хвосту колесом: низ до�
   }
 });
 
-/** Длинное рассуждение для схлопывания: после финала остаётся одна строка. */
+/** Жёсткие переносы Markdown дают восемь строк независимо от шрифта в браузере. */
 const COLLAPSE_TEXT = (n: number): string =>
-  Array.from({ length: 60 }, (_, i) => `Шаг мысли ${n}.${i + 1}: проверяю модуль и выписываю, что влияет на хвост ленты при прокрутке.`).join('\n');
+  Array.from({ length: 8 }, (_, i) => `Шаг мысли ${n}.${i + 1}. Проверяю модуль и его зависимости.`).join('  \n');
 
 interface CollapsingTail {
   feed: import('@playwright/test').Locator;
@@ -306,7 +306,7 @@ interface CollapsingTail {
 
 /**
  * Хвост хода как у владельца: живое рассуждение, длинный итог под ним и идущий
- * вызов Bash с тикающим счётчиком. Рассуждение дописывается во время жеста, итог
+ * вызов Bash с тикающим счётчиком. Рассуждение раскрывается во время жеста, итог
  * и вызов уже на месте.
  */
 async function bootCollapsingTail(page: import('@playwright/test').Page, viewport: { width: number; height: number }): Promise<CollapsingTail> {
@@ -378,8 +378,8 @@ async function bootCollapsingTail(page: import('@playwright/test').Page, viewpor
   let rev = 0;
   function grow() {
     rev += 1;
-    const append = rev === 1 ? 'Начинаю проверку.\n' : COLLAPSE_TEXT(rev);
-    for (const thinkId of thinkIds) {
+    for (const [n, thinkId] of thinkIds.entries()) {
+      const append = rev === 1 ? 'Начинаю проверку.\n' : COLLAPSE_TEXT(n);
       hub.append(scope, { kind: 'block_delta', conversation_id: id, payload: { block_id: thinkId, base_rev: rev - 1, rev, append } });
     }
     hub.flush();
@@ -390,7 +390,7 @@ async function bootCollapsingTail(page: import('@playwright/test').Page, viewpor
     grow,
     finish: () => {
       thinkIds.forEach((thinkId, n) => {
-        const text = COLLAPSE_TEXT(n);
+        const text = 'Начинаю проверку.\n' + COLLAPSE_TEXT(n);
         hub.append(scope, {
           kind: 'block_final',
           conversation_id: id,
@@ -413,9 +413,35 @@ for (const direction of [1, -1]) {
     await expect(feed).not.toHaveAttribute('data-pinned', '');
     await frames(page, 4);
     const trace = await trackLines(feed);
-    await gesture(page, direction * 100, tail.grow);
+    tail.grow();
     await expect(feed.locator('[data-role="reasoning-window"][data-clipped]')).toHaveCount(3);
-    await gesture(page, direction * 100, tail.finish);
+    // Кнопки выше окна вызываем без прокрутки к ним. Полный текст каждого блока
+    // действительно растягивает карточку, явный выбор переживает финал потока.
+    const toggles = feed.locator('.reasoning > button');
+    // По одному блоку в кадре: при одновременном закрытии всех трёх браузер
+    // обрезает scrollTop по новому низу ещё до поправки ленты.
+    const toggleAll = () => toggles.evaluateAll(async nodes => {
+      for (const button of nodes) {
+        await new Promise(requestAnimationFrame);
+        (button as HTMLButtonElement).click();
+      }
+    });
+    const heights = () => toggles.evaluateAll(nodes =>
+      nodes.map(node => node.parentElement!.getBoundingClientRect().height));
+    const initial = await heights();
+    await gesture(page, direction * 100, toggleAll);
+    await expect(feed.locator('.reasoning .body')).toHaveCount(3);
+    tail.finish();
+    await expect(toggles.filter({ hasText: 'Рассуждение' })).toHaveCount(3);
+    const expanded = await heights();
+    await gesture(page, direction * 100, toggleAll);
+    await expect(feed.locator('.reasoning .body')).toHaveCount(0);
+    const closed = await heights();
+    expect(expanded).toHaveLength(3);
+    for (const [i, height] of expanded.entries()) {
+      expect(height - initial[i]!).toBeGreaterThan(120);
+      expect(height - closed[i]!).toBeGreaterThan(120);
+    }
     await expect(windows).toHaveCount(0);
     await frames(page, 35);
     const result = await trace.jsonValue();
@@ -530,7 +556,7 @@ async function trackLines(feed: Locator) {
   });
 }
 
-async function gesture(page: Page, dy: number, during?: () => void) {
+async function gesture(page: Page, dy: number, during?: () => void | Promise<void>) {
   if (page.context().browser()?.browserType().name() === 'chromium') {
     await swipe(page, dy < 0 ? 'down' : 'up', Math.abs(dy), during);
   } else {
@@ -538,7 +564,7 @@ async function gesture(page: Page, dy: number, during?: () => void) {
     if (during) {
       // Колесо продолжает движение после первого тика, как тачпад.
       await frames(page, 3);
-      during();
+      await during();
       await wheel(page, dy);
     }
   }
