@@ -208,15 +208,12 @@ pub fn migration_error_code(error: &MigrateError) -> String {
 /// Начинает транзакцию так, чтобы отмена вызывающей задачи не оставила
 /// соединение в открытой транзакции.
 ///
-/// `sqlx` увеличивает глубину транзакции только после ответа сервера на
-/// `BEGIN`. Если future отменить между отправкой `BEGIN` и ответом, соединение
-/// вернётся в пул с открытой серверной транзакцией, которую клиент не считает
-/// открытой. Следующий `BEGIN ISOLATION LEVEL ...` или `SET TRANSACTION ...`
-/// на таком соединении падает с «SET TRANSACTION ISOLATION LEVEL must be
-/// called before any query». Поэтому `BEGIN` идёт в отдельной задаче: отмена
-/// вызывающего лишь отцепляет её, а транзакция либо вернётся, либо откатится
-/// при собственном `Drop`. Брошенных транзакций не возникает, если все начала
-/// идут через `begin`/`begin_with` (это проверяет тест ниже).
+/// До sqlx 0.9.1 отмена между отправкой `BEGIN` и ответом могла оставить
+/// транзакцию открытой на сервере. Теперь драйвер учитывает глубину до
+/// ожидания ответа и при отмене ставит откат в очередь. В хабе сохраняем
+/// единый путь начала транзакций, независимый от этой детали драйвера.
+/// Отмена вызывающего лишь отсоединяет задачу, поэтому она завершит
+/// `BEGIN`, а невостребованная транзакция откатится при `Drop`.
 async fn start(
     pool: &PgPool,
     statement: Option<&'static str>,
@@ -378,7 +375,7 @@ mod tests {
     async fn begin_with_prevents_an_abandoned_transaction(pool: PgPool) {
         let pool = single_connection(&pool);
         sqlx::query("select 1").execute(&pool).await.unwrap();
-        // Отменяем начало после того, как пул выдал соединение и BEGIN ушёл на сервер.
+        // Даём задаче начать транзакцию и бросаем future вызывающего.
         {
             let mut begin = Box::pin(begin_with(
                 &pool,
@@ -407,7 +404,7 @@ mod tests {
     async fn in_tx_prevents_an_abandoned_transaction(pool: PgPool) {
         let pool = single_connection(&pool);
         sqlx::query("select 1").execute(&pool).await.unwrap();
-        // Отменяем начало после того, как пул выдал соединение и BEGIN ушёл на сервер.
+        // Даём задаче начать транзакцию и бросаем future вызывающего.
         {
             let mut cancelled = Box::pin(in_tx(&pool, |conn| {
                 Box::pin(async move {
@@ -435,64 +432,84 @@ mod tests {
         assert_eq!(one, 1);
     }
 
-    /// Документирует, что именно предотвращает `db::begin`: отменённый сырой
-    /// `conn.begin()` оставляет серверную транзакцию, и `BEGIN ... ISOLATION`
-    /// на этом соединении падает. Тест не должен пережить исправление в sqlx.
-    ///
-    /// Отмена обязана застать `BEGIN` в полёте: под нагрузкой первая попытка может
-    /// отменить future до отправки `BEGIN` на сервер, и опасности тогда нет. Поэтому
-    /// попытки повторяются, пока следующий `BEGIN` не упрётся в брошенную транзакцию
-    /// (`25001` — настоящий сигнал, а не число опросов). Успешный `BEGIN` после отмены
-    /// означает чистую транзакцию: она откатывается, и отмена пробуется заново.
     #[sqlx::test(migrations = false)]
-    async fn raw_cancelled_begin_still_deep_poisons_a_connection(pool: PgPool) {
-        let pool = single_connection(&pool);
+    async fn raw_cancelled_begin_rolls_back_on_the_same_connection(pool: PgPool) {
         let mut conn = pool.acquire().await.unwrap();
-        // Верхняя граница — число попыток, а не время: выход из цикла даёт сигнал `25001`,
-        // обычно с первой попытки. Если sqlx когда-нибудь сделает отмену безопасной,
-        // `BEGIN` перестанет оставлять транзакцию и цикл честно упадёт на проверке ниже.
-        let mut poisoned = false;
-        'attempt: for _ in 0..100 {
-            {
-                let mut begin = Box::pin(conn.begin());
-                for _ in 0..3 {
-                    if let std::task::Poll::Ready(result) = futures_util::poll!(begin.as_mut()) {
-                        // `BEGIN` уже завершился, повторно опрашивать future нельзя.
-                        result.unwrap().rollback().await.unwrap();
-                        continue 'attempt;
-                    }
-                    tokio::task::yield_now().await;
-                }
-            }
-            // Запрос попадает в брошенную транзакцию.
-            sqlx::query("select 1").execute(&mut *conn).await.unwrap();
-            match conn
-                .begin_with("begin isolation level repeatable read")
-                .await
-            {
-                Ok(transaction) => {
-                    // `BEGIN` ушёл раньше отмены: опасности нет, откатываем и повторяем.
-                    transaction.rollback().await.unwrap();
-                }
-                Err(error) => {
-                    assert!(
-                        matches!(&error, sqlx::Error::Database(db) if db.code().as_deref() == Some("25001")),
-                        "unexpected error: {error}"
-                    );
-                    poisoned = true;
-                    break;
-                }
+        let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap();
+        sqlx::query("create temp table cancellation_probe (n int)")
+            .execute(&mut *conn)
+            .await
+            .unwrap();
+        let mut gate = begin(&pool).await.unwrap();
+        sqlx::query("select pg_advisory_xact_lock(1)")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+
+        // Сервер уже выполнил BEGIN и запись, но до снятия блокировки
+        // драйвер не получит завершающий ответ на всю команду.
+        let blocked = async {
+            while !sqlx::query_scalar::<_, bool>(
+                "select pg_backend_pid() = any(pg_blocking_pids($1))",
+            )
+            .bind(pid)
+            .fetch_one(&mut *gate)
+            .await
+            .unwrap()
+            {}
+        };
+        tokio::select! {
+            result = conn.begin_with(
+                "begin; insert into cancellation_probe values (1); select pg_advisory_xact_lock(1)",
+            ) => panic!("BEGIN finished before cancellation: {result:?}"),
+            signal = tokio::time::timeout(Duration::from_secs(10), blocked) => {
+                signal.expect("BEGIN did not reach the held lock");
             }
         }
+        gate.rollback().await.unwrap();
+
+        // Первым запросом на том же соединении отличаем откат и от фиксации,
+        // и от оставшейся открытой транзакции.
+        let state: (i32, i64) =
+            sqlx::query_as("select pg_backend_pid(), count(*) from cancellation_probe")
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap();
+        assert_eq!(state, (pid, 0));
+        let mut tx = conn
+            .begin_with("begin isolation level repeatable read")
+            .await
+            .unwrap();
+        let isolation: String = sqlx::query_scalar("show transaction_isolation")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        assert_eq!(isolation, "repeatable read");
+        tx.rollback().await.unwrap();
+    }
+
+    /// Воспроизводим прежний сбой напрямую, оставив транзакцию открытой
+    /// только на сервере. После первого запроса менять изоляцию уже поздно.
+    #[sqlx::test(migrations = false)]
+    async fn abandoned_server_transaction_rejects_isolation_with_25001(pool: PgPool) {
+        let mut conn = pool.acquire().await.unwrap();
+        sqlx::query("begin").execute(&mut *conn).await.unwrap();
+        sqlx::query("select 1").execute(&mut *conn).await.unwrap();
+        let error = conn
+            .begin_with("begin isolation level repeatable read")
+            .await
+            .expect_err("an abandoned transaction must reject a new isolation level");
         assert!(
-            poisoned,
-            "raw cancelled BEGIN must reproduce the PostgreSQL hazard"
+            matches!(&error, sqlx::Error::Database(db) if db.code().as_deref() == Some("25001")),
+            "unexpected error: {error}"
         );
         sqlx::query("rollback").execute(&mut *conn).await.unwrap();
     }
 
-    /// Начала транзакций в исходниках хаба идут только через `db::begin`;
-    /// иначе отмена задачи снова начнёт оставлять открытые транзакции в пуле.
+    /// Все начала транзакций хаба проходят через общую защиту от отмены.
     #[test]
     fn transaction_starts_bypassing_db_begin_are_rejected() {
         const ALLOW: &str = "db::begin: savepoint";
