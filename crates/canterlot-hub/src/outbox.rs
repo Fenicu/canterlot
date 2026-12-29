@@ -1912,8 +1912,8 @@ async fn release_claim(pool: &PgPool, row: &CommandRow) {
         })
     })
     .await;
-    if result.is_err() {
-        eprintln!("outbox_database_error");
+    if let Err(error) = result {
+        tracing::warn!(site = "outbox_release_claim", machine_id = %row.machine_id, command_id = %row.id, error = %crate::dberr::summary(&error), "outbox database operation failed");
     }
 }
 
@@ -1956,9 +1956,9 @@ async fn hand_off_inner(
     {
         match hand_off_wake(pool, row, command, sender, session).await {
             Ok(outcome) => outcome,
-            Err(_) => {
+            Err(error) => {
                 // Ошибка проверки не даёт нового доказательства для снятия захвата.
-                eprintln!("outbox_database_error");
+                tracing::warn!(site = "outbox_hand_off_wake", machine_id = %row.machine_id, command_id = %row.id, error = %crate::dberr::summary(&error), "outbox database operation failed");
                 return HandOff::Suppressed;
             }
         }
@@ -2102,8 +2102,8 @@ async fn hand_off_wake(
         try_send(sender, command)
     };
     // После успешного try_send ошибка закрытия транзакции не отзывает кадр.
-    if tx.commit().await.is_err() {
-        eprintln!("outbox_database_error");
+    if let Err(error) = tx.commit().await {
+        tracing::warn!(site = "outbox_wake_commit", machine_id = %row.machine_id, command_id = %row.id, error = %crate::dberr::summary(&error), "outbox database operation failed");
     }
     Ok(outcome)
 }
@@ -2175,7 +2175,7 @@ pub async fn run_with_limits_and_authority(
             biased;
             _ = wait_for_shutdown(&mut shutdown) => break,
             Some(result) = tasks.join_next(), if !tasks.is_empty() => {
-                if result.is_err() { eprintln!("outbox_machine_task_error"); }
+                if result.is_err() { tracing::warn!(site = "outbox_machine_task", "outbox machine task failed"); }
             },
             change = changes.recv() => match change {
                 Ok((machine, Availability::Available)) => wake_machine(machine, &context, &mut workers, &mut tasks),
@@ -2187,7 +2187,7 @@ pub async fn run_with_limits_and_authority(
                     Ok(notification) => if let Ok(machine) = Uuid::parse_str(notification.payload()) {
                         wake_machine(machine, &context, &mut workers, &mut tasks);
                     },
-                    Err(_) => { listener = None; eprintln!("outbox_listener_error"); },
+                    Err(error) => { listener = None; tracing::warn!(site = "outbox_listener_receive", error = %crate::dberr::summary(&error), "outbox listener failed"); },
                 }
             },
             _ = sweep.tick() => {
@@ -2198,13 +2198,14 @@ pub async fn run_with_limits_and_authority(
                         if listener.is_none() {
                             match listen(&pool).await {
                                 Ok(connected) => listener = Some(connected),
-                                Err(_) => eprintln!("outbox_listener_error"),
+                                Err(error) => tracing::warn!(site = "outbox_listener_connect", error = %crate::dberr::summary(&error), "outbox listener failed"),
                             }
                         }
-                        if let Ok(machines) = sqlx::query_scalar::<_, Uuid>("select distinct machine_id from commands where delivery_state = 'pending'").fetch_all(&pool).await {
-                            for machine in machines {
+                        match sqlx::query_scalar::<_, Uuid>("select distinct machine_id from commands where delivery_state = 'pending'").fetch_all(&pool).await {
+                            Ok(machines) => for machine in machines {
                                 wake_machine(machine, &context, &mut workers, &mut tasks);
-                            }
+                            },
+                            Err(error) => tracing::warn!(site = "outbox_sweep", error = %crate::dberr::summary(&error), "pending machine sweep failed"),
                         }
                         workers.retain(|_, worker| !worker.is_closed());
                     } => {},
@@ -2381,8 +2382,8 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
                 registry.revoke_serialized(machine, connection).await;
                 break;
             }
-            Err(_) => {
-                tracing::warn!(kind = "outbox_database", machine_id = %machine, "credential check failed");
+            Err(error) => {
+                tracing::warn!(kind = "outbox_database", site = "outbox_credential", %connection, error = %crate::dberr::summary(&error), machine_id = %machine, "credential check failed");
                 tokio::time::sleep(timers.dispatch_sweep).await;
                 continue;
             }
@@ -2393,13 +2394,16 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
             rows = sqlx::query_as::<_, CommandRow>("select * from commands where machine_id = $1 and delivery_state = 'pending' order by created_at, id")
                 .bind(machine).fetch_all(&pool) => rows,
         };
-        let Ok(rows) = rows else {
-            eprintln!("outbox_database_error");
-            tokio::select! {
-                _ = wait_for_shutdown(&mut shutdown) => break,
-                _ = tokio::time::sleep(timers.dispatch_sweep) => {},
+        let rows = match rows {
+            Ok(rows) => rows,
+            Err(error) => {
+                tracing::warn!(site = "outbox_pending_commands", machine_id = %machine, %connection, error = %crate::dberr::summary(&error), "outbox database operation failed");
+                tokio::select! {
+                    _ = wait_for_shutdown(&mut shutdown) => break,
+                    _ = tokio::time::sleep(timers.dispatch_sweep) => {},
+                }
+                continue;
             }
-            continue;
         };
         if rows.is_empty() {
             break;
@@ -2425,6 +2429,7 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
             sqlx::query_scalar("select restore_generation from installation")
                 .fetch_optional(&pool)
                 .await
+                .inspect_err(|error| tracing::warn!(site = "outbox_generation", machine_id = %machine, %connection, error = %crate::dberr::summary(error), "restore generation unavailable"))
                 .ok()
                 .flatten();
         let named_context = restore_generation.map(|restore_generation| {
@@ -2518,17 +2523,21 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
             else {
                 continue;
             };
-            let (row, fresh) =
-                match claim_for_send_inner(&pool, &row, Some(&capabilities), named_context.clone())
-                    .await
-                {
-                    Ok(Some(claim)) => (claim.row, claim.newly_claimed),
-                    Ok(None) => continue,
-                    Err(_) => {
-                        eprintln!("outbox_database_error");
-                        continue;
-                    }
-                };
+            let (row, fresh) = match claim_for_send_inner(
+                &pool,
+                &row,
+                Some(&capabilities),
+                named_context.clone(),
+            )
+            .await
+            {
+                Ok(Some(claim)) => (claim.row, claim.newly_claimed),
+                Ok(None) => continue,
+                Err(error) => {
+                    tracing::warn!(site = "outbox_claim", machine_id = %row.machine_id, command_id = %row.id, %connection, error = %crate::dberr::summary(&error), "outbox database operation failed");
+                    continue;
+                }
+            };
             let command = match to_proto_for_connection(&row, &registry, connection) {
                 Ok(command) => command,
                 Err(OutboxError::SessionChanged) => {
@@ -2543,7 +2552,7 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
                     tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown) => return,
-                        result = refuse_missing_capability(&pool, &row, fresh) => if result.is_err() { eprintln!("outbox_rejection_error"); },
+                        result = refuse_missing_capability(&pool, &row, fresh) => if let Err(error) = result { tracing::warn!(site = "outbox_refuse_capability", machine_id = %machine, %connection, command_id = %row.id, reason = %error, "command refusal failed"); },
                     }
                     continue;
                 }
@@ -2558,7 +2567,7 @@ async fn run_machine(context: SenderContext, machine: Uuid, mut wake: mpsc::Rece
                     tokio::select! {
                         biased;
                         _ = wait_for_shutdown(&mut shutdown) => return,
-                        result = reject(&pool, &row, reason) => if result.is_err() { eprintln!("outbox_rejection_error"); },
+                        result = reject(&pool, &row, reason) => if let Err(error) = result { tracing::warn!(site = "outbox_reject", machine_id = %row.machine_id, command_id = %row.id, %connection, error = %crate::dberr::summary(&error), "outbox database operation failed"); },
                     }
                     continue;
                 }
