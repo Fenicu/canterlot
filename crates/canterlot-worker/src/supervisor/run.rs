@@ -6438,6 +6438,28 @@ mod tests {
     }
 
     #[test]
+    fn sj_record_construction_omits_arbitrary_mock_field_names() {
+        let mut labels: Vec<String> = (0..40).map(|n| format!("fixture_sj_field_{n}")).collect();
+        labels.push("type".to_owned());
+        let fact = diagnostic_fact(
+            uuid::Uuid::now_v7().to_string(),
+            "unknown_event",
+            "record_too_large",
+            false,
+            &labels,
+        );
+        assert_eq!(fact.field_names, ["type"]);
+        assert_eq!(fact.kind, "unknown_optional_event");
+        assert_eq!(fact.event_type, "record_too_large");
+        assert!(
+            fact.field_names
+                .iter()
+                .all(|field| !field.starts_with("fixture_sj_field_")),
+            "before recording to SJ, retain only the known field vocabulary"
+        );
+    }
+
+    #[test]
     fn journal_fact_carries_only_bounded_names() {
         let raw: Vec<String> = (0..50)
             .map(|n| format!("key{n:02}"))
