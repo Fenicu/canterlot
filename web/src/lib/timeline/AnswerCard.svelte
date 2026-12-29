@@ -206,17 +206,15 @@
     {@render itemRow(item)}
   {/each}
   {#if head}
-    <footer class="byline" data-role="answer-footer">
+    <footer class="byline" class:signature={!live} data-role="answer-footer">
       {#if live}
         <LiveLine inFooter {phase} tool={line.tool} startedAt={line.startedAt} {now} {interrupt} waiting={working ? leaseWait : null} quiet={quietLiveLine} />
       {:else}
-        <div class="signature">
-          <strong>{agent}</strong>
-          <time class="tap-target" datetime={new Date(head.createdAt).toISOString()} use:timeTip={head.createdAt}>{fmt.messageTime(head.createdAt, today)}</time>
-          {#if costText && run}
-            <button type="button" class="cost" data-role="run-cost" title={costText} aria-label={`Расход за ход ${price}. ${costText}`} onclick={() => onInfo?.(run)}>{price}</button>
-          {/if}
-        </div>
+        <strong>{agent}</strong>
+        <time class="tap-target" datetime={new Date(head.createdAt).toISOString()} use:timeTip={head.createdAt}>{fmt.messageTime(head.createdAt, today)}</time>
+        {#if costText && run}
+          <button type="button" class="cost" data-role="run-cost" title={costText} aria-label={`Расход за ход ${price}. ${costText}`} onclick={() => onInfo?.(run)}>{price}</button>
+        {/if}
       {/if}
       <div class="footer-actions">
         {#if anchor && markable}
@@ -261,8 +259,11 @@
   /* Высота кнопки (i) и без неё: футер карточки без хода не ниже остальных. */
   .byline { display: flex; justify-content: space-between; align-items: center; gap: var(--s2); margin-top: var(--s2); margin-right: calc(var(--s3) * -1); min-height: var(--target); }
   /* В ветке у подписи нет кнопок: пустая полоса высотой с кнопку делала карточку перегруженной снизу. */
-  .byline:not(:has(.footer-actions > *)) { min-height: var(--s0); }
-  .signature { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s0) var(--s4); min-width: 0; overflow-wrap: anywhere; }
+  .byline:not(:has(.footer-actions > *)), .byline:not(:has(.footer-actions > *)) time { min-height: var(--s0); }
+  /* Длинное имя может занять всю ширину. Кнопки остаются вместе у правого края. */
+  .signature { flex-wrap: wrap; justify-content: flex-start; row-gap: var(--s0); overflow-wrap: anywhere; }
+  .signature .footer-actions { margin-left: auto; }
+  .signature time { display: inline-flex; align-items: center; justify-content: center; min-width: var(--target); min-height: var(--target); }
   strong { font-weight: var(--weight-semibold); }
   time { color: var(--time); font-size: var(--fs-sm); font-variant-numeric: tabular-nums; }
   .footer-actions :global(button) { color: var(--secondary); }
@@ -288,7 +289,7 @@
     .nested { gap: var(--s0); margin-top: var(--s0); }
     .entry:has(> :global(.text)) { margin-block: var(--s3); }
     .byline { min-height: var(--row-footer); margin-top: var(--s0); }
-    .footer-actions :global(button), .cost { min-width: var(--row-footer); min-height: var(--row-footer); }
+    .footer-actions :global(button), .signature time, .cost { min-width: var(--row-footer); min-height: var(--row-footer); }
     .more { min-height: var(--row); }
   }
 </style>

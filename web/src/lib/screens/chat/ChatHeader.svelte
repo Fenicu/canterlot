@@ -217,6 +217,8 @@
 		now,
 		pending
 	));
+	// Обычный ход уже обозначен рядом с заголовком. Фоновая работа в простое сохраняет счётчик.
+	const markOnly = $derived(stateLine.live && (chat.activity as Activity | null)?.state === 'working');
 	const jobLine = $derived(sessionJobsText(chat.jobs));
 	const harnessTitle = $derived(detail?.harness?.title || 'Claude Code');
 	const machineName = $derived(detail?.machine?.name || 'workstation');
@@ -385,7 +387,7 @@
 				{/if}
 			</div>
 			<!-- Одна строка: короткое состояние акцентом, затем агент, модель и машина. Полный текст — в подсказке. -->
-			<div class="meta-row" data-role="header-meta" title={metaTitle} data-model-alias={aliasNote || undefined}>
+			<div class="meta-row" class:mark-only={markOnly} data-role="header-meta" title={metaTitle} data-model-alias={aliasNote || undefined}>
 				{#if detail}
 					<StateChip
 						activity={chat.activity as Activity | null}
@@ -395,7 +397,7 @@
 						{pending}
 						short
 					/>
-					<span class="subtitle">{#if !stateLine.quiet}<span class="meta-sep" aria-hidden="true">&nbsp;·&nbsp;</span>{/if}<span class="harness-part">{subtitleHarness}</span>{#if downgradedFrom}<span class="model-downgrade" data-role="model-downgrade" role="img" aria-label={DOWNGRADE_LABEL}><Icon name="warning" /></span>{/if}{subtitleTail}</span>
+					<span class="subtitle">{#if !stateLine.quiet && !markOnly}<span class="meta-sep" aria-hidden="true">&nbsp;·&nbsp;</span>{/if}<span class="harness-part">{subtitleHarness}</span>{#if downgradedFrom}<span class="model-downgrade" data-role="model-downgrade" role="img" aria-label={DOWNGRADE_LABEL}><Icon name="warning" /></span>{/if}{subtitleTail}</span>
 				{:else}
 					<span class="skeleton" style:width="var(--bar-74)"></span>
 				{/if}
@@ -757,6 +759,8 @@
 		line-height: var(--lh-tight);
 		white-space: nowrap;
 	}
+	/* Компонент остаётся в дереве, чтобы объявлять смену состояния экранному диктору. */
+	.mark-only :global(.state-chip) { display: none; }
 	.subtitle {
 		flex: 1 1 0;
 		min-width: 0;
