@@ -108,8 +108,7 @@ export class ScrollController {
 
   /**
    * Жест владельца ещё идёт: колесо, касание, клавиша или инерция после них.
-   * Пока он идёт, доводка читаемой строки ждёт: правка против движения
-   * отбирает у владельца полосу прокрутки.
+   * Пока он идёт, рост хвоста не тянет ленту из-под пальца.
    */
   get ownerActive(): boolean {
     return this.#touching || this.#dragging || this.#now() < this.#intentUntil || this.#intentFrames > 0;
@@ -137,9 +136,9 @@ export class ScrollController {
   }
 
   ownScroll(top: number): void {
-    this.#target = top;
     this.#el.scrollTop = top;
     this.#last = this.#el.scrollTop;
+    this.#target = this.#last;
     this.#remember();
   }
 
@@ -149,15 +148,11 @@ export class ScrollController {
    */
   absorbShift(offset: number): void {
     if (!(offset > 0.01)) return;
-    const target = Math.max(0, this.#el.scrollTop - offset);
-    this.#el.scrollTop = target;
-    this.#last = this.#el.scrollTop;
-    this.#remember();
-    this.#target = null;
-    if (this.#gap() <= PIN_PX) {
-      this.#pinned.set(true);
-      this.#showJump.set(false);
-    } else this.#pinned.set(false);
+    // До события scroll браузер уже мог сдвинуть ленту. Зазор от снятого
+    // transform к этому движению не относится и сам прижатие не меняет.
+    const top = this.#el.scrollTop;
+    if (this.ownerActive && top + 1 < this.#last) this.#pinned.set(false);
+    this.ownScroll(top - offset);
   }
 
   /** Владелец раскрыл строку: окно перестаёт следовать за хвостом до возвращения вниз. */
@@ -208,8 +203,16 @@ export class ScrollController {
     this.#intentFrames = INTENT_FRAMES;
     if (this.#intentFrame) return;
     const step = () => {
-      this.#intentFrames -= 1;
-      this.#intentFrame = this.#intentFrames > 0 ? requestAnimationFrame(step) : 0;
+      this.#intentFrames = Math.max(0, this.#intentFrames - 1);
+      // После касания мог остаться зазор от въезда или от роста под пальцем.
+      // Нового замера может уже не быть. Отпускание само запустит эту проверку.
+      const resume = this.pinned && !this.#touching && !this.#dragging;
+      if (this.#intentFrames > 0 || (resume && this.ownerActive)) {
+        this.#intentFrame = requestAnimationFrame(step);
+        return;
+      }
+      this.#intentFrame = 0;
+      if (resume && this.#gap() > 1) this.#toBottom(false, "content");
     };
     this.#intentFrame = requestAnimationFrame(step);
   }
@@ -259,7 +262,9 @@ export class ScrollController {
     const top = this.#el.scrollTop;
     const own = this.#target !== null && Math.abs(top - this.#target) <= 1;
     this.#target = null;
-    const up = !own && top + 1 < this.#last;
+    // Событие от поправки раскладки не возвращает к хвосту после release().
+    if (own) return;
+    const up = top + 1 < this.#last;
     const owner = up && this.#owner();
     if (up && !owner && this.pinned) {
       // Браузер прижал scrollTop на промежуточной раскладке: лента остаётся у низа.

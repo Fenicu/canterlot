@@ -101,8 +101,7 @@
   let controller = $state<ScrollController | null>(null);
   let range = $state({ start: 0, end: 0, padTop: 0, padBottom: 0 });
   let phase = $state<'idle' | 'streaming' | 'done' | 'error'>('idle');
-  // Страница истории в пути или ещё встаёт на место (доводка держит читаемую строку несколько
-  // кадров): лента отмечает это `data-paging`, и следующую прокрутку можно ждать по нему.
+  // Страница истории в пути или ещё встаёт на место в DOM.
   let loading = $state(false);
   let placing = $state(0);
   const ix = new HeightIndex(rowEstimate);
@@ -114,14 +113,6 @@
   let previousTail = '';
   // Пока владелец читает, эта строка стоит на месте, что бы ни менялось выше и ниже неё.
   let held: ViewAnchor | null = null;
-  let ownedTop: number | null = null;
-  let settling = false;
-  // Доводка, отложенная до конца жеста владельца: один незавершённый след.
-  let trailing = false;
-  let trailingTimer: ReturnType<typeof setTimeout> | null = null;
-  // Жест владельца длится дольше кадра: доводка возвращается, когда инерция и
-  // плавная прокрутка уже не двигают ленту.
-  const SETTLE_TRAIL_MS = 500;
   let measuring = false;
   let queued: { key: string; height: number }[] = [];
   let displacementReady = false;
@@ -419,7 +410,6 @@
       return;
     }
     measuring = true;
-    let touched = false;
     try {
       const list = rows;
       let index: Map<string, number> | null = null;
@@ -429,7 +419,6 @@
       for (const { key, height } of items) {
         const prev = known.get(key);
         if (prev !== undefined && Math.abs(prev - height) < 1) continue;
-        touched = true;
         if (!host || !controller) {
           known.set(key, height);
           continue;
@@ -451,6 +440,8 @@
         }
       }
       if (changed && host && controller) {
+        // До смены окна: иначе новая высота вытеснит из DOM читаемую строку.
+        compensate();
         layout(list, host.scrollTop, host.clientHeight || 1);
         if (moved && controller.pinned) controller.onContentChange(tailSmoothed ? 'content' : 'resize');
       }
@@ -459,7 +450,6 @@
       const pending = queued;
       queued = [];
       if (pending.length > 0) applyHeights(pending);
-      if (touched) settle();
     }
   }
 
@@ -793,58 +783,32 @@
     );
   }
 
-  async function settle(): Promise<void> {
-    if (!held || !host || !controller || settling) return;
-    if (controller.ownerActive) {
-      // Жест владельца ещё идёт: доводка подождёт его конца, иначе правит
-      // против движения и возвращает ленту к месту, откуда жест начался.
-      queueTrailing();
-      return;
-    }
-    settling = true;
-    try {
-      for (let pass = 0; pass < 8; pass++) {
-        // Высоты и распорки должны попасть в DOM до следующего измерения якоря.
-        await tick();
-        if (!held || !host || !controller || controller.pinned) return;
-        if (controller.ownerActive) {
-          queueTrailing();
-          return;
-        }
-        const node = rowNode(host, held.key);
-        if (!node) {
-          // Строка ушла из своей карточки: окно держится за то, что видно теперь.
-          if (rowNode(host, held.row)) hold();
-          return;
-        }
-        const drift = node.getBoundingClientRect().top - host.getBoundingClientRect().top - held.top;
-        if (Math.abs(drift) < 1) return;
-        scrollTo(host.scrollTop + drift);
-        layout(rows, host.scrollTop, host.clientHeight || 1);
+  // Считаем только сдвиг содержимого. Между замерами палец мог уже
+  // передвинуть ленту, даже если его scroll ещё не пришёл.
+  function compensate(): void {
+    if (!held || !host || !controller || controller.pinned || jumping) return;
+    if (!host.contains(held.node)) {
+      const entry = rowNode(host, held.key);
+      if (!entry) {
+        if (rowNode(host, held.row)) hold();
+        return;
       }
-    } finally {
-      settling = false;
+      held.node = entry;
+      held.offset -= held.inset;
+      held.inset = 0;
     }
-  }
-
-  /**
-   * Доводка после жеста: один след на все откладывания, иначе каждое событие
-   * прокрутки плодило бы свой таймер.
-   */
-  function queueTrailing(): void {
-    if (trailing) return;
-    trailing = true;
-    trailingTimer = setTimeout(() => {
-      trailingTimer = null;
-      trailing = false;
-      void settle();
-    }, SETTLE_TRAIL_MS);
+    const top = host.scrollTop;
+    const offset = held.node.getBoundingClientRect().top - host.getBoundingClientRect().top + top;
+    const delta = offset - held.offset;
+    if (Math.abs(delta) < 0.5) return;
+    // Следующий замер или событие от собственной записи не повторит поправку.
+    held.offset = offset;
+    controller.ownScroll(top + delta);
   }
 
   function scrollTo(top: number): void {
     absorbShift();
     if (!controller) return;
-    ownedTop = top;
     controller.ownScroll(top);
   }
 
@@ -1034,29 +998,24 @@
       previousTail = tail;
       layout(list, el.scrollTop, el.clientHeight || 1);
       const target = anchor ? restoreAnchor(ix, keys, anchor) : null;
-      if (anchor) placing += 1;
+      // Оценка по индексу нужна только для монтажа окна. Даже если ключ
+      // карточки не сменился, страница могла добавиться внутри неё.
       if (target !== null) layout(list, target, el.clientHeight || 1);
+      const reading = held;
+      if (anchor) placing += 1;
       void tick().then(() => {
-        if (target !== null) scrollTo(target);
-        settle();
+        if (anchor) placing -= 1;
+        if (host !== el || previous !== keys) return;
+        if (reading && held === reading) {
+          compensate();
+          layout(list, el.scrollTop, el.clientHeight || 1);
+        }
         // Свёрнутый ход может уместиться в окно: тогда старшую страницу не вызвать прокруткой.
         const room = feed ? feed.hasOlder : !laneRoot && chat.timeline.entries.length + OLDER_PAGE <= chat.timeline.maxLoaded;
         if (room && el.scrollHeight - el.clientHeight <= PIN_PX) void pullOlder();
       });
-      requestAnimationFrame(() => {
-        if (grew) controller?.onContentChange(liveRow(list.at(-1)) ? 'tail-growth' : 'resize');
-        if (!anchor) return;
-        const nudge = (): void => {
-          if (!held) return;
-          if (!rowNode(el, held.row)) scrollTo(restoreAnchor(ix, keys, anchor));
-          settle();
-        };
-        const retry = (left: number): void => {
-          nudge();
-          if (left > 0) requestAnimationFrame(() => retry(left - 1));
-          else placing -= 1;
-        };
-        retry(12);
+      if (grew) requestAnimationFrame(() => {
+        if (host === el) controller?.onContentChange(liveRow(list.at(-1)) ? 'tail-growth' : 'resize');
       });
     });
   });
@@ -1089,11 +1048,11 @@
     const onScroll = () => {
       if (!host) return;
       if (!controller?.pinned || controller?.ownerActive) absorbShift();
-      const top = host.scrollTop;
-      if (ownedTop !== null && Math.abs(top - ownedTop) <= 1) ownedTop = null;
-      else hold();
-      layout(rows, top, host.clientHeight || 1);
-      settle();
+      // Сначала учитываем перемены над прежней строкой, затем выбираем
+      // новую в том месте, куда действительно дошёл жест.
+      compensate();
+      hold();
+      layout(rows, host.scrollTop, host.clientHeight || 1);
       pageAtEdges();
     };
     scroller.addEventListener('scroll', onScroll, { passive: true });
@@ -1121,7 +1080,6 @@
       controller?.destroy();
       observer?.disconnect();
       if (highlightTimer) clearTimeout(highlightTimer);
-      if (trailingTimer) clearTimeout(trailingTimer);
     };
   });
 </script>
