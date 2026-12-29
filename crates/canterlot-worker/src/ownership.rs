@@ -289,6 +289,7 @@ impl OwnershipStore {
                     // нет прав на родителя) оставляет запись для уборки.
                     && [&record.exec_dir, &record.ipc_socket].into_iter().all(|path|
                         path.is_empty() || absent(Path::new(path)))
+                    && (record.ipc_socket.is_empty() || absent(&Path::new(&record.ipc_socket).with_extension("tmp")))
                     // После отделения дерева право повтора нужно до последнего rmdir.
                     && absent(&Path::new(&record.exec_dir).with_file_name(
                         crate::exec::retired::bin_name(**id, record.generation)))

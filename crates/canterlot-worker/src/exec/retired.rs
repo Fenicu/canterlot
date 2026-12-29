@@ -289,8 +289,12 @@ impl Socket {
 
     async fn refused(&self) -> bool {
         let path = format!("/proc/self/fd/{}/{}", self.parent.as_raw_fd(), self.name);
-        matches!(tokio::time::timeout(Duration::from_secs(1),tokio::net::UnixStream::connect(path)).await,
-            Ok(Err(error)) if error.kind()==io::ErrorKind::ConnectionRefused)
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            tokio::net::UnixStream::connect(path),
+        )
+        .await;
+        matches!(result, Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionRefused)
     }
 
     fn remove(&self) -> io::Result<()> {
@@ -303,20 +307,37 @@ impl Socket {
     }
 }
 
-fn external_socket(runtime: Option<&Path>, id: Uuid) -> io::Result<Option<Socket>> {
+// Сопровождение сначала слушает на временном имени, затем публикует сокет.
+fn sockets(parent: Option<&OwnedFd>, stem: &str) -> io::Result<Vec<Socket>> {
+    let mut found = Vec::new();
+    if let Some(parent) = parent {
+        for extension in ["sock", "tmp"] {
+            if let Some(socket) = Socket::open(parent, format!("{stem}.{extension}"))? {
+                found.push(socket);
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn external_sockets(runtime: Option<&Path>, id: Uuid) -> io::Result<Vec<Socket>> {
     if let Some(runtime) = runtime
         && let Some(base) = optional(nofollow::open_dir(runtime).map_err(Into::into))?
         && let Some(parent) = optional(child(&base, "canterlot"))?
     {
-        return Socket::open(&parent, format!("{id}.sock"));
+        return sockets(Some(&parent), &id.to_string());
     }
-    Ok(None)
+    Ok(Vec::new())
 }
 
-fn inner_socket(dir: Option<&OwnedFd>) -> io::Result<Option<Socket>> {
-    dir.map(|fd| Socket::open(fd, "ipc.sock".into()))
-        .transpose()
-        .map(Option::flatten)
+fn same_sockets(current: &[Socket], saved: &[Socket]) -> io::Result<()> {
+    check(current.len() == saved.len())?;
+    for (a, b) in current.iter().zip(saved) {
+        check(a.name == b.name)?;
+        same(Some(&a.parent), Some(&b.parent))?;
+        same(Some(&a.file), Some(&b.file))?;
+    }
+    Ok(())
 }
 
 fn same(a: Option<&OwnedFd>, b: Option<&OwnedFd>) -> io::Result<()> {
@@ -330,8 +351,8 @@ fn same(a: Option<&OwnedFd>, b: Option<&OwnedFd>) -> io::Result<()> {
 pub(super) struct Candidate {
     pending: Option<Batch>,
     root: Option<OwnedFd>,
-    external: Option<Socket>,
-    inner: Option<Socket>,
+    external: Vec<Socket>,
+    inner: Vec<Socket>,
     dir: Option<OwnedFd>,
     id: Uuid,
     generation: u64,
@@ -363,8 +384,8 @@ impl Candidate {
                 pending: Some(batch),
                 root: None,
                 dir: None,
-                external: None,
-                inner: None,
+                external: Vec::new(),
+                inner: Vec::new(),
                 id,
                 generation: record.generation,
                 runtime,
@@ -375,7 +396,7 @@ impl Candidate {
         }
         let mut candidate = Self::capture(data, identity, runtime, id)?;
         candidate.generation = record.generation;
-        if candidate.dir.is_none() && candidate.external.is_none() {
+        if candidate.dir.is_none() && candidate.external.is_empty() {
             return Ok(None);
         }
         if let Some(fd) = &candidate.dir {
@@ -412,8 +433,8 @@ impl Candidate {
         }
         Ok(Self {
             pending: None,
-            external: external_socket(runtime.as_deref(), id)?,
-            inner: inner_socket(dir.as_ref())?,
+            external: external_sockets(runtime.as_deref(), id)?,
+            inner: sockets(dir.as_ref(), "ipc")?,
             root,
             dir,
             id,
@@ -447,22 +468,17 @@ impl Checked {
         same(current.as_ref(), saved.root.as_ref())?;
         let now = execution(current.as_ref(), saved.id)?;
         same(now.as_ref(), saved.dir.as_ref())?;
-        let inner = inner_socket(now.as_ref())?;
-        let external = external_socket(saved.runtime.as_deref(), saved.id)?;
-        same(
-            inner.as_ref().map(|s| &s.file),
-            saved.inner.as_ref().map(|s| &s.file),
-        )?;
-        same(
-            external.as_ref().map(|s| &s.file),
-            saved.external.as_ref().map(|s| &s.file),
+        same_sockets(&sockets(now.as_ref(), "ipc")?, &saved.inner)?;
+        same_sockets(
+            &external_sockets(saved.runtime.as_deref(), saved.id)?,
+            &saved.external,
         )
     }
 
     pub(super) fn remove_orphan(self, data: &Path, identity: (u64, u64)) -> io::Result<()> {
         self.verify(data, identity)?;
         check(self.0.dir.is_none())?;
-        if let Some(socket) = self.0.external {
+        for socket in self.0.external {
             socket.remove()?;
         }
         Ok(())
@@ -492,7 +508,7 @@ impl Checked {
             saved.id,
             saved.generation,
         )?)?;
-        if let Some(socket) = saved.external {
+        for socket in saved.external {
             socket.remove()?;
         }
         let Some(root) = saved.root else {

@@ -92,7 +92,9 @@ pub(crate) fn stale_sockets(
         let Ok(id) = Uuid::parse_str(name) else {
             continue;
         };
-        if path != sockets.join(format!("{id}.sock")) || executions.join(id.to_string()).exists() {
+        if (path != sockets.join(format!("{id}.sock")) && path != sockets.join(format!("{id}.tmp")))
+            || executions.join(id.to_string()).exists()
+        {
             continue;
         }
         stale.push((id, path));
