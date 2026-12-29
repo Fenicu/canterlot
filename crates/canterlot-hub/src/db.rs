@@ -452,21 +452,16 @@ mod tests {
         // обычно с первой попытки. Если sqlx когда-нибудь сделает отмену безопасной,
         // `BEGIN` перестанет оставлять транзакцию и цикл честно упадёт на проверке ниже.
         let mut poisoned = false;
-        for _ in 0..100 {
+        'attempt: for _ in 0..100 {
             {
                 let mut begin = Box::pin(conn.begin());
-                let mut settled = false;
                 for _ in 0..3 {
-                    if futures_util::poll!(begin.as_mut()).is_ready() {
-                        settled = true;
-                        break;
+                    if let std::task::Poll::Ready(result) = futures_util::poll!(begin.as_mut()) {
+                        // `BEGIN` уже завершился, повторно опрашивать future нельзя.
+                        result.unwrap().rollback().await.unwrap();
+                        continue 'attempt;
                     }
                     tokio::task::yield_now().await;
-                }
-                if settled {
-                    // `BEGIN` успел завершиться: транзакция чистая, откатываем и отменяем заново.
-                    begin.await.unwrap().rollback().await.unwrap();
-                    continue;
                 }
             }
             // Запрос попадает в брошенную транзакцию.
