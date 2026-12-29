@@ -451,7 +451,7 @@ async fn outbox_recovers_after_handoff() {
 #[tokio::test]
 async fn blocked_local_secret_sweep_stops_before_database_unlock() {
     let pool = testkit::db().await;
-    let mut gate = pool.begin().await.unwrap();
+    let mut gate = crate::db::begin(&pool).await.unwrap();
     let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *gate)
         .await
