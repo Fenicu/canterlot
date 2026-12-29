@@ -772,12 +772,15 @@ impl Shared {
             loop {
                 tokio::select! {
                     biased;
-                    _ = shutdown.wait_for(|stop| *stop) => break,
+                    _ = shutdown.changed() => break,
                     _ = tick.tick() => {
                         if let Err(error) = manager::sweep_runtime(&shared).await {
                             tracing::warn!(reason = %error, "runtime sweep failed");
                         }
-                        if !*shutdown.borrow() && let Err(error) = manager::gc_worktrees(&shared).await {
+                        if *shutdown.borrow() {
+                            break;
+                        }
+                        if let Err(error) = manager::gc_worktrees(&shared).await {
                             tracing::warn!(reason = %error, "worktree build gc failed");
                         }
                     }
