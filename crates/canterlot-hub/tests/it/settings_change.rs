@@ -7829,6 +7829,250 @@ async fn cloud_unrelated_runtime_changes_keep_valid_controls() {
     );
 }
 
+/// Приватная управляемая функция времени только в клоне тестовой БД: схема и новые
+/// соединения теста, без изменения настроек сервера, ролей или общей базы.
+async fn controlled_clock_pools() -> (PgPool, PgPool) {
+    use sqlx::{
+        Executor as _,
+        postgres::{PgConnectOptions, PgPoolOptions},
+    };
+    let base = canterlot_hub::testkit::db().await;
+    let dbname: String = sqlx::query_scalar("select current_database()")
+        .fetch_one(&base)
+        .await
+        .unwrap();
+    sqlx::query("create schema controlled_clock")
+        .execute(&base)
+        .await
+        .unwrap();
+    sqlx::query("create table controlled_clock.now_state(ts timestamptz not null)")
+        .execute(&base)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into controlled_clock.now_state(ts)
+         values (pg_catalog.clock_timestamp() + interval '1 hour')",
+    )
+    .execute(&base)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create function controlled_clock.clock_timestamp() returns timestamptz
+         language plpgsql volatile as $$
+         begin
+           return (select ts from controlled_clock.now_state limit 1);
+         end
+         $$",
+    )
+    .execute(&base)
+    .await
+    .unwrap();
+    let url = std::env::var("DATABASE_URL").expect("DATABASE_URL");
+    let options = url
+        .parse::<PgConnectOptions>()
+        .unwrap()
+        .database(&dbname)
+        .application_name("it_auth-controlled-clock");
+    let controlled = PgPoolOptions::new()
+        .max_connections(10)
+        .idle_timeout(Some(std::time::Duration::from_secs(1)))
+        .after_connect(|conn, _| {
+            Box::pin(async move {
+                sqlx::query("set search_path to controlled_clock, public, pg_catalog")
+                    .execute(&mut *conn)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect_with(options)
+        .await
+        .unwrap();
+    (base, controlled)
+}
+
+/// При управляемых часах БД срок предложения ставится по БД; первое согласие после
+/// срока является 409 RequestNotOpen expired без сохранённого решения и задания.
+#[tokio::test]
+async fn settings_change_first_consent_uses_controlled_db_clock() {
+    let (_base, controlled) = controlled_clock_pools().await;
+    let f = Fx::new_cloud(controlled).await;
+    let before: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let (request, _, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks":80_000,"auto_mode":false}),
+        )
+        .await;
+    let deadline_from_db: bool = sqlx::query_scalar(
+        "select expires_at = (select ts + interval '24 hours' from controlled_clock.now_state)
+           from requests where id=$1",
+    )
+    .bind(request)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert!(deadline_from_db, "proposal TTL must use the database clock");
+    sqlx::query(
+        "update requests
+            set expires_at=(select ts - interval '1 minute' from controlled_clock.now_state)
+          where id=$1",
+    )
+    .bind(request)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let path = format!(
+        "/api/v1/conversations/{}/requests/{request}/decision",
+        f.conversation
+    );
+    let response = f
+        .client
+        .send(
+            Method::POST,
+            &path,
+            Some(&format!("decision-{request}")),
+            Some(json!({"kind":"permission","behavior":"allow","message":null})),
+        )
+        .await;
+    assert_eq!(u16::from(response.status), 409);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["error"]["code"], "request_not_open");
+    assert_eq!(body["error"]["details"]["current_state"], "open");
+    assert_eq!(body["error"]["details"]["reason"], "expired");
+    let stored: (String, Option<Value>) =
+        sqlx::query_as("select state,decision_payload from requests where id=$1")
+            .bind(request)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, ("open".to_owned(), None));
+    let decided: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where kind='request_decided' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(decided, 0);
+    let jobs: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs
+          where kind='session_task' and state='pending'
+            and payload->>'action'='settings_change'
+            and payload->>'request_id'=$1",
+    )
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(jobs, 0);
+    let after: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+}
+
+/// Задержанное применение после срока по управляемым часам БД закрывается expired
+/// без изменения бюджета, даже если часы хаба ещё не прошли срок.
+#[tokio::test]
+async fn settings_change_delayed_apply_uses_controlled_db_clock() {
+    let (_base, controlled) = controlled_clock_pools().await;
+    let f = Fx::new_cloud(controlled).await;
+    let before: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let (request, _, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks":80_000,"auto_mode":false}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    sqlx::query("update controlled_clock.now_state set ts=ts + interval '25 hours'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    let after: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+}
+
+/// Сохранённый повтор решения после срока по часам БД возвращает исходный ответ.
+#[tokio::test]
+async fn settings_change_replay_after_deadline_returns_saved_original() {
+    let (_base, controlled) = controlled_clock_pools().await;
+    let f = Fx::new_cloud(controlled).await;
+    let (request, _, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks":80_000,"auto_mode":false}),
+        )
+        .await;
+    let path = format!(
+        "/api/v1/conversations/{}/requests/{request}/decision",
+        f.conversation
+    );
+    let key = format!("decision-{request}");
+    let body = json!({"kind":"permission","behavior":"allow","message":null});
+    let first = f
+        .client
+        .send(Method::POST, &path, Some(&key), Some(body.clone()))
+        .await;
+    assert_eq!(u16::from(first.status), 200);
+    let first_json: Value = serde_json::from_slice(&first.body).unwrap();
+    assert_eq!(first_json["state"], "decision_saved");
+    sqlx::query("update controlled_clock.now_state set ts=ts + interval '25 hours'")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let replay = f
+        .client
+        .send(Method::POST, &path, Some(&key), Some(body))
+        .await;
+    assert_eq!(u16::from(replay.status), 200);
+    let replay_json: Value = serde_json::from_slice(&replay.body).unwrap();
+    assert_eq!(replay_json, first_json);
+    let decided: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where kind='request_decided' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(decided, 1);
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
