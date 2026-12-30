@@ -1142,3 +1142,754 @@ async fn go_native_pair_delayed_expiry_and_restore_change_block_write() {
     assert_eq!(active_approvals(&f2, MAIN.0).await, 0);
     assert_eq!(f2.eligible(MAIN.0).await, Eligibility::Unapproved);
 }
+
+async fn go_action_read_response(
+    f: &Fixture,
+    execution: Uuid,
+    generation: i64,
+    action: &str,
+) -> pb::AgentCallResponse {
+    call_tool(
+        f,
+        execution,
+        generation,
+        "settings.read",
+        &json!({
+            "setting": "go_native_pair",
+            "go_pair": main_selector(f),
+            "go_action": action,
+        }),
+    )
+    .await
+}
+
+async fn go_action_read_ok(f: &Fixture, execution: Uuid, generation: i64, action: &str) -> Value {
+    let response = go_action_read_response(f, execution, generation, action).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    serde_json::from_str(&response.result_json).expect("action read json")
+}
+
+fn go_action_args(f: &Fixture, action: &str, read: &Value, operation_key: &str) -> Value {
+    json!({
+        "setting": "go_native_pair",
+        "go_pair": main_selector(f),
+        "after": {"action": action},
+        "reason": "synthetic native pair action",
+        "base_revision": read["revision"],
+        "read_proof": read["read_proof"],
+        "operation_key": operation_key,
+    })
+}
+
+async fn go_action_propose(
+    f: &Fixture,
+    execution: Uuid,
+    generation: i64,
+    args: &Value,
+) -> pb::AgentCallResponse {
+    call_tool(f, execution, generation, "settings.propose", args).await
+}
+
+async fn approve_main_pair(
+    f: &Fixture,
+    conversation: Uuid,
+    execution: Uuid,
+    generation: i64,
+) -> Uuid {
+    let (request, _args, _read) = proposal_request(f, execution, generation).await;
+    assert_eq!(decide(f, conversation, request, "allow").await, 200);
+    run_settings_change_job(f, conversation).await;
+    assert_eq!(request_state(f, request).await, "decision_applied");
+    request
+}
+
+async fn pwa_action(client: &TestClient, pair: &Value, action: &str, key: &str) -> u16 {
+    let field = if matches!(
+        action,
+        "confirm" | "grant" | "grant_owner_auto" | "grant_delegate_auto"
+    ) {
+        "live_revision"
+    } else {
+        "revision"
+    };
+    let revision = pair[field].as_str().expect("decision revision");
+    client
+        .send(
+            Method::PUT,
+            "/api/v1/go-accounts/native-pair",
+            Some(key),
+            Some(json!({"action": action, "revision": revision})),
+        )
+        .await
+        .status
+        .as_u16()
+}
+
+async fn disconnect_control(f: &mut Fixture) {
+    let (tx, _rx) = mpsc::channel(1);
+    let old = std::mem::replace(&mut f.peer.tx, tx);
+    drop(old);
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if f.hub.registry.connection_id(f.machine.machine_id).is_none() {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("control disconnected");
+}
+
+fn action_private_markers(f: &Fixture, pair: &Value, approval_request: Uuid) -> Vec<String> {
+    let live_revision = pair["live_revision"].as_str().expect("pwa live revision");
+    let mut markers = private_markers(f, live_revision);
+    markers.push(pair["revision"].as_str().expect("pwa revision").to_owned());
+    markers.push(approval_request.to_string());
+    markers
+}
+
+#[tokio::test]
+async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let pwa = pwa_client(&f);
+    approve_main_pair(&f, conversation, execution, generation).await;
+    let pair = pwa_pair(&pwa, MAIN.0).await;
+    let facts = approval_facts(&f, MAIN.0).await;
+    let markers = action_private_markers(&f, &pair, facts.request_id);
+    let before_scope = scope_snapshot(&f).await;
+    let mut delegation_revision = 0;
+    let mut auto_revision = 0;
+    let steps: [(&str, bool, bool, bool, i64, i64); 8] = [
+        ("grant", true, false, false, 1, 0),
+        ("revoke", false, false, false, 2, 0),
+        ("grant_owner_auto", false, true, false, 2, 1),
+        ("grant_delegate_auto", false, true, true, 2, 2),
+        ("grant", true, true, true, 3, 2),
+        ("revoke_owner_auto", true, false, true, 3, 3),
+        ("revoke_delegate_auto", true, false, false, 3, 4),
+        ("revoke", false, false, false, 4, 4),
+    ];
+    let mut expected_requests = 1;
+    for (index, (action, delegates, owner_auto, delegate_auto, next_delegation, next_auto)) in
+        steps.into_iter().enumerate()
+    {
+        let read = go_action_read_ok(&f, execution, generation, action).await;
+        assert_no_markers(&read.to_string(), &markers);
+        assert_eq!(read["setting"], "go_native_pair");
+        assert_eq!(read["value"]["action"], action);
+        assert_eq!(read["value"]["linked"], true);
+        assert_eq!(read["value"]["owner_chats"], true);
+        assert_eq!(
+            read["value"]["delegates_allowed"],
+            matches!(index, 1 | 5 | 6 | 7),
+            "before state for {action}"
+        );
+        assert_eq!(
+            read["value"]["owner_auto_allowed"],
+            matches!(index, 3 | 4 | 5),
+            "before owner auto for {action}"
+        );
+        assert_eq!(
+            read["value"]["delegate_auto_allowed"],
+            matches!(index, 4 | 5 | 6),
+            "before delegate auto for {action}"
+        );
+        assert_eq!(read["saved"], read["value"]);
+        assert_eq!(read["value"]["delegation_revision"], delegation_revision);
+        assert_eq!(read["value"]["auto_revision"], auto_revision);
+        assert_eq!(
+            read["value"]["affected"],
+            json!({
+                "conversations": "unchanged",
+                "routes": "unchanged",
+                "pending_work": "unchanged",
+                "schedules": "unchanged"
+            })
+        );
+        assert_eq!(read["value"]["paid_readiness"], "not_established");
+        assert_eq!(read["effective"]["paid_readiness"], "not_established");
+        assert_eq!(
+            read["effective"]["delegates_allowed"],
+            read["value"]["delegates_allowed"]
+        );
+        assert_eq!(read["effective"]["live"]["known"], true);
+        assert_eq!(read["effective"]["live"]["preview_available"], true);
+        assert!(read["revision"].as_i64().is_some());
+        assert!(
+            read["read_proof"]
+                .as_str()
+                .is_some_and(|proof| !proof.is_empty())
+        );
+
+        let key = format!("action-step-{index}-{action}");
+        let args = go_action_args(&f, action, &read, &key);
+        let response = go_action_propose(&f, execution, generation, &args).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        assert_no_markers(&response.result_json, &markers);
+        let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+        assert_eq!(pending["status"], "pending_approval");
+        let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+        expected_requests += 1;
+        let payload: Value = sqlx::query_scalar("select request_payload from requests where id=$1")
+            .bind(request)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_no_markers(&payload.to_string(), &markers);
+        assert_eq!(payload["setting"], "go_native_pair");
+        assert_eq!(payload["before"], read["value"]);
+        assert_eq!(payload["after"]["action"], action);
+        assert_eq!(payload["after"]["linked"], true);
+        assert_eq!(payload["after"]["delegates_allowed"], delegates);
+        assert_eq!(payload["after"]["owner_auto_allowed"], owner_auto);
+        assert_eq!(payload["after"]["delegate_auto_allowed"], delegate_auto);
+        assert_eq!(payload["after"]["delegation_revision"], next_delegation);
+        assert_eq!(payload["after"]["auto_revision"], next_auto);
+        assert_eq!(
+            payload["after"]["effect"]["delegate_chats"],
+            if delegates { "allowed" } else { "blocked" }
+        );
+        assert_eq!(
+            payload["after"]["effect"]["owner_auto"],
+            if owner_auto { "enabled" } else { "disabled" }
+        );
+        assert_eq!(
+            payload["after"]["effect"]["delegate_auto"],
+            if delegate_auto { "enabled" } else { "disabled" }
+        );
+        assert_eq!(
+            payload["after"]["effect"]["delegate_auto_without_delegate_access"],
+            delegate_auto && !delegates
+        );
+        assert_eq!(payload["after"]["affected"], read["value"]["affected"]);
+        assert_eq!(payload["after"]["paid_readiness"], "not_established");
+        if index == 0 {
+            let event_payload: Value = sqlx::query_scalar(
+                "select payload from events
+                  where kind='request_opened' and conversation_id=$1
+                    and payload->>'request_id'=$2
+                  order by scope_seq desc limit 1",
+            )
+            .bind(conversation)
+            .bind(request.to_string())
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            assert_no_markers(&event_payload.to_string(), &markers);
+        }
+        assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+        assert_eq!(request_state(&f, request).await, "decision_saved");
+        assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+        run_settings_change_job(&f, conversation).await;
+        assert_eq!(request_state(&f, request).await, "decision_applied");
+        let updated = approval_facts(&f, MAIN.0).await;
+        assert_eq!(updated.delegation.is_some(), delegates);
+        assert_eq!(updated.owner_auto.is_some(), owner_auto);
+        assert_eq!(updated.delegate_auto.is_some(), delegate_auto);
+        assert_eq!(updated.delegation_revision, next_delegation);
+        assert_eq!(updated.auto_revision, next_auto);
+        assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+        delegation_revision = next_delegation;
+        auto_revision = next_auto;
+
+        let retry = go_action_propose(&f, execution, generation, &args).await;
+        assert_eq!(retry.error_code, "", "{}", retry.error_message);
+        let replay: Value = serde_json::from_str(&retry.result_json).unwrap();
+        assert_eq!(replay["request_id"], request.to_string());
+        assert_eq!(replay["state"], "decision_applied");
+        assert_eq!(replay["replayed"], true);
+        if index == 0 {
+            let mut conflict = args.clone();
+            conflict["reason"] = json!("different synthetic action reason");
+            let refused = go_action_propose(&f, execution, generation, &conflict).await;
+            assert_eq!(refused.error_code, "invalid_arguments");
+            assert!(refused.error_message.contains("operation_key_conflict"));
+        }
+        if index == 0 {
+            let noop = go_action_read_response(&f, execution, generation, "grant").await;
+            assert_eq!(noop.error_code, "invalid_arguments");
+            assert!(noop.error_message.contains("go_native_pair_action_noop"));
+        }
+        if action == "grant_owner_auto" {
+            let noop = go_action_read_response(&f, execution, generation, action).await;
+            assert_eq!(noop.error_code, "invalid_arguments");
+            assert!(noop.error_message.contains("go_native_pair_action_noop"));
+        }
+        if action == "grant_delegate_auto" {
+            let noop = go_action_read_response(&f, execution, generation, action).await;
+            assert_eq!(noop.error_code, "invalid_arguments");
+            assert!(noop.error_message.contains("go_native_pair_action_noop"));
+        }
+    }
+    let final_pair = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(final_pair["approved"], true);
+    assert_eq!(final_pair["delegates_allowed"], false);
+    assert_eq!(final_pair["owner_auto_allowed"], false);
+    assert_eq!(final_pair["delegate_auto_allowed"], false);
+    assert_eq!(final_pair["delegation_revision"], 4);
+    let final_facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(final_facts.auto_revision, 4);
+    assert_eq!(scope_snapshot(&f).await, before_scope);
+    assert!(matches!(
+        f.eligible(MAIN.0).await,
+        Eligibility::AwaitingFreshPoll(_)
+    ));
+    assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+    for action in ["revoke", "revoke_owner_auto", "revoke_delegate_auto"] {
+        let noop = go_action_read_response(&f, execution, generation, action).await;
+        assert_eq!(noop.error_code, "invalid_arguments");
+        assert!(noop.error_message.contains("go_native_pair_action_noop"));
+    }
+    let confirm_read = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.read",
+        &json!({"setting": "go_native_pair", "go_pair": main_selector(&f)}),
+    )
+    .await;
+    assert_eq!(confirm_read.error_code, "invalid_arguments");
+    assert!(confirm_read.error_message.contains("not_confirmable"));
+    let total_requests: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(total_requests, expected_requests);
+}
+
+#[tokio::test]
+async fn go_native_pair_actions_match_pwa_decision_fields() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let pwa = pwa_client(&f);
+    approve_main_pair(&f, conversation, execution, generation).await;
+    let initial = pwa_pair(&pwa, MAIN.0).await;
+
+    let read = go_action_read_ok(&f, execution, generation, "grant").await;
+    let args = go_action_args(&f, "grant", &read, "pwa-parity-grant");
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    run_settings_change_job(&f, conversation).await;
+    let granted = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(granted["delegates_allowed"], true);
+    assert_eq!(granted["delegation_revision"], 1);
+    assert_eq!(
+        pwa_action(&pwa, &granted, "revoke", "pwa-revoke").await,
+        204
+    );
+    let revoked = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(revoked["delegates_allowed"], false);
+    assert_eq!(revoked["delegation_revision"], 2);
+    assert_eq!(
+        pwa_action(&pwa, &revoked, "grant_owner_auto", "pwa-owner-auto").await,
+        204
+    );
+    let owner_auto = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(owner_auto["owner_auto_allowed"], true);
+    assert_eq!(owner_auto["delegates_allowed"], false);
+    assert_eq!(approval_facts(&f, MAIN.0).await.auto_revision, 1);
+    let read = go_action_read_ok(&f, execution, generation, "revoke_owner_auto").await;
+    assert_eq!(read["value"]["owner_auto_allowed"], true);
+    let args = go_action_args(&f, "revoke_owner_auto", &read, "settings-owner-auto-off");
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    run_settings_change_job(&f, conversation).await;
+    let owner_auto_off = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(owner_auto_off["owner_auto_allowed"], false);
+    assert_eq!(approval_facts(&f, MAIN.0).await.auto_revision, 2);
+    assert_eq!(
+        pwa_action(
+            &pwa,
+            &owner_auto_off,
+            "grant_delegate_auto",
+            "pwa-delegate-auto"
+        )
+        .await,
+        204
+    );
+    let delegate_auto = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(delegate_auto["delegate_auto_allowed"], true);
+    assert_eq!(delegate_auto["delegates_allowed"], false);
+    assert_eq!(approval_facts(&f, MAIN.0).await.auto_revision, 3);
+    let read = go_action_read_ok(&f, execution, generation, "revoke_delegate_auto").await;
+    assert_eq!(read["value"]["delegate_auto_allowed"], true);
+    let args = go_action_args(
+        &f,
+        "revoke_delegate_auto",
+        &read,
+        "settings-delegate-auto-off",
+    );
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    run_settings_change_job(&f, conversation).await;
+    let final_pair = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(final_pair["delegate_auto_allowed"], false);
+    assert_eq!(final_pair["delegates_allowed"], false);
+    assert_eq!(approval_facts(&f, MAIN.0).await.auto_revision, 4);
+    assert_eq!(initial["delegation_revision"], 0);
+}
+
+#[tokio::test]
+async fn go_native_pair_actions_reject_forged_cross_action_and_untrusted() {
+    let pool = testkit::db().await;
+    let (mut f, _data_tx, _data_down) = active_fixture_with_session_tools(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    approve_main_pair(&f, conversation, execution, generation).await;
+    let pair = pwa_pair(&pwa_client(&f), MAIN.0).await;
+    let facts = approval_facts(&f, MAIN.0).await;
+    let markers = action_private_markers(&f, &pair, facts.request_id);
+    let before_requests: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let before_scope = scope_snapshot(&f).await;
+
+    let read_grant = go_action_read_ok(&f, execution, generation, "grant").await;
+    assert_no_markers(&read_grant.to_string(), &markers);
+    let cross = go_action_args(&f, "grant_owner_auto", &read_grant, "cross-action");
+    let response = go_action_propose(&f, execution, generation, &cross).await;
+    assert_eq!(response.error_code, "invalid_arguments");
+    assert!(
+        response.error_message.contains("refresh_selection"),
+        "{}",
+        response.error_message
+    );
+    let mut cross_confirm = go_action_args(&f, "grant", &read_grant, "cross-confirm");
+    cross_confirm["after"] = json!({"action": "confirm"});
+    let response = go_action_propose(&f, execution, generation, &cross_confirm).await;
+    assert_eq!(response.error_code, "invalid_arguments");
+    assert!(response.error_message.contains("not_confirmable"));
+
+    for forged_after in [
+        json!({"action": "grant", "delegates_allowed": true}),
+        json!({"action": "grant", "revision": "secret"}),
+        json!({"action": "grant_owner_auto", "owner_auto_allowed": true}),
+        json!({"action": "disable"}),
+        json!({"action": "confirm", "revision": "secret"}),
+        json!({}),
+    ] {
+        let mut forged = go_action_args(&f, "grant", &read_grant, "forged-after");
+        forged["after"] = forged_after;
+        let response = go_action_propose(&f, execution, generation, &forged).await;
+        assert_eq!(response.error_code, "invalid_arguments", "{forged}");
+    }
+    for field in [
+        "revision",
+        "actor",
+        "approval_id",
+        "saved_revision",
+        "go_action",
+        "gate_enabled",
+    ] {
+        let mut forged = go_action_args(&f, "grant", &read_grant, "forged-top");
+        forged[field] = json!("secret");
+        let response = go_action_propose(&f, execution, generation, &forged).await;
+        assert_eq!(response.error_code, "invalid_arguments", "{forged}");
+    }
+    let mut forged_pair = go_action_args(&f, "grant", &read_grant, "forged-pair");
+    forged_pair["go_pair"]["native_profile_id"] = json!(Uuid::now_v7().to_string());
+    let response = go_action_propose(&f, execution, generation, &forged_pair).await;
+    assert_eq!(response.error_code, "invalid_arguments");
+
+    for (arguments, label) in [
+        (
+            json!({"setting": "hibernate", "go_action": "grant"}),
+            "unrelated setting",
+        ),
+        (
+            json!({
+                "setting": "go_profiles",
+                "go_account": MAIN.1,
+                "go_action": "grant"
+            }),
+            "go_profiles",
+        ),
+        (json!({"go_action": "grant"}), "no setting"),
+        (
+            json!({
+                "setting": "go_native_pair",
+                "go_pair": main_selector(&f),
+                "go_action": "confirm"
+            }),
+            "confirm action",
+        ),
+        (
+            json!({
+                "setting": "go_native_pair",
+                "go_pair": main_selector(&f),
+                "go_action": "disable"
+            }),
+            "disable action",
+        ),
+    ] {
+        let response = call_tool(&f, execution, generation, "settings.read", &arguments).await;
+        assert_eq!(response.error_code, "invalid_arguments", "{label}");
+    }
+    for action in ["revoke", "revoke_owner_auto", "revoke_delegate_auto"] {
+        let noop = go_action_read_response(&f, execution, generation, action).await;
+        assert_eq!(noop.error_code, "invalid_arguments", "{action}");
+        assert!(noop.error_message.contains("go_native_pair_action_noop"));
+        assert!(!noop.error_message.contains(MAIN.1));
+    }
+
+    let context = generic_context(&f);
+    let caller = generic_caller(&f, conversation, execution);
+    let error = session_tools::call(
+        &context,
+        &caller,
+        "settings.read",
+        json!({
+            "setting": "go_native_pair",
+            "go_pair": main_selector(&f),
+            "go_action": "grant"
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ToolErrorCode::CapabilityMissing);
+    let error = session_tools::call(
+        &context,
+        &caller,
+        "settings.propose",
+        go_action_args(&f, "grant", &read_grant, "untrusted-generic"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ToolErrorCode::CapabilityMissing);
+
+    for (mode, parent) in [("ask", Some(conversation)), ("read_only", None)] {
+        let (other_conversation, other_execution, other_generation) =
+            reader(&f, f.scope().owner, mode, parent).await;
+        if parent.is_some() {
+            observe_started_delegated_execution(
+                &mut f,
+                other_conversation,
+                other_execution,
+                other_generation,
+            )
+            .await;
+        }
+        let denied = call_tool(
+            &f,
+            other_execution,
+            other_generation,
+            "settings.read",
+            &json!({
+                "setting": "go_native_pair",
+                "go_pair": main_selector(&f),
+                "go_action": "grant"
+            }),
+        )
+        .await;
+        assert_eq!(denied.error_code, "read_only_session", "{mode}");
+        assert!(!denied.error_message.contains(MAIN.1));
+        let denied = call_tool(
+            &f,
+            other_execution,
+            other_generation,
+            "settings.propose",
+            &go_action_args(&f, "grant", &read_grant, "untrusted-delegated"),
+        )
+        .await;
+        assert_eq!(denied.error_code, "read_only_session", "{mode}");
+        assert!(!denied.error_message.contains(MAIN.1));
+    }
+
+    let read = go_action_read_ok(&f, execution, generation, "grant").await;
+    let args = go_action_args(&f, "grant", &read, "role-drift");
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    sqlx::query("update conversations set permission_mode='read_only' where id=$1")
+        .bind(conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update conversations set permission_mode='ask' where id=$1")
+        .bind(conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.delegation_revision, 0);
+
+    let read = go_action_read_ok(&f, execution, generation, "grant").await;
+    let args = go_action_args(&f, "grant", &read, "expiry");
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    sqlx::query(
+        "update requests set expires_at=clock_timestamp() - interval '1 second' where id=$1",
+    )
+    .bind(request)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "expired");
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.delegation_revision, 0);
+
+    let read = go_action_read_ok(&f, execution, generation, "grant").await;
+    let args = go_action_args(&f, "grant", &read, "aba");
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    let pwa = pwa_client(&f);
+    let saved = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(pwa_action(&pwa, &saved, "grant", "aba-grant").await, 204);
+    let enabled = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(
+        pwa_action(&pwa, &enabled, "revoke", "aba-revoke").await,
+        204
+    );
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.delegation_revision, 2);
+    assert_eq!(facts.auto_revision, 0);
+
+    let read = go_action_read_ok(&f, execution, generation, "grant").await;
+    let args = go_action_args(&f, "grant", &read, "generation");
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    sqlx::query(
+        "update go_native_pair_generations set generation=generation+1
+          where owner_id=$1 and machine_id=$2 and harness='opencode' and profile_name=$3",
+    )
+    .bind(f.scope().owner)
+    .bind(f.scope().machine)
+    .bind(MAIN.0)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.delegation_revision, 2);
+    assert_eq!(scope_snapshot(&f).await, before_scope);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+    let after_requests: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(after_requests > before_requests);
+}
+
+#[tokio::test]
+async fn go_native_pair_grant_action_goes_stale_when_target_disconnects() {
+    let pool = testkit::db().await;
+    let (mut f, _data_tx, _data_down) = active_fixture_with_session_tools(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    approve_main_pair(&f, conversation, execution, generation).await;
+    let read = go_action_read_ok(&f, execution, generation, "grant").await;
+    let args = go_action_args(&f, "grant", &read, "stale-offline-grant");
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    disconnect_control(&mut f).await;
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.delegation_revision, 0);
+    let replay = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(replay.error_code, "", "{}", replay.error_message);
+    let replay: Value = serde_json::from_str(&replay.result_json).unwrap();
+    assert_eq!(replay["state"], "setting_changed");
+    assert_eq!(replay["replayed"], true);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+    let offline = go_action_read_response(&f, execution, generation, "grant").await;
+    assert_eq!(offline.error_code, "invalid_arguments");
+    assert!(
+        offline
+            .error_message
+            .contains("go_native_pair_action_unavailable")
+    );
+    assert!(!offline.error_message.contains(MAIN.1));
+}
+
+#[tokio::test]
+async fn go_native_pair_revoke_action_works_offline_and_blocks_grant() {
+    let pool = testkit::db().await;
+    let (mut f, _data_tx, _data_down) = active_fixture_with_session_tools(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    approve_main_pair(&f, conversation, execution, generation).await;
+    let read = go_action_read_ok(&f, execution, generation, "grant").await;
+    let args = go_action_args(&f, "grant", &read, "online-grant");
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "decision_applied");
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert!(facts.delegation.is_some());
+    assert_eq!(facts.delegation_revision, 1);
+
+    disconnect_control(&mut f).await;
+    let read = go_action_read_ok(&f, execution, generation, "revoke").await;
+    assert_eq!(read["value"]["action"], "revoke");
+    assert_eq!(read["value"]["delegates_allowed"], true);
+    assert_eq!(read["effective"]["delegates_allowed"], true);
+    assert_eq!(read["effective"]["live"]["known"], false);
+    assert!(read["effective"]["live"]["preview_available"].is_null());
+    assert_eq!(read["effective"]["paid_readiness"], "not_established");
+    let args = go_action_args(&f, "revoke", &read, "offline-revoke");
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "decision_applied");
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.delegation_revision, 2);
+    assert_eq!(facts.auto_revision, 0);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+    let offline = go_action_read_response(&f, execution, generation, "grant").await;
+    assert_eq!(offline.error_code, "invalid_arguments");
+    assert!(
+        offline
+            .error_message
+            .contains("go_native_pair_action_unavailable")
+    );
+    let noop = go_action_read_response(&f, execution, generation, "revoke").await;
+    assert_eq!(noop.error_code, "invalid_arguments");
+    assert!(noop.error_message.contains("go_native_pair_action_noop"));
+}
