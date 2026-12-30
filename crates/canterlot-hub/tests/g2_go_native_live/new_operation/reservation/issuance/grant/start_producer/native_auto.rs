@@ -678,7 +678,7 @@ async fn native_auto_second_create_holding_owner_lock_suppresses_first_dequeue()
 #[tokio::test]
 async fn native_auto_empty_starts_compete_only_at_first_input() {
     let pool = testkit::db().await;
-    let (mut g, owner) = paired(pool).await;
+    let (mut g, owner, _, pi) = paired_with(pool, &[CAPABILITY_INSTRUCTIONS_V1]).await;
     let f = &mut g.f;
     for label in [PI.1, MAIN.1] {
         allow(&owner, label).await;
@@ -686,21 +686,170 @@ async fn native_auto_empty_starts_compete_only_at_first_input() {
     sample(f, PI.1, [1, 1, 94], false).await;
     sample(f, MAIN.1, [1, 1, 98], false).await;
     let body = request_auto(f, None);
+    #[cfg(feature = "fault-injection")]
+    let paused = f
+        .hub
+        .faults
+        .pause_next(canterlot_hub::fault_injection::Point::BeforeNativeStartSend);
     let (first, second) = tokio::join!(auto(&owner, "one", &body), auto(&owner, "two", &body));
-    let [a, b] = [first, second].map(|response| {
-        assert_eq!(response.status.as_u16(), 201);
-        let receipt = response.json::<Value>();
+    #[cfg(feature = "fault-injection")]
+    {
+        // Оба создания уже подтверждены; теперь первая выдача снова
+        // проходит проверку под свободным замком владельца.
+        let release = timeout(WAIT, paused)
+            .await
+            .expect("first native Auto Start did not reach the dequeue gate")
+            .expect("dequeue gate sender dropped");
+        release.send(()).unwrap();
+    }
+    let receipts = [first, second].map(|response| {
+        assert_eq!(
+            response.status.as_u16(),
+            201,
+            "native Auto create: {}",
+            String::from_utf8_lossy(&response.body)
+        );
+        let receipt: Value = response.json();
         assert_eq!(receipt["label"], PI.1);
+        assert_eq!(receipt["started"], false);
+        receipt
+    });
+    let [a, b] = [&receipts[0], &receipts[1]].map(|receipt| {
         format!(
             "/api/v1/conversations/{}/inputs",
             receipt["conversation_id"].as_str().unwrap()
         )
     });
-    assert_ne!(a, b);
+    assert_ne!(a, b, "two starts must create distinct conversations");
+    let receipt_conversations = [
+        serde_json::from_value::<Uuid>(receipts[0]["conversation_id"].clone()).unwrap(),
+        serde_json::from_value::<Uuid>(receipts[1]["conversation_id"].clone()).unwrap(),
+    ];
     let end = marker(f, Uuid::now_v7());
     let frames = starts(drain_until_marker(&mut f.peer, end).await);
-    assert_eq!(frames.len(), 2);
-    assert_eq!(counts(f).await, (2, 2, 2, 2, 2, 0, 0));
+    assert_eq!(
+        frames.len(),
+        2,
+        "exactly two native Starts required, got {:?}",
+        frames
+            .iter()
+            .map(|frame| frame.command_id.as_str())
+            .collect::<Vec<_>>()
+    );
+    let mut delivered = Vec::new();
+    for frame in &frames {
+        let Some(pb::command::Kind::GoNativeStart(body)) = &frame.kind else {
+            panic!("expected GoNativeStart on authenticated Control");
+        };
+        let start = body.start.as_ref().expect("Start execution");
+        let binding = body.binding.as_ref().expect("Start binding");
+        let conversation: Uuid = start.conversation_id.parse().unwrap();
+        let index = receipt_conversations
+            .iter()
+            .position(|id| *id == conversation)
+            .unwrap_or_else(|| panic!("Start {conversation} has no matching HTTP receipt"));
+        let receipt = &receipts[index];
+        let stored: (Uuid, Uuid, Uuid, i64, i32, i32) = sqlx::query_as(
+            "select r.execution_id,r.command_id,r.operation_id,r.execution_generation,
+                    c.dispatch_attempt,i.dispatch_attempt
+               from go_native_reservations r
+               join commands c on c.id=r.command_id
+               join go_native_transfer_intents i on i.command_id=r.command_id
+              where r.conversation_id=$1 and r.start_anchor",
+        )
+        .bind(conversation)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            frame.command_id,
+            stored.1.to_string(),
+            "Start command identity for {conversation}"
+        );
+        assert_eq!(
+            frame.execution_id,
+            stored.0.to_string(),
+            "Start execution identity for {conversation}"
+        );
+        assert_eq!(
+            start.conversation_id,
+            conversation.to_string(),
+            "Start conversation identity"
+        );
+        assert_eq!(
+            start.effort,
+            receipt["effort"].as_str().unwrap(),
+            "Start effort for {conversation}"
+        );
+        assert_eq!(stored.3, 1, "Start generation for {conversation}");
+        assert_eq!(frame.execution_generation, 1);
+        assert_eq!(stored.4, 1, "stored command attempt for {conversation}");
+        assert_eq!(stored.5, 1, "transfer intent attempt for {conversation}");
+        assert_eq!(frame.dispatch_attempt, 1);
+        assert_eq!(
+            binding.usage_source,
+            receipt["label"].as_str().unwrap(),
+            "Start usage source for {conversation}"
+        );
+        assert_eq!(
+            binding.harness,
+            receipt["harness"].as_str().unwrap(),
+            "Start harness for {conversation}"
+        );
+        assert_eq!(
+            binding.model,
+            receipt["model"].as_str().unwrap(),
+            "Start model for {conversation}"
+        );
+        assert_eq!(
+            binding.approval_request_id,
+            pi.request_id.to_string(),
+            "original approval for {conversation}"
+        );
+        let pinned: bool = sqlx::query_scalar(
+            "select exists(select 1 from go_native_reservations r
+              join go_native_owner_approvals a on a.owner_id=r.owner_id and a.request_id=$2
+              where r.conversation_id=$1 and r.start_anchor and r.authority_actor='owner'
+                and r.authority_selection='auto' and r.authority_grant_id is null
+                and (r.provenance #>> '{auto_selection,grant}')::uuid=a.owner_auto_grant_id)",
+        )
+        .bind(conversation)
+        .bind(pi.request_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(pinned, "original owner Auto grant for {conversation}");
+        delivered.push((conversation, stored.1, stored.0, stored.2));
+    }
+    let mut delivered_conversations: Vec<Uuid> = delivered
+        .iter()
+        .map(|(conversation, _, _, _)| *conversation)
+        .collect();
+    let mut expected_conversations = receipt_conversations.to_vec();
+    delivered_conversations.sort();
+    expected_conversations.sort();
+    assert_eq!(
+        delivered_conversations, expected_conversations,
+        "every receipt conversation must have exactly one exact Start"
+    );
+    assert_eq!(delivered.len(), 2);
+    assert_ne!(
+        delivered[0].1, delivered[1].1,
+        "the two Start command identities must be distinct"
+    );
+    assert_ne!(
+        delivered[0].2, delivered[1].2,
+        "the two Start execution identities must be distinct"
+    );
+    assert_ne!(
+        delivered[0].3, delivered[1].3,
+        "the two Start operation identities must be distinct"
+    );
+    assert_eq!(
+        counts(f).await,
+        (2, 2, 2, 2, 2, 0, 0),
+        "both empty starts persist without turn assignment before owner Input"
+    );
     let journal = f.peer.journal.parse().unwrap();
     let stored = frames
         .iter()
