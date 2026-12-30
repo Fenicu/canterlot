@@ -6257,6 +6257,622 @@ async fn schedule_blocked_report_target_records_consent_rejection_and_no_write_a
     assert_eq!(count, 0);
 }
 
+async fn cross_deadline(pool: &PgPool, deadline: chrono::DateTime<Utc>) {
+    let still_live: bool = sqlx::query_scalar("select clock_timestamp() < $1")
+        .bind(deadline)
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert!(still_live, "the job must wait while the deadline is live");
+    let crossed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let crossed: bool = sqlx::query_scalar("select clock_timestamp() >= $1")
+                .bind(deadline)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if crossed {
+                break true;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deadline predicate must become true within the safety bound");
+    assert!(crossed, "the deadline must have crossed");
+}
+
+async fn advisory_waiter_appears(pool: &PgPool) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            let waiters: i64 = sqlx::query_scalar(
+                "select count(*) from pg_locks l
+                   join pg_database d on d.oid=l.database
+                  where d.datname=current_database()
+                    and l.locktype='advisory' and not l.granted",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waiters > 0 {
+                break true;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap_or(false)
+}
+
+fn routing_alt() -> Value {
+    json!({"task_types":{"review":{"title":"Прямая правка","candidates":[
+        {"harness":"claude_code","model":"sonnet[1m]"}],"expected_minutes":30}}})
+}
+
+/// Ожидание строки владельца не должно применять политику маршрутизации после истечения срока.
+#[tokio::test]
+async fn routing_row_wait_after_deadline_expires_without_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let base: i64 = sqlx::query_scalar("select routing_policy_revision from owners where id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose_routing",
+            json!({"policy":routing(),"reason":"срок на строке","base_revision":base}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from owners where id=$1 for update")
+        .bind(f.owner)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    cross_deadline(&f.pool, deadline).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    let stored: Option<Value> = sqlx::query_scalar("select routing_policy from owners where id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, None);
+    let rev: i64 = sqlx::query_scalar("select routing_policy_revision from owners where id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(rev, base);
+    let changed: i64 =
+        sqlx::query_scalar("select count(*) from events where kind='routing_policy_changed'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(changed, 0);
+}
+
+/// Ожидание строки владельца не должно применять белый список после истечения срока.
+#[tokio::test]
+async fn whitelist_row_wait_after_deadline_expires_without_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let (request, _) = f
+        .proposal("settings.propose_whitelist", whitelist_args("haiku"))
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from owners where id=$1 for update")
+        .bind(f.owner)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    cross_deadline(&f.pool, deadline).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    let stored: Option<Value> =
+        sqlx::query_scalar("select spawn_whitelist from owners where id=$1")
+            .bind(f.owner)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, None);
+    let rev: i64 = sqlx::query_scalar("select spawn_whitelist_revision from owners where id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(rev, 0);
+    let changed: i64 =
+        sqlx::query_scalar("select count(*) from events where kind='spawn_whitelist_changed'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(changed, 0);
+}
+
+/// Новая настройка OpenCode ждёт строку машины и не пишет после истечения срока.
+#[tokio::test]
+async fn opencode_new_machine_wait_after_deadline_expires_without_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let machine = f.add_machine(false).await;
+    let read = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose_opencode",
+            opencode_args(machine, only_free(), &read["revision"]),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select id from machines where id=$1 for update")
+        .bind(machine)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    cross_deadline(&f.pool, deadline).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    assert_eq!(stored_opencode(&f, machine).await, None);
+}
+
+/// Существующая настройка OpenCode ждёт строку каталога и не пишет после истечения срока.
+#[tokio::test]
+async fn opencode_existing_catalog_wait_after_deadline_expires_without_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let machine = f.add_machine(false).await;
+    f.put(
+        &format!("/api/v1/machines/{machine}/opencode-catalog"),
+        json!({"providers":["anthropic"]}),
+    )
+    .await;
+    let read = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose_opencode",
+            opencode_args(machine, only_free(), &read["revision"]),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from machine_opencode_catalog where machine_id=$1 for update")
+        .bind(machine)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    cross_deadline(&f.pool, deadline).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    let stored = stored_opencode(&f, machine).await.expect("old setting");
+    assert_eq!(stored["providers"], json!(["anthropic"]));
+    assert_eq!(stored["only_free"], false);
+}
+
+/// Прямой писатель политики держит owner-lock: первое согласие ждёт его и видит новую политику.
+#[tokio::test]
+async fn routing_direct_writer_serializes_with_first_consent() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose_routing",
+            json!({"policy":routing(),"reason":"гонка","base_revision":0}),
+        )
+        .await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from owners where id=$1 for update")
+        .bind(f.owner)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let direct_client = f.client.clone();
+    let direct = tokio::spawn(async move {
+        direct_client
+            .send(
+                Method::PUT,
+                "/api/v1/routing-policy",
+                Some("direct-routing"),
+                Some(json!({"policy":routing_alt(),"revision":0})),
+            )
+            .await
+    });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    let decision_client = f.client.clone();
+    let path = format!(
+        "/api/v1/conversations/{}/requests/{request}/decision",
+        f.conversation
+    );
+    let allow = tokio::spawn(async move {
+        decision_client
+            .send(
+                Method::POST,
+                &path,
+                Some(&format!("decision-{request}")),
+                Some(json!({"kind":"permission","behavior":"allow","message":null})),
+            )
+            .await
+    });
+    let observed = advisory_waiter_appears(&f.pool).await;
+    holder.commit().await.unwrap();
+    assert_eq!(u16::from(direct.await.unwrap().status), 200);
+    assert_eq!(u16::from(allow.await.unwrap().status), 200);
+    assert!(
+        observed,
+        "consent must wait behind the direct writer owner lock"
+    );
+    assert_eq!(
+        consent_rejection_reason(&f, request).await.as_deref(),
+        Some("setting_changed")
+    );
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let stored: Option<Value> = sqlx::query_scalar("select routing_policy from owners where id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let expected: canterlot_hub::session_tools::routing::Policy =
+        serde_json::from_value(routing_alt()).unwrap();
+    assert_eq!(stored, Some(serde_json::to_value(expected).unwrap()));
+}
+
+/// Прямой писатель политики сериализуется с заданием: старое задание не перезаписывает его.
+#[tokio::test]
+async fn routing_direct_writer_serializes_with_job() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose_routing",
+            json!({"policy":routing(),"reason":"гонка","base_revision":0}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from owners where id=$1 for update")
+        .bind(f.owner)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let direct_client = f.client.clone();
+    let direct = tokio::spawn(async move {
+        direct_client
+            .send(
+                Method::PUT,
+                "/api/v1/routing-policy",
+                Some("direct-routing-job"),
+                Some(json!({"policy":routing_alt(),"revision":0})),
+            )
+            .await
+    });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    let observed = advisory_waiter_appears(&f.pool).await;
+    holder.commit().await.unwrap();
+    assert_eq!(u16::from(direct.await.unwrap().status), 200);
+    let _ = task.await.unwrap();
+    assert!(
+        observed,
+        "job must wait behind the direct writer owner lock"
+    );
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let stored: Option<Value> = sqlx::query_scalar("select routing_policy from owners where id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let expected: canterlot_hub::session_tools::routing::Policy =
+        serde_json::from_value(routing_alt()).unwrap();
+    assert_eq!(stored, Some(serde_json::to_value(expected).unwrap()));
+}
+
+/// Прямой писатель белого списка держит owner-lock: первое согласие ждёт его и видит новый список.
+#[tokio::test]
+async fn whitelist_direct_writer_serializes_with_first_consent() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let (request, _) = f
+        .proposal("settings.propose_whitelist", whitelist_args("haiku"))
+        .await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from owners where id=$1 for update")
+        .bind(f.owner)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let direct_client = f.client.clone();
+    let direct = tokio::spawn(async move {
+        direct_client
+            .send(
+                Method::PUT,
+                "/api/v1/spawn-whitelist",
+                Some("direct-whitelist"),
+                Some(json!({"entries":[{"harness":"claude_code","model":"sonnet"}]})),
+            )
+            .await
+    });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    let decision_client = f.client.clone();
+    let path = format!(
+        "/api/v1/conversations/{}/requests/{request}/decision",
+        f.conversation
+    );
+    let allow = tokio::spawn(async move {
+        decision_client
+            .send(
+                Method::POST,
+                &path,
+                Some(&format!("decision-{request}")),
+                Some(json!({"kind":"permission","behavior":"allow","message":null})),
+            )
+            .await
+    });
+    let observed = advisory_waiter_appears(&f.pool).await;
+    holder.commit().await.unwrap();
+    assert_eq!(u16::from(direct.await.unwrap().status), 200);
+    assert_eq!(u16::from(allow.await.unwrap().status), 200);
+    assert!(
+        observed,
+        "consent must wait behind the direct writer owner lock"
+    );
+    assert_eq!(
+        consent_rejection_reason(&f, request).await.as_deref(),
+        Some("setting_changed")
+    );
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let stored: Option<Value> =
+        sqlx::query_scalar("select spawn_whitelist from owners where id=$1")
+            .bind(f.owner)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored,
+        Some(json!([{"harness":"claude_code","model":"sonnet"}]))
+    );
+}
+
+/// Прямая правка OpenCode сериализуется с заданием: старое задание не перезаписывает новую настройку.
+#[tokio::test]
+async fn opencode_direct_writer_serializes_with_job() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let machine = f.add_machine(false).await;
+    f.put(
+        &format!("/api/v1/machines/{machine}/opencode-catalog"),
+        json!({"providers":["anthropic"]}),
+    )
+    .await;
+    let read = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose_opencode",
+            opencode_args(machine, only_free(), &read["revision"]),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from machine_opencode_catalog where machine_id=$1 for update")
+        .bind(machine)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let direct_client = f.client.clone();
+    let direct = tokio::spawn(async move {
+        direct_client
+            .send(
+                Method::PUT,
+                &format!("/api/v1/machines/{machine}/opencode-catalog"),
+                Some("direct-opencode-job"),
+                Some(json!({"providers":["openrouter"]})),
+            )
+            .await
+    });
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    let observed = advisory_waiter_appears(&f.pool).await;
+    holder.commit().await.unwrap();
+    assert_eq!(u16::from(direct.await.unwrap().status), 200);
+    let _ = task.await.unwrap();
+    assert!(
+        observed,
+        "job must wait behind the direct writer owner lock"
+    );
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let stored = stored_opencode(&f, machine).await.expect("direct setting");
+    assert_eq!(stored["providers"], json!(["openrouter"]));
+}
+
+/// Сброс и возврат прежней настройки OpenCode после открытия карточки гасят согласие.
+#[tokio::test]
+async fn opencode_reset_and_restore_invalidate_consent_without_overwrite() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let machine = f.add_machine(false).await;
+    let path = format!("/api/v1/machines/{machine}/opencode-catalog");
+    f.put(&path, json!({"providers":["anthropic"]})).await;
+    let read = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose_opencode",
+            opencode_args(machine, only_free(), &read["revision"]),
+        )
+        .await;
+    let reset = f.client.send(Method::DELETE, &path, None, None).await;
+    assert_eq!(u16::from(reset.status), 200);
+    assert_eq!(stored_opencode(&f, machine).await, None);
+    f.put(&path, json!({"providers":["anthropic"]})).await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    assert_eq!(
+        consent_rejection_reason(&f, request).await.as_deref(),
+        Some("setting_changed")
+    );
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let stored = stored_opencode(&f, machine)
+        .await
+        .expect("restored setting");
+    assert_eq!(stored["providers"], json!(["anthropic"]));
+    assert_eq!(stored["only_free"], false);
+}
+
+/// Несвязанное обновление машины не инвалидирует действительное согласие OpenCode.
+#[tokio::test]
+async fn opencode_unrelated_machine_update_keeps_proposal_valid() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let machine = f.add_machine(false).await;
+    let read = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose_opencode",
+            opencode_args(machine, only_free(), &read["revision"]),
+        )
+        .await;
+    sqlx::query("update machines set reported_at=clock_timestamp() where id=$1")
+        .bind(machine)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let stored = stored_opencode(&f, machine).await.expect("setting");
+    assert_eq!(stored["only_free"], true);
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
