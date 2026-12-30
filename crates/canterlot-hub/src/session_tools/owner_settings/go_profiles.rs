@@ -342,7 +342,7 @@ pub(super) fn safe_name(value: &str) -> Option<String> {
     }
 }
 
-fn safe_label(value: &str, max_chars: usize) -> Option<String> {
+pub(super) fn safe_label(value: &str, max_chars: usize) -> Option<String> {
     if !value.is_empty()
         && value.chars().count() <= max_chars
         && !value
