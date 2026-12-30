@@ -116,7 +116,7 @@ struct StartupFence {
     members: Vec<BoundMember>,
 }
 
-struct StartupSnapshot {
+pub(crate) struct StartupSnapshot {
     installation_id: Uuid,
     restore_generation: Uuid,
     owner_id: Uuid,
@@ -125,6 +125,12 @@ struct StartupSnapshot {
     local_held_rounds: Vec<i64>,
     foreign_held: bool,
     current_members: Option<Vec<BoundMember>>,
+}
+
+impl StartupSnapshot {
+    pub(crate) fn max_round(&self) -> i64 {
+        self.latest.as_ref().map(|fence| fence.round).unwrap_or(0)
+    }
 }
 
 /// Единый путь каталога внешней записи для текущей раскладки установщика:
@@ -176,6 +182,17 @@ pub(crate) async fn reconcile_installer_store(
     let locked = store.lock_and_inspect().await.map_err(map_store_error)?;
     // Замок записи удерживается до конца сверки; файловый ввод-вывод уже завершён
     // до начала снимка базы, под блокировками SQL файлы не читаются.
+    validate_locked_view(pool, installation, locked.view()).await?;
+    Ok(())
+}
+
+/// Проверить уже прочитанное под замком записи представление с одним согласованным
+/// снимком базы и точной тройкой установки. Возвращает этот же снимок для сводки.
+pub(crate) async fn validate_locked_view(
+    pool: &PgPool,
+    installation: &Installation,
+    view: Option<&ExternalOperationView>,
+) -> Result<StartupSnapshot, StartupReconcileError> {
     let snapshot = load_startup_snapshot(pool).await?;
     if snapshot.installation_id != installation.installation_id {
         return Err(StartupReconcileError::InstallationMismatch);
@@ -186,7 +203,8 @@ pub(crate) async fn reconcile_installer_store(
     if snapshot.owner_id != installation.owner_id {
         return Err(StartupReconcileError::InstallationOwnerMismatch);
     }
-    reconcile_view(locked.view(), &snapshot)
+    reconcile_view(view, &snapshot)?;
+    Ok(snapshot)
 }
 
 fn map_store_error(error: ExternalError) -> StartupReconcileError {

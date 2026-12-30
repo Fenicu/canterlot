@@ -24,11 +24,11 @@ use crate::{
         MaintenanceState,
     },
     maintenance_external::{
-        DeploymentTarget, ExternalError, ExternalPhase, ExternalStore, OperationBinding,
-        PbsSnapshotReceipt, PinnedSnapshot, SnapshotAttempt,
+        DeploymentTarget, ExternalError, ExternalPhase, ExternalStore, LockedRecordView,
+        OperationBinding, PbsSnapshotReceipt, PinnedSnapshot, SnapshotAttempt,
     },
     maintenance_quiet::{self, HandoffDecision, HandoffError, QuietBlocker},
-    maintenance_startup::{self, StartupReconcileError},
+    maintenance_startup::{self, StartupReconcileError, StartupSnapshot},
     session::Registry,
 };
 
@@ -549,6 +549,17 @@ impl MaintenanceCoordinator {
         .map_err(CoordinatorError::from)
     }
 
+    async fn lock_checked(&self) -> Result<(LockedRecordView, StartupSnapshot), CoordinatorError> {
+        let locked = self.store.lock_and_inspect().await?;
+        let snapshot = maintenance_startup::validate_locked_view(
+            &self.pool,
+            &self.installation,
+            locked.view(),
+        )
+        .await?;
+        Ok((locked, snapshot))
+    }
+
     async fn park_one_pending(
         &self,
         owner: &MaintenanceOwner,
@@ -599,38 +610,28 @@ impl MaintenanceCoordinator {
     }
 
     pub async fn status(&self) -> Result<CoordinatorStatus, CoordinatorError> {
-        self.reconcile().await?;
-        let external = self.store.inspect().await?;
-        let db = maintenance::inspect(&self.pool).await?;
-        let maximum_round = db.as_ref().map(|view| view.owner.round).unwrap_or(0);
-        let active = match external.as_ref().and_then(|view| view.binding.as_ref()) {
+        let (locked, snapshot) = self.lock_checked().await?;
+        let external = locked.view();
+        let maximum_round = snapshot.max_round();
+        let active = match external.and_then(|view| view.binding.as_ref()) {
             Some(binding) => {
-                let phase = external
-                    .as_ref()
-                    .and_then(|view| view.phase)
-                    .ok_or(CoordinatorError::InvalidState)?;
-                let view = db.as_ref().ok_or(CoordinatorError::InvalidState)?;
-                if view.owner != binding.owner()
-                    || binding.installation_id != self.installation.installation_id
-                    || view.restore_generation != self.installation.restore_generation
-                    || view.restore_generation != binding.restore_generation
-                {
-                    return Err(CoordinatorError::InvalidState);
-                }
+                let view = external.ok_or(CoordinatorError::InvalidState)?;
+                let phase = view.phase.ok_or(CoordinatorError::InvalidState)?;
                 Some(CoordinatorActive {
                     binding: binding.clone(),
                     phase,
-                    attempt_id: external.as_ref().and_then(|view| view.attempt_id),
+                    attempt_id: view.attempt_id,
                 })
             }
             None => None,
         };
-        let last_aborted = external.as_ref().and_then(|view| view.last_aborted.clone());
+        let last_aborted = external.and_then(|view| view.last_aborted.clone());
         if let Some(last) = last_aborted.as_ref()
             && last.installation_id != self.installation.installation_id
         {
             return Err(CoordinatorError::IdentityMismatch);
         }
+        drop(locked);
         Ok(CoordinatorStatus {
             installation_id: self.installation.installation_id,
             restore_generation: self.installation.restore_generation,
@@ -642,13 +643,13 @@ impl MaintenanceCoordinator {
 
     pub async fn open(&self, request: &OperationRequest) -> Result<OpenOutcome, CoordinatorError> {
         self.validate_request(request)?;
-        self.reconcile().await?;
-        if let Some(view) = self.store.inspect().await? {
-            if let Some(binding) = view.binding {
+        let (locked, snapshot) = self.lock_checked().await?;
+        if let Some(view) = locked.view() {
+            if let Some(binding) = view.binding.as_ref() {
                 let phase = view.phase.ok_or(CoordinatorError::InvalidState)?;
-                check_binding_for_request(&binding, request)?;
+                check_binding_for_request(binding, request)?;
                 return Ok(OpenOutcome {
-                    binding,
+                    binding: binding.clone(),
                     phase,
                     attempt_id: view.attempt_id,
                     replayed: true,
@@ -669,7 +670,14 @@ impl MaintenanceCoordinator {
         #[cfg(feature = "testkit")]
         self.open_before_begin_pause().await;
         let owner = owner_of(request);
-        let db_view = maintenance::begin(&self.pool, &owner, OPEN_REASON).await?;
+        let db_view = maintenance::begin_strict(
+            &self.pool,
+            &owner,
+            OPEN_REASON,
+            self.installation,
+            snapshot.max_round(),
+        )
+        .await?;
         if db_view.restore_generation != self.installation.restore_generation
             || db_view.restore_generation != request.restore_generation
         {
@@ -685,10 +693,7 @@ impl MaintenanceCoordinator {
         {
             return Err(CoordinatorError::InvalidState);
         }
-        let binding = self
-            .store
-            .bind_operation(&self.pool, &owner, &request.target)
-            .await?;
+        let binding = maintenance_external::binding_from_view(&owner, &request.target, &db_view)?;
         check_binding_for_request(&binding, request)?;
         if binding.installation_id != self.installation.installation_id {
             return Err(CoordinatorError::IdentityMismatch);
@@ -696,7 +701,14 @@ impl MaintenanceCoordinator {
         if binding.restore_generation != self.installation.restore_generation {
             return Err(CoordinatorError::RestoreGenerationMismatch);
         }
-        self.reconcile().await?;
+        let written = self
+            .store
+            .bind_new_in_locked(&locked, &owner, &request.target, binding.clone())
+            .await?;
+        if written != binding {
+            return Err(CoordinatorError::StoreContradiction);
+        }
+        drop(locked);
         Ok(OpenOutcome {
             binding,
             phase: ExternalPhase::Bound,
@@ -862,12 +874,15 @@ impl MaintenanceCoordinator {
             _ => return Err(CoordinatorError::QuietBlocked),
         };
         self.reconcile().await?;
-        self.store
-            .verify_pinned_snapshot(&self.pool, &self.registry, &owner, expected_pin, &token)
-            .await?;
         #[cfg(feature = "testkit")]
         self.continuity_before_final_check_pause().await;
         self.reconcile().await?;
+        self.store
+            .check_pinned_snapshot_state(&self.pool, &owner, expected_pin)
+            .await?;
+        self.store
+            .verify_pinned_snapshot_live_proof(&self.pool, &self.registry, &owner, &token)
+            .await?;
         Ok(())
     }
 
@@ -897,7 +912,6 @@ impl MaintenanceCoordinator {
             .store
             .consume_handoff(&self.pool, &self.registry, &owner, expected_pin, &token)
             .await?;
-        self.reconcile().await?;
         Ok(decision)
     }
 
@@ -906,28 +920,29 @@ impl MaintenanceCoordinator {
         request: &OperationRequest,
     ) -> Result<AbortOutcome, CoordinatorError> {
         self.validate_request(request)?;
-        self.reconcile().await?;
-        let external = self
-            .store
-            .inspect()
-            .await?
-            .ok_or(CoordinatorError::StoreMissingRecord)?;
-        let binding = external
-            .binding
-            .ok_or(CoordinatorError::NoActiveOperation)?;
-        check_binding_for_request(&binding, request)?;
-        if external.phase == Some(ExternalPhase::HandoffIntent) {
+        let (locked, _snapshot) = self.lock_checked().await?;
+        let (binding, phase) = {
+            let external = locked.view().ok_or(CoordinatorError::StoreMissingRecord)?;
+            let binding = external
+                .binding
+                .as_ref()
+                .ok_or(CoordinatorError::NoActiveOperation)?
+                .clone();
+            check_binding_for_request(&binding, request)?;
+            (binding, external.phase)
+        };
+        if phase == Some(ExternalPhase::HandoffIntent) {
             return Err(CoordinatorError::HandoffIntentRecorded);
         }
         let owner = owner_of(request);
         let aborted = self
             .store
-            .abort_operation(&self.pool, &owner, ABORT_REASON)
+            .abort_operation_locked(&locked, &self.pool, &owner, ABORT_REASON)
             .await?;
         if aborted != binding {
             return Err(CoordinatorError::StoreContradiction);
         }
-        check_binding_for_request(&aborted, request)?;
+        drop(locked);
         let release =
             maintenance_quiet::release_worker_after_abort(&self.pool, &self.registry, &owner)
                 .await?;
@@ -944,20 +959,19 @@ impl MaintenanceCoordinator {
         request: &OperationRequest,
     ) -> Result<ReleaseOutcome, CoordinatorError> {
         self.validate_request(request)?;
-        self.reconcile().await?;
-        let external = self
-            .store
-            .inspect()
-            .await?
-            .ok_or(CoordinatorError::StoreMissingRecord)?;
-        if external.binding.is_some() || external.phase.is_some() {
-            return Err(CoordinatorError::ReleaseNotMatched);
+        let (locked, _snapshot) = self.lock_checked().await?;
+        {
+            let external = locked.view().ok_or(CoordinatorError::StoreMissingRecord)?;
+            if external.binding.is_some() || external.phase.is_some() {
+                return Err(CoordinatorError::ReleaseNotMatched);
+            }
+            let last = external
+                .last_aborted
+                .as_ref()
+                .ok_or(CoordinatorError::ReleaseNotMatched)?;
+            check_binding_for_request(last, request)?;
         }
-        let last = external
-            .last_aborted
-            .as_ref()
-            .ok_or(CoordinatorError::ReleaseNotMatched)?;
-        check_binding_for_request(last, request)?;
+        drop(locked);
         let owner = owner_of(request);
         let release =
             maintenance_quiet::release_worker_after_abort(&self.pool, &self.registry, &owner)

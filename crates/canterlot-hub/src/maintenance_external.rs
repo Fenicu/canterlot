@@ -844,16 +844,13 @@ impl ExternalStore {
         result
     }
 
-    /// Непотребляющая свежая проверка уже записанной квитанции: точный
-    /// закреплённый снимок сверяется с записью, базой и живым доказательством
-    /// без записи и без перехода фазы.
-    pub(crate) async fn verify_pinned_snapshot(
+    /// Статическая часть непотребляющей проверки закреплённого снимка: точная
+    /// форма, запись под замком и текущая привязка в базе, без живого доказательства.
+    pub(crate) async fn check_pinned_snapshot_state(
         &self,
         pool: &PgPool,
-        registry: &Registry,
         owner: &MaintenanceOwner,
         expected: &PinnedSnapshot,
-        proof: &VerifiedQuiet,
     ) -> Result<(), ExternalError> {
         maintenance::validate_owner(owner)?;
         validate_binding(&expected.binding).map_err(ExternalError::InvalidInput)?;
@@ -871,10 +868,72 @@ impl ExternalStore {
         )
         .map_err(ExternalError::ReceiptRejected)?;
         self.read_expected_verified(owner, expected).await?;
-        check_binding_against_db(pool, &expected.binding).await?;
-        verify_live_proof(pool, registry, owner, proof).await?;
-        check_binding_against_db(pool, &expected.binding).await?;
-        self.read_expected_verified(owner, expected).await
+        check_binding_against_db(pool, &expected.binding).await
+    }
+
+    /// Финальная живая проверка доказательства без последующих ожиданий: общая
+    /// граница базы, журналов и синхронного захвата реестра остаётся последней.
+    pub(crate) async fn verify_pinned_snapshot_live_proof(
+        &self,
+        pool: &PgPool,
+        registry: &Registry,
+        owner: &MaintenanceOwner,
+        proof: &VerifiedQuiet,
+    ) -> Result<(), ExternalError> {
+        verify_live_proof(pool, registry, owner, proof).await
+    }
+
+    /// Записать новую привязку в уже удерживаемом замке записи, без повторного
+    /// захвата flock. Сохраняет терминальную историю отмены.
+    pub(crate) async fn bind_new_in_locked(
+        &self,
+        locked: &LockedRecordView,
+        owner: &MaintenanceOwner,
+        target: &DeploymentTarget,
+        binding: OperationBinding,
+    ) -> Result<OperationBinding, ExternalError> {
+        maintenance::validate_owner(owner)?;
+        validate_target(target).map_err(ExternalError::InvalidInput)?;
+        validate_binding(&binding).map_err(ExternalError::InvalidInput)?;
+        if !binding.matches_owner(owner) {
+            return Err(ExternalError::NotOwner);
+        }
+        if binding.target != *target || binding.installation_id != owner.installation_id {
+            return Err(ExternalError::Contradiction("binding_target"));
+        }
+        let last_aborted = match locked.view() {
+            None => None,
+            Some(view) => {
+                if view.installation_id != owner.installation_id {
+                    return Err(ExternalError::Contradiction("installation_mismatch"));
+                }
+                if view.binding.is_some() {
+                    return Err(ExternalError::Contradiction("operation_already_recorded"));
+                }
+                let last = view
+                    .last_aborted
+                    .as_ref()
+                    .ok_or(ExternalError::Corrupt("empty_record"))?;
+                if binding.round <= last.round {
+                    return Err(ExternalError::Contradiction("aborted_round_not_newer"));
+                }
+                Some(last.clone())
+            }
+        };
+        let next = StoredRecord {
+            format: RECORD_FORMAT,
+            installation_id: owner.installation_id,
+            current: Some(StoredCurrent {
+                phase: PHASE_BOUND.into(),
+                binding: binding.clone(),
+                attempt_id: None,
+                attempt_issued_unix: None,
+                receipt: None,
+            }),
+            last_aborted,
+        };
+        self.write_record(&next, &locked._lock).await?;
+        Ok(binding)
     }
 
     pub async fn abort_operation(
@@ -884,29 +943,43 @@ impl ExternalStore {
         reason: &str,
     ) -> Result<OperationBinding, ExternalError> {
         maintenance::validate_owner(owner)?;
-        let lock = self.lock().await?;
-        let record = self
-            .read_record()
-            .await?
-            .ok_or(ExternalError::MissingRecord)?;
-        let current = record
-            .current
-            .as_ref()
-            .ok_or(ExternalError::Contradiction("no_active_operation"))?;
-        let binding = current.binding.clone();
-        require_owner(&binding, owner)?;
-        if current_phase(current).map_err(ExternalError::Corrupt)? == ExternalPhase::HandoffIntent {
-            return Err(ExternalError::HandoffIntentRecorded);
-        }
-        let view = maintenance::abort_pre_handoff(pool, owner, reason).await?;
-        check_aborted_view(&view, &binding)?;
+        let locked = self.lock_and_inspect().await?;
+        self.abort_operation_locked(&locked, pool, owner, reason)
+            .await
+    }
+
+    /// Отмена в уже удерживаемом замке записи: точная запись и владелец
+    /// проверяются до изменения базы, затем запись отмены фиксируется тем же замком.
+    pub(crate) async fn abort_operation_locked(
+        &self,
+        locked: &LockedRecordView,
+        pool: &PgPool,
+        owner: &MaintenanceOwner,
+        reason: &str,
+    ) -> Result<OperationBinding, ExternalError> {
+        maintenance::validate_owner(owner)?;
+        let (record_installation, binding) = {
+            let view = locked.view().ok_or(ExternalError::MissingRecord)?;
+            let binding = view
+                .binding
+                .as_ref()
+                .ok_or(ExternalError::Contradiction("no_active_operation"))?;
+            require_owner(binding, owner)?;
+            let phase = view.phase.ok_or(ExternalError::Corrupt("phase"))?;
+            if phase == ExternalPhase::HandoffIntent {
+                return Err(ExternalError::HandoffIntentRecorded);
+            }
+            (view.installation_id, binding.clone())
+        };
+        let aborted = maintenance::abort_pre_handoff(pool, owner, reason).await?;
+        check_aborted_view(&aborted, &binding)?;
         let next = StoredRecord {
-            format: record.format,
-            installation_id: record.installation_id,
+            format: RECORD_FORMAT,
+            installation_id: record_installation,
             current: None,
             last_aborted: Some(binding.clone()),
         };
-        self.write_record(&next, &lock).await?;
+        self.write_record(&next, &locked._lock).await?;
         Ok(binding)
     }
 }
@@ -1308,7 +1381,7 @@ async fn load_db_view(pool: &PgPool) -> Result<Option<MaintenanceView>, External
     }
 }
 
-fn binding_from_view(
+pub(crate) fn binding_from_view(
     owner: &MaintenanceOwner,
     target: &DeploymentTarget,
     view: &MaintenanceView,

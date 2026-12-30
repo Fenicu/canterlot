@@ -18,6 +18,7 @@ use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
 use crate::inplace_jobs::{Job, State, emit_changed, load, lock_admission, lock_machine, lock_row};
+use crate::installation::Installation;
 
 const MAX_REASON_CHARS: usize = 200;
 const WITHDRAWN_START_STATUS: &str = "withdrawn_before_delivery";
@@ -1085,20 +1086,69 @@ pub async fn begin(
     owner: &MaintenanceOwner,
     reason: &str,
 ) -> Result<MaintenanceView, MaintenanceError> {
+    begin_inner(pool, owner, reason, None, None).await
+}
+
+/// Строгое создание нового раунда для координатора установщика: только после
+/// проверки точной тройки установки под замком обслуживания и после ожиданий,
+/// без повтора уже удерживаемого раунда и без переписывания истории.
+pub(crate) async fn begin_strict(
+    pool: &PgPool,
+    owner: &MaintenanceOwner,
+    reason: &str,
+    installation: Installation,
+    expected_max_round: i64,
+) -> Result<MaintenanceView, MaintenanceError> {
+    begin_inner(
+        pool,
+        owner,
+        reason,
+        Some(installation),
+        Some(expected_max_round),
+    )
+    .await
+}
+
+async fn begin_inner(
+    pool: &PgPool,
+    owner: &MaintenanceOwner,
+    reason: &str,
+    strict_installation: Option<Installation>,
+    expected_max_round: Option<i64>,
+) -> Result<MaintenanceView, MaintenanceError> {
     validate_owner(owner)?;
     let owner = owner.clone();
     let reason = clean_reason(reason, "maintenance");
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             lock_maintenance(conn).await?;
-            let Some((installation_id, restore_generation)) = installation_in_tx(conn).await?
-            else {
+            let row: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+                "select installation_id, restore_generation, owner_id
+                   from installation where singleton",
+            )
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((installation_id, restore_generation, owner_id)) = row else {
                 return Err(MaintenanceError::InstallationMismatch);
             };
+            if let Some(expected) = strict_installation
+                && (expected.installation_id != installation_id
+                    || expected.restore_generation != restore_generation
+                    || expected.owner_id != owner_id)
+            {
+                return Err(MaintenanceError::InstallationMismatch);
+            }
             if owner.installation_id != installation_id {
                 return Err(MaintenanceError::InstallationMismatch);
             }
             if let Some(active) = fetch_active_in_tx(conn, installation_id).await? {
+                if strict_installation.is_some() {
+                    return Err(if owner.round < active.round {
+                        MaintenanceError::StaleRound
+                    } else {
+                        MaintenanceError::ActiveHold
+                    });
+                }
                 if owner.round != active.round {
                     return Err(if owner.round < active.round {
                         MaintenanceError::StaleRound
@@ -1131,7 +1181,30 @@ pub async fn begin(
             .bind(installation_id)
             .fetch_one(&mut *conn)
             .await?;
+            if let Some(expected) = expected_max_round
+                && max_round != expected
+            {
+                return Err(MaintenanceError::StaleRound);
+            }
+            if strict_installation.is_some() && max_round > 0 {
+                let latest_valid: bool = sqlx::query_scalar(
+                    "select exists(
+                       select 1 from maintenance_fences
+                        where installation_id=$1 and round=$2
+                          and state='aborted' and handoff='none')",
+                )
+                .bind(installation_id)
+                .bind(max_round)
+                .fetch_one(&mut *conn)
+                .await?;
+                if !latest_valid {
+                    return Err(MaintenanceError::StaleRound);
+                }
+            }
             if owner.round <= max_round {
+                if strict_installation.is_some() {
+                    return Err(MaintenanceError::StaleRound);
+                }
                 if let Some(existing) =
                     fetch_fence_in_tx(conn, installation_id, owner.round).await?
                 {
@@ -1176,6 +1249,21 @@ pub async fn begin(
                 return Err(MaintenanceError::MembershipChanged);
             }
             members = rechecked;
+            if let Some(expected) = strict_installation {
+                let current: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+                    "select installation_id, restore_generation, owner_id
+                       from installation where singleton for share",
+                )
+                .fetch_optional(&mut *conn)
+                .await?;
+                match current {
+                    Some((inst, restore, own))
+                        if inst == expected.installation_id
+                            && restore == expected.restore_generation
+                            && own == expected.owner_id => {}
+                    _ => return Err(MaintenanceError::InstallationMismatch),
+                }
+            }
             let digest = scope_digest(&members);
             sqlx::query(
                 "insert into maintenance_fences
