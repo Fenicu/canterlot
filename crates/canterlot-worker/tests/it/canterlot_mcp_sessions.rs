@@ -1123,7 +1123,7 @@ async fn a_lost_job_run_connection_is_not_resubmitted_by_the_broker() {
     };
     // Соединение оборвано до ответа: брокер не повторяет вызов сам.
     drop(sink);
-    drop(BufReader::new(read));
+    drop(read);
     broker
         .answer_agent_tool(
             call_id,

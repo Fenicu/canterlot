@@ -307,3 +307,35 @@ async fn a_call_id_replay_rejects_a_changed_command_without_the_old_output() {
     assert_eq!(job_id(&replay), id);
     assert_eq!(replay["output_tail"], "result");
 }
+
+/// Строка до миграции 0247 без отпечатка намерения сверяется по сохранённым полям: тот же
+/// запуск повторяется, изменённая команда по-прежнему отклоняется без старого итога.
+#[tokio::test]
+async fn legacy_job_without_intent_hash_replays_and_rejects_changes() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let mut args = request();
+    args["wait_seconds"] = json!(0);
+    args["env"] = json!({"A": "1"});
+    let pending = fx.call("job.run", args.clone()).await.unwrap();
+    let id = job_id(&pending);
+    sqlx::query("update jobs set request_intent_sha256=null where id=$1")
+        .bind(id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let mut tx = db::begin(&fx.pool).await.unwrap();
+    record_finish(&fx, &mut tx, id).await;
+    tx.commit().await.unwrap();
+    let replay = fx.call("job.run", args.clone()).await.unwrap();
+    assert_eq!(job_id(&replay), id);
+    assert_eq!(replay["output_tail"], "result");
+    let mut changed = args;
+    changed["shell"] = json!("echo different");
+    let conflict = fx.call("job.run", changed).await;
+    assert!(
+        conflict.is_err(),
+        "changed shell was accepted for a legacy row"
+    );
+    assert_eq!(fx.commands(fx.a, "start_inplace_job").await, 1);
+}
