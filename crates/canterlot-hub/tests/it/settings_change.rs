@@ -4102,6 +4102,593 @@ async fn evidence_opencode_pages_and_old_worker_unknown_counts() {
     assert_eq!(f.request_state(old_request).await, "decision_applied");
 }
 
+/// Ключ операции возвращает ту же карточку при потерянном ответе и новом call_id,
+/// не пропуская текущую проверку доступа, и отвергает изменённое намерение.
+#[tokio::test]
+async fn operation_key_replays_existing_card_and_rejects_changed_intent() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let read = f.read_setting("hibernate").await;
+    let proof = proof_of(&read);
+    let revision = read["revision"].as_i64().unwrap();
+    let args = |after: i64, reason: &str, proof: &str| {
+        json!({
+            "setting":"hibernate",
+            "after":{"idle_minutes":after},
+            "reason":reason,
+            "base_revision":revision,
+            "read_proof":proof,
+            "operation_key":"op-hibernate",
+        })
+    };
+    let first = f
+        .call_as(
+            f.conversation,
+            f.execution,
+            "settings.propose",
+            args(30, "повтор", &proof),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["status"], "pending_approval");
+    let request_id = first["request_id"].as_str().unwrap().to_owned();
+    let request: Uuid = request_id.parse().unwrap();
+    assert_eq!(request_count(&f.pool).await, 1);
+
+    let replay = f
+        .call_as(
+            f.conversation,
+            f.execution,
+            "settings.propose",
+            args(30, "повтор", "forged-stale-proof"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["request_id"], request_id);
+    assert_eq!(request_count(&f.pool).await, 1);
+
+    let changed = f
+        .call_as(
+            f.conversation,
+            f.execution,
+            "settings.propose",
+            args(120, "повтор", "forged-stale-proof"),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(changed.code.as_str(), "invalid_arguments", "{changed:?}");
+    assert!(
+        changed.message.contains("operation_key") || changed.message.contains("different"),
+        "{}",
+        changed.message
+    );
+    assert_eq!(request_count(&f.pool).await, 1);
+
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        30
+    );
+    // Повтор после успешного применения и даже после срока возвращает сохранённый исход.
+    sqlx::query("update requests set expires_at=now()-interval '1 minute' where id=$1")
+        .bind(request)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let saved = f
+        .call_as(
+            f.conversation,
+            f.execution,
+            "settings.propose",
+            args(30, "повтор", "forged-stale-proof"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved["request_id"], request_id);
+    assert_eq!(saved["status"], "decision_applied");
+    assert_eq!(request_count(&f.pool).await, 1);
+}
+
+/// Параллельные повторы с одним ключом создают ровно одну карточку.
+#[tokio::test]
+async fn concurrent_proposal_retries_create_one_card() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let read = f.read_setting("hibernate").await;
+    let proof = proof_of(&read);
+    let revision = read["revision"].as_i64().unwrap();
+    let args = json!({
+        "setting":"hibernate",
+        "after":{"idle_minutes":30},
+        "reason":"параллельно",
+        "base_revision":revision,
+        "read_proof":proof,
+        "operation_key":"concurrent-op",
+    });
+    let (a, b) = tokio::join!(
+        f.call_as(
+            f.conversation,
+            f.execution,
+            "settings.propose",
+            args.clone()
+        ),
+        f.call_as(f.conversation, f.execution, "settings.propose", args)
+    );
+    let a = a.unwrap_or_else(|error| panic!("first concurrent: {error:?}"));
+    let b = b.unwrap_or_else(|error| panic!("second concurrent: {error:?}"));
+    assert_eq!(a["request_id"], b["request_id"]);
+    assert_eq!(request_count(&f.pool).await, 1);
+}
+
+/// Два таба владельца дают одного победителя; задержанное задание после срока
+/// терминально отказывает без изменения настройки.
+#[tokio::test]
+async fn delayed_settings_approval_after_expiry_and_two_tab_decision() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let read = f.read_setting("hibernate").await;
+    let revision = read["revision"].as_i64().unwrap();
+    let before = f.get("/api/v1/hibernate-settings").await["idle_minutes"].clone();
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":30},
+                "reason":"две вкладки",
+                "base_revision":revision,
+            }),
+        )
+        .await;
+    let path = format!(
+        "/api/v1/conversations/{}/requests/{request}/decision",
+        f.conversation
+    );
+    let body = json!({"kind":"permission","behavior":"allow","message":null});
+    let (a, b) = tokio::join!(
+        f.client
+            .send(Method::POST, &path, Some("tab-a"), Some(body.clone())),
+        f.client
+            .send(Method::POST, &path, Some("tab-b"), Some(body))
+    );
+    let mut statuses = vec![u16::from(a.status), u16::from(b.status)];
+    statuses.sort();
+    assert_eq!(statuses, vec![200, 409]);
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    let jobs: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs
+          where kind='session_task' and payload->>'action'='settings_change'
+            and payload->>'request_id'=$1",
+    )
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(jobs, 1);
+    let events: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where kind='request_decided' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+
+    sqlx::query("update requests set expires_at=now()-interval '1 minute' where id=$1")
+        .bind(request)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "expired");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        before
+    );
+}
+
+/// Возврат значения или роли к прежним байтам не оживляет старое доказательство и карточку.
+#[tokio::test]
+async fn value_and_role_restore_invalidate_old_proof_and_card() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let read = f.read_setting("hibernate").await;
+    let old_proof = proof_of(&read);
+    let revision = read["revision"].as_i64().unwrap();
+
+    f.put("/api/v1/hibernate-settings", json!({"idle_minutes":30}))
+        .await;
+    f.put("/api/v1/hibernate-settings", json!({"idle_minutes":60}))
+        .await;
+    let stale = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"старое чтение",
+                "base_revision":revision,
+                "read_proof":old_proof,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&stale);
+    assert_eq!(request_count(&f.pool).await, 0);
+
+    let fresh = f.read_setting("hibernate").await;
+    let fresh_proof = proof_of(&fresh);
+    let fresh_revision = fresh["revision"].as_i64().unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"свежее чтение",
+                "base_revision":fresh_revision,
+                "read_proof":fresh_proof,
+            }),
+        )
+        .await;
+    f.put("/api/v1/hibernate-settings", json!({"idle_minutes":30}))
+        .await;
+    f.put("/api/v1/hibernate-settings", json!({"idle_minutes":60}))
+        .await;
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        60
+    );
+
+    // Смена и возврат ожидающего режима тоже гасят старое чтение и старую карточку.
+    let role_read = f.read_setting("hibernate").await;
+    let role_proof = proof_of(&role_read);
+    let role_revision = role_read["revision"].as_i64().unwrap();
+    let original_pending: Value =
+        sqlx::query_scalar("select pending_settings from conversations where id=$1")
+            .bind(f.conversation)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "update conversations set pending_settings=jsonb_set(coalesce(pending_settings,'{}'),'{permission_mode}','\"read_only\"') where id=$1",
+    )
+    .bind(f.conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("update conversations set pending_settings=$2 where id=$1")
+        .bind(f.conversation)
+        .bind(original_pending)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let role_stale = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"старая роль",
+                "base_revision":role_revision,
+                "read_proof":role_proof,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&role_stale);
+
+    let card_read = f.read_setting("hibernate").await;
+    let (role_card, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"карточка роли",
+                "base_revision":card_read["revision"],
+                "read_proof":proof_of(&card_read),
+            }),
+        )
+        .await;
+    sqlx::query(
+        "update conversations set pending_settings=jsonb_set(coalesce(pending_settings,'{}'),'{permission_mode}','\"read_only\"') where id=$1",
+    )
+    .bind(f.conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query("update conversations set pending_settings=$2 where id=$1")
+        .bind(f.conversation)
+        .bind(original_pending)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.allow(role_card).await;
+    assert_eq!(f.request_state(role_card).await, "setting_changed");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        60
+    );
+}
+
+/// Смена и возврат доступа к цели расписания, скрытого go_native_choice и рабочего
+/// каталога проекта гасят старые доказательства и карточки.
+#[tokio::test]
+async fn schedule_scope_hidden_and_project_access_restore_invalidate_old_proof() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let target = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
+    let schedule_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,next_fire_at,memory_domain)
+         values($1,$2,'Отчёт','0 3 * * *','Europe/Moscow',$3,'текст',now()+interval '1 day','work')",
+    )
+    .bind(schedule_id)
+    .bind(f.owner)
+    .bind(json!({"kind":"session_report","conversation_id":target}))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let schedule_read = f
+        .call(
+            "settings.read",
+            json!({"setting":"schedule","schedule_id":schedule_id}),
+        )
+        .await
+        .unwrap();
+    let schedule_proof = proof_of(&schedule_read);
+    let schedule_revision = schedule_read["revision"].as_i64().unwrap();
+    let mut after = schedule_read["value"].clone();
+    after["name"] = json!("Новое имя отчёта");
+    let args = json!({
+        "setting":"schedule",
+        "schedule_id":schedule_id,
+        "after":after,
+        "reason":"цель",
+        "base_revision":schedule_revision,
+        "read_proof":schedule_proof,
+    });
+    sqlx::query("update conversations set memory_domain='personal' where id=$1")
+        .bind(target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update conversations set memory_domain='work' where id=$1")
+        .bind(target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let stale = f.call("settings.propose", args.clone()).await.unwrap_err();
+    assert_refresh(&stale);
+    assert_eq!(request_count(&f.pool).await, 0);
+
+    let fresh = f
+        .call(
+            "settings.read",
+            json!({"setting":"schedule","schedule_id":schedule_id}),
+        )
+        .await
+        .unwrap();
+    let mut fresh_after = fresh["value"].clone();
+    fresh_after["name"] = json!("Новое имя отчёта");
+    let (card, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"schedule",
+                "schedule_id":schedule_id,
+                "after":fresh_after,
+                "reason":"цель",
+                "base_revision":fresh["revision"],
+                "read_proof":proof_of(&fresh),
+            }),
+        )
+        .await;
+    sqlx::query("update conversations set memory_domain='personal' where id=$1")
+        .bind(target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update conversations set memory_domain='work' where id=$1")
+        .bind(target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.allow(card).await;
+    assert_eq!(f.request_state(card).await, "setting_changed");
+    let stored_name: String = sqlx::query_scalar("select name from schedules where id=$1")
+        .bind(schedule_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored_name, "Отчёт");
+
+    // Скрытое значение go_native_choice меняется и возвращается — старое чтение мертво.
+    f.activate_go_pair("go-primary", true, true).await;
+    let mut explicit = schedule_value(f.machine, "/tmp/w");
+    explicit["go_intent"] = json!({"kind":"explicit","account":"go-primary"});
+    let (go_create, _) = f
+        .proposal("settings.propose", schedule_proposal(explicit, None, 0))
+        .await;
+    f.allow(go_create).await;
+    let list = f.get("/api/v1/schedules").await;
+    let go_id: Uuid = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["name"] == "Ночная проверка")
+        .map(|row| serde_json::from_value(row["id"].clone()).unwrap())
+        .unwrap();
+    let go_read = f
+        .call(
+            "settings.read",
+            json!({"setting":"schedule","schedule_id":go_id}),
+        )
+        .await
+        .unwrap();
+    let go_proof = proof_of(&go_read);
+    let go_revision = go_read["revision"].as_i64().unwrap();
+    let mut go_after = go_read["value"].clone();
+    go_after["name"] = json!("Имя после скрытого выбора");
+    let hidden_arg = json!({
+        "setting":"schedule",
+        "schedule_id":go_id,
+        "after":go_after,
+        "reason":"скрытый выбор",
+        "base_revision":go_revision,
+        "read_proof":go_proof,
+    });
+    sqlx::query("update schedules set go_native_choice='{}'::jsonb where id=$1")
+        .bind(go_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let hidden_stale = f
+        .call("settings.propose", hidden_arg.clone())
+        .await
+        .unwrap_err();
+    assert_refresh(&hidden_stale);
+    sqlx::query("update schedules set go_native_choice=null where id=$1")
+        .bind(go_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let hidden_restored = f.call("settings.propose", hidden_arg).await.unwrap_err();
+    assert_refresh(&hidden_restored);
+
+    // Проектный объект: смена и возврат рабочего каталога отзывают доказательство.
+    let snippet = Uuid::now_v7();
+    sqlx::query(
+        "insert into message_snippets(id,owner_id,scope,project_key,title,body,revision)
+         values($1,$2,'project','/tmp/w','Проект','текст',1)",
+    )
+    .bind(snippet)
+    .bind(f.owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let snippet_read = f
+        .call(
+            "settings.read",
+            json!({"setting":"snippet","snippet_id":snippet}),
+        )
+        .await
+        .unwrap();
+    let snippet_proof = proof_of(&snippet_read);
+    let snippet_revision = snippet_read["revision"].as_i64().unwrap();
+    let original_workdir: String =
+        sqlx::query_scalar("select workdir from conversations where id=$1")
+            .bind(f.conversation)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update conversations set workdir='/tmp/other' where id=$1")
+        .bind(f.conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update conversations set workdir=$2 where id=$1")
+        .bind(f.conversation)
+        .bind(original_workdir)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let snippet_stale = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"snippet",
+                "snippet_id":snippet,
+                "after":{"title":"Проект","body":"новый"},
+                "reason":"каталог",
+                "base_revision":snippet_revision,
+                "read_proof":snippet_proof,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&snippet_stale);
+}
+
+/// Несвязанная правка не гасит карточку, а обычный отказ остаётся возможным и повторяемым.
+#[tokio::test]
+async fn unrelated_edit_keeps_card_valid_and_denial_replays_without_effect() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let read = f.read_setting("hibernate").await;
+    assert_eq!(f.set_billing("claude", Some(5)).await, 200);
+    let card = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":30},
+                "reason":"без связи",
+                "base_revision":read["revision"],
+                "read_proof":proof_of(&read),
+                "operation_key":"unrelated-op",
+            }),
+        )
+        .await
+        .unwrap();
+    let request: Uuid = serde_json::from_value(card["request_id"].clone()).unwrap();
+    assert_eq!(f.set_billing("claude", Some(7)).await, 200);
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        30
+    );
+
+    let next = f.read_setting("hibernate").await;
+    let denied = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"отказ",
+                "base_revision":next["revision"],
+                "read_proof":proof_of(&next),
+                "operation_key":"denied-op",
+            }),
+        )
+        .await
+        .unwrap();
+    let denied_request: Uuid = serde_json::from_value(denied["request_id"].clone()).unwrap();
+    assert_eq!(f.decide(denied_request, "deny").await, 200);
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(denied_request).await, "declined");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        30
+    );
+    let replay = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"отказ",
+                "base_revision":next["revision"],
+                "read_proof":"stale",
+                "operation_key":"denied-op",
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(replay["request_id"], denied_request.to_string());
+    assert_eq!(replay["status"], "declined");
+    assert_eq!(request_count(&f.pool).await, 2);
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
