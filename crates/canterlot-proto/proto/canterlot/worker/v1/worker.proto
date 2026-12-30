@@ -177,6 +177,9 @@ message JobQuietRequest {
   string lease_generation = 12;
   // Только для RELEASE: непустое доказательство `pre_handoff_abort:<hex>`.
   string release_proof = 13;
+  // Точный отпечаток области обслуживания (32 байта hex), записываемый при BEGIN
+  // и сверяемый при STATUS, RELEASE и переподключении.
+  string scope_digest = 14;
 }
 
 message JobQuietOutstandingAttempt {
@@ -223,6 +226,8 @@ message JobQuietReply {
   // Закрытый короткий код: ok, bad_request, bad_binding, proof_required,
   // stale, not_closed, corrupt, io, busy, timeout, overflow.
   string code = 33;
+  // Фактический отпечаток области, сохранённый запретом воркера.
+  string scope_digest = 34;
 }
 
 message ControlUp {

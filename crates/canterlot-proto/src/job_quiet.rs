@@ -52,23 +52,34 @@ pub fn valid_announcement(announcement: &JobQuietAnnouncement) -> bool {
     valid_uuid(&announcement.process_generation) && valid_uuid(&announcement.lease_generation)
 }
 
-pub fn release_proof(scope_digest: &[u8]) -> String {
-    let mut proof = String::with_capacity(RELEASE_PROOF_PREFIX.len() + scope_digest.len() * 2);
-    proof.push_str(RELEASE_PROOF_PREFIX);
-    for byte in scope_digest {
-        let _ = write!(&mut proof, "{byte:02x}");
+pub fn scope_digest_hex(scope: &[u8]) -> String {
+    let mut hex = String::with_capacity(scope.len() * 2);
+    for byte in scope {
+        let _ = write!(&mut hex, "{byte:02x}");
     }
-    proof
+    hex
+}
+
+pub fn valid_scope_digest(scope: &str) -> bool {
+    scope.len() == 64
+        && scope
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+pub fn release_proof(scope_digest: &[u8]) -> String {
+    format!("{RELEASE_PROOF_PREFIX}{}", scope_digest_hex(scope_digest))
 }
 
 pub fn valid_release_proof(proof: &str) -> bool {
     let Some(hex) = proof.strip_prefix(RELEASE_PROOF_PREFIX) else {
         return false;
     };
-    hex.len() == 64
-        && hex
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    valid_scope_digest(hex)
+}
+
+pub fn release_proof_matches_scope(proof: &str, scope_digest: &str) -> bool {
+    valid_scope_digest(scope_digest) && proof == format!("{RELEASE_PROOF_PREFIX}{scope_digest}")
 }
 
 pub fn valid_request(request: &JobQuietRequest) -> bool {
@@ -79,6 +90,9 @@ pub fn valid_request(request: &JobQuietRequest) -> bool {
         return false;
     }
     if request.round == 0 || request.admission_generation < 0 {
+        return false;
+    }
+    if !valid_scope_digest(&request.scope_digest) {
         return false;
     }
     if !valid_uuid(&request.request_id)
@@ -137,6 +151,9 @@ pub fn valid_reply(reply: &JobQuietReply) -> bool {
         return false;
     }
     if reply.round == 0 || reply.admission_generation < 0 {
+        return false;
+    }
+    if !valid_scope_digest(&reply.scope_digest) {
         return false;
     }
     if !valid_uuid(&reply.request_id)
