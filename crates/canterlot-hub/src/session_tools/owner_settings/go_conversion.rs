@@ -624,8 +624,10 @@ pub(super) async fn read_go_conversion(
 mod tests {
     use super::*;
     use crate::go_sources::{
-        GoCatalogExpectationView, GoConversionAffectedView, GoConversionExpectedView,
+        GoCatalogExpectationView, GoConversionAffectedChatView, GoConversionAffectedRuleView,
+        GoConversionAffectedScheduleView, GoConversionAffectedView, GoConversionExpectedView,
     };
+    use serde_json::{Value, json};
 
     fn synthetic_view(
         kind: GoConversionKind,
@@ -783,5 +785,176 @@ mod tests {
             validate_final_evidence(&blocked_recovery, Some(matching_data), Some(missing_data)),
             "blocked mismatch",
         );
+    }
+
+    fn synthetic_bounded_view(
+        group_count: usize,
+        item_count: usize,
+    ) -> (GoConversionPreviewView, Vec<String>) {
+        let mut view = synthetic_view(GoConversionKind::Conversion, GoAccountStatus::Ready, 1);
+        view.notice = "private-notice-marker".into();
+        let mut markers = vec![
+            view.preview_id.clone(),
+            view.confirmation_id.to_string(),
+            view.notice.clone(),
+        ];
+        let labels: Vec<String> = (0..group_count)
+            .map(|index| format!("synthetic-harness-{index:02}"))
+            .collect();
+        for index in 0..item_count {
+            let harness = labels[index % group_count].clone();
+            let chat_id = Uuid::from_u128(0x1000 + index as u128);
+            let machine_id = Uuid::from_u128(0x2000 + index as u128);
+            let title = format!("private-chat-title-{index:02}");
+            let model = format!("private-chat-model-{index:02}");
+            let machine_name = format!("private-machine-name-{index:02}");
+            let provider_group = format!("private-provider-group-{index:02}");
+            let target_subscription = format!("private-target-subscription-{index:02}");
+            let target_account = format!("private-target-account-{index:02}");
+            markers.extend([
+                chat_id.to_string(),
+                machine_id.to_string(),
+                title.clone(),
+                model.clone(),
+                machine_name.clone(),
+                provider_group.clone(),
+                target_subscription.clone(),
+                target_account.clone(),
+            ]);
+            view.affected.chats.push(GoConversionAffectedChatView {
+                conversation_id: chat_id,
+                title,
+                machine_id,
+                machine_name: Some(machine_name),
+                harness: harness.clone(),
+                model,
+            });
+            view.affected.rules.push(GoConversionAffectedRuleView {
+                machine_id,
+                harness,
+                group_kind: if index % 2 == 0 { "prefix" } else { "native" }.into(),
+                provider_group,
+                target_kind: "pair".into(),
+                target_subscription: Some(target_subscription),
+                target_account: Some(target_account),
+                revision: i64::try_from(index + 1).unwrap(),
+            });
+        }
+        let schedule_id = Uuid::from_u128(0x3000);
+        markers.extend([schedule_id.to_string(), "private-schedule-name".into()]);
+        view.affected
+            .schedules
+            .push(GoConversionAffectedScheduleView {
+                schedule_id,
+                name: "private-schedule-name".into(),
+                enabled: true,
+                revision: 7,
+            });
+        (view, markers)
+    }
+
+    fn synthetic_projection_response(view: &GoConversionPreviewView) -> Value {
+        let selector = GoConversionSelectorArgs {
+            kind: view.kind,
+            account: view.account.clone(),
+            polling_machine_id: view.polling_machine_id,
+        };
+        let saved = SavedLifecycleFacts {
+            mode: SavedLifecycleMode::Legacy,
+            polling_machine_id: None,
+        };
+        let projected = project(view, &selector, saved, false, false);
+        response_value(projected, "2026-01-01T00:00:00.000Z")
+    }
+
+    #[test]
+    fn go_conversion_projection_bounds_distinct_groups() {
+        let (eight_view, eight_markers) = synthetic_bounded_view(8, 10);
+        let response = synthetic_projection_response(&eight_view);
+        assert_eq!(response["value_complete"], true);
+        assert_eq!(response["value"]["incomplete"], json!([]));
+        assert_eq!(response["value"]["affected"]["chats"]["count"], 10);
+        let eight_chats = json!([
+            {"harness": "synthetic-harness-00", "count": 2},
+            {"harness": "synthetic-harness-01", "count": 2},
+            {"harness": "synthetic-harness-02", "count": 1},
+            {"harness": "synthetic-harness-03", "count": 1},
+            {"harness": "synthetic-harness-04", "count": 1},
+            {"harness": "synthetic-harness-05", "count": 1},
+            {"harness": "synthetic-harness-06", "count": 1},
+            {"harness": "synthetic-harness-07", "count": 1},
+        ]);
+        assert_eq!(
+            response["value"]["affected"]["chats"]["by_harness"],
+            eight_chats
+        );
+        assert_eq!(response["value"]["affected"]["chats"]["complete"], true);
+        assert_eq!(response["value"]["affected"]["rules"]["count"], 10);
+        assert_eq!(
+            response["value"]["affected"]["rules"]["by_harness"],
+            eight_chats
+        );
+        assert_eq!(
+            response["value"]["affected"]["rules"]["by_group_kind"],
+            json!([
+                {"group_kind": "native", "count": 5},
+                {"group_kind": "prefix", "count": 5}
+            ])
+        );
+        assert_eq!(response["value"]["affected"]["rules"]["complete"], true);
+        assert_eq!(response["value"]["affected"]["complete"], true);
+        assert_eq!(
+            response["value"]["affected"]["schedules"],
+            json!({"count": 1, "enabled": 1, "disabled": 0})
+        );
+        assert_eq!(response["value"]["proposed"]["affected_complete"], true);
+        let text = response.to_string();
+        for marker in &eight_markers {
+            assert!(!text.contains(marker), "leaked {marker}: {text}");
+        }
+
+        let (ten_view, ten_markers) = synthetic_bounded_view(10, 10);
+        let response = synthetic_projection_response(&ten_view);
+        assert_eq!(response["value_complete"], false);
+        assert_eq!(
+            response["value"]["incomplete"],
+            json!(["chat_summary_incomplete", "rule_summary_incomplete"])
+        );
+        assert_eq!(response["value"]["affected"]["chats"]["count"], 10);
+        let first_eight = Value::Array(
+            (0..8)
+                .map(
+                    |index| json!({"harness": format!("synthetic-harness-{index:02}"), "count": 1}),
+                )
+                .collect(),
+        );
+        assert_eq!(
+            response["value"]["affected"]["chats"]["by_harness"],
+            first_eight
+        );
+        assert_eq!(response["value"]["affected"]["chats"]["complete"], false);
+        assert_eq!(response["value"]["affected"]["rules"]["count"], 10);
+        assert_eq!(
+            response["value"]["affected"]["rules"]["by_harness"],
+            first_eight
+        );
+        assert_eq!(
+            response["value"]["affected"]["rules"]["by_group_kind"],
+            json!([
+                {"group_kind": "native", "count": 5},
+                {"group_kind": "prefix", "count": 5}
+            ])
+        );
+        assert_eq!(response["value"]["affected"]["rules"]["complete"], false);
+        assert_eq!(response["value"]["affected"]["complete"], false);
+        assert_eq!(
+            response["value"]["affected"]["schedules"],
+            json!({"count": 1, "enabled": 1, "disabled": 0})
+        );
+        assert_eq!(response["value"]["proposed"]["affected_complete"], false);
+        let text = response.to_string();
+        for marker in &ten_markers {
+            assert!(!text.contains(marker), "leaked {marker}: {text}");
+        }
     }
 }
