@@ -81,6 +81,13 @@ pub const TOOLS: &[&str] = &[
     "plan.update",
     "plan.archive",
     "plan.adopt",
+    "release.create",
+    "release.list",
+    "release.get",
+    "release.update",
+    "release.stage",
+    "release.evidence",
+    "release.readiness",
     "history.search",
     "memory.search",
     "memory.get",
@@ -161,6 +168,8 @@ pub enum ToolErrorCode {
     PlanTaskNotFound,
     PlanTaskClosed,
     PlanFull,
+    ReleaseNotFound,
+    ReleaseConflict,
     AlreadyDecided,
     TooManySecrets,
     InvalidArguments,
@@ -183,7 +192,7 @@ pub enum ToolErrorCode {
 }
 
 impl ToolErrorCode {
-    pub const ALL: [Self; 55] = [
+    pub const ALL: [Self; 57] = [
         Self::UnknownTool,
         Self::SessionNotFound,
         Self::ReadOnlySession,
@@ -224,6 +233,8 @@ impl ToolErrorCode {
         Self::PlanTaskNotFound,
         Self::PlanTaskClosed,
         Self::PlanFull,
+        Self::ReleaseNotFound,
+        Self::ReleaseConflict,
         Self::AlreadyDecided,
         Self::TooManySecrets,
         Self::InvalidArguments,
@@ -283,6 +294,8 @@ impl ToolErrorCode {
             Self::PlanTaskNotFound => "plan_task_not_found",
             Self::PlanTaskClosed => "plan_task_closed",
             Self::PlanFull => "plan_full",
+            Self::ReleaseNotFound => "release_not_found",
+            Self::ReleaseConflict => "release_conflict",
             Self::AlreadyDecided => "already_decided",
             Self::TooManySecrets => "too_many_secrets",
             Self::InvalidArguments => "invalid_arguments",
@@ -349,6 +362,8 @@ impl ToolErrorCode {
             Self::PlanTaskNotFound => "No such task in your plan",
             Self::PlanTaskClosed => "The plan task is done or cancelled",
             Self::PlanFull => "The plan holds too many tasks",
+            Self::ReleaseNotFound => "No such release or verified project",
+            Self::ReleaseConflict => "Release request conflicts with current state",
             Self::AlreadyDecided => "The owner has already answered this request",
             Self::TooManySecrets => "Too many secret requests are already waiting",
             Self::InvalidArguments => "Invalid arguments",
@@ -456,6 +471,10 @@ impl ToolErrorCode {
             Self::PlanTaskNotFound => "Call plan_list to see task numbers.",
             Self::PlanTaskClosed => "Pick an open task from plan_list.",
             Self::PlanFull => "Finish or cancel tasks with plan_update before adding more.",
+            Self::ReleaseNotFound => "Check release_list or ask the owner to confirm the project.",
+            Self::ReleaseConflict => {
+                "Check release_list and plan_list before changing the request."
+            }
             Self::AlreadyDecided => {
                 "The owner's answer stands; wait for its result instead of cancelling."
             }
@@ -629,6 +648,17 @@ pub async fn call(
         "plan.update" => plan::update(context, caller, arguments).await,
         "plan.archive" => plan::archive(context, caller, arguments).await,
         "plan.adopt" => plan::adopt(context, caller, arguments).await,
+        "release.create" => {
+            boxed_tool(|| crate::releases::create(context, caller, arguments)).await
+        }
+        "release.list" => crate::releases::list(context, caller, arguments).await,
+        "release.get" => crate::releases::get(context, caller, arguments).await,
+        "release.update" => {
+            boxed_tool(|| crate::releases::update(context, caller, arguments)).await
+        }
+        "release.stage" => boxed_tool(|| crate::releases::stage(context, caller, arguments)).await,
+        "release.evidence" => crate::releases::evidence(context, caller, arguments).await,
+        "release.readiness" => crate::releases::readiness(context, caller, arguments).await,
         "history.search" => search::search(context, caller, arguments).await,
         "memory.search" => memory::search(context, caller, arguments).await,
         "memory.get" => memory::get(context, caller, arguments).await,

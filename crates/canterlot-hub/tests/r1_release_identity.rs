@@ -1,6 +1,11 @@
 //! Обычная доска без включения в выпуск. Номер и даже заголовок могут совпасть,
 //! поэтому сверяем идентификаторы из ответов хаба, а не только таблицу переноса.
 
+#[path = "r1_release_identity/drafts.rs"]
+mod drafts;
+#[path = "r1_release_identity/linked.rs"]
+mod linked;
+
 use std::time::Duration;
 
 use canterlot_hub::{

@@ -2473,6 +2473,15 @@ pub fn waiting_text(kind: &str, payload: &Value) -> String {
             ),
             None => "Ждёт решения по настройке".into(),
         },
+        "release_change" => match payload
+            .get("after")
+            .and_then(|after| after.get("version"))
+            .and_then(Value::as_str)
+            .filter(|version| !version.trim().is_empty())
+        {
+            Some(version) => format!("Ждёт решения по выпуску: {}", clip(version, 40)),
+            None => "Ждёт решения по выпуску".into(),
+        },
         _ => "Ждёт ответа".into(),
     }
 }

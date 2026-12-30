@@ -15,14 +15,14 @@ export type RequestClientState =
   | 'not_applied'
   | 'closed';
 
-export type RequestKind = 'permission' | 'question' | 'spawn_approval' | 'settings_change' | 'cloud_window';
+export type RequestKind = 'permission' | 'question' | 'spawn_approval' | 'settings_change' | 'cloud_window' | 'release_change';
 
 /** Почему решение повторяется: нет связи или хаб не ответил на запрос. */
 export type RequestRetryReason = 'network' | 'hub';
 
 /** Неизвестный вид запроса остаётся вопросом, одобрение запуска, настройки и облако имеют свои карточки. */
 export function requestKind(raw: unknown): RequestKind {
-  return raw === 'permission' || raw === 'spawn_approval' || raw === 'settings_change' || raw === 'cloud_window' ? raw : 'question';
+  return raw === 'permission' || raw === 'spawn_approval' || raw === 'settings_change' || raw === 'cloud_window' || raw === 'release_change' ? raw : 'question';
 }
 
 export interface RequestItem {
@@ -323,6 +323,24 @@ export class RequestsModel {
         else if (reason === 'unconfirmed') item.state = 'unconfirmed';
         else if (reason === 'expired' || reason === 'declined' || reason === 'card_outdated' || reason === 'conversation_trashed' || reason === 'interrupted') item.state = 'closed';
         else item.state = 'not_applied';
+        return;
+      }
+      if (item.kind === 'release_change') {
+        if (reason === 'allowed' || reason === 'applied') item.state = 'applied';
+        else if (
+          reason === 'release_changed' ||
+          reason === 'setting_changed' ||
+          reason === 'release_closed' ||
+          reason === 'release_authority_lost' ||
+          reason === 'release_not_found' ||
+          reason === 'declined' ||
+          reason === 'expired' ||
+          reason === 'conversation_trashed'
+        ) {
+          item.state = 'closed';
+        } else {
+          item.state = 'not_applied';
+        }
         return;
       }
       if (reason === 'applied') {

@@ -208,6 +208,18 @@ function jobbed(logic: CardLogic<jobs.JobCallData>): CardLogic<jobs.JobCallData>
   return { ...logic, word: (call, data) => (call.state === 'done' ? jobs.jobCallWord(data) : defaultWord(call)) };
 }
 
+function releaseCard(action: string): AnyCard {
+  return card<string>({
+    label: 'Выпуск',
+    icon: family.plan,
+    parse(call) {
+      const version = call.answer?.version ?? call.input.version;
+      return typeof version === 'string' ? version.trim() : '';
+    },
+    summary: (_call, version) => version ? `${action}: ${version}` : action
+  });
+}
+
 const REGISTRY: Record<string, AnyCard> = {
   ...browserCards(),
   ...solidcraftCards(),
@@ -256,6 +268,13 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.plan_list': card(marked(family.plan, toPlan(planList)), PlanListCard),
   'canterlot.plan_adopt': card({ ...planAdopt, icon: family.plan, link: (call, data) => sessionLink(call, data.from) }, PlanAdoptCard),
   'canterlot.plan_archive': card(marked(family.plan, toPlan(planArchive))),
+  'canterlot.release_create': releaseCard('Создание черновика выпуска'),
+  'canterlot.release_list': releaseCard('Список выпусков'),
+  'canterlot.release_get': releaseCard('Состав выпуска'),
+  'canterlot.release_update': releaseCard('Изменение выпуска'),
+  'canterlot.release_stage': releaseCard('Этап выпуска'),
+  'canterlot.release_evidence': releaseCard('Свидетельство выпуска'),
+  'canterlot.release_readiness': releaseCard('Готовность выпуска'),
   'canterlot.job_run': card(marked(family.jobs, jobbed(jobs.jobRun)), JobRunCard),
   'canterlot.job_status': card(marked(family.jobs, jobbed(jobs.jobStatus)), JobRunCard),
   'canterlot.job_cancel': card(marked(family.jobs, jobbed(jobs.jobCancel)), JobRunCard),

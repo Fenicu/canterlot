@@ -101,12 +101,13 @@ enum Action {
     SettingsExpire,
     CloudWindow,
     CloudWindowExpire,
+    ReleaseChange,
     JobResult,
 }
 
 impl Action {
     #[cfg(test)]
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::Event,
         Self::MachineEvent,
         Self::Note,
@@ -124,6 +125,7 @@ impl Action {
         Self::SettingsExpire,
         Self::CloudWindow,
         Self::CloudWindowExpire,
+        Self::ReleaseChange,
         Self::JobResult,
     ];
 
@@ -146,6 +148,7 @@ impl Action {
             "settings_expire" => Some(Self::SettingsExpire),
             "cloud_window" => Some(Self::CloudWindow),
             "cloud_window_expire" => Some(Self::CloudWindowExpire),
+            "release_change" => Some(Self::ReleaseChange),
             "job_result" => Some(Self::JobResult),
             _ => None,
         }
@@ -505,6 +508,9 @@ pub async fn run_in_tx_with_cloud(
         Action::CloudWindowExpire => {
             crate::session_tools::cloud_propose::expire_job(conn, job, subscriber, correlation_id)
                 .await
+        }
+        Action::ReleaseChange => {
+            crate::releases::run_job(conn, job, subscriber, now, correlation_id).await
         }
         Action::Cleanup => {
             let recheck = spawn_runtime.map_or_else(
@@ -1032,6 +1038,11 @@ pub async fn abandon_in_tx(
             .await
             .map(|_| false)
         }
+        Action::ReleaseChange => {
+            crate::releases::abandon_in_tx(conn, conversation, payload, correlation_id)
+                .await
+                .map(|_| false)
+        }
     }
 }
 
@@ -1098,6 +1109,10 @@ mod tests {
                         Action::CloudWindow => "cloud_window",
                         _ => "cloud_window_expire",
                     },
+                    "request_id": Uuid::now_v7(),
+                }),
+                Action::ReleaseChange => json!({
+                    "action": "release_change",
                     "request_id": Uuid::now_v7(),
                 }),
             };

@@ -3,7 +3,7 @@ import { fmt } from '#lib/format/ru.js';
 /** Ожидание дольше порога красит подпись: десять минут — уже повод вмешаться. */
 export const WAIT_WARN_MS = 10 * 60_000;
 
-export type WaitKind = 'permission' | 'question' | 'elicitation' | 'spawn_approval' | 'settings_change' | 'unknown';
+export type WaitKind = 'permission' | 'question' | 'elicitation' | 'spawn_approval' | 'settings_change' | 'release_change' | 'unknown';
 
 export interface WaitFacts {
   kind: WaitKind;
@@ -71,6 +71,7 @@ export function waitFactsFromRequest(kind: string, payload: unknown, createdAt: 
   }
   if (kind === 'spawn_approval') return { kind: 'spawn_approval', createdAt: timeMs(createdAt) };
   if (kind === 'settings_change') return { kind: 'settings_change', createdAt: timeMs(createdAt) };
+  if (kind === 'release_change') return { kind: 'release_change', createdAt: timeMs(createdAt) };
   return { kind: 'question', options: questionOptionCount(payload), createdAt: timeMs(createdAt) };
 }
 
@@ -100,7 +101,7 @@ export function waitFactsFromActivity(activity: {
   const phase = text(ev.phase);
   const summary = text(ev.question);
   const createdAt = timeMs(ev.request_created_at) ?? timeMs(activity.since);
-  if (explicit === 'permission' || explicit === 'question' || explicit === 'elicitation' || explicit === 'spawn_approval' || explicit === 'settings_change') {
+  if (explicit === 'permission' || explicit === 'question' || explicit === 'elicitation' || explicit === 'spawn_approval' || explicit === 'settings_change' || explicit === 'release_change') {
     return {
       kind: explicit,
       tool: text(ev.request_tool) || (explicit === 'permission' ? toolFromSummary(summary) : null),
@@ -152,6 +153,9 @@ export function waitStatusText(facts: WaitFacts, now: number): string {
     case 'settings_change':
       parts.push('Ждёт решения по настройке');
       break;
+    case 'release_change':
+      parts.push('Ждёт решения по выпуску');
+      break;
     default:
       parts.push('Ждёт ответа');
   }
@@ -170,7 +174,9 @@ export function waitHeadText(facts: WaitFacts, now: number): string {
           ? 'Запрос на запуск'
           : facts.kind === 'settings_change'
             ? 'Предложение настройки'
-            : facts.kind === 'permission'
+            : facts.kind === 'release_change'
+              ? 'Выпуск'
+              : facts.kind === 'permission'
             ? 'Запрос разрешения'
             : 'Запрос';
   const age = waitAge(facts, now);

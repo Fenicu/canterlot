@@ -96,6 +96,7 @@ pub mod quota_lifecycle;
 pub mod quota_snapshot;
 pub mod quota_store;
 pub mod quota_turns;
+pub mod releases;
 pub mod reminders;
 pub mod rendition;
 pub mod requests;

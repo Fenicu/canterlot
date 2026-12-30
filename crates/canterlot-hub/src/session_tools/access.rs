@@ -65,7 +65,7 @@ impl Session {
     }
 
     /// Отправитель ограничен, если read_only уже действует или вступит со следующего хода.
-    fn sends_read_only(&self) -> bool {
+    pub(super) fn sends_read_only(&self) -> bool {
         self.permission_mode == READ_ONLY || self.pending_mode.as_deref() == Some(READ_ONLY)
     }
 

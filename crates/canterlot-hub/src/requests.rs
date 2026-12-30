@@ -85,6 +85,7 @@ pub enum RequestKind {
     SpawnApproval,
     SettingsChange,
     CloudWindow,
+    ReleaseChange,
 }
 
 impl RequestKind {
@@ -95,6 +96,7 @@ impl RequestKind {
             Self::SpawnApproval => "spawn_approval",
             Self::SettingsChange => "settings_change",
             Self::CloudWindow => "cloud_window",
+            Self::ReleaseChange => "release_change",
         }
     }
 }
@@ -109,6 +111,7 @@ impl FromStr for RequestKind {
             "spawn_approval" => Ok(Self::SpawnApproval),
             "settings_change" => Ok(Self::SettingsChange),
             "cloud_window" => Ok(Self::CloudWindow),
+            "release_change" => Ok(Self::ReleaseChange),
             other => Err(format!("unknown request kind: {other}")),
         }
     }
@@ -273,7 +276,7 @@ pub async fn save_decision_in_tx(
     // поколение исполнения его не отменяет.
     let conversation_scoped = matches!(
         row.kind,
-        RequestKind::SettingsChange | RequestKind::CloudWindow
+        RequestKind::SettingsChange | RequestKind::CloudWindow | RequestKind::ReleaseChange
     );
 
     // 3. Проверка поколения выполнения
@@ -316,7 +319,7 @@ pub async fn save_decision_in_tx(
     // истечения не должно открывать просроченную карточку повторным решением.
     if matches!(
         row.kind,
-        RequestKind::SettingsChange | RequestKind::CloudWindow
+        RequestKind::SettingsChange | RequestKind::CloudWindow | RequestKind::ReleaseChange
     ) {
         let expires_at: Option<DateTime<Utc>> =
             sqlx::query_scalar("select expires_at from requests where id=$1")
@@ -344,7 +347,10 @@ pub async fn save_decision_in_tx(
     if row.state == RequestState::Open {
         if !matches!(
             row.kind,
-            RequestKind::SpawnApproval | RequestKind::SettingsChange | RequestKind::CloudWindow
+            RequestKind::SpawnApproval
+                | RequestKind::SettingsChange
+                | RequestKind::CloudWindow
+                | RequestKind::ReleaseChange
         ) && crate::go_native_approval::execution_pinned(&mut *tx, row.execution_id).await?
         {
             return Ok(DecisionResult::AlreadyClosed {
@@ -402,6 +408,8 @@ pub async fn save_decision_in_tx(
                 row.id,
             )
             .await?
+        } else if row.kind == RequestKind::ReleaseChange {
+            crate::releases::queue_decision_in_tx(tx, owner_id, conversation_id, row.id).await?
         } else {
             let command_id = Uuid::now_v7();
             let command_payload = json!({
@@ -628,7 +636,7 @@ pub(crate) async fn close_for_ended_execution_in_tx(
     let rows: Vec<(Uuid, String, Option<Uuid>, RequestKind, serde_json::Value)> = sqlx::query_as(
         "select id, state, winner_decision_id, kind, request_payload from requests
          where execution_id = $1 and state in ('open', 'decision_saved', 'decision_transmitting')
-           and kind not in ('settings_change', 'cloud_window')
+           and kind not in ('settings_change', 'cloud_window', 'release_change')
            and not (kind = 'spawn_approval' and state = 'decision_saved')
          order by id for update",
     )
@@ -704,5 +712,5 @@ pub(crate) async fn close_for_ended_execution_in_tx(
 pub(crate) const LIVE_OPEN_REQUESTS: &str = "select count(*) from requests r
      join executions e on e.id = r.execution_id
      where r.conversation_id = $1 and r.state = 'open'
-       and r.kind not in ('spawn_approval', 'settings_change', 'cloud_window')
+       and r.kind not in ('spawn_approval', 'settings_change', 'cloud_window', 'release_change')
        and e.state not in ('stopped', 'failed', 'owner_lost')";

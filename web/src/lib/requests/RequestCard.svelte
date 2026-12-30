@@ -11,6 +11,8 @@
   import { settingsChangeView, settingsOutcome } from './settingsChangeView';
   import CloudWindowCard from './CloudWindowCard.svelte';
   import { cloudOutcome, cloudWindowView } from './cloudWindowView';
+  import ReleaseChangeCard from './ReleaseChangeCard.svelte';
+  import { releaseChangeView, releaseOutcome } from './releaseChangeView';
   import { firstArrival } from './arrival';
   import Button from '#lib/ui/Button.svelte';
   import type { RequestItem } from '#lib/stores/requests.svelte.js';
@@ -49,6 +51,7 @@
     if (request.kind === 'spawn_approval') return 'Одобрение запуска сессии';
     if (request.kind === 'settings_change') return 'Изменение настройки';
     if (request.kind === 'cloud_window') return 'Облачное окно';
+    if (request.kind === 'release_change') return 'Изменение выпуска';
     return 'Вопрос агента';
   });
 
@@ -96,6 +99,14 @@
         return 'отклонено';
       case 'setting_changed':
         return 'настройка изменилась';
+      case 'release_changed':
+        return 'выпуск уже изменился';
+      case 'release_closed':
+        return 'выпуск закрыт';
+      case 'release_authority_lost':
+        return 'нет доступа к выпуску';
+      case 'release_not_found':
+        return 'выпуск не найден';
       case 'expired':
         return 'истекло';
       case 'conversation_trashed':
@@ -124,13 +135,14 @@
   });
 
   const settingsSettled = $derived(
-    (request.kind === 'settings_change' || request.kind === 'cloud_window') &&
+    (request.kind === 'settings_change' || request.kind === 'cloud_window' || request.kind === 'release_change') &&
     (request.state === 'applied' || request.state === 'closed' ||
       request.state === 'not_applied' || request.state === 'unconfirmed')
   );
   const settingsResult = $derived(
     !settingsSettled ? undefined
       : request.kind === 'cloud_window' ? cloudOutcome(request.closedReason)
+        : request.kind === 'release_change' ? releaseOutcome(request.closedReason)
         : settingsOutcome(request.closedReason)
   );
 
@@ -166,6 +178,7 @@
     if (request.kind === 'spawn_approval') return spawnApprovalSummary(spawnApprovalView(payload));
     if (request.kind === 'settings_change') return settingsChangeView(payload).title;
     if (request.kind === 'cloud_window') return cloudWindowView(payload).title;
+    if (request.kind === 'release_change') return releaseChangeView(payload).title;
     const nested = payload.payload as Record<string, unknown> | undefined;
     const first = ((payload.questions ?? nested?.questions) as Array<Record<string, unknown>> | undefined)?.[0];
     return String(first?.text ?? first?.question ?? payload.text ?? payload.question ?? '');
@@ -175,6 +188,7 @@
     const winner = request.winnerDecision as Record<string, unknown> | undefined;
     if (request.kind === 'settings_change') return settingsOutcome(request.closedReason).word;
     if (request.kind === 'cloud_window') return cloudOutcome(request.closedReason).word;
+    if (request.kind === 'release_change') return releaseOutcome(request.closedReason).word;
     if (request.kind === 'permission' || request.kind === 'spawn_approval') {
       if (winner?.behavior === 'allow') return 'Разрешено';
       if (winner?.behavior === 'deny') return 'Отклонено';
@@ -221,9 +235,9 @@
 </script>
 
 {#if request.state === 'applied'}
-  <div class="applied" role="region" aria-labelledby={headingId} data-collapsed={shown ? undefined : 'true'} data-expanded={shown ? 'true' : undefined} data-outcome={request.kind === 'settings_change' ? answerText : undefined} data-tone={settingsResult?.tone}>
+  <div class="applied" role="region" aria-labelledby={headingId} data-collapsed={shown ? undefined : 'true'} data-expanded={shown ? 'true' : undefined} data-outcome={request.kind === 'settings_change' || request.kind === 'release_change' ? answerText : undefined} data-tone={settingsResult?.tone}>
     <h2 class="sr-only" id={headingId}>{heading}</h2>
-    <StepHead name={request.kind === 'permission' ? 'Разрешение' : request.kind === 'spawn_approval' ? 'Запуск сессии' : request.kind === 'settings_change' ? 'Изменение настройки' : request.kind === 'cloud_window' ? 'Облачное окно' : 'Вопрос'} detail={subject} status={answerText} state="answer" open={shown} ontoggle={toggle} />
+    <StepHead name={request.kind === 'permission' ? 'Разрешение' : request.kind === 'spawn_approval' ? 'Запуск сессии' : request.kind === 'settings_change' ? 'Изменение настройки' : request.kind === 'cloud_window' ? 'Облачное окно' : request.kind === 'release_change' ? 'Выпуск' : 'Вопрос'} detail={subject} status={answerText} state="answer" open={shown} ontoggle={toggle} />
     {#if shown}
       <div class="applied-body">
         {#if request.kind === 'permission'}
@@ -234,6 +248,8 @@
           <SettingsChangeCard {request} {onDecision} disabled={true} />
         {:else if request.kind === 'cloud_window'}
           <CloudWindowCard {request} {onDecision} {now} disabled={true} />
+        {:else if request.kind === 'release_change'}
+          <ReleaseChangeCard {request} {onDecision} disabled={true} />
         {:else}
           <QuestionCard {request} {onDecision} {now} disabled={true} readonly />
         {/if}
@@ -284,6 +300,8 @@
       <SettingsChangeCard {request} {onDecision} disabled={request.state !== 'open'} />
     {:else if request.kind === 'cloud_window'}
       <CloudWindowCard {request} {onDecision} {now} disabled={request.state !== 'open'} />
+    {:else if request.kind === 'release_change'}
+      <ReleaseChangeCard {request} {onDecision} disabled={request.state !== 'open'} />
     {:else}
       <QuestionCard {request} {onDecision} {now} disabled={request.state !== 'open'} />
     {/if}

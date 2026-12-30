@@ -57,6 +57,13 @@ enum Command {
         #[command(subcommand)]
         command: BootstrapCommand,
     },
+    /// Допуски к проектам выпусков. Только для владельца установки.
+    Release {
+        #[command(flatten)]
+        config: ConfigArgs,
+        #[command(subcommand)]
+        command: ReleaseCommand,
+    },
     /// Общая память агентов.
     Memory {
         #[command(subcommand)]
@@ -81,6 +88,19 @@ enum BootstrapCommand {
     Secrets(BootstrapArgs),
     /// Классификация установки, конфигурация, миграции и первая установка.
     Run(BootstrapArgs),
+}
+
+#[derive(Subcommand)]
+enum ReleaseCommand {
+    /// Подтвердить происхождение репозитория и допустить разговор к проекту.
+    Bind(canterlot_hub::releases::Binding),
+    /// Окончательно отозвать допуск разговора.
+    Revoke {
+        #[arg(long)]
+        conversation: Uuid,
+        #[arg(long)]
+        project: Uuid,
+    },
 }
 
 #[derive(Subcommand)]
@@ -348,7 +368,7 @@ async fn run(args: Args) -> Result<(), String> {
         Command::Probe(_) | Command::Bootstrap { .. } => {
             unreachable!("handled in main before run")
         }
-        Command::Init(config) | Command::Serve(config) => config,
+        Command::Init(config) | Command::Serve(config) | Command::Release { config, .. } => config,
         Command::Machine { command } => match command {
             MachineCommand::Add { config, .. }
             | MachineCommand::SetCarrier { config, .. }
@@ -479,6 +499,21 @@ async fn run(args: Args) -> Result<(), String> {
             unreachable!("handled before the config is loaded")
         }
         Command::Geoip { .. } => unreachable!("handled before the database is opened"),
+        Command::Release { command, .. } => {
+            use canterlot_hub::releases;
+            let owner = installation::check(&pool, &config.manifest)
+                .await
+                .map_err(|error| error.to_string())?
+                .owner_id;
+            match command {
+                ReleaseCommand::Bind(binding) => releases::bind(&pool, owner, &binding).await,
+                ReleaseCommand::Revoke {
+                    conversation,
+                    project,
+                } => releases::revoke(&pool, owner, conversation, project).await,
+            }
+            .map_err(|error| error.message)?;
+        }
         Command::Memory {
             command: MemoryCommand::Import {
                 bundle, dry_run, ..
