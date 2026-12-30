@@ -235,7 +235,7 @@ pub async fn waiting_timeout_sweep(
         return Ok(0);
     }
     let mut intervals_conn = pool.acquire().await?;
-    let intervals = crate::maintenance::pause_intervals_in_tx(&mut *intervals_conn, now).await?;
+    let intervals = crate::maintenance::pause_intervals_in_tx(&mut intervals_conn, now).await?;
     drop(intervals_conn);
     let mut done = 0;
     for (id, carrier, conversation_id, waiting_since) in rows {

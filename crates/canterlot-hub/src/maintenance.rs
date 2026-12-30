@@ -249,13 +249,25 @@ pub(crate) async fn membership_in_tx(
          union all
          select m.id, 'runner'::text as role, m.remote_admission_generation
            from machines m
-          where m.parent_machine_id = $1 and m.role = 'runner'
-            and case when exists(select 1 from cloud_budget b where b.cloud_machine_id = m.id)
+          where m.role = 'runner'
+            and (
+              (m.parent_machine_id = $1 and (
+                case when exists(select 1 from cloud_budget b where b.cloud_machine_id = m.id)
                      then exists(select 1 from cloud_windows w
                                   where w.state in ('identified', 'ready', 'draining'))
                      else exists(select 1 from machine_credentials c
                                   where c.machine_id = m.id and c.revoked_at is null)
                 end
+                or exists(select 1 from jobs j
+                           where j.machine_id = m.id
+                             and j.state in ('staging','dispatched','waiting_lease',
+                                             'running','collecting','retry_pending'))
+              ))
+              or exists(select 1 from jobs j
+                         where j.carrier_id = $1 and j.machine_id = m.id
+                           and j.state in ('staging','dispatched','waiting_lease',
+                                           'running','collecting','retry_pending'))
+            )
          order by 1, 2",
     )
     .bind(carrier)
@@ -292,7 +304,7 @@ async fn scope_changed_reason_in_tx(
     conn: &mut PgConnection,
     fence: &FenceRow,
 ) -> Result<Option<String>, sqlx::Error> {
-    let Some((installation_id, restore_generation)) = installation_in_tx(&mut *conn).await? else {
+    let Some((installation_id, restore_generation)) = installation_in_tx(conn).await? else {
         return Ok(Some("installation_changed".to_owned()));
     };
     if installation_id != fence.installation_id {
@@ -301,7 +313,7 @@ async fn scope_changed_reason_in_tx(
     if restore_generation != fence.restore_generation {
         return Ok(Some("generation_changed".to_owned()));
     }
-    let members = membership_in_tx(&mut *conn, fence.carrier_id).await?;
+    let members = membership_in_tx(conn, fence.carrier_id).await?;
     if members.is_empty() || scope_digest(&members) != fence.scope_digest {
         return Ok(Some("membership_changed".to_owned()));
     }
@@ -396,12 +408,62 @@ fn parse_handoff(value: &str) -> HandoffState {
     }
 }
 
+async fn staging_resolved(conn: &mut PgConnection, row: &AttemptRow) -> Result<bool, sqlx::Error> {
+    let Some(command_id) = row.command_id else {
+        return Ok(false);
+    };
+    let Some(carrier) = row.carrier_id else {
+        return Ok(false);
+    };
+    let live: Option<(
+        String,
+        Uuid,
+        i32,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    )> = sqlx::query_as(
+        "select kind, machine_id, dispatch_attempt, delivery_state,
+                payload->>'job_id', payload->>'attempt', payload->>'target_machine_id'
+           from commands where id=$1",
+    )
+    .bind(command_id)
+    .fetch_optional(conn)
+    .await?;
+    let Some((kind, machine_id, dispatch_attempt, delivery_state, job_id, attempt, target)) = live
+    else {
+        return Ok(false);
+    };
+    if kind != "stage_source"
+        || machine_id != carrier
+        || Some(dispatch_attempt) != row.command_dispatch_attempt
+        || delivery_state != "completed"
+        || job_id.as_deref() != Some(row.job_id.to_string().as_str())
+        || attempt.as_deref() != Some(row.attempt.to_string().as_str())
+        || target.as_deref() != Some(row.machine_id.to_string().as_str())
+    {
+        return Ok(false);
+    }
+    let started: bool = sqlx::query_scalar(
+        "select exists(select 1 from commands
+                        where kind='start_inplace_job'
+                          and payload->>'job_id'=$1
+                          and (payload->>'attempt')::int=$2)",
+    )
+    .bind(row.job_id.to_string())
+    .bind(row.attempt)
+    .fetch_one(conn)
+    .await?;
+    Ok(!started)
+}
+
 async fn build_view(
     conn: &mut PgConnection,
     fence: &FenceRow,
 ) -> Result<MaintenanceView, sqlx::Error> {
-    let members = member_rows_in_tx(&mut *conn, fence.installation_id, fence.round).await?;
-    let scope_reason = scope_changed_reason_in_tx(&mut *conn, fence).await?;
+    let members = member_rows_in_tx(conn, fence.installation_id, fence.round).await?;
+    let scope_reason = scope_changed_reason_in_tx(conn, fence).await?;
     let rows: Vec<AttemptRow> = sqlx::query_as(
         "select job_id, attempt, machine_id, carrier_id, job_state_snapshot,
                 issue_kind, command_id, command_dispatch_attempt, command_kind,
@@ -421,17 +483,36 @@ async fn build_view(
                 .bind(row.job_id)
                 .fetch_optional(&mut *conn)
                 .await?;
-        let resolved = current.as_ref().is_some_and(|(attempt, state)| {
-            *attempt == row.attempt && State::parse(state).is_some_and(State::is_terminal)
+        let current_job_state = current.as_ref().map(|(_, state)| state.clone());
+        let current_same_attempt = current
+            .as_ref()
+            .is_some_and(|(attempt, _)| *attempt == row.attempt);
+        let terminal_safe = current.as_ref().is_some_and(|(attempt, state)| {
+            *attempt == row.attempt
+                && State::parse(state)
+                    .is_some_and(|state| state.is_terminal() && state != State::Lost)
         });
-        let current_job_state = current.map(|(_, state)| state);
+        let issue = AttemptKind::parse(&row.issue_kind);
+        let resolved = if row.job_state_snapshot == "staging" {
+            if current_same_attempt {
+                staging_resolved(conn, &row).await?
+            } else {
+                false
+            }
+        } else if issue == AttemptKind::Unknown {
+            // Пропавшая или неоднозначная команда не закрывается одним лишь
+            // терминальным состоянием строки задачи.
+            false
+        } else {
+            terminal_safe
+        };
         attempts.push(MaintenanceAttempt {
             job_id: row.job_id,
             attempt: row.attempt,
             machine_id: row.machine_id,
             carrier_id: row.carrier_id,
             job_state_snapshot: row.job_state_snapshot,
-            issue: AttemptKind::parse(&row.issue_kind),
+            issue,
             command_id: row.command_id,
             command_dispatch_attempt: row.command_dispatch_attempt,
             command_kind: row.command_kind,
@@ -487,16 +568,15 @@ pub async fn begin(
     let reason = clean_reason(reason, "maintenance");
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
-            lock_maintenance(&mut *conn).await?;
-            let Some((installation_id, restore_generation)) =
-                installation_in_tx(&mut *conn).await?
+            lock_maintenance(conn).await?;
+            let Some((installation_id, restore_generation)) = installation_in_tx(conn).await?
             else {
                 return Err(MaintenanceError::InstallationMismatch);
             };
             if owner.installation_id != installation_id {
                 return Err(MaintenanceError::InstallationMismatch);
             }
-            if let Some(active) = fetch_active_in_tx(&mut *conn, installation_id).await? {
+            if let Some(active) = fetch_active_in_tx(conn, installation_id).await? {
                 if owner.round != active.round {
                     return Err(if owner.round < active.round {
                         MaintenanceError::StaleRound
@@ -518,10 +598,10 @@ pub async fn begin(
                 if active.carrier_id != owner.carrier_id {
                     return Err(MaintenanceError::ScopeMismatch);
                 }
-                if let Some(reason) = scope_changed_reason_in_tx(&mut *conn, &active).await? {
+                if let Some(reason) = scope_changed_reason_in_tx(conn, &active).await? {
                     return Err(scope_error(&reason));
                 }
-                return Ok(build_view(&mut *conn, &active).await?);
+                return Ok(build_view(conn, &active).await?);
             }
             let max_round: i64 = sqlx::query_scalar(
                 "select coalesce(max(round), 0) from maintenance_fences where installation_id=$1",
@@ -531,7 +611,7 @@ pub async fn begin(
             .await?;
             if owner.round <= max_round {
                 if let Some(existing) =
-                    fetch_fence_in_tx(&mut *conn, installation_id, owner.round).await?
+                    fetch_fence_in_tx(conn, installation_id, owner.round).await?
                 {
                     if existing.operation_id != owner.operation_id {
                         return Err(MaintenanceError::StaleRound);
@@ -560,29 +640,20 @@ pub async fn begin(
                 Some(_) => return Err(MaintenanceError::CarrierNotCarrier),
                 None => return Err(MaintenanceError::CarrierNotFound),
             }
-            // Машинные замки в том же порядке, что у расстановки и диспетчера: снимок
-            // состава и захват работы стабильны относительно выдачи, а строки машин не
-            // берутся сильнее `FOR SHARE`, чтобы не замыкаться с диспетчером.
-            let mut members = Vec::new();
-            let mut stable = false;
-            for _ in 0..8 {
-                members = membership_in_tx(&mut *conn, owner.carrier_id).await?;
-                members.sort_by_key(|member| (member.machine_id, member.role.clone()));
-                for member in &members {
-                    lock_machine(&mut *conn, member.machine_id).await?;
-                }
-                let mut rechecked = membership_in_tx(&mut *conn, owner.carrier_id).await?;
-                rechecked.sort_by_key(|member| (member.machine_id, member.role.clone()));
-                if scope_digest(&members) == scope_digest(&rechecked) {
-                    members = rechecked;
-                    stable = true;
-                    break;
-                }
-                members = rechecked;
+            // Машинные замки берутся один раз по возрастанию ID. Если состав изменился,
+            // пока ждали замки, транзакция закрывается отказом и не добирает новый
+            // (возможно, меньший) ID после уже взятого большего.
+            let mut members = membership_in_tx(conn, owner.carrier_id).await?;
+            members.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            for member in &members {
+                lock_machine(conn, member.machine_id).await?;
             }
-            if !stable {
+            let mut rechecked = membership_in_tx(conn, owner.carrier_id).await?;
+            rechecked.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            if scope_digest(&members) != scope_digest(&rechecked) {
                 return Err(MaintenanceError::MembershipChanged);
             }
+            members = rechecked;
             let digest = scope_digest(&members);
             sqlx::query(
                 "insert into maintenance_fences
@@ -617,11 +688,11 @@ pub async fn begin(
                 .await?;
             }
             let machine_ids: Vec<Uuid> = members.iter().map(|member| member.machine_id).collect();
-            capture_attempts(&mut *conn, installation_id, owner.round, &machine_ids).await?;
-            let fence = fetch_fence_in_tx(&mut *conn, installation_id, owner.round)
+            capture_attempts(conn, installation_id, owner.round, &machine_ids).await?;
+            let fence = fetch_fence_in_tx(conn, installation_id, owner.round)
                 .await?
                 .ok_or(MaintenanceError::NotFound)?;
-            Ok(build_view(&mut *conn, &fence).await?)
+            Ok(build_view(conn, &fence).await?)
         })
     })
     .await
@@ -645,19 +716,28 @@ async fn capture_attempts(
     .fetch_all(&mut *conn)
     .await?;
     for (job_id, attempt, job_state, machine_id, carrier_id) in jobs {
-        let command: Option<(Uuid, String, i32, String, Option<DateTime<Utc>>)> =
+        let mut commands: Vec<(Uuid, String, i32, String, Option<DateTime<Utc>>)> =
             if job_state == "staging" {
-                sqlx::query_as(
-                    "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
-                       from commands
-                      where machine_id=$1 and kind='stage_source'
-                        and payload->>'job_id'=$2
-                      order by created_at desc, id desc limit 1 for share",
-                )
-                .bind(machine_id)
-                .bind(job_id.to_string())
-                .fetch_optional(&mut *conn)
-                .await?
+                match carrier_id {
+                    Some(carrier) => {
+                        sqlx::query_as(
+                            "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
+                               from commands
+                              where machine_id=$1 and kind='stage_source'
+                                and payload->>'job_id'=$2
+                                and payload->>'attempt'=$3
+                                and payload->>'target_machine_id'=$4
+                              order by created_at desc, id desc for share",
+                        )
+                        .bind(carrier)
+                        .bind(job_id.to_string())
+                        .bind(attempt.to_string())
+                        .bind(machine_id.to_string())
+                        .fetch_all(&mut *conn)
+                        .await?
+                    }
+                    None => Vec::new(),
+                }
             } else {
                 sqlx::query_as(
                     "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
@@ -665,14 +745,20 @@ async fn capture_attempts(
                       where machine_id=$1 and kind='start_inplace_job'
                         and payload->>'job_id'=$2
                         and (payload->>'attempt')::int=$3
-                      order by created_at desc, id desc limit 1 for share",
+                      order by created_at desc, id desc for share",
                 )
                 .bind(machine_id)
                 .bind(job_id.to_string())
                 .bind(attempt)
-                .fetch_optional(&mut *conn)
+                .fetch_all(&mut *conn)
                 .await?
             };
+        // Пропавшая или неоднозначная команда — не доказательство; оставляем блокером.
+        let command = if commands.len() == 1 {
+            commands.pop()
+        } else {
+            None
+        };
         let issue = classify_issue(&job_state, command.as_ref());
         sqlx::query(
             "insert into maintenance_fence_attempts
@@ -705,7 +791,13 @@ fn classify_issue(
     command: Option<&(Uuid, String, i32, String, Option<DateTime<Utc>>)>,
 ) -> AttemptKind {
     match job_state {
-        "staging" => AttemptKind::InFlight,
+        "staging" => {
+            if command.is_some() {
+                AttemptKind::InFlight
+            } else {
+                AttemptKind::Unknown
+            }
+        }
         "dispatched" => match command {
             Some((_, _, _, state, claimed)) if state == "pending" && claimed.is_none() => {
                 AttemptKind::PendingUndeliveredStart
@@ -733,7 +825,7 @@ fn classify_issue(
 /// не разрешение объявить передачу завершённой.
 pub async fn inspect(pool: &PgPool) -> Result<Option<MaintenanceView>, MaintenanceError> {
     let mut conn = pool.acquire().await?;
-    let Some((installation_id, _)) = installation_in_tx(&mut *conn).await? else {
+    let Some((installation_id, _)) = installation_in_tx(&mut conn).await? else {
         return Ok(None);
     };
     let fence: Option<FenceRow> = sqlx::query_as(
@@ -749,7 +841,7 @@ pub async fn inspect(pool: &PgPool) -> Result<Option<MaintenanceView>, Maintenan
     .fetch_optional(&mut *conn)
     .await?;
     match fence {
-        Some(fence) => Ok(Some(build_view(&mut *conn, &fence).await?)),
+        Some(fence) => Ok(Some(build_view(&mut conn, &fence).await?)),
         None => Ok(None),
     }
 }
@@ -764,17 +856,15 @@ pub async fn mark_handoff_unknown(
     let owner = owner.clone();
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
-            lock_maintenance(&mut *conn).await?;
-            let Some((installation_id, restore_generation)) =
-                installation_in_tx(&mut *conn).await?
+            lock_maintenance(conn).await?;
+            let Some((installation_id, restore_generation)) = installation_in_tx(conn).await?
             else {
                 return Err(MaintenanceError::InstallationMismatch);
             };
             if owner.installation_id != installation_id {
                 return Err(MaintenanceError::InstallationMismatch);
             }
-            let Some(fence) = fetch_fence_in_tx(&mut *conn, installation_id, owner.round).await?
-            else {
+            let Some(fence) = fetch_fence_in_tx(conn, installation_id, owner.round).await? else {
                 return Err(MaintenanceError::NotFound);
             };
             verify_owner(&fence, &owner)?;
@@ -789,14 +879,14 @@ pub async fn mark_handoff_unknown(
             if locked.is_none() {
                 return Err(MaintenanceError::MembershipChanged);
             }
-            if let Some(reason) = scope_changed_reason_in_tx(&mut *conn, &fence).await? {
+            if let Some(reason) = scope_changed_reason_in_tx(conn, &fence).await? {
                 return Err(scope_error(&reason));
             }
             if fence.state != "held" {
                 return Err(MaintenanceError::StaleRound);
             }
             if fence.handoff == "unknown" {
-                return Ok(build_view(&mut *conn, &fence).await?);
+                return Ok(build_view(conn, &fence).await?);
             }
             sqlx::query(
                 "update maintenance_fences
@@ -808,10 +898,10 @@ pub async fn mark_handoff_unknown(
             .bind(owner.round)
             .execute(&mut *conn)
             .await?;
-            let updated = fetch_fence_in_tx(&mut *conn, installation_id, owner.round)
+            let updated = fetch_fence_in_tx(conn, installation_id, owner.round)
                 .await?
                 .ok_or(MaintenanceError::NotFound)?;
-            Ok(build_view(&mut *conn, &updated).await?)
+            Ok(build_view(conn, &updated).await?)
         })
     })
     .await
@@ -844,17 +934,15 @@ pub async fn abort_pre_handoff(
     let reason = clean_reason(reason, "aborted_before_handoff");
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
-            lock_maintenance(&mut *conn).await?;
-            let Some((installation_id, restore_generation)) =
-                installation_in_tx(&mut *conn).await?
+            lock_maintenance(conn).await?;
+            let Some((installation_id, restore_generation)) = installation_in_tx(conn).await?
             else {
                 return Err(MaintenanceError::InstallationMismatch);
             };
             if owner.installation_id != installation_id {
                 return Err(MaintenanceError::InstallationMismatch);
             }
-            let Some(fence) = fetch_fence_in_tx(&mut *conn, installation_id, owner.round).await?
-            else {
+            let Some(fence) = fetch_fence_in_tx(conn, installation_id, owner.round).await? else {
                 return Err(MaintenanceError::NotFound);
             };
             verify_owner(&fence, &owner)?;
@@ -862,7 +950,7 @@ pub async fn abort_pre_handoff(
                 return Err(MaintenanceError::GenerationChanged);
             }
             if fence.state == "aborted" {
-                return Ok(build_view(&mut *conn, &fence).await?);
+                return Ok(build_view(conn, &fence).await?);
             }
             if fence.handoff == "unknown" {
                 return Err(MaintenanceError::HandoffUnknown);
@@ -875,7 +963,7 @@ pub async fn abort_pre_handoff(
             if locked.is_none() {
                 return Err(MaintenanceError::MembershipChanged);
             }
-            if let Some(reason) = scope_changed_reason_in_tx(&mut *conn, &fence).await? {
+            if let Some(reason) = scope_changed_reason_in_tx(conn, &fence).await? {
                 return Err(scope_error(&reason));
             }
             sqlx::query(
@@ -889,7 +977,7 @@ pub async fn abort_pre_handoff(
             .bind(&reason)
             .execute(&mut *conn)
             .await?;
-            let members = member_rows_in_tx(&mut *conn, installation_id, owner.round).await?;
+            let members = member_rows_in_tx(conn, installation_id, owner.round).await?;
             for member in &members {
                 sqlx::query("select pg_notify('canterlot_outbox', $1)")
                     .bind(member.machine_id.to_string())
@@ -900,10 +988,10 @@ pub async fn abort_pre_handoff(
                 .bind(fence.carrier_id.to_string())
                 .execute(&mut *conn)
                 .await?;
-            let updated = fetch_fence_in_tx(&mut *conn, installation_id, owner.round)
+            let updated = fetch_fence_in_tx(conn, installation_id, owner.round)
                 .await?
                 .ok_or(MaintenanceError::NotFound)?;
-            Ok(build_view(&mut *conn, &updated).await?)
+            Ok(build_view(conn, &updated).await?)
         })
     })
     .await
@@ -943,7 +1031,7 @@ pub(crate) async fn active_block_in_tx(
     let Some(fence) = fence else {
         return Ok(None);
     };
-    let reason = match scope_changed_reason_in_tx(&mut *conn, &fence).await? {
+    let reason = match scope_changed_reason_in_tx(conn, &fence).await? {
         Some(reason) => reason,
         None => fence.reason.clone(),
     };

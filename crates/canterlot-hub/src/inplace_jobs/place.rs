@@ -371,6 +371,15 @@ async fn demand_for(
     now: DateTime<Utc>,
     lock: bool,
 ) -> Result<crate::cloud::budget::CloudDemand, sqlx::Error> {
+    if lock {
+        lock_machine(conn, carrier).await?;
+    }
+    if crate::maintenance::active_block_in_tx(conn, carrier)
+        .await?
+        .is_some()
+    {
+        return Ok(crate::cloud::budget::CloudDemand::default());
+    }
     let mut all = candidates(conn, carrier).await?;
     order(&mut all, Some(cloud));
     let env = Env {
@@ -688,7 +697,7 @@ pub async fn bind_explicit_in_tx(
     target: Uuid,
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    if let Some(block) = crate::maintenance::active_block_in_tx(&mut *conn, target).await? {
+    if let Some(block) = crate::maintenance::active_block_in_tx(conn, target).await? {
         tracing::info!(
             kind = "job_bind_held",
             carrier_id = %carrier,
@@ -788,7 +797,7 @@ pub async fn place_waiting_in_tx(
         return Ok(0);
     }
     let mut all = lock_candidates(conn, carrier).await?;
-    if let Some(block) = crate::maintenance::active_block_in_tx(&mut *conn, carrier).await? {
+    if let Some(block) = crate::maintenance::active_block_in_tx(conn, carrier).await? {
         tracing::info!(
             kind = "job_place_held",
             carrier_id = %carrier,
@@ -834,7 +843,7 @@ pub async fn place_waiting_in_tx(
         };
         if let Verdict::Place(index) = decide(conn, &env, &job, job_hold).await? {
             let target = all[index].id;
-            if let Some(block) = crate::maintenance::active_block_in_tx(&mut *conn, target).await? {
+            if let Some(block) = crate::maintenance::active_block_in_tx(conn, target).await? {
                 tracing::info!(
                     kind = "job_place_target_held",
                     carrier_id = %carrier,

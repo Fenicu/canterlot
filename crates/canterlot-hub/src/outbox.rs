@@ -1307,7 +1307,6 @@ async fn claim_for_send_inner(
                 return Ok(None);
             }
             let kind = locked.kind;
-            let first_claim = locked.claimed_at.is_none();
             if wake_delivery(&kind)
                 && wake_target(conn, id).await?.is_some_and(|target| target.revoked)
             {
@@ -1319,9 +1318,8 @@ async fn claim_for_send_inner(
             let execution_generation = locked.execution_generation;
             let payload = locked.payload;
             if kind == "start_inplace_job"
-                && first_claim
                 && let Some(block) =
-                    crate::maintenance::active_block_in_tx(&mut *conn, machine_id).await?
+                    crate::maintenance::active_block_in_tx(conn, machine_id).await?
             {
                 tracing::info!(
                     kind = "maintenance_start_withheld",

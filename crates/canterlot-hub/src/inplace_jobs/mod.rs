@@ -997,7 +997,7 @@ pub async fn dispatch_machine_in_tx(
     correlation_id: Uuid,
 ) -> Result<usize, sqlx::Error> {
     lock_machine(conn, machine_id).await?;
-    if let Some(block) = crate::maintenance::active_block_in_tx(&mut *conn, machine_id).await? {
+    if let Some(block) = crate::maintenance::active_block_in_tx(conn, machine_id).await? {
         tracing::info!(
             kind = "job_dispatch_held",
             machine_id = %machine_id,
