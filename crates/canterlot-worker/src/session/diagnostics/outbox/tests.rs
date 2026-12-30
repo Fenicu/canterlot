@@ -18,6 +18,23 @@ fn reopening_an_idle_worker_retires_expired_facts_on_disk() {
     assert_eq!(reopened.facts[0].observed_at_ms, now);
 }
 #[test]
+fn expired_pending_conserves_sequence_and_losses_without_reusing_stale_origin() {
+    let a = Uuid::now_v7();
+    let b = Uuid::now_v7();
+    let mut store = Outbox::new(Uuid::now_v7(), Uuid::now_v7());
+    store.lost = 2;
+    store.record(a, DiagnosticCode::JournalRefused, 7, 1);
+    let first = store.prepare(a).unwrap();
+    assert!(store.expire());
+    let gap = store.prepare(b).unwrap();
+    assert_eq!(gap.seq, first.seq);
+    assert_eq!(gap.code(), DiagnosticCode::Gap);
+    assert_eq!(gap.origin, b.to_string());
+    assert_eq!(gap.lost, 9);
+    assert!(!store.expire());
+}
+
+#[test]
 fn ack_from_replaced_link_does_not_consume_current_batch() {
     let mut store = Outbox::new(Uuid::now_v7(), Uuid::now_v7());
     let a = Uuid::now_v7();

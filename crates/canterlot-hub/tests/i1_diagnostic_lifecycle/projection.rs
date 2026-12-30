@@ -168,6 +168,14 @@ async fn startup_uncertainty_invalidates_old_sample_without_a_live_disconnect() 
         "fixture sample must be fresh before restart"
     );
     let previous_disconnect = disconnected(&pool, seed.machine_id).await;
+    assert_eq!(
+        wire::count(
+            &pool,
+            "select count(*) from diagnostic_episodes where closed_at is null"
+        )
+        .await,
+        1
+    );
 
     // Убиваем собственный процесс при открытом Control: старый хаб не
     // наблюдает живого обрыва. Второй процесс читает те же устойчивые факты.
@@ -193,6 +201,8 @@ async fn startup_uncertainty_invalidates_old_sample_without_a_live_disconnect() 
     let new_peer = profile.connect_pilot(&seed, journal).await;
     projected(&mut notices, &pool, seed.machine_id, "degraded").await;
     let before_probe = view(&client, seed.machine_id).await;
+    assert_eq!(wire::count(&pool,"select count(*) from diagnostic_episodes where coverage_lost_at is not null and closed_at is null and close_reason is null").await,1);
+    assert_eq!(wire::count(&pool,"select count(*) from diagnostic_episodes where coverage_lost_at is null and closed_at is null").await,1);
     let guard_stale = {
         let mut connection = pool.acquire().await.unwrap();
         guard::check_in_tx(

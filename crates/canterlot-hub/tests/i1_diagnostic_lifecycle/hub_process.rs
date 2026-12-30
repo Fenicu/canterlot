@@ -167,7 +167,10 @@ started_file = "started"
                     cj_journal_id: journal.to_string(),
                     protocol_version: 1,
                     stream_kind: StreamKind::Control as i32,
-                    optional_capabilities: vec!["pilot_v1".into()],
+                    optional_capabilities: vec![
+                        "pilot_v1".into(),
+                        canterlot_proto::diagnostics::CAPABILITY.into(),
+                    ],
                     ..Default::default()
                 })),
             })
@@ -187,7 +190,10 @@ started_file = "started"
             else {
                 panic!("test hub did not accept the synthetic peer");
             };
-            assert_eq!(hello.capabilities, ["pilot_v1"]);
+            assert_eq!(
+                hello.capabilities,
+                ["pilot_v1", canterlot_proto::diagnostics::CAPABILITY]
+            );
             (tx, down)
         })
         .await
