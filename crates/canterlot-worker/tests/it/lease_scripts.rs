@@ -4,7 +4,7 @@
 
 use std::{
     io::{BufRead, BufReader, Read, Write},
-    os::unix::{fs::PermissionsExt, process::CommandExt},
+    os::unix::{ffi::OsStrExt, fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
@@ -352,6 +352,30 @@ impl ChildGuard {
     }
 }
 
+impl ChildGuard {
+    fn assert_running_with(&self, root: &Path, args: &[&str]) {
+        let pid = self.pid();
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline"))
+            .unwrap_or_else(|error| panic!("process {pid} disappeared: {error}"));
+        assert_eq!(
+            cmdline,
+            expected_cmdline(root, args),
+            "process {pid} has unexpected cmdline"
+        );
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+            .unwrap_or_else(|error| panic!("process {pid} disappeared: {error}"));
+        let tail = stat
+            .rsplit_once(')')
+            .map(|(_, rest)| rest)
+            .unwrap_or_else(|| panic!("process {pid} has invalid stat: {stat}"));
+        let state = tail.split_whitespace().next().unwrap_or("");
+        assert!(
+            !matches!(state, "Z" | "X"),
+            "process {pid} is no longer live (state {state})"
+        );
+    }
+}
+
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -359,17 +383,53 @@ impl Drop for ChildGuard {
     }
 }
 
-fn alive_with_argv1(root: &Path, argv1: &str) -> ChildGuard {
-    let argv0 = root.join("opt/canterlot/releases/test/bin/canterlot-worker");
-    let child = Command::new("yes")
-        .arg0(argv0)
-        .arg(argv1)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
+fn long_lived_worker_path(root: &Path) -> PathBuf {
+    root.join("opt/canterlot/releases/test/bin/canterlot-worker")
+}
+
+/// Готовит живой процесс с точной командной строкой: `/bin/sh` читает скрипт,
+/// названный по args[0], и ждёт строку в stdin, оставаясь тем же pid.
+fn alive_with_args(root: &Path, args: &[&str]) -> ChildGuard {
+    let argv0 = long_lived_worker_path(root);
+    if !argv0.exists() {
+        std::fs::create_dir_all(argv0.parent().unwrap()).unwrap();
+        std::fs::write(&argv0, b"").unwrap();
+    }
+    let script = root.join(args[0]);
+    if !script.exists() {
+        std::fs::write(&script, "echo ready\nread -r done\n").unwrap();
+    }
+    let mut command = Command::new("/bin/sh");
+    command
+        .arg0(&argv0)
+        .current_dir(root)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = command.spawn().unwrap();
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
         .unwrap();
-    ChildGuard(child)
+    assert_eq!(line.trim(), "ready");
+    let guard = ChildGuard(child);
+    guard.assert_running_with(root, args);
+    guard
+}
+
+fn alive_with_argv1(root: &Path, argv1: &str) -> ChildGuard {
+    alive_with_args(root, &[argv1])
+}
+
+fn expected_cmdline(root: &Path, args: &[&str]) -> Vec<u8> {
+    let mut bytes = long_lived_worker_path(root).as_os_str().as_bytes().to_vec();
+    for arg in args {
+        bytes.push(0);
+        bytes.extend_from_slice(arg.as_bytes());
+    }
+    bytes.push(0);
+    bytes
 }
 
 fn worker_activity(root: &Path) -> (Option<i32>, String) {
@@ -398,6 +458,7 @@ fn job_shim_is_reported_as_worker_activity() {
     let root = tempfile::tempdir().unwrap();
     let shim = alive_with_argv1(root.path(), "job-shim");
     let (code, output) = worker_activity(root.path());
+    shim.assert_running_with(root.path(), &["job-shim"]);
     assert_eq!(code, Some(0), "job-shim was not reported: {output}");
     assert!(output.contains(&shim.pid().to_string()), "{output}");
     assert!(output.contains("job-shim"), "{output}");
@@ -410,6 +471,7 @@ fn standalone_lease_wrapper_is_reported_as_worker_activity() {
     let root = tempfile::tempdir().unwrap();
     let lease = alive_with_argv1(root.path(), "lease");
     let (code, output) = worker_activity(root.path());
+    lease.assert_running_with(root.path(), &["lease"]);
     assert_eq!(
         code,
         Some(0),
@@ -421,29 +483,14 @@ fn standalone_lease_wrapper_is_reported_as_worker_activity() {
     );
 }
 
-fn alive_with_args(root: &Path, args: &[&str]) -> ChildGuard {
-    let argv0 = root.join("opt/canterlot/releases/test/bin/canterlot-worker");
-    let mut command = Command::new("yes");
-    command
-        .arg0(argv0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    for arg in args {
-        command.arg(arg);
-    }
-    ChildGuard(command.spawn().unwrap())
-}
-
 /// Фактический синтаксис обёртки `canterlot-worker lease run ...` под корнем воркера — занятость.
 #[test]
 fn lease_run_wrapper_under_root_is_reported_as_worker_activity() {
     let root = tempfile::tempdir().unwrap();
-    let lease = alive_with_args(
-        root.path(),
-        &["lease", "run", "--kind", "build", "--", "true"],
-    );
+    let args = ["lease", "run", "--kind", "build", "--", "true"];
+    let lease = alive_with_args(root.path(), &args);
     let (code, output) = worker_activity(root.path());
+    lease.assert_running_with(root.path(), &args);
     assert_eq!(
         code,
         Some(0),
@@ -460,10 +507,16 @@ fn lease_run_wrapper_under_root_is_reported_as_worker_activity() {
 fn lease_wrapper_elsewhere_and_decoys_are_not_worker_activity() {
     let root = tempfile::tempdir().unwrap();
     let other = tempfile::tempdir().unwrap();
-    let _foreign = alive_with_args(other.path(), &["lease", "run", "--kind", "build"]);
-    let _status = alive_with_args(root.path(), &["lease", "status"]);
-    let _decoy = alive_with_args(root.path(), &["run", "--label", "lease"]);
+    let foreign_args = ["lease", "run", "--kind", "build"];
+    let status_args = ["lease", "status"];
+    let decoy_args = ["run", "--label", "lease"];
+    let foreign = alive_with_args(other.path(), &foreign_args);
+    let status = alive_with_args(root.path(), &status_args);
+    let decoy = alive_with_args(root.path(), &decoy_args);
     let (code, output) = worker_activity(root.path());
+    foreign.assert_running_with(other.path(), &foreign_args);
+    status.assert_running_with(root.path(), &status_args);
+    decoy.assert_running_with(root.path(), &decoy_args);
     assert_eq!(code, Some(1), "unexpected activity: {output}");
     assert!(output.is_empty(), "{output}");
 }
