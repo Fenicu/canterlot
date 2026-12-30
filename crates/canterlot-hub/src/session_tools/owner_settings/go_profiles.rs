@@ -2,6 +2,8 @@
 //! владельцу аккаунты, источники, потребители, окна, сохранённые права и
 //! сохранённые нативные разрешения. Только чтение в снимке вызывающего.
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use canterlot_proto::limits::valid_account;
 use chrono::SecondsFormat;
 use serde_json::Map;
@@ -10,11 +12,13 @@ use uuid::Uuid;
 
 use super::*;
 use crate::{
-    go_native_approval::owner::StoredNativeProfile,
+    go_native_approval::choices::{GoNativeChoice, GoNativeChoiceStatus},
+    go_native_approval::owner::{LiveNativePair, LivePairStatus, StoredNativeProfile},
     go_sources::{
         self, GoAccountBlockerView, GoAccountEvidenceView, GoAccountView, GoAccountWindowsView,
         GoPairLifecycleMode, GoPollFailureView, GoSourcesError, GoWindowStatusView, GoWindowView,
     },
+    session::CAPABILITY_GO_NATIVE_CATALOG_V1,
 };
 
 const TITLE: &str = "Профили и выбор Go";
@@ -33,8 +37,220 @@ fn parse_time(text: &str) -> Option<DateTime<Utc>> {
         .map(|at| at.with_timezone(&Utc))
 }
 
+fn live_status_value(reason: Option<&str>) -> Value {
+    match reason {
+        Some(reason) => json!({"known": false, "reason": reason}),
+        None => json!({"known": true, "reason": null}),
+    }
+}
+
+fn paid_readiness_value(live_reason: Option<&str>) -> Value {
+    json!({
+        "known": false,
+        "reason": live_reason.unwrap_or("paid_readiness_not_established"),
+    })
+}
+
+#[cfg(test)]
 fn native_live() -> Value {
-    json!({"known": false, "reason": "release_gate_unavailable"})
+    live_status_value(Some("release_gate_unavailable"))
+}
+
+const CHOICE_STATUS_KEYS: [&str; 6] = [
+    "unsupported",
+    "source_unavailable",
+    "unapproved",
+    "awaiting_measurement",
+    "measured",
+    "known_free",
+];
+
+fn choice_status_key(status: GoNativeChoiceStatus) -> &'static str {
+    match status {
+        GoNativeChoiceStatus::Unsupported => "unsupported",
+        GoNativeChoiceStatus::SourceUnavailable => "source_unavailable",
+        GoNativeChoiceStatus::Unapproved => "unapproved",
+        GoNativeChoiceStatus::AwaitingMeasurement => "awaiting_measurement",
+        GoNativeChoiceStatus::Measured => "measured",
+        GoNativeChoiceStatus::KnownFree => "known_free",
+    }
+}
+
+struct LiveContextSnapshot {
+    digest: String,
+    machines: BTreeMap<Uuid, bool>,
+}
+
+fn live_context_snapshot(
+    context: &ToolContext,
+    owner_machines: &BTreeSet<Uuid>,
+    owner: Uuid,
+    restore: Uuid,
+) -> LiveContextSnapshot {
+    let mut machines: Vec<Uuid> = context
+        .registry
+        .machines_with_capability(CAPABILITY_GO_NATIVE_CATALOG_V1)
+        .into_iter()
+        .filter(|machine| owner_machines.contains(machine))
+        .collect();
+    machines.sort_unstable();
+    let mut details = Vec::with_capacity(machines.len());
+    let mut live_machines = BTreeMap::new();
+    for machine in machines {
+        let connection = context.registry.connection_id(machine);
+        let snapshot = connection.and_then(|control| {
+            context
+                .registry
+                .native_catalog_snapshot(owner, machine, control, restore)
+                .map(|snapshot| (control, snapshot))
+        });
+        match snapshot {
+            Some((control, snapshot)) => {
+                details.push(json!({
+                    "machine": machine,
+                    "connection": control,
+                    "incarnation": snapshot.incarnation,
+                    "report_generation": snapshot.report_generation,
+                }));
+                live_machines.insert(machine, true);
+            }
+            None => {
+                details.push(json!({"machine": machine, "connection": connection}));
+                live_machines.insert(machine, false);
+            }
+        }
+    }
+    LiveContextSnapshot {
+        digest: items_fingerprint(&[Value::Array(details)]),
+        machines: live_machines,
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LiveMode {
+    Unknown {
+        reason: &'static str,
+        context_restore: Option<Uuid>,
+    },
+    Live {
+        restore: Uuid,
+    },
+}
+
+struct LiveProjection<'a> {
+    reason: Option<&'static str>,
+    pairs: &'a [LiveNativePair],
+    choices: &'a [GoNativeChoice],
+    machines: Option<&'a BTreeMap<Uuid, bool>>,
+}
+
+fn profile_live(profile: &StoredNativeProfile, live: &LiveProjection<'_>) -> Value {
+    if let Some(reason) = live.reason {
+        return json!({
+            "known": false,
+            "preview_available": null,
+            "reason": reason,
+        });
+    }
+    let matches: Vec<&LiveNativePair> = live
+        .pairs
+        .iter()
+        .filter(|pair| {
+            pair.machine_id == profile.machine_id
+                && pair.harness == profile.harness
+                && pair.profile == profile.profile
+                && pair.usage_source == profile.usage_source
+                && pair.generation == profile.generation
+                && pair.account_revision == profile.account_revision
+                && pair.source_profile_id == profile.source_profile_id
+                && pair.source_binding_revision == profile.source_binding_revision
+                && pair.state == profile.state
+        })
+        .collect();
+    match matches.as_slice() {
+        [pair] => match pair.live {
+            LivePairStatus::Available => json!({
+                "known": true,
+                "preview_available": true,
+                "reason": null,
+            }),
+            LivePairStatus::Unavailable(reason) => json!({
+                "known": true,
+                "preview_available": false,
+                "reason": reason,
+            }),
+            LivePairStatus::Unknown(reason) => json!({
+                "known": false,
+                "preview_available": null,
+                "reason": reason,
+            }),
+        },
+        [] => json!({
+            "known": false,
+            "preview_available": null,
+            "reason": "live_profile_unavailable",
+        }),
+        _ => json!({
+            "known": false,
+            "preview_available": null,
+            "reason": "live_profile_ambiguous",
+        }),
+    }
+}
+
+fn choice_status_value(
+    account: &str,
+    machines: &BTreeSet<Uuid>,
+    live: &LiveProjection<'_>,
+) -> Value {
+    if let Some(reason) = live.reason {
+        return json!({"known": false, "reason": reason});
+    }
+    let Some(live_machines) = live.machines else {
+        return json!({"known": false, "reason": "live_catalog_unavailable"});
+    };
+    if machines
+        .iter()
+        .any(|machine| !live_machines.get(machine).copied().unwrap_or(false))
+    {
+        return json!({"known": false, "reason": "live_catalog_unavailable"});
+    }
+    let mut entries: BTreeMap<&'static str, u64> =
+        CHOICE_STATUS_KEYS.iter().map(|key| (*key, 0)).collect();
+    let mut models: BTreeMap<&'static str, BTreeSet<(Uuid, String, String)>> = CHOICE_STATUS_KEYS
+        .iter()
+        .map(|key| (*key, BTreeSet::new()))
+        .collect();
+    let mut all_models: BTreeSet<(Uuid, String, String)> = BTreeSet::new();
+    for choice in live.choices.iter().filter(|choice| choice.label == account) {
+        let key = choice_status_key(choice.status);
+        *entries.entry(key).or_insert(0) += 1;
+        let model = (
+            choice.machine_id,
+            choice.harness.clone(),
+            choice.model.clone(),
+        );
+        models.entry(key).or_default().insert(model.clone());
+        all_models.insert(model);
+    }
+    let entries_json: Map<String, Value> = entries
+        .iter()
+        .map(|(key, count)| ((*key).to_owned(), json!(count)))
+        .collect();
+    let models_json: Map<String, Value> = models
+        .iter()
+        .map(|(key, set)| ((*key).to_owned(), json!(set.len())))
+        .collect();
+    let entries_total: u64 = entries.values().sum();
+    let models_total = all_models.len();
+    json!({
+        "known": true,
+        "reason": null,
+        "entries": entries_json,
+        "models": models_json,
+        "entries_total": entries_total,
+        "models_total": models_total,
+    })
 }
 
 fn path_like(value: &str) -> bool {
@@ -249,6 +465,7 @@ fn profile_for(
 fn project_account(
     account: &GoAccountView,
     native: &[StoredNativeProfile],
+    live: &LiveProjection<'_>,
     now: DateTime<Utc>,
     limits: &LimitsConfig,
 ) -> Value {
@@ -341,8 +558,9 @@ fn project_account(
                     "delegate_auto_allowed": profile.delegate_auto_allowed,
                     "delegation_revision": profile.delegation_revision,
                     "auto_revision": profile.auto_revision,
-                    "live": native_live(),
+                    "live": live_status_value(live.reason),
                 },
+                "live": profile_live(profile, live),
             })
         })
         .collect();
@@ -382,6 +600,26 @@ fn project_account(
         "legacy_scopes": legacy_scopes.len(),
         "blockers": blockers.len(),
     });
+    let mut account_machines = BTreeSet::new();
+    for source in &account.sources {
+        account_machines.insert(source.machine_id);
+    }
+    for consumer in &account.consumers {
+        account_machines.insert(consumer.machine_id);
+    }
+    for scope in &account.legacy_scopes {
+        account_machines.insert(scope.machine_id);
+    }
+    if let Some(machine) = account.lifecycle.polling_machine_id {
+        account_machines.insert(machine);
+    }
+    for profile in native
+        .iter()
+        .filter(|profile| profile.usage_source == account.account)
+    {
+        account_machines.insert(profile.machine_id);
+    }
+    let choice_status = choice_status_value(&account.account, &account_machines, live);
 
     json!({
         "account": account.account,
@@ -392,7 +630,8 @@ fn project_account(
             "observed_at": poll.started_at,
             "age_seconds": age_seconds,
         },
-        "paid_readiness": native_live(),
+        "paid_readiness": paid_readiness_value(live.reason),
+        "choice_status": choice_status,
         "managed_permissions": {
             "auto_enabled": account.permissions.auto_enabled,
             "delegates_allowed": account.permissions.delegates_allowed,
@@ -471,7 +710,7 @@ fn stable_account(mut detail: Value) -> Value {
     detail
 }
 
-fn summary_from(detail: &Value) -> Value {
+fn summary_from(detail: &Value, native_live_status: &Value) -> Value {
     let mut blocker_codes: Vec<String> = detail["blockers"]
         .as_array()
         .into_iter()
@@ -499,12 +738,32 @@ fn summary_from(detail: &Value) -> Value {
             .filter(|profile| profile["native_grants"][flag] == json!(true))
             .count()
     };
+    let mut available = 0_u64;
+    let mut unavailable = 0_u64;
+    let mut unknown = 0_u64;
+    for profile in profiles {
+        let live = &profile["live"];
+        if live["known"] == json!(false) {
+            unknown += 1;
+        } else if live["preview_available"] == json!(true) {
+            available += 1;
+        } else {
+            unavailable += 1;
+        }
+    }
+    let live_profiles = json!({
+        "available": available,
+        "unavailable": unavailable,
+        "unknown": unknown,
+    });
     json!({
         "account": detail["account"],
         "status": detail["status"],
         "evidence": detail["evidence"],
         "measurement": detail["measurement"],
         "paid_readiness": detail["paid_readiness"],
+        "choice_status": detail["choice_status"],
+        "live_profiles": live_profiles,
         "managed_permissions": detail["managed_permissions"],
         "native_grants": {
             "profiles": detail["totals"]["profiles"],
@@ -512,7 +771,7 @@ fn summary_from(detail: &Value) -> Value {
             "delegates_allowed": count_flag("delegates_allowed"),
             "owner_auto_allowed": count_flag("owner_auto_allowed"),
             "delegate_auto_allowed": count_flag("delegate_auto_allowed"),
-            "live": native_live(),
+            "live": native_live_status,
         },
         "lifecycle": {
             "mode": detail["lifecycle"]["mode"],
@@ -588,18 +847,22 @@ fn capped_detail(full: &Value, caps: Caps) -> Value {
     out
 }
 
-fn detail_answer(now: DateTime<Utc>, detail: Value) -> Value {
+fn detail_answer(now: DateTime<Utc>, detail: Value, native_live_status: &Value) -> Value {
     let complete = detail["incomplete"].as_array().is_some_and(Vec::is_empty);
     let mut answer = base_response(now);
     answer["value"] = json!({
         "account": detail,
-        "native_live": native_live(),
+        "native_live": native_live_status,
     });
     answer["value_complete"] = json!(complete);
     answer
 }
 
-fn render_detail_answer(now: DateTime<Utc>, full: &Value) -> Result<Value, ToolError> {
+fn render_detail_answer(
+    now: DateTime<Utc>,
+    full: &Value,
+    native_live_status: &Value,
+) -> Result<Value, ToolError> {
     let mut caps = Caps {
         sources: 16,
         consumers: 32,
@@ -609,7 +872,7 @@ fn render_detail_answer(now: DateTime<Utc>, full: &Value) -> Result<Value, ToolE
     };
     loop {
         let detail = capped_detail(full, caps);
-        let answer = detail_answer(now, detail);
+        let answer = detail_answer(now, detail, native_live_status);
         if wire_len(&answer)? <= MAX_SETTINGS_PAGE_BYTES {
             return Ok(answer);
         }
@@ -645,7 +908,7 @@ fn render_detail_answer(now: DateTime<Utc>, full: &Value) -> Result<Value, ToolE
     flags.sort();
     flags.dedup();
     fallback["incomplete"] = json!(flags);
-    let answer = detail_answer(now, fallback);
+    let answer = detail_answer(now, fallback, native_live_status);
     if wire_len(&answer)? <= MAX_SETTINGS_PAGE_BYTES {
         return Ok(answer);
     }
@@ -664,7 +927,7 @@ fn render_detail_answer(now: DateTime<Utc>, full: &Value) -> Result<Value, ToolE
         "incomplete": ["detail_too_large"],
         "totals": full["totals"],
     });
-    let answer = detail_answer(now, compact);
+    let answer = detail_answer(now, compact, native_live_status);
     if wire_len(&answer)? <= MAX_SETTINGS_PAGE_BYTES {
         return Ok(answer);
     }
@@ -672,7 +935,7 @@ fn render_detail_answer(now: DateTime<Utc>, full: &Value) -> Result<Value, ToolE
         "account": full["account"],
         "incomplete": ["detail_too_large"],
     });
-    let answer = detail_answer(now, minimal);
+    let answer = detail_answer(now, minimal, native_live_status);
     if wire_len(&answer)? <= MAX_SETTINGS_PAGE_BYTES {
         Ok(answer)
     } else {
@@ -723,11 +986,12 @@ fn list_response(
     total: usize,
     has_more: bool,
     next_cursor: Value,
+    native_live_status: &Value,
 ) -> Value {
     let mut answer = base_response(now);
     answer["value"] = json!({
         "accounts": items,
-        "native_live": native_live(),
+        "native_live": native_live_status,
         "incomplete": [],
     });
     answer["value_complete"] = json!(!has_more);
@@ -747,11 +1011,12 @@ fn too_large_page(
     limit: usize,
     total: usize,
     serialized_bytes: usize,
+    native_live_status: &Value,
 ) -> Value {
     let mut answer = base_response(now);
     answer["value"] = json!({
         "accounts": [],
-        "native_live": native_live(),
+        "native_live": native_live_status,
         "incomplete": ["page_too_large"],
         "too_large": {
             "serialized_bytes": serialized_bytes,
@@ -777,11 +1042,29 @@ fn map_inventory_error(error: GoSourcesError) -> ToolError {
     }
 }
 
+fn owner_machine_ids(conn: &mut PgConnection, owner: Uuid) -> Result<BTreeSet<Uuid>, sqlx::Error> {
+    Ok(
+        sqlx::query_scalar("select id from machines where owner_id=$1")
+            .bind(owner)
+            .fetch_all(&mut *conn)
+            .await?
+            .into_iter()
+            .collect(),
+    )
+}
+
+fn map_approval_error(error: crate::go_native_approval::ApprovalError) -> ToolError {
+    match error {
+        crate::go_native_approval::ApprovalError::Db(error) => error.into(),
+    }
+}
+
 pub(super) async fn read_go_profiles(
     context: &ToolContext,
     caller: &Caller,
     args: SettingReadArgs,
     conn: &mut PgConnection,
+    go_live: Option<GoLiveReadContext>,
 ) -> Result<Value, ToolError> {
     let role = current_role(conn, caller).await?;
     if !role.can_propose {
@@ -809,19 +1092,140 @@ pub(super) async fn read_go_profiles(
             error => error.into(),
         })?;
 
-    let inventory =
-        go_sources::inventory_in_tx(conn, None, caller.owner_id, now, context.limits.as_ref())
-            .await
-            .map_err(map_inventory_error)?;
+    let live_mode = match go_live {
+        None => LiveMode::Unknown {
+            reason: "release_gate_unavailable",
+            context_restore: None,
+        },
+        Some(live) if !live.enabled => LiveMode::Unknown {
+            reason: "gate_disabled",
+            context_restore: Some(live.restore_generation),
+        },
+        Some(live) if live.restore_generation != restore => LiveMode::Unknown {
+            reason: "restore_mismatch",
+            context_restore: Some(live.restore_generation),
+        },
+        Some(live) => LiveMode::Live {
+            restore: live.restore_generation,
+        },
+    };
+    let owner_machines = owner_machine_ids(conn, caller.owner_id).await?;
+    let before = match live_mode {
+        LiveMode::Live {
+            restore: live_restore,
+        } => Some(live_context_snapshot(
+            context,
+            &owner_machines,
+            caller.owner_id,
+            live_restore,
+        )),
+        LiveMode::Unknown { .. } => None,
+    };
+    let native_arg = match live_mode {
+        LiveMode::Live {
+            restore: live_restore,
+        } => Some((&context.registry, live_restore)),
+        LiveMode::Unknown { .. } => None,
+    };
+    let mut inventory = go_sources::inventory_in_tx(
+        conn,
+        native_arg,
+        caller.owner_id,
+        now,
+        context.limits.as_ref(),
+    )
+    .await
+    .map_err(map_inventory_error)?;
+    let inventory_choices = inventory.native_choices.take();
     let native =
         crate::go_native_approval::owner::stored_profiles_in_tx(conn, caller.owner_id, restore)
             .await?;
+    let live_pairs = match live_mode {
+        LiveMode::Live {
+            restore: live_restore,
+        } => Some(
+            crate::go_native_approval::owner::live_pairs_in_tx(
+                conn,
+                &context.registry,
+                caller.owner_id,
+                live_restore,
+                context.limits.as_ref(),
+            )
+            .await
+            .map_err(map_approval_error)?,
+        ),
+        LiveMode::Unknown { .. } => None,
+    };
+    let after = match live_mode {
+        LiveMode::Live {
+            restore: live_restore,
+        } => Some(live_context_snapshot(
+            context,
+            &owner_machines,
+            caller.owner_id,
+            live_restore,
+        )),
+        LiveMode::Unknown { .. } => None,
+    };
+    let (live_reason, live_pairs, choices, machines, live_context) = match live_mode {
+        LiveMode::Unknown {
+            reason,
+            context_restore,
+        } => (
+            Some(reason),
+            Vec::new(),
+            Vec::new(),
+            None,
+            format!(
+                "unknown:{reason}:{}:{restore}",
+                context_restore
+                    .map(|value| value.to_string())
+                    .unwrap_or_default()
+            ),
+        ),
+        LiveMode::Live {
+            restore: live_restore,
+        } => {
+            let before = before.expect("live probe before reads");
+            let after = after.expect("live probe after reads");
+            if before.digest != after.digest {
+                (
+                    Some("live_context_changed"),
+                    Vec::new(),
+                    Vec::new(),
+                    None,
+                    format!("unknown:live_context_changed:{live_restore}:{restore}"),
+                )
+            } else {
+                (
+                    None,
+                    live_pairs.unwrap_or_default(),
+                    inventory_choices.unwrap_or_default(),
+                    Some(after.machines),
+                    format!("live:{live_restore}:{restore}:{}", after.digest),
+                )
+            }
+        }
+    };
+    let live_projection = LiveProjection {
+        reason: live_reason,
+        pairs: &live_pairs,
+        choices: &choices,
+        machines: machines.as_ref(),
+    };
+    let native_live_status = live_status_value(live_reason);
+
     let mut accounts: Vec<&GoAccountView> = inventory.accounts.iter().collect();
     accounts.sort_by(|left, right| left.account.as_bytes().cmp(right.account.as_bytes()));
-
     let mut projected = Vec::with_capacity(accounts.len());
     for account in accounts {
-        let detail = project_account(account, &native, now, context.limits.as_ref());
+        let detail = project_account(
+            account,
+            &native,
+            &live_projection,
+            now,
+            context.limits.as_ref(),
+        );
         let stable = stable_account(detail.clone());
         projected.push((account.account.clone(), detail, stable));
     }
@@ -842,12 +1246,12 @@ pub(super) async fn read_go_profiles(
         else {
             return Err(not_found());
         };
-        return render_detail_answer(now, full);
+        return render_detail_answer(now, full, &native_live_status);
     }
 
     let summaries: Vec<Value> = projected
         .iter()
-        .map(|(_, detail, _)| summary_from(detail))
+        .map(|(_, detail, _)| summary_from(detail, &native_live_status))
         .collect();
     let stable: Vec<Value> = projected
         .iter()
@@ -868,6 +1272,7 @@ pub(super) async fn read_go_profiles(
             || state.machine_id != caller.machine_id
             || state.rights_fingerprint != rights_fingerprint
             || state.restore_generation != restore
+            || state.live_context != live_context
             || state.selection != selection
             || state.fingerprint != fingerprint
         {
@@ -888,7 +1293,15 @@ pub(super) async fn read_go_profiles(
     let remaining = total - start;
     let mut take = remaining.min(limit);
     if take == 0 {
-        return Ok(list_response(now, &[], limit, total, false, Value::Null));
+        return Ok(list_response(
+            now,
+            &[],
+            limit,
+            total,
+            false,
+            Value::Null,
+            &native_live_status,
+        ));
     }
     loop {
         let has_more = start + take < total;
@@ -904,6 +1317,7 @@ pub(super) async fn read_go_profiles(
             total,
             has_more,
             placeholder,
+            &native_live_status,
         );
         let bytes = wire_len(&answer)?;
         if bytes <= MAX_SETTINGS_PAGE_BYTES {
@@ -915,6 +1329,7 @@ pub(super) async fn read_go_profiles(
                     machine_id: caller.machine_id,
                     rights_fingerprint: rights_fingerprint.clone(),
                     restore_generation: restore,
+                    live_context: live_context.clone(),
                     selection: selection.clone(),
                     fingerprint: fingerprint.clone(),
                     offset: start + take,
@@ -927,7 +1342,13 @@ pub(super) async fn read_go_profiles(
             return Ok(answer);
         }
         if take == 1 {
-            return Ok(too_large_page(now, limit, total, bytes));
+            return Ok(too_large_page(
+                now,
+                limit,
+                total,
+                bytes,
+                &native_live_status,
+            ));
         }
         take -= 1;
     }

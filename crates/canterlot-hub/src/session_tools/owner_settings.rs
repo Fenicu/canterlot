@@ -2091,6 +2091,13 @@ pub(crate) struct PresetTextState {
     pub(crate) expires_at: DateTime<Utc>,
 }
 
+/// Доверенный живой контекст Go из аутентифицированного вызова AgentCall.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GoLiveReadContext {
+    pub(crate) enabled: bool,
+    pub(crate) restore_generation: Uuid,
+}
+
 #[derive(Clone)]
 struct GoProfilesState {
     owner_id: Uuid,
@@ -2099,6 +2106,7 @@ struct GoProfilesState {
     machine_id: Uuid,
     rights_fingerprint: String,
     restore_generation: Uuid,
+    live_context: String,
     selection: Option<String>,
     fingerprint: String,
     offset: usize,
@@ -4330,6 +4338,7 @@ async fn read_setting_in_tx(
     caller: &Caller,
     args: SettingReadArgs,
     conn: &mut PgConnection,
+    go_live: Option<GoLiveReadContext>,
 ) -> Result<Value, ToolError> {
     let Some(raw) = args.setting.as_deref() else {
         if args.snippet_id.is_some() {
@@ -4347,7 +4356,7 @@ async fn read_setting_in_tx(
         return read_catalog(caller, conn).await;
     };
     if raw == "go_profiles" {
-        return go_profiles::read_go_profiles(context, caller, args, conn).await;
+        return go_profiles::read_go_profiles(context, caller, args, conn, go_live).await;
     }
     if args.go_account.is_some() {
         return Err(invalid("go_account is only for the go_profiles setting"));
@@ -4397,10 +4406,19 @@ pub async fn read_settings_tool(
     caller: &Caller,
     arguments: Value,
 ) -> Result<Value, ToolError> {
+    read_settings_tool_with_go_live(context, caller, arguments, None).await
+}
+
+pub(crate) async fn read_settings_tool_with_go_live(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+    go_live: Option<GoLiveReadContext>,
+) -> Result<Value, ToolError> {
     let args: SettingReadArgs = parse_arguments("settings.read", arguments)?;
     let mut tx =
         crate::db::begin_with(&context.pool, "begin isolation level repeatable read").await?;
-    let result = read_setting_in_tx(context, caller, args, &mut tx).await;
+    let result = read_setting_in_tx(context, caller, args, &mut tx, go_live).await;
     match result {
         Ok(value) => {
             tx.commit().await?;

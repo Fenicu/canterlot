@@ -64,8 +64,61 @@ struct Target {
     row: GenerationRow,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LivePairStatus {
+    Available,
+    Unavailable(&'static str),
+    Unknown(&'static str),
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct LiveNativePair {
+    pub(crate) machine_id: Uuid,
+    pub(crate) harness: String,
+    pub(crate) profile: String,
+    pub(crate) usage_source: String,
+    pub(crate) generation: i64,
+    pub(crate) account_revision: i64,
+    pub(crate) source_profile_id: Uuid,
+    pub(crate) source_binding_revision: Uuid,
+    pub(crate) state: String,
+    pub(crate) live: LivePairStatus,
+}
+
+struct TargetLive {
+    preview: Option<Preview>,
+    live_revision: Option<String>,
+    status: LivePairStatus,
+}
+
+impl TargetLive {
+    fn available(preview: Preview, revision: String) -> Self {
+        Self {
+            preview: Some(preview),
+            live_revision: Some(revision),
+            status: LivePairStatus::Available,
+        }
+    }
+
+    fn unavailable(reason: &'static str) -> Self {
+        Self {
+            preview: None,
+            live_revision: None,
+            status: LivePairStatus::Unavailable(reason),
+        }
+    }
+
+    fn unknown(reason: &'static str) -> Self {
+        Self {
+            preview: None,
+            live_revision: None,
+            status: LivePairStatus::Unknown(reason),
+        }
+    }
+}
+
 async fn targets(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     owner: Uuid,
     restore: Uuid,
 ) -> Result<Vec<Target>, sqlx::Error> {
@@ -77,7 +130,7 @@ async fn targets(
     )
     .bind(owner)
     .bind(restore)
-    .fetch_all(&mut **tx)
+    .fetch_all(&mut *conn)
     .await
 }
 
@@ -86,6 +139,7 @@ struct Snapshot {
     preview: Option<Preview>,
     change: Option<authority::DelegationChange>,
     auto_revision: i64,
+    live: LivePairStatus,
 }
 
 impl Snapshot {
@@ -105,89 +159,102 @@ impl Snapshot {
 impl Target {
     async fn live(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        conn: &mut PgConnection,
         registry: &Registry,
         owner: Uuid,
         revision: &str,
         limits: &crate::config::LimitsConfig,
-    ) -> Result<Option<(Preview, String)>, ApprovalError> {
+    ) -> Result<TargetLive, ApprovalError> {
         let machine = self.machine_id;
         let row = &self.row;
+        if row.state != "ready" {
+            return Ok(TargetLive::unknown("profile_state_uncertain"));
+        }
         let Some(control) = registry.connection_id(machine) else {
-            return Ok(None);
+            return Ok(TargetLive::unknown("live_catalog_unavailable"));
         };
+        if !registry
+            .capabilities_for_connection(machine, control)
+            .is_some_and(|caps| offers_data_incarnation(&caps))
+        {
+            return Ok(TargetLive::unavailable("capability_missing"));
+        }
+        if registry
+            .native_catalog_snapshot(owner, machine, control, row.restore_generation)
+            .is_none()
+        {
+            return Ok(TargetLive::unknown("live_catalog_unavailable"));
+        }
         let scope = Scope {
             owner,
             machine,
             control,
             restore: row.restore_generation,
         };
-        if row.state != "ready"
-            || !registry
-                .capabilities_for_connection(machine, control)
-                .is_some_and(|caps| offers_data_incarnation(&caps))
-        {
-            return Ok(None);
-        }
         let Some(epoch) =
-            proof::verified_activation_in_tx(tx, registry, scope, &row.usage_source).await?
+            proof::verified_activation_in_tx(conn, registry, scope, &row.usage_source).await?
         else {
-            return Ok(None);
+            return Ok(TargetLive::unavailable("pair_not_activated"));
         };
-        if !go_usage::has_unique_poll_declaration_in_tx(tx, owner, &row.usage_source, machine)
+        if !go_usage::has_unique_poll_declaration_in_tx(conn, owner, &row.usage_source, machine)
             .await?
         {
-            return Ok(None);
+            return Ok(TargetLive::unavailable("poll_source_unavailable"));
         }
-        let Some(preview) = preview_in_tx(tx, registry, scope, &row.profile_name).await? else {
-            return Ok(None);
+        let Some(preview) = preview_in_tx(conn, registry, scope, &row.profile_name).await? else {
+            return Ok(TargetLive::unavailable("live_preview_unavailable"));
         };
         let binding = &preview.binding;
-        if binding.pair_generation != row.generation
-            || !row.matches_binding(binding)
-            || !recovery_measured(tx, binding, limits).await?
-        {
-            return Ok(None);
+        if binding.pair_generation != row.generation || !row.matches_binding(binding) {
+            return Ok(TargetLive::unavailable("pair_changed"));
+        }
+        if !recovery_measured(conn, binding, limits).await? {
+            return Ok(TargetLive::unavailable("recovery_measurement_missing"));
         }
         let incarnation = binding.control_incarnation;
         let Some(credential) =
             registry.control_credential_for_incarnation(machine, control, incarnation)
         else {
-            return Ok(None);
+            return Ok(TargetLive::unavailable("credential_unavailable"));
         };
-        if !crate::machines::credential_active(tx, machine, &credential).await? {
-            return Ok(None);
+        if !crate::machines::credential_active(conn, machine, &credential).await? {
+            return Ok(TargetLive::unavailable("credential_inactive"));
         }
         let live = idempotency::request_hash(
             "go_native_live_pair",
             &(revision, control, incarnation, epoch),
         );
-        Ok(Some((preview, URL_SAFE_NO_PAD.encode(live))))
+        Ok(TargetLive::available(preview, URL_SAFE_NO_PAD.encode(live)))
     }
 
     async fn snapshot(
         &self,
-        tx: &mut Transaction<'_, Postgres>,
+        conn: &mut PgConnection,
         registry: &Registry,
         owner: Uuid,
         check_live: bool,
         limits: &crate::config::LimitsConfig,
     ) -> Result<Snapshot, ApprovalError> {
         let row = &self.row;
-        let approval =
-            load_active_approval(tx, owner, self.machine_id, &row.harness, &row.profile_name)
-                .await?
-                .filter(|saved| {
-                    saved.pair_generation == row.generation
-                        && saved.restore_generation == row.restore_generation
-                        && row.matches_pins(&saved.pins())
-                });
+        let approval = load_active_approval(
+            conn,
+            owner,
+            self.machine_id,
+            &row.harness,
+            &row.profile_name,
+        )
+        .await?
+        .filter(|saved| {
+            saved.pair_generation == row.generation
+                && saved.restore_generation == row.restore_generation
+                && row.matches_pins(&saved.pins())
+        });
         let mut change = None;
         let mut delegates_allowed = false;
         let mut delegation_revision = 0;
         let mut auto = authority::AutoGrants::default();
         if let Some(saved) = &approval {
-            auto = authority::auto_grants(tx, owner, saved.request_id)
+            auto = authority::auto_grants(conn, owner, saved.request_id)
                 .await?
                 .ok_or_else(|| sqlx::Error::Protocol("missing active native approval".into()))?;
             delegation_revision = auto.delegation_revision;
@@ -227,12 +294,11 @@ impl Target {
             idempotency::request_hash("go_native_auto_pair", &(saved, auto.auto_revision))
         };
         let revision = URL_SAFE_NO_PAD.encode(saved);
-        let (preview, live_revision) = if check_live {
-            self.live(tx, registry, owner, &revision, limits)
-                .await?
-                .unzip()
+        let (preview, live_revision, live) = if check_live {
+            let live = self.live(conn, registry, owner, &revision, limits).await?;
+            (live.preview, live.live_revision, live.status)
         } else {
-            (None, None)
+            (None, None, LivePairStatus::Unknown("not_checked"))
         };
         let view = GoNativePairView {
             machine_name: self.machine_name.clone(),
@@ -254,6 +320,7 @@ impl Target {
             preview,
             change,
             auto_revision: auto.auto_revision,
+            live,
         })
     }
 }
@@ -441,22 +508,49 @@ pub(crate) async fn stored_profiles_in_tx(
 }
 
 pub(crate) async fn inventory_in_tx(
-    tx: &mut Transaction<'_, Postgres>,
+    conn: &mut PgConnection,
     registry: &Registry,
     owner: Uuid,
     restore: Uuid,
     limits: &crate::config::LimitsConfig,
 ) -> Result<Vec<GoNativePairView>, ApprovalError> {
     let mut views = Vec::new();
-    for target in targets(tx, owner, restore).await? {
+    for target in targets(conn, owner, restore).await? {
         views.push(
             target
-                .snapshot(tx, registry, owner, true, limits)
+                .snapshot(conn, registry, owner, true, limits)
                 .await?
                 .view,
         );
     }
     Ok(views)
+}
+
+pub(crate) async fn live_pairs_in_tx(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    owner: Uuid,
+    restore: Uuid,
+    limits: &crate::config::LimitsConfig,
+) -> Result<Vec<LiveNativePair>, ApprovalError> {
+    let mut pairs = Vec::new();
+    for target in targets(conn, owner, restore).await? {
+        let snapshot = target.snapshot(conn, registry, owner, true, limits).await?;
+        let row = &target.row;
+        pairs.push(LiveNativePair {
+            machine_id: target.machine_id,
+            harness: row.harness.clone(),
+            profile: row.profile_name.clone(),
+            usage_source: row.usage_source.clone(),
+            generation: row.generation,
+            account_revision: row.account_revision,
+            source_profile_id: row.source_profile_id,
+            source_binding_revision: row.source_binding_revision,
+            state: row.state.clone(),
+            live: snapshot.live,
+        });
+    }
+    Ok(pairs)
 }
 
 pub(crate) async fn decide_in_tx(
@@ -473,9 +567,9 @@ pub(crate) async fn decide_in_tx(
         Confirm | Grant | GrantOwnerAuto | GrantDelegateAuto
     );
     crate::conversations::lock_owner(tx, owner).await?;
-    for mut target in targets(tx, owner, restore).await? {
+    for mut target in targets(&mut **tx, owner, restore).await? {
         if !target
-            .snapshot(tx, registry, owner, enabling, limits)
+            .snapshot(&mut **tx, registry, owner, enabling, limits)
             .await?
             .matches(decision)
         {
@@ -514,7 +608,7 @@ pub(crate) async fn decide_in_tx(
                 .await?;
         target.row = row;
         let current = target
-            .snapshot(tx, registry, owner, enabling, limits)
+            .snapshot(&mut **tx, registry, owner, enabling, limits)
             .await?;
         if !current.matches(decision) {
             return Ok(false);
