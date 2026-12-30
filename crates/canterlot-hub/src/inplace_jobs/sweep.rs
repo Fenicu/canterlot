@@ -8,8 +8,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    Outcome, State, dispatch_machine_in_tx, fallback_to_message_in_tx, finish_in_tx,
-    lock_dispatch_admissions, lock_machine, lock_row,
+    Outcome, State, dispatch_machine_in_tx, fallback_to_message_locked_in_tx, finish_in_tx,
+    lock_dispatch_admissions, lock_machine, lock_row, lock_row_after_admission_in_tx,
 };
 use crate::session::{Availability, Registry};
 
@@ -51,7 +51,7 @@ async fn sweep_undelivered(
     for id in ids {
         let switched = crate::db::in_tx(pool, move |conn| {
             Box::pin(async move {
-                let Some(job) = lock_row(conn, id).await? else {
+                let Some(job) = lock_row_after_admission_in_tx(conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);
                 };
                 if job.delivery.is_some() {
@@ -62,7 +62,7 @@ async fn sweep_undelivered(
                 if !expired && !foreign {
                     return Ok(false);
                 }
-                fallback_to_message_in_tx(conn, id).await?;
+                fallback_to_message_locked_in_tx(conn, &job).await?;
                 Ok(true)
             })
         })

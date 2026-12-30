@@ -490,18 +490,7 @@ async fn settle(
     deadline: Instant,
 ) -> Result<Settled, ToolError> {
     let mut tx = crate::db::begin(pool).await?;
-    let conversation: Option<Option<Uuid>> =
-        sqlx::query_scalar("select conversation_id from jobs where id=$1")
-            .bind(id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    let Some(conversation) = conversation else {
-        return Err(ToolError::new(ToolErrorCode::JobNotFound));
-    };
-    if let Some(conversation) = conversation {
-        jobs::lock_admission(&mut tx, &[conversation]).await?;
-    }
-    let Some(job) = jobs::lock_row(&mut tx, id).await? else {
+    let Some(job) = jobs::lock_row_after_admission_in_tx(&mut tx, id).await? else {
         return Err(ToolError::new(ToolErrorCode::JobNotFound));
     };
     // Те же правила видимости, что у чтений: разговор, сменивший домен после заявки, не
@@ -516,7 +505,7 @@ async fn settle(
     .fetch_one(&mut *tx)
     .await?;
     if !visible || job.conversation_id != Some(caller.conversation_id) {
-        jobs::fallback_to_message_in_tx(&mut tx, id).await?;
+        jobs::fallback_to_message_locked_in_tx(&mut tx, &job).await?;
         tx.commit().await?;
         return Err(ToolError::new(ToolErrorCode::JobNotFound));
     }
@@ -527,7 +516,7 @@ async fn settle(
         if job.delivery.is_some() {
             Settled::Message(job)
         } else if expired {
-            jobs::fallback_to_message_in_tx(&mut tx, id).await?;
+            jobs::fallback_to_message_locked_in_tx(&mut tx, &job).await?;
             Settled::Message(job)
         } else if jobs::claim_inline_in_tx(&mut tx, id).await? {
             Settled::Inline(job)
@@ -535,7 +524,7 @@ async fn settle(
             Settled::Message(job)
         }
     } else if expired {
-        jobs::fallback_to_message_in_tx(&mut tx, id).await?;
+        jobs::fallback_to_message_locked_in_tx(&mut tx, &job).await?;
         Settled::Expired(job)
     } else {
         Settled::Pending

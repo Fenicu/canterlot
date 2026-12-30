@@ -812,6 +812,33 @@ pub async fn enqueue_message_in_tx(conn: &mut PgConnection, job: &Job) -> Result
     Ok(())
 }
 
+/// Замок строки задачи после допуска её заказчика: заказчик читается без замка,
+/// допуск берётся до строки, а после строки сверяется, что заказчик не сменился.
+/// Возвращает `None`, если задачи нет или её заказчик изменился до строки.
+pub async fn lock_row_after_admission_in_tx(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<Option<Job>, sqlx::Error> {
+    let conversation: Option<Option<Uuid>> =
+        sqlx::query_scalar("select conversation_id from jobs where id=$1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(conversation) = conversation else {
+        return Ok(None);
+    };
+    if let Some(conversation) = conversation {
+        lock_admission(conn, &[conversation]).await?;
+    }
+    let Some(job) = lock_row(conn, id).await? else {
+        return Ok(None);
+    };
+    if job.conversation_id != conversation {
+        return Ok(None);
+    }
+    Ok(Some(job))
+}
+
 /// Ждущий вызов берёт доставку на себя. `true` — теперь отвечает он. Под замком строки.
 pub async fn claim_inline_in_tx(conn: &mut PgConnection, id: Uuid) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query(
@@ -825,34 +852,35 @@ pub async fn claim_inline_in_tx(conn: &mut PgConnection, id: Uuid) -> Result<boo
         > 0)
 }
 
-/// Итог уйдёт сообщением: срок ожидания, оборванный вызов, старт хаба. Если задача уже
-/// терминальна, сообщение ставится здесь же. Под замком строки; повтор ничего не делает.
-pub async fn fallback_to_message_in_tx(
+/// Итог уйдёт сообщением под уже взятыми допуском заказчика и строкой задачи.
+/// Если задача уже терминальна, сообщение ставится здесь же; повтор ничего не делает.
+pub async fn fallback_to_message_locked_in_tx(
     conn: &mut PgConnection,
-    id: Uuid,
+    job: &Job,
 ) -> Result<(), sqlx::Error> {
-    let conversation: Option<Option<Uuid>> =
-        sqlx::query_scalar("select conversation_id from jobs where id=$1")
-            .bind(id)
-            .fetch_optional(&mut *conn)
-            .await?;
-    if let Some(Some(conversation)) = conversation {
-        lock_admission(conn, &[conversation]).await?;
-    }
-    let Some(job) = lock_row(conn, id).await? else {
-        return Ok(());
-    };
     if job.delivery.is_some() {
         return Ok(());
     }
     sqlx::query("update jobs set delivery='message', updated_at=clock_timestamp() where id=$1")
-        .bind(id)
+        .bind(job.id)
         .execute(&mut *conn)
         .await?;
     if job.is_terminal() {
-        enqueue_message_in_tx(conn, &job).await?;
+        enqueue_message_in_tx(conn, job).await?;
     }
     Ok(())
+}
+
+/// Итог уйдёт сообщением: срок ожидания, оборванный вызов, старт хаба. Замок заказчика
+/// берётся до строки задачи; повтор ничего не делает.
+pub async fn fallback_to_message_in_tx(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let Some(job) = lock_row_after_admission_in_tx(conn, id).await? else {
+        return Ok(());
+    };
+    fallback_to_message_locked_in_tx(conn, &job).await
 }
 
 /// Состояние ведёт только вперёд; возвращает строку после изменения или `None`, если
