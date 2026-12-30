@@ -253,11 +253,20 @@ async fn reader_explains_diagnostics_incident_filters_markers_and_paginates() {
     .await
     .unwrap();
     sqlx::query(
+        "insert into journal_cursors(machine_id,journal_id,kind,committed_seq,updated_at)
+         values($1,$2,'cj',5,clock_timestamp()-interval '1 minute')",
+    )
+    .bind(machine)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
         "insert into journal_stops(journal_id,machine_id,kind,seq,reason,stopped_at)
          values($1,$2,'cj',7,$3,clock_timestamp()-interval '4 minutes'),
                 (gen_random_uuid(),$2,'sj',9,'storage_lost_data',clock_timestamp()-interval '3 minutes')",
     )
-    .bind(Uuid::now_v7())
+    .bind(journal)
     .bind(machine)
     .bind(MARKER)
     .execute(&pool)
@@ -265,7 +274,7 @@ async fn reader_explains_diagnostics_incident_filters_markers_and_paginates() {
     .unwrap();
     sqlx::query(
         "insert into diagnostic_cursors(machine_id,restore_generation,journal_id,seq,accepted,lost)
-         values($1,$2,$3,5,false,9),($1,$4,gen_random_uuid(),2,true,3)",
+         values($1,$2,$3,17,false,9),($1,$4,gen_random_uuid(),2,true,3)",
     )
     .bind(machine)
     .bind(restore)
@@ -320,6 +329,13 @@ async fn reader_explains_diagnostics_incident_filters_markers_and_paginates() {
     );
     assert_eq!(first["sync"]["lost_total"], 12);
     assert_eq!(first["sync"]["lost_current"], 9);
+    assert!(
+        first["sync"]["sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["current"] == true && row["last_seq"] == 17 && row["lost"] == 9)
+    );
     assert_eq!(first["metrics"]["state"], "fresh");
     assert_eq!(first["metrics"]["stale"], false);
     assert_eq!(first["metrics"]["invalidated"], false);
@@ -1252,6 +1268,105 @@ async fn reader_keeps_filtered_capabilities_distinct_and_rejects_marker_versions
             assert!(!view.to_string().contains(rejected), "leaked {rejected}");
         }
     }
+    hub.shutdown.send(()).unwrap();
+    hub.join.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn journals_summary_uses_current_identity_and_unbounded_stop_state() {
+    let pool = canterlot_hub::testkit::db().await;
+    let hub = testkit::spawn_test_hub_http(
+        pool.clone(),
+        Default::default(),
+        testkit::test_http_config(),
+    )
+    .await;
+    let seed = wire::installed_wire_seed(&pool, &hub).await;
+    let client = TestClient::in_process(http::router(hub.app().clone())).as_owner();
+    let machine = seed.machine_id;
+    let old_journal = Uuid::now_v7();
+    let current_journal = Uuid::now_v7();
+    sqlx::query(
+        "insert into journal_cursors(machine_id,journal_id,kind,committed_seq)
+         values($1,$2,'cj',4242)",
+    )
+    .bind(machine)
+    .bind(old_journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("update machines set cj_journal_id=$2 where id=$1")
+        .bind(machine)
+        .bind(current_journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let moved = diagnostics(&client, machine, "").await;
+    assert_eq!(moved["journals"]["cj"]["state"], "open");
+    assert!(moved["journals"]["cj"]["committed_seq"].is_null());
+    assert!(moved["journals"]["cj"]["updated_at"].is_null());
+    assert!(!moved["journals"]["cj"].to_string().contains("4242"));
+
+    sqlx::query(
+        "insert into journal_cursors(machine_id,journal_id,kind,committed_seq)
+         values($1,$2,'cj',3)",
+    )
+    .bind(machine)
+    .bind(current_journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into journal_stops(journal_id,machine_id,kind,seq,reason,stopped_at)
+         values($1,$2,'cj',2,'invalid_record',clock_timestamp()-interval '3 minutes')",
+    )
+    .bind(current_journal)
+    .bind(machine)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let passed = diagnostics(&client, machine, "").await;
+    assert_eq!(passed["journals"]["cj"]["state"], "open");
+    assert_eq!(passed["journals"]["cj"]["committed_seq"], 3);
+
+    sqlx::query("update journal_stops set seq=4 where journal_id=$1")
+        .bind(current_journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into journal_stops(journal_id,machine_id,kind,seq,reason,stopped_at)
+         select gen_random_uuid(),$1,'sj',1,'invalid_record',
+                clock_timestamp()-interval '90 seconds'+make_interval(secs=>g)
+         from generate_series(1,25) g",
+    )
+    .bind(machine)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let hidden = diagnostics(&client, machine, "").await;
+    assert_eq!(hidden["journals"]["cj"]["state"], "stopped");
+    assert_eq!(hidden["journals"]["stops_truncated"], true);
+    let shown = hidden["journals"]["stops"].as_array().unwrap();
+    assert_eq!(shown.len(), 20);
+    assert!(shown.iter().all(|stop| stop["journal"] == "sj"));
+
+    sqlx::query("update journal_stops set reason='storage_lost_data' where journal_id=$1")
+        .bind(current_journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let sealed = diagnostics(&client, machine, "").await;
+    assert_eq!(sealed["journals"]["cj"]["state"], "sealed");
+
+    sqlx::query("update journal_cursors set discarded=true where journal_id=$1")
+        .bind(current_journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let discarded = diagnostics(&client, machine, "").await;
+    assert_eq!(discarded["journals"]["cj"]["state"], "discarded");
+    assert_eq!(discarded["journals"]["cj"]["committed_seq"], 3);
     hub.shutdown.send(()).unwrap();
     hub.join.await.unwrap().unwrap();
 }
