@@ -2636,7 +2636,9 @@ pub async fn propose_setting(
         // Доказательство чтения относится к прочитанному предмету, а основание
         // предложения дополнительно привязывает предложенную цель.
         let keys = owner_settings::schedule_target_dependency_keys(target);
-        settings_evidence::extend_dependencies(&mut conn, &mut binding.basis, &keys).await?;
+        if !settings_evidence::extend_dependencies(&mut conn, &mut binding.basis, &keys).await? {
+            return Err(settings_evidence::refresh_error());
+        }
     }
     ensure_can_propose(&role)?;
     if evidence.hidden {
@@ -2673,6 +2675,7 @@ pub(crate) enum ConsentVerdict {
     Allow,
     Stale,
     Expired,
+    TargetBlocked,
     GoPermissionRevoked,
 }
 
@@ -2772,9 +2775,11 @@ pub(crate) async fn consent_check_in_tx(
             }
             None => false,
         };
-        if !blocked {
-            return Ok(ConsentVerdict::Stale);
-        }
+        return Ok(if blocked {
+            ConsentVerdict::TargetBlocked
+        } else {
+            ConsentVerdict::Stale
+        });
     }
     Ok(ConsentVerdict::Allow)
 }
@@ -2961,7 +2966,7 @@ async fn apply(
         access_fingerprint: stored_basis.access_fingerprint.clone(),
     };
     let schedule_target = proposed_schedule_target(&proposal);
-    match revalidate_live_binding_live(
+    let revalidation = revalidate_live_binding_live(
         conn,
         &caller,
         &role,
@@ -2970,25 +2975,25 @@ async fn apply(
         cloud_configured,
         config,
     )
-    .await?
-    {
-        Revalidation::Fresh => {}
-        Revalidation::ScheduleDependenciesChanged => {
-            let blocked = match schedule_target.as_ref() {
-                Some(target) => {
-                    owner_settings::schedule_target_currently_blocked(conn, owner, parent, target)
-                        .await?
-                }
-                None => false,
-            };
-            if !blocked {
-                return Ok(stale());
-            }
-        }
-        Revalidation::Stale => return Ok(stale()),
+    .await?;
+    if matches!(revalidation, Revalidation::Stale) {
+        return Ok(stale());
     }
     if !crate::go_policy::request_permission_pin_valid_in_tx(conn, owner, request).await? {
         return Ok(invalid("go_permission_revoked".to_owned()));
+    }
+    if matches!(revalidation, Revalidation::ScheduleDependenciesChanged) {
+        let blocked = match schedule_target.as_ref() {
+            Some(target) => {
+                owner_settings::schedule_target_currently_blocked(conn, owner, parent, target)
+                    .await?
+            }
+            None => false,
+        };
+        if blocked {
+            return Ok(invalid("target_blocked".to_owned()));
+        }
+        return Ok(stale());
     }
     let applied = match proposal {
         SettingsProposal::Routing { after, .. } => {
@@ -3567,6 +3572,12 @@ pub(crate) async fn run_job(
                 state: RequestState::DecisionNotApplied,
                 reason: "invalid_value",
                 text: outcome_text(request_id, "not applied", "go_permission_revoked"),
+            }
+        } else if reason == "target_blocked" {
+            Resolution {
+                state: RequestState::DecisionNotApplied,
+                reason: "invalid_value",
+                text: outcome_text(request_id, "not applied", "target_blocked"),
             }
         } else {
             Resolution {

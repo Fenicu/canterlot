@@ -540,6 +540,7 @@ pub enum ScheduleError {
     /// Отказ агентской карточке: сообщение для модели, экраны владельца его не видят.
     AgentRefused(String),
     Expired,
+    StaleDependencies,
     Db(sqlx::Error),
 }
 impl fmt::Display for ScheduleError {
@@ -550,6 +551,7 @@ impl fmt::Display for ScheduleError {
             Self::Invalid(reason) | Self::Conflict(reason) => reason,
             Self::AgentRefused(message) => message,
             Self::Expired => "expired",
+            Self::StaleDependencies => "stale_dependencies",
             Self::Db(e) => return fmt::Debug::fmt(&crate::dberr::describe(e), f),
         })
     }
@@ -1058,6 +1060,49 @@ async fn check_agent_request_for_write(
     owner_id: Uuid,
     request: Uuid,
 ) -> Result<(), ScheduleError> {
+    if !crate::go_policy::request_permission_pin_valid_in_tx(&mut *conn, owner_id, request).await? {
+        return Err(ScheduleError::Invalid("go_permission_revoked"));
+    }
+    let basis: Option<sqlx::types::Json<Value>> = sqlx::query_scalar(
+        "select basis from settings_proposal_bases where request_id=$1 and owner_id=$2",
+    )
+    .bind(request)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(sqlx::types::Json(basis)) = basis else {
+        return Err(ScheduleError::StaleDependencies);
+    };
+    if !crate::session_tools::settings_evidence::dependencies_live_match(&mut *conn, &basis).await?
+    {
+        let row: Option<(Uuid, Value)> = sqlx::query_as(
+            "select r.conversation_id,r.request_payload from requests r
+               join conversations c on c.id=r.conversation_id
+              where r.id=$1 and c.owner_id=$2",
+        )
+        .bind(request)
+        .bind(owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let mut blocked = false;
+        if let Some((conversation, payload)) = row
+            && let Some(target_value) = payload.get("after").and_then(|after| after.get("target"))
+            && let Ok(target) = serde_json::from_value::<ScheduleTarget>(target_value.clone())
+        {
+            blocked = crate::session_tools::owner_settings::schedule_target_currently_blocked(
+                &mut *conn,
+                owner_id,
+                conversation,
+                &target,
+            )
+            .await?;
+        }
+        return Err(if blocked {
+            ScheduleError::Invalid("target_blocked")
+        } else {
+            ScheduleError::StaleDependencies
+        });
+    }
     let expired: bool = sqlx::query_scalar(
         "select coalesce((select expires_at <= clock_timestamp() from requests where id=$1), false)",
     )
@@ -1066,9 +1111,6 @@ async fn check_agent_request_for_write(
     .await?;
     if expired {
         return Err(ScheduleError::Expired);
-    }
-    if !crate::go_policy::request_permission_pin_valid_in_tx(&mut *conn, owner_id, request).await? {
-        return Err(ScheduleError::Invalid("go_permission_revoked"));
     }
     Ok(())
 }

@@ -1192,21 +1192,7 @@ async fn apply_schedule(
             let mut keys = vec![role_dependency_key(conversation_id)];
             keys.extend(proposed_target_keys.clone());
             settings_evidence::attach_dependencies(&mut *conn, &mut live_basis, &keys).await?;
-            let deps_only = stored_basis.basis.0 != live_basis
-                && settings_evidence::without_dependencies(&stored_basis.basis.0)
-                    == settings_evidence::without_dependencies(&live_basis)
-                && stored_basis.visible_revision == 0;
-            let blocked = deps_only
-                && schedule_target_currently_blocked(
-                    &mut *conn,
-                    owner,
-                    conversation_id,
-                    &value.target,
-                )
-                .await?;
-            if (stored_basis.basis.0 != live_basis && !blocked)
-                || stored_basis.visible_revision != 0
-            {
+            if stored_basis.basis.0 != live_basis || stored_basis.visible_revision != 0 {
                 return Ok(Applied::SettingChanged { current: 0 });
             }
             match schedules::create_in_tx_with_go_intent(
@@ -1227,8 +1213,14 @@ async fn apply_schedule(
             {
                 Ok(_) => Ok(Applied::Done),
                 Err(schedules::ScheduleError::Expired) => Ok(Applied::Expired),
+                Err(schedules::ScheduleError::StaleDependencies) => {
+                    Ok(Applied::SettingChanged { current: 0 })
+                }
                 Err(schedules::ScheduleError::Invalid("go_permission_revoked")) => {
                     Ok(Applied::Invalid("go_permission_revoked".to_owned()))
+                }
+                Err(schedules::ScheduleError::Invalid("target_blocked")) => {
+                    Ok(Applied::Invalid("target_blocked".to_owned()))
                 }
                 Err(error) => Ok(Applied::Invalid(schedule_refusal(error))),
             }
@@ -1258,20 +1250,7 @@ async fn apply_schedule(
             keys.extend(proposed_target_keys.clone());
             settings_evidence::attach_dependencies(&mut *conn, &mut live_basis, &keys).await?;
             let raw_revision = stored_basis.basis.0["raw_revision"].as_i64();
-            let deps_only = stored_basis.basis.0 != live_basis
-                && settings_evidence::without_dependencies(&stored_basis.basis.0)
-                    == settings_evidence::without_dependencies(&live_basis)
-                && stored_basis.visible_revision == visible_live
-                && raw_revision.is_some();
-            let blocked = deps_only
-                && schedule_target_currently_blocked(
-                    &mut *conn,
-                    owner,
-                    conversation_id,
-                    &value.target,
-                )
-                .await?;
-            if (stored_basis.basis.0 != live_basis && !blocked)
+            if stored_basis.basis.0 != live_basis
                 || stored_basis.visible_revision != visible_live
                 || raw_revision.is_none()
             {
@@ -1299,8 +1278,14 @@ async fn apply_schedule(
             {
                 Ok(_) => Ok(Applied::Done),
                 Err(schedules::ScheduleError::Expired) => Ok(Applied::Expired),
+                Err(schedules::ScheduleError::StaleDependencies) => Ok(Applied::SettingChanged {
+                    current: visible_live,
+                }),
                 Err(schedules::ScheduleError::Invalid("go_permission_revoked")) => {
                     Ok(Applied::Invalid("go_permission_revoked".to_owned()))
+                }
+                Err(schedules::ScheduleError::Invalid("target_blocked")) => {
+                    Ok(Applied::Invalid("target_blocked".to_owned()))
                 }
                 Err(schedules::ScheduleError::StaleRevision) => {
                     let revision: Option<i64> = sqlx::query_scalar(

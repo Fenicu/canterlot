@@ -433,12 +433,13 @@ pub(crate) async fn attach_dependencies(
     Ok(())
 }
 
-/// Добавляет к снимку зависимостей новые ключи, сохраняя уже связанные чтением.
+/// Добавляет к снимку зависимостей новые ключи, не перезаписывая уже связанные
+/// чтением поколения. `false` означает, что общий ключ уже устарел.
 pub(crate) async fn extend_dependencies(
     conn: &mut PgConnection,
     basis: &mut Value,
     keys: &[String],
-) -> Result<(), sqlx::Error> {
+) -> Result<bool, sqlx::Error> {
     let mut map = basis
         .get("dependencies")
         .and_then(Value::as_object)
@@ -447,13 +448,19 @@ pub(crate) async fn extend_dependencies(
     let snapshot = dependency_snapshot(conn, keys).await?;
     if let Some(added) = snapshot.as_object() {
         for (key, generation) in added {
-            map.insert(key.clone(), generation.clone());
+            if let Some(bound) = map.get(key) {
+                if bound != generation {
+                    return Ok(false);
+                }
+            } else {
+                map.insert(key.clone(), generation.clone());
+            }
         }
     }
     if let Some(object) = basis.as_object_mut() {
         object.insert("dependencies".to_owned(), Value::Object(map));
     }
-    Ok(())
+    Ok(true)
 }
 
 pub(crate) fn dependency_keys(basis: &Value) -> Vec<String> {

@@ -1032,6 +1032,14 @@ async fn decision(
                         )
                         .await?;
                     }
+                    crate::session_tools::settings_change::ConsentVerdict::TargetBlocked => {
+                        crate::session_tools::settings_evidence::record_consent_rejection(
+                            &mut *conn,
+                            request_id,
+                            "target_blocked",
+                        )
+                        .await?;
+                    }
                     crate::session_tools::settings_change::ConsentVerdict::GoPermissionRevoked => {
                         crate::session_tools::settings_evidence::record_consent_rejection(
                             &mut *conn,
