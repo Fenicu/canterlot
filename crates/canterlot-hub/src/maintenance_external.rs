@@ -247,6 +247,17 @@ impl Drop for StoreLock {
     }
 }
 
+pub(crate) struct LockedRecordView {
+    view: Option<ExternalOperationView>,
+    _lock: Arc<StoreLock>,
+}
+
+impl LockedRecordView {
+    pub(crate) fn view(&self) -> Option<&ExternalOperationView> {
+        self.view.as_ref()
+    }
+}
+
 struct PreparedTransition {
     record: StoredRecord,
     binding: OperationBinding,
@@ -359,6 +370,15 @@ impl ExternalStore {
         let record = self.read_record().await?;
         drop(lock);
         Ok(record.map(view_from_record))
+    }
+
+    pub(crate) async fn lock_and_inspect(&self) -> Result<LockedRecordView, ExternalError> {
+        let lock = self.lock().await?;
+        let record = self.read_record().await?;
+        Ok(LockedRecordView {
+            view: record.map(view_from_record),
+            _lock: lock,
+        })
     }
 
     pub async fn bind_operation(

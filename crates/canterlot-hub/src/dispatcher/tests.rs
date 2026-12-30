@@ -42,41 +42,157 @@ async fn enqueue(pool: &PgPool, seed: &Seed) -> Uuid {
     .input_id
 }
 
+const WAIT_SQL: &str = "select * from queue_state where conversation_id = $1 for update";
+
 struct Lock {
     tx: sqlx::Transaction<'static, sqlx::Postgres>,
     pid: i32,
+    tuple: String,
 }
 
 async fn lock(pool: &PgPool, chat: Uuid) -> Lock {
     let mut tx = crate::db::begin(pool).await.unwrap();
-    let pid = sqlx::query_scalar(
-        "select pg_backend_pid() from queue_state where conversation_id=$1 for update",
+    let (pid, tuple): (i32, String) = sqlx::query_as(
+        "select pg_backend_pid(), ctid::text from queue_state
+          where conversation_id=$1 for update",
     )
     .bind(chat)
     .fetch_one(&mut *tx)
     .await
     .unwrap();
-    Lock { tx, pid }
+    Lock { tx, pid, tuple }
 }
 
-async fn waiter(pool: &PgPool, holders: &[i32]) -> Option<(i32, i32)> {
-    sqlx::query_as(
-        "select h, pid from pg_stat_activity cross join unnest($1::int[]) h
-         where datname=current_database() and wait_event_type='Lock'
-           and query like '%queue_state%for update%' and h=any(pg_blocking_pids(pid))
-         order by query_start limit 1",
+// Тот же узкий шаблон непрерывности, что у грантов нативной выдачи: замок
+// проверяется по фактическому tuple строки и transactionid держателя, а метки
+// события ожидания остаются диагностикой.
+#[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
+struct QueueWait {
+    pid: i32,
+    vxid: String,
+    holder_xid: String,
+    query: String,
+    query_start: chrono::DateTime<chrono::Utc>,
+    wait_start: chrono::DateTime<chrono::Utc>,
+}
+
+#[derive(Clone, Debug, sqlx::FromRow)]
+struct Observation {
+    #[sqlx(flatten)]
+    request: QueueWait,
+    wait_event_type: Option<String>,
+    wait_event: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WaitProof {
+    holder_pid: i32,
+    request: QueueWait,
+}
+
+fn arrival_labels(observation: &Observation) -> bool {
+    observation.wait_event_type.as_deref() == Some("Lock")
+        && observation.wait_event.as_deref() == Some("transactionid")
+}
+
+fn wait_continues(first: &QueueWait, second: &Observation) -> bool {
+    // Метки wait_event могут кратковременно пропадать у того же запроса;
+    // непрерывность держится на точной идентичности живой заявки на замок.
+    second.request == *first
+}
+
+async fn observe_wait(
+    observer: &mut sqlx::PgConnection,
+    holder_pid: i32,
+    holder_tuple: &str,
+) -> Option<Observation> {
+    let mut rows = sqlx::query_as::<_, Observation>(
+        "with locks as materialized (select * from pg_locks)
+         select a.pid, w.virtualtransaction as vxid, h.transactionid::text as holder_xid,
+                a.query, a.query_start, w.waitstart as wait_start,
+                a.wait_event_type, a.wait_event
+         from locks w
+         join locks t on t.pid=w.pid and t.virtualtransaction=w.virtualtransaction
+           and t.locktype='tuple' and t.granted and t.relation=$2::text::regclass
+           and format('(%s,%s)',t.page,t.tuple)=$3
+         join locks h on h.transactionid=w.transactionid and h.granted and h.pid=$1
+           and h.locktype='transactionid' and h.mode='ExclusiveLock'
+         cross join lateral (
+             select pid, query, query_start, wait_event_type, wait_event
+             from pg_stat_activity
+             where pid=w.pid and datid=t.database and datname=current_database()
+               and state='active'
+             offset 0
+         ) a
+         where w.locktype='transactionid' and not w.granted and w.mode='ShareLock'
+           and w.waitstart is not null and pg_blocking_pids(a.pid)=array[$1]
+           and regexp_replace(a.query, '\\s+', ' ', 'g') = $4",
     )
-    .bind(holders)
-    .fetch_optional(pool)
+    .bind(holder_pid)
+    .bind("queue_state")
+    .bind(holder_tuple)
+    .bind(WAIT_SQL)
+    .fetch_all(observer)
     .await
-    .unwrap()
+    .unwrap();
+    assert!(rows.len() <= 1, "ambiguous queue barrier: {rows:?}");
+    rows.pop()
 }
 
-async fn blocked(pool: &PgPool, holders: &[i32]) -> (i32, i32) {
+async fn observe_holders(observer: &mut sqlx::PgConnection, holders: &[Lock]) -> Option<WaitProof> {
+    let mut found: Option<WaitProof> = None;
+    for holder in holders {
+        let Some(observation) = observe_wait(observer, holder.pid, &holder.tuple).await else {
+            continue;
+        };
+        if !arrival_labels(&observation) {
+            continue;
+        }
+        let proof = WaitProof {
+            holder_pid: holder.pid,
+            request: observation.request,
+        };
+        if found
+            .as_ref()
+            .is_none_or(|current| proof.request.query_start < current.request.query_start)
+        {
+            found = Some(proof);
+        }
+    }
+    found
+}
+
+async fn blocked(pool: &PgPool, holders: &[Lock]) -> WaitProof {
+    let mut observer = pool.acquire().await.unwrap();
     timeout(LIMIT, async {
         loop {
-            if let Some(pair) = waiter(pool, holders).await {
-                return pair;
+            if let Some(proof) = observe_holders(&mut observer, holders).await {
+                return proof;
+            }
+        }
+    })
+    .await
+    .expect("no queue waiter")
+}
+
+async fn confirm_wait(pool: &PgPool, holder: &Lock, expected: &WaitProof) -> Option<WaitProof> {
+    let mut observer = pool.acquire().await.unwrap();
+    let observation = observe_wait(&mut observer, holder.pid, &holder.tuple).await?;
+    let continues = wait_continues(&expected.request, &observation);
+    let current = WaitProof {
+        holder_pid: holder.pid,
+        request: observation.request,
+    };
+    (continues && current.eq(expected)).then_some(current)
+}
+
+async fn arrive_wait(observer: &mut sqlx::PgConnection, holder: &Lock) -> Observation {
+    timeout(LIMIT, async {
+        loop {
+            if let Some(observation) = observe_wait(observer, holder.pid, &holder.tuple).await
+                && arrival_labels(&observation)
+            {
+                return observation;
             }
         }
     })
@@ -173,14 +289,13 @@ async fn measure(pool: PgPool, wake: Wake, contended: bool) {
     if contended {
         // SQL не обещает порядок обхода. Оставляем занятым первый встреченный чат,
         // освобождаем второй и отсчитываем задержку с момента его готовности.
-        let holders: Vec<_> = locks.iter().map(|l| l.pid).collect();
-        let pair = blocked(&pool, &holders).await;
-        wait = Some(pair);
-        if pair.0 != holders[0] {
+        let pair = blocked(&pool, &locks).await;
+        if pair.holder_pid != locks[0].pid {
             chats.swap(0, 1);
             inputs.swap(0, 1);
             locks.swap(0, 1);
         }
+        wait = Some(pair);
         start = stamp(&pool).await;
         if locks.len() == 2 {
             locks.pop().unwrap().tx.rollback().await.unwrap();
@@ -200,16 +315,14 @@ async fn measure(pool: PgPool, wake: Wake, contended: bool) {
     .await
     .expect("B did not dispatch");
     let still_waiting = if let Some(l) = locks.pop() {
-        let current = waiter(&pool, &[l.pid]).await;
+        let expected = wait.as_ref().expect("blocked wait proof");
+        let current = confirm_wait(&pool, &l, expected).await;
         let before = state(&pool, inputs[0]).await;
         eprintln!(
             "R8 {wake:?} B_us={latency} A={before} B={SENT} blocker_waiter={wait:?} at_B={current:?}"
         );
         assert_eq!(before, QUEUED);
         l.tx.rollback().await.unwrap();
-        if current.is_none() {
-            dispatcher.trigger(chats[0]);
-        }
         current
     } else {
         eprintln!("R8 {wake:?} idle B_us={latency} B={SENT}");
@@ -260,6 +373,71 @@ async fn blocked_available() {
     measure(testkit::db().await, Wake::Available, true).await;
 }
 
+#[tokio::test]
+async fn queue_wait_continuity_ignores_transient_event_labels() {
+    let pool = testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let chat = seed.conversation_id;
+    let holder = lock(&pool, chat).await;
+    let waiter_task = tokio::spawn({
+        let pool = pool.clone();
+        async move {
+            let mut tx = crate::db::begin(&pool).await.unwrap();
+            sqlx::query(WAIT_SQL)
+                .bind(chat)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+        }
+    });
+    let mut observer = pool.acquire().await.unwrap();
+    let first = arrive_wait(&mut observer, &holder).await;
+    assert!(arrival_labels(&first));
+    assert!(first.request.pid > 0);
+    assert!(!first.request.vxid.is_empty());
+    assert!(!first.request.holder_xid.is_empty());
+    assert_eq!(first.request.query, WAIT_SQL);
+    assert!(first.request.wait_start >= first.request.query_start);
+    let first_request = first.request.clone();
+    let second = observe_wait(&mut observer, holder.pid, &holder.tuple)
+        .await
+        .expect("second wait observation");
+    assert_eq!(second.request, first_request);
+
+    let mut masked = second.clone();
+    masked.wait_event_type = None;
+    masked.wait_event = None;
+    let masked_accepted = wait_continues(&first_request, &masked);
+    let mut changed = second;
+    changed.request.query_start = first_request.query_start + chrono::Duration::milliseconds(1);
+    assert!(
+        !wait_continues(&first_request, &changed),
+        "changed identity must be rejected"
+    );
+    let wrong_chat = testkit::seed_conversation(&pool, seed.owner_id, seed.machine_id).await;
+    let wrong = lock(&pool, wrong_chat).await;
+    assert!(
+        observe_wait(&mut observer, wrong.pid, &wrong.tuple)
+            .await
+            .is_none(),
+        "wrong holder must be rejected"
+    );
+    wrong.tx.rollback().await.unwrap();
+
+    let Lock { tx, pid, tuple } = holder;
+    tx.rollback().await.unwrap();
+    timeout(LIMIT, waiter_task).await.unwrap().unwrap();
+    assert!(
+        observe_wait(&mut observer, pid, &tuple).await.is_none(),
+        "no wait proof may remain after holder rollback"
+    );
+    assert!(
+        masked_accepted,
+        "same live lock request must stay accepted when transient event labels differ"
+    );
+}
+
 fn slow_sweep() -> HubTimers {
     HubTimers {
         dispatch_sweep: Duration::from_secs(3600),
@@ -291,7 +469,7 @@ async fn busy_chat_gets_one_fresh_gate_after_a_burst_and_channel_close() {
     let second = enqueue(&pool, &seed).await;
     let gate = lock(&pool, seed.conversation_id).await;
     dispatcher.trigger(seed.conversation_id);
-    let pair = blocked(&pool, &[gate.pid]).await;
+    let pair = blocked(&pool, std::slice::from_ref(&gate)).await;
 
     // Первая выдача уже запомнила недоступную машину. Только повтор с новой
     // проверкой может выдать голову. Канал закрывается с непрочитанным хвостом.
@@ -303,7 +481,7 @@ async fn busy_chat_gets_one_fresh_gate_after_a_burst_and_channel_close() {
     reached(&mut received, 101).await;
     reached(&mut scans, 2).await;
     assert_eq!(*started.borrow(), 1);
-    assert_eq!(waiter(&pool, &[gate.pid]).await, Some(pair));
+    assert_eq!(confirm_wait(&pool, &gate, &pair).await, Some(pair));
     gate.tx.rollback().await.unwrap();
     reached(&mut finished, 2).await;
     stop.send(true).unwrap();
@@ -348,14 +526,14 @@ async fn recover(pool: PgPool, point: &'static str) {
         stopped,
     ));
     dispatcher.trigger(a);
-    let pair = blocked(&pool, &[gate.pid]).await;
+    let pair = blocked(&pool, std::slice::from_ref(&gate)).await;
     let _fault = arm(point, 1);
     dispatcher.trigger(b);
     reached(&mut attempts, 2).await;
     reached(&mut finished, 1).await;
     assert!(!pending(&pool, b).await);
     assert!(pending(&pool, a).await);
-    assert_eq!(waiter(&pool, &[gate.pid]).await, Some(pair));
+    assert_eq!(confirm_wait(&pool, &gate, &pair).await, Some(pair));
     if point == "dispatch_received" {
         assert_eq!(*starts.borrow(), 2);
     }
@@ -408,7 +586,7 @@ async fn saturation_backpressures_then_serves_tail_and_shutdown_cancels_waiters(
     ));
     reached(&mut received, CAPACITY).await;
     for (_, gate) in &locks {
-        blocked(&pool, &[gate.pid]).await;
+        blocked(&pool, std::slice::from_ref(gate)).await;
     }
     assert_eq!(*started.borrow(), PARALLEL);
     assert_eq!(*received.borrow(), CAPACITY);

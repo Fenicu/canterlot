@@ -73,6 +73,7 @@ pub mod machines;
 pub mod maintenance;
 pub mod maintenance_external;
 pub mod maintenance_quiet;
+pub mod maintenance_startup;
 pub mod media;
 pub mod memory;
 pub mod message_snippets;
