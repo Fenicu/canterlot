@@ -15,6 +15,7 @@ use utoipa::{IntoParams, ToSchema};
 use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
+mod diagnostics;
 mod management;
 pub use management::MachineManagement;
 
@@ -35,6 +36,7 @@ pub fn routes() -> OpenApiRouter<AppState> {
         .routes(routes!(remove_mcp_server))
         .routes(routes!(set_mcp_server_enabled))
         .routes(routes!(set_remote_work))
+        .merge(diagnostics::routes())
         .merge(management::routes())
 }
 

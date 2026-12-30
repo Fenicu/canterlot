@@ -19,7 +19,7 @@ const PROVIDERS: [(ToolSet, &str); 3] = [
     (ToolSet::LimitsOnly, "opencode"),
 ];
 
-const SESSION_TOOLS: [(&str, &str); 24] = [
+const SESSION_TOOLS: [(&str, &str); 26] = [
     ("sessions_list", "sessions.list"),
     ("session_inspect", "sessions.inspect"),
     ("session_send", "sessions.send"),
@@ -44,6 +44,8 @@ const SESSION_TOOLS: [(&str, &str); 24] = [
     ("plan_adopt", "plan.adopt"),
     ("history_search", "history.search"),
     ("secret_request", "secrets.request"),
+    ("machine_diagnostics", "machines.diagnostics"),
+    ("machine_config_preflight", "machines.config_preflight"),
 ];
 
 fn tools_of(tool_set: ToolSet, provider: &str) -> Vec<Value> {
@@ -248,6 +250,8 @@ fn read_tools_are_read_only() {
                         | "plan_list"
                         | "history_search"
                         | "runners_list"
+                        | "machine_diagnostics"
+                        | "machine_config_preflight"
                 )
             };
             assert_eq!(
@@ -677,11 +681,12 @@ fn no_agent_tool_applies_a_setting_itself() {
                 || hub_name.starts_with("settings.")
                 || hub_name.starts_with("job.")
                 || hub_name.starts_with("jobs.")
-                || hub_name.starts_with("runners."),
+                || hub_name.starts_with("runners.")
+                || hub_name.starts_with("machines."),
             "{hub_name}"
         );
     }
-    assert_eq!(mcp::AGENT_TOOLS.len(), 48);
+    assert_eq!(mcp::AGENT_TOOLS.len(), 50);
 }
 
 /// Клиент сокета отдельным процессом: ждёт строку в stdin, соединяется с секретом,

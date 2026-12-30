@@ -18,6 +18,7 @@ pub mod go_selection;
 pub mod guard;
 pub mod inplace_jobs;
 pub mod jobs;
+pub mod machine_diagnostics;
 pub mod machine_text;
 pub mod memory;
 pub mod nudge;
@@ -104,6 +105,8 @@ pub const TOOLS: &[&str] = &[
     "jobs.list",
     "runners.list",
     "runners.propose",
+    "machines.diagnostics",
+    "machines.config_preflight",
 ];
 
 pub fn is_tool(name: &str) -> bool {
@@ -143,6 +146,7 @@ pub enum ToolErrorCode {
     PermissionModeTooWide,
     ProfileUnknown,
     MachineUnavailable,
+    MachineNotFound,
     CapabilityMissing,
     QueueFull,
     ConversationClosed,
@@ -183,7 +187,7 @@ pub enum ToolErrorCode {
 }
 
 impl ToolErrorCode {
-    pub const ALL: [Self; 55] = [
+    pub const ALL: [Self; 56] = [
         Self::UnknownTool,
         Self::SessionNotFound,
         Self::ReadOnlySession,
@@ -206,6 +210,7 @@ impl ToolErrorCode {
         Self::PermissionModeTooWide,
         Self::ProfileUnknown,
         Self::MachineUnavailable,
+        Self::MachineNotFound,
         Self::CapabilityMissing,
         Self::QueueFull,
         Self::ConversationClosed,
@@ -265,6 +270,7 @@ impl ToolErrorCode {
             Self::PermissionModeTooWide => "permission_mode_too_wide",
             Self::ProfileUnknown => "profile_unknown",
             Self::MachineUnavailable => "machine_unavailable",
+            Self::MachineNotFound => "machine_not_found",
             Self::CapabilityMissing => "capability_missing",
             Self::QueueFull => "queue_full",
             Self::ConversationClosed => "conversation_closed",
@@ -331,6 +337,7 @@ impl ToolErrorCode {
             Self::PermissionModeTooWide => "The mode is wider than the parent session's",
             Self::ProfileUnknown => "Unknown instruction preset",
             Self::MachineUnavailable => "The machine is not available",
+            Self::MachineNotFound => "No such machine",
             Self::CapabilityMissing => "The worker does not support this yet",
             Self::QueueFull => "The target queue is full",
             Self::ConversationClosed => "The session is closed",
@@ -425,6 +432,9 @@ impl ToolErrorCode {
             Self::ProfileUnknown => "Call canterlot_presets_list to see the preset ids.",
             Self::MachineUnavailable => {
                 "Pass workdir on this machine, or start the session on another."
+            }
+            Self::MachineNotFound => {
+                "Pass the machine name or id from the app; omit it for this session's machine."
             }
             Self::CapabilityMissing => {
                 "Continue without this step, or ask the owner to update the worker."
@@ -661,6 +671,12 @@ pub async fn call(
         "jobs.list" => inplace_jobs::list(context, caller, arguments).await,
         "runners.list" => inplace_jobs::runners(context, caller, arguments).await,
         "runners.propose" => cloud_propose::propose(context, caller, arguments).await,
+        "machines.diagnostics" => {
+            machine_diagnostics::diagnostics(context, caller, arguments).await
+        }
+        "machines.config_preflight" => {
+            machine_diagnostics::config_preflight(context, caller, arguments).await
+        }
         _ => Err(ToolError::new(ToolErrorCode::UnknownTool)),
     }
 }
