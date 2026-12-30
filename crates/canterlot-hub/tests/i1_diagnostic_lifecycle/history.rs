@@ -364,6 +364,20 @@ async fn expired_origin_does_not_reopen() {
         wire::count(&pool, "select count(*) from diagnostic_episodes").await,
         1
     );
+    // Два пробела первого пакета и ещё два плюс семь отклонённых наблюдений.
+    // Повтор после замены соединения не добавляет потерь.
+    let c = b.replacement();
+    c.open(&pool).await.unwrap();
+    assert!(
+        !c.ingest(&pool, &report(&c, 2, source.connection))
+            .await
+            .unwrap()
+            .accepted
+    );
+    assert_eq!(
+        wire::count(&pool, "select lost from diagnostic_cursors").await,
+        11
+    );
 }
 #[tokio::test]
 async fn concurrent_watch_and_batch_keep_scope_bounded() {
