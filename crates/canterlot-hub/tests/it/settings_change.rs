@@ -6111,6 +6111,152 @@ async fn schedule_deleted_after_consent_finalizes_stale_without_recreate() {
     assert_eq!(closed, vec![Some("setting_changed".to_owned())]);
 }
 
+async fn consent_rejection_reason(f: &Fx, request: Uuid) -> Option<String> {
+    sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+        .bind(request)
+        .fetch_optional(&f.pool)
+        .await
+        .unwrap()
+}
+
+/// Недоступная цель при первом согласии на создание расписания оставляет
+/// неавторизующий след; возврат доступа до задания и повтора не открывает запись.
+#[tokio::test]
+async fn schedule_blocked_create_target_records_consent_rejection_and_no_write_after_restore() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let remote = f.add_machine(true).await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(remote, "/tmp/w"), None, 0),
+        )
+        .await;
+    f.set_accepts(remote, false).await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    assert_eq!(
+        consent_rejection_reason(&f, request).await.as_deref(),
+        Some("target_blocked")
+    );
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    f.set_accepts(remote, true).await;
+    assert_eq!(
+        f.decide(request, "allow").await,
+        200,
+        "replay stays non-authorizing"
+    );
+    assert_eq!(
+        consent_rejection_reason(&f, request).await.as_deref(),
+        Some("target_blocked")
+    );
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "decision_not_applied");
+    let note = schedule_note_text(&f).await;
+    assert!(note.contains("target_blocked"), "{note}");
+    let count: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+/// Недоступная новая цель при первом согласии на перенос расписания оставляет
+/// неавторизующий след; возврат доступа до задания и повтора не меняет строку.
+#[tokio::test]
+async fn schedule_blocked_retarget_target_records_consent_rejection_and_no_write_after_restore() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let id = f.seed_schedule("Старое", Some("work"), None).await;
+    let current = f.read_schedule(Some(id)).await;
+    let base_revision = current["revision"].as_i64().unwrap();
+    let remote = f.add_machine(true).await;
+    let mut after = current["value"].clone();
+    after["name"] = json!("На недоступной машине");
+    after["target"]["machine_id"] = json!(remote);
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(after, Some(id), base_revision),
+        )
+        .await;
+    f.set_accepts(remote, false).await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    assert_eq!(
+        consent_rejection_reason(&f, request).await.as_deref(),
+        Some("target_blocked")
+    );
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    f.set_accepts(remote, true).await;
+    assert_eq!(
+        f.decide(request, "allow").await,
+        200,
+        "replay stays non-authorizing"
+    );
+    assert_eq!(
+        consent_rejection_reason(&f, request).await.as_deref(),
+        Some("target_blocked")
+    );
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "decision_not_applied");
+    let stored: (String, i64, Value) =
+        sqlx::query_as("select name,revision,target from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.0, "Старое");
+    assert_eq!(stored.1, base_revision);
+    assert_eq!(stored.2["machine_id"], json!(f.machine));
+}
+
+/// Недоступный разговор-источник отчёта при первом согласии оставляет
+/// неавторизующий след; возврат разговора до задания не создаёт расписание.
+#[tokio::test]
+async fn schedule_blocked_report_target_records_consent_rejection_and_no_write_after_restore() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let parent = canterlot_hub::testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
+    let mut value = schedule_value(f.machine, "/tmp/w");
+    value["target"] = json!({"kind": "session_report", "conversation_id": parent});
+    let (request, _) = f
+        .proposal("settings.propose", schedule_proposal(value, None, 0))
+        .await;
+    sqlx::query("update conversations set trashed_at=clock_timestamp() where id=$1")
+        .bind(parent)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.decide(request, "allow").await, 200);
+    assert_eq!(
+        consent_rejection_reason(&f, request).await.as_deref(),
+        Some("target_blocked")
+    );
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    sqlx::query("update conversations set trashed_at=null where id=$1")
+        .bind(parent)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        f.decide(request, "allow").await,
+        200,
+        "replay stays non-authorizing"
+    );
+    assert_eq!(
+        consent_rejection_reason(&f, request).await.as_deref(),
+        Some("target_blocked")
+    );
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "decision_not_applied");
+    let count: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
