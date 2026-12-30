@@ -14,7 +14,7 @@ fn request() -> Value {
 /// Команда и задача созданы вместе. Первая новая версия строки — уточнение
 /// срока после фиксации. Ждём её, чтобы остановить именно выбор доставки,
 /// а не запись срока, от которой ещё не начался отсчёт.
-async fn block_waiter(fx: &Fx, elapsed: Duration) -> (Uuid, Transaction<'static, Postgres>) {
+async fn awaited_job(fx: &Fx) -> Uuid {
     let id = fx.only_job().await;
     until("the waiter to refresh its deadline", || async {
         sqlx::query_scalar(
@@ -27,6 +27,11 @@ async fn block_waiter(fx: &Fx, elapsed: Duration) -> (Uuid, Transaction<'static,
         .unwrap()
     })
     .await;
+    id
+}
+
+async fn block_waiter(fx: &Fx, elapsed: Duration) -> (Uuid, Transaction<'static, Postgres>) {
+    let id = awaited_job(fx).await;
     let mut finish = db::begin(&fx.pool).await.unwrap();
     inplace_jobs::lock_machine(&mut finish, fx.a).await.unwrap();
     inplace_jobs::lock_dispatch_admissions(&mut finish, fx.a, &[fx.conversation])
@@ -90,20 +95,7 @@ async fn waiter_crossing_the_deadline_on_a_row_only_lock_sends_one_message() {
     let fx = Fx::new(pool).await;
     let call = fx.call("job.run", request());
     let interlock = async {
-        let mut id = None;
-        until("the job row to appear", || async {
-            if id.is_none() {
-                id = sqlx::query_scalar::<_, Uuid>(
-                    "select id from jobs where delivery is null order by created_at desc limit 1",
-                )
-                .fetch_optional(&fx.pool)
-                .await
-                .unwrap();
-            }
-            id.is_some()
-        })
-        .await;
-        let id = id.unwrap();
+        let id = awaited_job(&fx).await;
         let mut holder = db::begin(&fx.pool).await.unwrap();
         let job = inplace_jobs::lock_row(&mut holder, id)
             .await
@@ -112,6 +104,19 @@ async fn waiter_crossing_the_deadline_on_a_row_only_lock_sends_one_message() {
         assert_eq!(job.delivery, None);
         let pid = locks::pid(&mut holder).await;
         locks::waiting_behind(&fx.pool, pid, 1).await;
+        // Синтетический терминальный итог под той же строкой: без факта, который
+        // брал бы допуск заказчика под уже взятой строкой.
+        sqlx::query(
+            "update jobs set state='succeeded', exit_code=0, duration_ms=1000,
+                    output_bytes=6, tail=decode('726573756c74','hex'), truncated=false,
+                    finished_at=clock_timestamp(), last_fact_at=clock_timestamp(),
+                    updated_at=clock_timestamp()
+             where id=$1",
+        )
+        .bind(id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
         tokio::time::pause();
         tokio::time::advance(Duration::from_secs(20)).await;
         tokio::time::resume();
@@ -121,9 +126,9 @@ async fn waiter_crossing_the_deadline_on_a_row_only_lock_sends_one_message() {
     let (reply, id) = tokio::join!(call, interlock);
     let reply = reply.unwrap();
     assert_eq!(job_id(&reply), id);
+    assert_eq!(reply["state"], "succeeded");
     assert_eq!(fx.job(id).await.delivery.as_deref(), Some("message"));
     assert!(reply.get("output_tail").is_none(), "{reply}");
-    fx.finished(fx.a, id, JobOutcome::Succeeded, Some(0)).await;
     assert_eq!(fx.messages(id).await, 1);
 }
 
