@@ -1221,6 +1221,43 @@ async fn strict_lease_without_a_worker_socket_keeps_waiting_instead_of_running()
     assert!(!marker.exists());
 }
 
+/// Характеризация №11: при недоступном сокете строгая попытка с арендой ждёт и не стартует,
+/// а попытка без аренды в том же менеджере запускается и завершается. Запрет обслуживания
+/// обязан остановить вторую до локального старта, не полагаясь на сокет аренды.
+#[tokio::test(flavor = "multi_thread")]
+async fn lease_free_job_runs_while_a_leased_shim_waits_for_a_missing_worker() {
+    let nowhere = tempfile::tempdir().unwrap();
+    fs::write(nowhere.path().join("file"), "").unwrap();
+    let harness = Harness::with(
+        JobsConfig::default(),
+        Some(nowhere.path().join("file/missing.sock")),
+        WORKER,
+    )
+    .await;
+    let leased = Uuid::now_v7().to_string();
+    let mut start = harness.start_command(&leased, "echo leased");
+    start.lease = JobLease::Build as i32;
+    harness.start(start).await;
+    let shim_log = harness.attempt_dir(&leased).join("shim.log");
+    harness
+        .wait("the leased shim to wait without a socket", || {
+            fs::read_to_string(&shim_log).is_ok_and(|log| log.contains("still waiting"))
+                && harness.sink.kinds(&leased).contains(&"waiting_lease")
+        })
+        .await;
+
+    let free = harness.run("echo free").await;
+    let finished = harness.finished(&free).await;
+    assert_eq!(finished.outcome, JobOutcome::Succeeded as i32);
+    assert_eq!(finished.tail, b"free\n");
+    assert_eq!(harness.sink.kinds(&leased), ["dispatched", "waiting_lease"]);
+    assert!(harness.sink.finished(&leased).is_none());
+
+    harness.cancel(&leased).await;
+    let finished = harness.finished(&leased).await;
+    assert_eq!(finished.outcome, JobOutcome::Canceled as i32);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sweep_removes_only_the_expired_attempt_directory() {
     let harness = Harness::new().await;

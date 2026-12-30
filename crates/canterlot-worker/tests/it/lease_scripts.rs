@@ -3,9 +3,9 @@
 //! `CANTERLOT_LEASE_DRY=1`, перезапуск ловит поддельный бинарник воркера.
 
 use std::{
-    os::unix::fs::PermissionsExt,
+    os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
 fn repo() -> PathBuf {
@@ -306,5 +306,113 @@ fn installed_worker_in_home_is_the_last_resort() {
             &[("HOME", old.to_str().unwrap())]
         ),
         "kind=build wrap=old-binary"
+    );
+}
+
+/// Локальная обёртка скрипта при пропавшем сокете воркера сейчас запускает команду без аренды.
+/// Характеризация границы для режима обслуживания: управляемый путь обязан закрыть этот
+/// запуск до старта команды, а неуправляемая машина сохраняет прежнее поведение.
+#[test]
+fn local_wrapper_falls_back_unleased_when_the_worker_socket_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let lib = repo().join("scripts/lease.sh");
+    let socket = dir.path().join("missing.sock");
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "source {lib:?}; lease_self_wrap build label sh -c 'printf \"%s\" \"$CANTERLOT_LEASE_HELD\"'"
+        ))
+        .env_remove("CANTERLOT_LEASE_HELD")
+        .env_remove("CANTERLOT_NO_LEASE")
+        .env_remove("CANTERLOT_LEASE_DRY")
+        .env_remove("XDG_RUNTIME_DIR")
+        .env("CANTERLOT_WORKER_BIN", env!("CARGO_BIN_EXE_canterlot-worker"))
+        .env("CANTERLOT_LEASE_SOCKET", &socket)
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", empty_home())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "unleased");
+    assert!(stderr.contains("running without lease"), "{stderr}");
+    assert!(stderr.contains("worker unreachable"), "{stderr}");
+}
+
+struct ChildGuard(std::process::Child);
+
+impl ChildGuard {
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn alive_with_argv1(root: &Path, argv1: &str) -> ChildGuard {
+    let argv0 = root.join("opt/canterlot/releases/test/bin/canterlot-worker");
+    let child = Command::new("yes")
+        .arg0(argv0)
+        .arg(argv1)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    ChildGuard(child)
+}
+
+fn worker_activity(root: &Path) -> (Option<i32>, String) {
+    let deploy = repo().join("scripts/deploy");
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg("source \"$1/lib.sh\"; worker_activity_under \"$2\" \"\"")
+        .arg("_")
+        .arg(deploy)
+        .arg(root)
+        .output()
+        .unwrap();
+    (
+        out.status.code(),
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        ),
+    )
+}
+
+/// Положительный контроль: оболочка задачи на месте действительно считается занятостью.
+#[test]
+fn job_shim_is_reported_as_worker_activity() {
+    let root = tempfile::tempdir().unwrap();
+    let shim = alive_with_argv1(root.path(), "job-shim");
+    let (code, output) = worker_activity(root.path());
+    assert_eq!(code, Some(0), "job-shim was not reported: {output}");
+    assert!(output.contains(&shim.pid().to_string()), "{output}");
+    assert!(output.contains("job-shim"), "{output}");
+}
+
+/// Красный тест для №11: отдельная локальная обёртка аренды под корнем воркера пока не
+/// считается занятостью, поэтому окно/обслуживание может не увидеть её до старта команды.
+#[test]
+fn standalone_lease_wrapper_is_reported_as_worker_activity() {
+    let root = tempfile::tempdir().unwrap();
+    let lease = alive_with_argv1(root.path(), "lease");
+    let (code, output) = worker_activity(root.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "standalone `lease` wrapper under the worker root was not reported: {output}"
+    );
+    assert!(
+        output.contains(&lease.pid().to_string()) && output.contains("lease"),
+        "{output}"
     );
 }
