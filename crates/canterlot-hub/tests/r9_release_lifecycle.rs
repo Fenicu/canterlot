@@ -412,6 +412,14 @@ async fn fill_release_history(pool: &PgPool, owner: Uuid, release_id: Uuid, from
 async fn manual_release_lifecycle_owner_decisions_replay_and_reload() {
     let pool = canterlot_hub::testkit::db().await;
     let fx = Fx::new(pool).await;
+    let setup_commands: Vec<(Uuid, String)> =
+        sqlx::query_as("select id,kind from commands where conversation_id=$1 order by id")
+            .bind(fx.conversation)
+            .fetch_all(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(setup_commands.len(), 1);
+    assert_eq!(setup_commands[0].1, "start_execution");
     let created = fx.ok("release.create", manual("create-1", "1.0")).await;
     assert_eq!(created["state"], "draft");
     assert_eq!(created["revision"], 1);
@@ -767,13 +775,16 @@ async fn manual_release_lifecycle_owner_decisions_replay_and_reload() {
     assert_eq!(published["publication"]["verified"], false);
     assert_eq!(published["publication"]["build_id"], "build-1");
     assert_eq!(published["publication"]["revision"], 2);
-    let commands: i64 =
-        sqlx::query_scalar("select count(*) from commands where conversation_id=$1")
+    let publish_commands: Vec<(Uuid, String)> =
+        sqlx::query_as("select id,kind from commands where conversation_id=$1 order by id")
             .bind(fx.conversation)
-            .fetch_one(&fx.pool)
+            .fetch_all(&fx.pool)
             .await
             .unwrap();
-    assert_eq!(commands, 0, "recording a publication does not run a deploy");
+    assert_eq!(
+        publish_commands, setup_commands,
+        "recording a publication does not run a deploy"
+    );
     let boards: i64 = sqlx::query_scalar("select count(*) from plan_boards")
         .fetch_one(&fx.pool)
         .await
@@ -837,6 +848,13 @@ async fn manual_release_lifecycle_owner_decisions_replay_and_reload() {
     let last = fx.history(fx.conversation, &created, Some(1)).await;
     assert_eq!(last[0]["kind"], "closed");
     assert_eq!(last[0]["state"], "closed");
+    let final_commands: Vec<(Uuid, String)> =
+        sqlx::query_as("select id,kind from commands where conversation_id=$1 order by id")
+            .bind(fx.conversation)
+            .fetch_all(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(final_commands, setup_commands);
 }
 
 #[tokio::test]
@@ -853,13 +871,21 @@ async fn linked_readiness_recalculates_and_history_survives_adoption_and_deletio
     fx.bind(survivor, project, repository).await;
     fx.bind(stranger, Uuid::now_v7(), Uuid::now_v7()).await;
 
-    let task = fx.add_task(fx.conversation, "Связанная работа").await;
+    let original_task = fx.add_task(fx.conversation, "Связанная работа").await;
+    let original_id = uuid(&original_task["id"]);
+    let original_revision = original_task["revision"].as_i64().unwrap();
     fx.ok_as(
         fx.conversation,
         "plan.update",
         json!({"number": 1, "note": "board-only-secret-note"}),
     )
     .await;
+    let task = fx
+        .ok_as(fx.conversation, "plan.list", json!({"number":1}))
+        .await["tasks"][0]
+        .clone();
+    assert_eq!(uuid(&task["id"]), original_id);
+    assert!(task["revision"].as_i64().unwrap() > original_revision);
     let created = fx
         .ok(
             "release.create",
@@ -907,8 +933,7 @@ async fn linked_readiness_recalculates_and_history_survives_adoption_and_deletio
         ToolErrorCode::ReleaseNotFound
     );
     assert_eq!(
-        fx.call_as(
-            other,
+        fx.call(
             "release.create",
             linked(project, &task, "second-controller", "Второй выпуск"),
         )
@@ -1618,19 +1643,43 @@ async fn trusted_publication_is_bound_and_manual_claim_cannot_verify() {
     let repository = Uuid::now_v7();
     fx.bind(fx.conversation, project, repository).await;
     let task = fx.add_task(fx.conversation, "Работа").await;
-    fx.ok_as(
-        fx.conversation,
-        "plan.update",
-        json!({"number": 1, "state": "done"}),
-    )
-    .await;
     let release = fx
         .ok(
             "release.create",
             linked(project, &task, "trusted", "Обещание"),
         )
         .await;
-    let ready = fx.goto_ready(fx.conversation, &release).await;
+    let agreed = fx.freeze(fx.conversation, &release).await;
+    assert_eq!(agreed["state"], "agreed");
+    let started = fx
+        .ok(
+            "release.stage",
+            json!({
+                "idempotency_key": "trusted-start",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "in_progress"
+            }),
+        )
+        .await;
+    assert_eq!(started["state"], "in_progress");
+    fx.ok_as(
+        fx.conversation,
+        "plan.update",
+        json!({"number": 1, "state": "done"}),
+    )
+    .await;
+    let ready = fx
+        .ok(
+            "release.stage",
+            json!({
+                "idempotency_key": "trusted-ready",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "ready"
+            }),
+        )
+        .await;
     assert_eq!(ready["state"], "ready");
     assert_eq!(ready["revision"], 1);
 
@@ -1819,19 +1868,43 @@ async fn task_edit_and_first_publication_serialize_under_journal_lock() {
     let repository = Uuid::now_v7();
     fx.bind(fx.conversation, project, repository).await;
     let task = fx.add_task(fx.conversation, "Работа").await;
-    fx.ok_as(
-        fx.conversation,
-        "plan.update",
-        json!({"number": 1, "state": "done"}),
-    )
-    .await;
     let release = fx
         .ok(
             "release.create",
             linked(project, &task, "serialize", "Обещание"),
         )
         .await;
-    let ready = fx.goto_ready(fx.conversation, &release).await;
+    let agreed = fx.freeze(fx.conversation, &release).await;
+    assert_eq!(agreed["state"], "agreed");
+    let started = fx
+        .ok(
+            "release.stage",
+            json!({
+                "idempotency_key": "serialize-start",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "in_progress"
+            }),
+        )
+        .await;
+    assert_eq!(started["state"], "in_progress");
+    fx.ok_as(
+        fx.conversation,
+        "plan.update",
+        json!({"number": 1, "state": "done"}),
+    )
+    .await;
+    let ready = fx
+        .ok(
+            "release.stage",
+            json!({
+                "idempotency_key": "serialize-ready",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "ready"
+            }),
+        )
+        .await;
     assert_eq!(ready["state"], "ready");
     fx.ok(
         "release.evidence",
