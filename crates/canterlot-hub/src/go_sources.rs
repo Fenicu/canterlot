@@ -1825,6 +1825,27 @@ pub(crate) async fn preview_in_tx(
     Ok(build.view)
 }
 
+pub(crate) async fn fresh_preview_with_confirmation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    polling_machine_id: Uuid,
+    confirmation_id: Option<Uuid>,
+    now: DateTime<Utc>,
+    limits: &LimitsConfig,
+    native: NativeCatalog<'_>,
+) -> Result<GoConversionPreviewView, GoSourcesError> {
+    let body = GoConversionPreviewBody {
+        kind: GoConversionKind::Fresh,
+        account: account.to_owned(),
+        polling_machine_id,
+        legacy_scopes: Vec::new(),
+    };
+    let build =
+        build_preview_in_tx(conn, owner_id, &body, confirmation_id, now, limits, native).await?;
+    Ok(build.view)
+}
+
 pub(crate) async fn preview_for_owner(
     pool: &PgPool,
     owner_id: Uuid,

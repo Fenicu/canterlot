@@ -267,6 +267,7 @@ pub struct HubGrpc {
     pub(crate) go_usage_poll: Option<crate::go_usage::GoUsageSchedulerConfig>,
     /// Возможность протокола не даёт разрешения на запуск конкретной пары.
     pub(crate) go_native_execution: bool,
+    pub(crate) go_direct_poll: bool,
     #[cfg(feature = "testkit")]
     test_input_reconciliation: bool,
     shutdown: CancellationToken,
@@ -789,6 +790,7 @@ impl HubGrpc {
             test_input_reconciliation: false,
             go_native_execution: canterlot_proto::release::ReleaseGates::RELEASE
                 .go_native_execution(),
+            go_direct_poll: canterlot_proto::release::ReleaseGates::RELEASE.go_direct_poll(),
             shutdown: CancellationToken::new(),
         }
     }
