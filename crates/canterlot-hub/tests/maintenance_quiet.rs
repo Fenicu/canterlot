@@ -14,17 +14,18 @@ use std::{
 use canterlot_hub::{
     grpc::PROTOCOL_VERSION,
     machines::{self, NewMachine},
-    maintenance::{self, MaintenanceOwner},
+    maintenance::{self, AttemptKind, MaintenanceOwner},
     maintenance_quiet::{self, QuietBlocker},
     testkit::{self, TestHub},
 };
 use canterlot_proto::{
-    job_quiet::CAPABILITY_JOB_QUIET_V1,
+    job_quiet::{self, CAPABILITY_JOB_QUIET_V1},
     worker::v1::{
         self as pb, JobQuietAction, JobQuietDrainState, JobQuietFenceState, JobQuietReply,
         JobQuietRequest, control_down::Msg as Down, control_up::Msg as Up,
     },
 };
+use chrono::{DateTime, Utc};
 use sqlx::PgPool;
 use tokio::{
     sync::{Notify, mpsc},
@@ -75,8 +76,10 @@ struct ReplyState {
     last_seq: Mutex<u64>,
     fence_process_generation: String,
     fence_lease_generation: String,
+    connection: Uuid,
     seen: AtomicUsize,
     replied: AtomicUsize,
+    requests: Mutex<Vec<JobQuietRequest>>,
     held: Mutex<Option<JobQuietRequest>>,
     release_held: Notify,
     last_ack: Mutex<Option<u64>>,
@@ -178,8 +181,10 @@ impl QuietPeer {
             last_seq: Mutex::new(last_seq),
             fence_process_generation: fence_process_generation.to_string(),
             fence_lease_generation: fence_lease_generation.to_string(),
+            connection,
             seen: AtomicUsize::new(0),
             replied: AtomicUsize::new(0),
+            requests: Mutex::new(Vec::new()),
             held: Mutex::new(None),
             release_held: Notify::new(),
             last_ack: Mutex::new(None),
@@ -193,6 +198,7 @@ impl QuietPeer {
                         *task_state.last_ack.lock().unwrap() = Some(ack.seq);
                     }
                     Some(Down::JobQuietRequest(request)) => {
+                        task_state.requests.lock().unwrap().push(request.clone());
                         task_state.seen.fetch_add(1, Ordering::SeqCst);
                         let mode = *task_state.mode.lock().unwrap();
                         if mode == Mode::Silent {
@@ -243,6 +249,10 @@ impl QuietPeer {
 
     fn set_sequence(&self, seq: u64) {
         *self.state.last_seq.lock().unwrap() = seq;
+    }
+
+    fn requests(&self) -> Vec<JobQuietRequest> {
+        self.state.requests.lock().unwrap().clone()
     }
 
     async fn wait_seen(&self, expected: usize) {
@@ -922,4 +932,393 @@ async fn dropped_probe_clears_waiter_and_does_not_stick_busy() {
     assert!(after.ready, "{:?}", after.blockers);
     peer.close(&hub, machine.machine_id).await;
     finish_hub(hub).await;
+}
+
+async fn insert_unresolved_job(
+    pool: &PgPool,
+    owner_id: Uuid,
+    machine: Uuid,
+    claimed: bool,
+) -> (Uuid, Uuid) {
+    let job = Uuid::now_v7();
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into jobs
+           (id, owner_id, domain, machine_id, workdir, shell, timeout_seconds, state, attempt)
+         values ($1, $2, 'personal', $3, '/tmp/w', 'true', 60, 'dispatched', 1)",
+    )
+    .bind(job)
+    .bind(owner_id)
+    .bind(machine)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into commands
+           (id, machine_id, kind, payload, delivery_state, dispatch_attempt,
+            dispatch_claimed_at)
+         values ($1, $2, 'start_inplace_job',
+                 jsonb_build_object('job_id', $3::text, 'attempt', 1),
+                 'pending', 1,
+                 case when $4::bool then clock_timestamp() else null end)",
+    )
+    .bind(command)
+    .bind(machine)
+    .bind(job)
+    .bind(claimed)
+    .execute(pool)
+    .await
+    .unwrap();
+    (job, command)
+}
+
+fn assert_bound_begin(
+    peer: &QuietPeer,
+    machine: Uuid,
+    view: &maintenance::MaintenanceView,
+    process: Uuid,
+    lease: Uuid,
+) {
+    let requests = peer.requests();
+    assert_eq!(requests.len(), 1, "expected one request: {requests:?}");
+    let request = &requests[0];
+    let member = view
+        .members
+        .iter()
+        .find(|member| member.machine_id == machine)
+        .expect("member is in the maintenance scope");
+    assert_eq!(
+        JobQuietAction::try_from(request.action).ok(),
+        Some(JobQuietAction::Begin)
+    );
+    assert_eq!(
+        request.installation_id,
+        view.owner.installation_id.to_string()
+    );
+    assert_eq!(request.machine_id, machine.to_string());
+    assert_eq!(
+        request.restore_generation,
+        view.restore_generation.to_string()
+    );
+    assert_eq!(request.operation_id, view.owner.operation_id.to_string());
+    assert_eq!(request.round, u64::try_from(view.owner.round).unwrap());
+    assert_eq!(request.admission_generation, member.admission_generation);
+    assert_eq!(request.connection_id, peer.state.connection.to_string());
+    assert_eq!(request.process_generation, process.to_string());
+    assert_eq!(request.lease_generation, lease.to_string());
+    assert_eq!(
+        request.scope_digest,
+        job_quiet::scope_digest_hex(&view.scope_digest)
+    );
+    assert!(request.release_proof.is_empty());
+    assert!(!request.request_id.is_empty());
+    assert!(!request.challenge.is_empty());
+}
+
+#[tokio::test]
+async fn begin_with_unfinished_work_contacts_all_members_and_waits_for_drain() {
+    let pool = testkit::db().await;
+    let (hub, carrier, runner, carrier_journal, runner_journal) = setup_two_members(&pool).await;
+    let process_a = Uuid::now_v7();
+    let lease_a = Uuid::now_v7();
+    let process_b = Uuid::now_v7();
+    let lease_b = Uuid::now_v7();
+    let peer_a = QuietPeer::connect(
+        &hub,
+        &carrier,
+        peer_spec(carrier_journal, process_a, lease_a, 4),
+    )
+    .await;
+    let peer_b = QuietPeer::connect(
+        &hub,
+        &runner,
+        peer_spec(runner_journal, process_b, lease_b, 4),
+    )
+    .await;
+    let (pending_job, pending_command) =
+        insert_unresolved_job(&pool, hub.installation.owner_id, carrier.machine_id, false).await;
+    let (claimed_job, claimed_command) =
+        insert_unresolved_job(&pool, hub.installation.owner_id, runner.machine_id, true).await;
+    let owner = owner_for(&hub, carrier.machine_id, 1).await;
+    let view = maintenance::begin(&pool, &owner, "upgrade with work")
+        .await
+        .unwrap();
+    assert_eq!(view.unresolved_attempts, 2, "{view:?}");
+    assert_eq!(view.pending_undelivered_starts, 1, "{view:?}");
+    let pending_attempt = view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == pending_job)
+        .expect("pending job captured");
+    assert_eq!(pending_attempt.issue, AttemptKind::PendingUndeliveredStart);
+    assert!(!pending_attempt.resolved);
+    let claimed_attempt = view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == claimed_job)
+        .expect("claimed job captured");
+    assert_eq!(claimed_attempt.issue, AttemptKind::ClaimedStart);
+    assert!(!claimed_attempt.resolved);
+
+    let jobs_before: Vec<(Uuid, String, i32)> =
+        sqlx::query_as("select id, state, attempt from jobs order by id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let commands_before: Vec<(
+        Uuid,
+        Uuid,
+        String,
+        String,
+        String,
+        i32,
+        Option<DateTime<Utc>>,
+    )> = sqlx::query_as(
+        "select id, machine_id, kind, delivery_state, payload::text, dispatch_attempt,
+                dispatch_claimed_at
+           from commands order by id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let attempts_before = view.attempts.clone();
+
+    let blocked = maintenance_quiet::begin_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(!blocked.ready);
+    assert!(blocked.token.is_none());
+    assert_eq!(
+        blocked.blockers,
+        vec![
+            QuietBlocker::UnresolvedAttempts { count: 2 },
+            QuietBlocker::PendingStarts { count: 1 },
+        ],
+        "both drained replies must not hide initial work blockers"
+    );
+    peer_a.sync_heartbeat(1).await;
+    peer_b.sync_heartbeat(1).await;
+    assert_bound_begin(&peer_a, carrier.machine_id, &view, process_a, lease_a);
+    assert_bound_begin(&peer_b, runner.machine_id, &view, process_b, lease_b);
+
+    let jobs_after: Vec<(Uuid, String, i32)> =
+        sqlx::query_as("select id, state, attempt from jobs order by id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let commands_after: Vec<(
+        Uuid,
+        Uuid,
+        String,
+        String,
+        String,
+        i32,
+        Option<DateTime<Utc>>,
+    )> = sqlx::query_as(
+        "select id, machine_id, kind, delivery_state, payload::text, dispatch_attempt,
+                dispatch_claimed_at
+           from commands order by id",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    let attempts_after = maintenance::inspect(&pool).await.unwrap().unwrap().attempts;
+    assert_eq!(jobs_after, jobs_before);
+    assert_eq!(commands_after, commands_before);
+    assert_eq!(attempts_after, attempts_before);
+
+    sqlx::query(
+        "update jobs
+            set state='succeeded', exit_code=0, finished_at=clock_timestamp(),
+                updated_at=clock_timestamp()
+          where id = any($1)",
+    )
+    .bind(vec![pending_job, claimed_job])
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update commands
+            set delivery_state='completed', completed_at=clock_timestamp()
+          where id = any($1)",
+    )
+    .bind(vec![pending_command, claimed_command])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let completed = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(completed.unresolved_attempts, 0, "{completed:?}");
+    assert_eq!(completed.pending_undelivered_starts, 0, "{completed:?}");
+    let fresh = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(
+        fresh.ready,
+        "blockers after committed completion: {:?}",
+        fresh.blockers
+    );
+    let token = fresh.token.as_ref().expect("fresh verified token");
+    assert!(
+        maintenance_quiet::verify_quiet_token(&pool, &hub.registry, token)
+            .await
+            .unwrap()
+    );
+    peer_a.close(&hub, carrier.machine_id).await;
+    peer_b.close(&hub, runner.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn begin_with_work_and_missing_peer_contacts_reachable_sibling() {
+    let pool = testkit::db().await;
+    let (hub, carrier, runner, carrier_journal, _runner_journal) = setup_two_members(&pool).await;
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(
+        &hub,
+        &carrier,
+        peer_spec(carrier_journal, process, lease, 4),
+    )
+    .await;
+    let _unresolved =
+        insert_unresolved_job(&pool, hub.installation.owner_id, carrier.machine_id, false).await;
+    let owner = owner_for(&hub, carrier.machine_id, 1).await;
+    let view = maintenance::begin(&pool, &owner, "upgrade with missing peer")
+        .await
+        .unwrap();
+    assert_eq!(view.unresolved_attempts, 1, "{view:?}");
+    assert_eq!(view.pending_undelivered_starts, 1, "{view:?}");
+
+    let outcome = maintenance_quiet::begin_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(!outcome.ready);
+    assert!(outcome.token.is_none());
+    assert!(outcome.blockers.iter().any(|blocker| matches!(
+        blocker,
+        QuietBlocker::UnresolvedAttempts { count: 1 } | QuietBlocker::PendingStarts { count: 1 }
+    )));
+    assert!(
+        outcome
+            .blockers
+            .contains(&QuietBlocker::UnresolvedAttempts { count: 1 })
+    );
+    assert!(
+        outcome
+            .blockers
+            .contains(&QuietBlocker::PendingStarts { count: 1 })
+    );
+    assert!(
+        outcome.blockers.contains(&QuietBlocker::MissingSession {
+            machine_id: runner.machine_id,
+        }),
+        "{:?}",
+        outcome.blockers
+    );
+    peer.sync_heartbeat(1).await;
+    assert_bound_begin(&peer, carrier.machine_id, &view, process, lease);
+    peer.close(&hub, carrier.machine_id).await;
+    finish_hub(hub).await;
+}
+
+async fn assert_work_with_hard_blocker_sends_no_begin(pool: &PgPool, hard_blocker: &str) {
+    let (hub, machine, journal) = setup(pool).await;
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let _unresolved =
+        insert_unresolved_job(pool, hub.installation.owner_id, machine.machine_id, false).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let view = maintenance::begin(pool, &owner, "upgrade with work")
+        .await
+        .unwrap();
+    assert_eq!(view.unresolved_attempts, 1, "{view:?}");
+    assert_eq!(view.pending_undelivered_starts, 1, "{view:?}");
+    let probe_owner = if hard_blocker == "wrong_owner" {
+        owner_for(&hub, machine.machine_id, 2).await
+    } else {
+        owner.clone()
+    };
+    if hard_blocker == "scope_drift" {
+        sqlx::query(
+            "update machines
+                set remote_admission_generation = remote_admission_generation + 1
+              where id=$1",
+        )
+        .bind(machine.machine_id)
+        .execute(pool)
+        .await
+        .unwrap();
+    } else if hard_blocker == "unknown_handoff" {
+        maintenance::mark_handoff_unknown(pool, &owner)
+            .await
+            .unwrap();
+    }
+    let outcome = maintenance_quiet::begin_worker_quiet(pool, &hub.registry, &probe_owner)
+        .await
+        .unwrap();
+    assert!(!outcome.ready, "{hard_blocker}: {:?}", outcome.blockers);
+    assert!(outcome.token.is_none(), "{hard_blocker}");
+    assert!(
+        outcome
+            .blockers
+            .iter()
+            .any(|blocker| matches!(blocker, QuietBlocker::UnresolvedAttempts { count: 1 })),
+        "{hard_blocker}: {:?}",
+        outcome.blockers
+    );
+    assert!(
+        outcome
+            .blockers
+            .iter()
+            .any(|blocker| matches!(blocker, QuietBlocker::PendingStarts { count: 1 })),
+        "{hard_blocker}: {:?}",
+        outcome.blockers
+    );
+    let hard_present = match hard_blocker {
+        "wrong_owner" => outcome.blockers.iter().any(|blocker| {
+            matches!(
+                blocker,
+                QuietBlocker::ScopeChanged { reason } if reason == "owner_mismatch"
+            )
+        }),
+        "scope_drift" => outcome
+            .blockers
+            .iter()
+            .any(|blocker| matches!(blocker, QuietBlocker::ScopeChanged { .. })),
+        "unknown_handoff" => outcome
+            .blockers
+            .iter()
+            .any(|blocker| matches!(blocker, QuietBlocker::HandoffUnknown)),
+        other => panic!("unknown case {other}"),
+    };
+    assert!(hard_present, "{hard_blocker}: {:?}", outcome.blockers);
+    // The heartbeat makes absence deterministic: any Begin sent before the probe
+    // returned would already sit ahead of this ack on the same peer stream.
+    peer.sync_heartbeat(1).await;
+    assert!(
+        peer.requests().is_empty(),
+        "{hard_blocker} must not send Begin: {:?}",
+        peer.requests()
+    );
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn begin_with_work_and_wrong_owner_sends_no_begin() {
+    let pool = testkit::db().await;
+    assert_work_with_hard_blocker_sends_no_begin(&pool, "wrong_owner").await;
+}
+
+#[tokio::test]
+async fn begin_with_work_and_unknown_handoff_sends_no_begin() {
+    let pool = testkit::db().await;
+    assert_work_with_hard_blocker_sends_no_begin(&pool, "unknown_handoff").await;
+}
+
+#[tokio::test]
+async fn begin_with_work_and_scope_drift_sends_no_begin() {
+    let pool = testkit::db().await;
+    assert_work_with_hard_blocker_sends_no_begin(&pool, "scope_drift").await;
 }
