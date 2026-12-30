@@ -15,7 +15,7 @@ use super::go_conversion::{SavedLifecycleFacts, SavedLifecycleMode};
 use super::*;
 use crate::go_sources::{
     self, GoAccountStatus, GoConversionConfirmBody, GoConversionExpectedView, GoConversionKind,
-    GoConversionPreviewView, GoSourcesError,
+    GoConversionPreviewBody, GoConversionPreviewView, GoSourcesError,
 };
 
 pub(crate) const SETTING_ID: &str = "go_registration";
@@ -253,10 +253,7 @@ pub(crate) fn confirmation_body(pin: &RegistrationPin) -> GoConversionConfirmBod
     }
 }
 
-pub(crate) fn change_matches(
-    change: &owner_settings::SettingChange,
-    expected: &EvidenceBinding,
-) -> bool {
+pub(crate) fn change_matches(change: &super::SettingChange, expected: &EvidenceBinding) -> bool {
     change.snippet_id.is_none()
         && change.schedule_id.is_none()
         && change.base_revision == expected.visible_revision
@@ -288,11 +285,16 @@ pub(crate) async fn build_preview(
             selector.polling_machine_id,
         )
     });
+    let body = GoConversionPreviewBody {
+        kind: GoConversionKind::Fresh,
+        account: selector.account.clone(),
+        polling_machine_id: selector.polling_machine_id,
+        legacy_scopes: Vec::new(),
+    };
     let preview = go_sources::fresh_preview_with_confirmation_in_tx(
         conn,
         owner,
-        &selector.account,
-        selector.polling_machine_id,
+        &body,
         confirmation_id,
         Utc::now(),
         limits,

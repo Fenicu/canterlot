@@ -1075,11 +1075,12 @@ impl Registry {
         }
     }
 
-    /// Живое управляющее соединение машины.
+    /// Прямой опрос Go открыт выпускным рубильником.
     pub(crate) fn go_direct_poll(&self) -> bool {
         self.go_direct_poll
     }
 
+    /// Живое управляющее соединение машины.
     pub fn connection_id(&self, machine_id: Uuid) -> Option<Uuid> {
         self.entries
             .lock()
