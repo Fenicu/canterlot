@@ -478,7 +478,7 @@ enum Settled {
     Inline(Job),
     /// Итог отправлен или будет отправлен сообщением.
     Message(Job),
-    Pending(Job),
+    Pending,
     /// Срок ожидания вышел: итог пойдёт сообщением.
     Expired(Job),
 }
@@ -527,7 +527,7 @@ async fn settle(
         jobs::fallback_to_message_in_tx(&mut tx, id).await?;
         Settled::Expired(job)
     } else {
-        Settled::Pending(job)
+        Settled::Pending
     };
     tx.commit().await?;
     Ok(settled)
@@ -782,7 +782,7 @@ async fn await_result(
                 let machine = named(context, &job).await?;
                 return Ok(jobs::state_json(&job, &machine));
             }
-            Settled::Pending(_) => {}
+            Settled::Pending => {}
         }
         let left = deadline.saturating_duration_since(Instant::now());
         tokio::select! {
