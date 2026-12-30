@@ -147,13 +147,17 @@ fn request_binding(request: &JobQuietRequest) -> Result<FenceBinding, &'static s
     })
 }
 
+struct QuietGenerations {
+    process_generation: uuid::Uuid,
+    lease_generation: uuid::Uuid,
+}
+
 fn evaluate_blocking(
     action: JobQuietAction,
     request: &JobQuietRequest,
     identity: FenceIdentity,
     binding: FenceBinding,
-    process_generation: uuid::Uuid,
-    lease_generation: uuid::Uuid,
+    generations: QuietGenerations,
     admission: AdmissionFence,
     jobs: Option<Arc<JobManager>>,
 ) -> QuietEvaluation {
@@ -170,8 +174,8 @@ fn evaluate_blocking(
             .release_bound(
                 &FenceRelease {
                     identity,
-                    process_generation,
-                    lease_generation,
+                    process_generation: generations.process_generation,
+                    lease_generation: generations.lease_generation,
                 },
                 &binding,
                 &request.release_proof,
@@ -186,8 +190,8 @@ fn evaluate_blocking(
         Ok((status, _))
             if readiness_action
                 && status.state == FenceState::Closed
-                && (status.bound_process_generation != Some(process_generation)
-                    || status.bound_lease_generation != Some(lease_generation))
+                && (status.bound_process_generation != Some(generations.process_generation)
+                    || status.bound_lease_generation != Some(generations.lease_generation))
     );
     if stale_generations {
         fence_result = Err(CODE_STALE);
@@ -267,6 +271,10 @@ pub(super) async fn evaluate(
     let process_generation = uuid::Uuid::parse_str(&request.process_generation).unwrap_or_default();
     let lease_generation = uuid::Uuid::parse_str(&request.lease_generation).unwrap_or_default();
     let identity = FenceIdentity::new(installation_id, machine_id, operation_id, request.round);
+    let generations = QuietGenerations {
+        process_generation,
+        lease_generation,
+    };
     let (sender, receiver) = oneshot::channel();
     let guard = GateGuard(gate);
     let _handle = tokio::task::spawn_blocking(move || {
@@ -276,8 +284,7 @@ pub(super) async fn evaluate(
             &request,
             identity,
             binding,
-            process_generation,
-            lease_generation,
+            generations,
             admission,
             jobs,
         );

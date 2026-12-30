@@ -2247,9 +2247,7 @@ impl Registry {
         if !entry.capabilities.iter().any(|cap| cap == CAPABILITY) {
             return Err(QuietSendError::CapabilityMissing);
         }
-        if let Err(error) = entry.quiet.begin_request(request.clone(), waiter) {
-            return Err(error);
-        }
+        entry.quiet.begin_request(request.clone(), waiter)?;
         let frame = ControlDown {
             msg: Some(canterlot_proto::worker::v1::control_down::Msg::JobQuietRequest(request)),
         };

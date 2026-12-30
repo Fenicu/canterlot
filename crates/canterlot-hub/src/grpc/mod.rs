@@ -1672,7 +1672,7 @@ mod tests {
         );
         let machine = Uuid::from_u128(1);
         let connection = Uuid::from_u128(2);
-        let mut hello = Hello {
+        let hello = Hello {
             installation_id: hub.installation.installation_id.to_string(),
             restore_generation: hub.installation.restore_generation.to_string(),
             machine_id: machine.to_string(),
