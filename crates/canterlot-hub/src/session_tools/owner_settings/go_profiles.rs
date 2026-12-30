@@ -1092,7 +1092,10 @@ fn map_inventory_error(error: GoSourcesError) -> ToolError {
     }
 }
 
-fn owner_machine_ids(conn: &mut PgConnection, owner: Uuid) -> Result<BTreeSet<Uuid>, sqlx::Error> {
+async fn owner_machine_ids(
+    conn: &mut PgConnection,
+    owner: Uuid,
+) -> Result<BTreeSet<Uuid>, sqlx::Error> {
     Ok(
         sqlx::query_scalar("select id from machines where owner_id=$1")
             .bind(owner)
