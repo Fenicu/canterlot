@@ -1683,6 +1683,7 @@ export interface MachineAvailabilityChanged {
   payload: {
     machine_id: Uuid;
     availability: "available" | "degraded" | "unavailable" | "online" | "offline" | "unknown";
+    metrics_invalidated?: boolean;
     observed_at?: Time;
   };
 }

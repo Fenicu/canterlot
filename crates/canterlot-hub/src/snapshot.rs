@@ -340,7 +340,7 @@ pub async fn machines(
 ) -> Result<Snapshot<MachinesSnapshot>, sqlx::Error> {
     machines_with_config(pool, owner_id, &Default::default(), None).await
 }
-/// `registry` нужен для доступности раннеров; без него они `unknown`.
+/// Живой реестр сообщает возраст heartbeat, возможности и доступность раннеров.
 pub async fn machines_with_config(
     pool: &PgPool,
     owner_id: Uuid,

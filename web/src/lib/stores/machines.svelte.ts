@@ -199,7 +199,11 @@ export class MachinesStore {
 				this.items.set(machine.id, { ...machine, availability, observed_at: event.payload.observed_at ?? null, availability_since: event.committed_at, ...(availability === 'online' ? {} : { lease: null }) });
 				return;
 			}
-			this.items.set(machine.id, { ...machine, availability: event.payload.availability, availability_since: event.committed_at, ...(event.payload.availability === 'unavailable' ? { lease: null, warnings: [...new Set([...machine.warnings, 'metrics_stale'])] } : {}) });
+			const offline = event.payload.availability === 'unavailable';
+			const invalidated = event.payload.metrics_invalidated ?? offline;
+			const warnings = invalidated && !machine.warnings.includes('metrics_stale')
+				? [...machine.warnings, 'metrics_stale'] : machine.warnings;
+			this.items.set(machine.id, { ...machine, availability: event.payload.availability, availability_since: event.committed_at, warnings, ...(offline ? { lease: null } : {}) });
 			return;
 		}
 		if (kind === 'machine_report_updated' && event.kind === 'machine_report_updated') {

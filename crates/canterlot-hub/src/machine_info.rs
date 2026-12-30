@@ -1401,11 +1401,11 @@ async fn project(
                     .iter()
                     .find(|(machine, _)| *machine == id)
                     .map(|(_, at)| *at);
-                if registry.is_none() || detached_at.is_some() || (old != new && new == "unavailable") {
+                let invalidated = if registry.is_none() || detached_at.is_some() || (old != new && new == "unavailable") {
                     sqlx::query("update machine_metrics set invalidated=true where machine_id=$1
                         and not invalidated and ($2::timestamptz is null or received_at is null or received_at <= $2)")
-                        .bind(id).bind(detached_at).execute(&mut *conn).await?;
-                }
+                        .bind(id).bind(detached_at).execute(&mut *conn).await?.rows_affected() != 0
+                } else { false };
                 if old != new || detached_at.is_some() {
                     // `disconnected_at` — уход по живому реестру. Первый проход после старта
                     // хаба идёт без реестра: это неизвестность, а не обрыв, и задание
@@ -1425,8 +1425,8 @@ async fn project(
                     .bind(detached_at)
                     .execute(&mut *conn)
                     .await?;
-                    if old != new {
-                        changes.push((owner, id, new, role == crate::machines::ROLE_RUNNER));
+                    if old != new || invalidated {
+                        changes.push((owner, id, new, role == crate::machines::ROLE_RUNNER, invalidated));
                     }
                 }
                 if role == crate::machines::ROLE_RUNNER {
@@ -1462,7 +1462,7 @@ async fn project(
             }
             changes.sort_unstable();
             runner_changes.sort_unstable_by_key(|change| (change.0, change.1));
-            for &(owner, id, new, is_runner) in &changes {
+            for &(owner, id, new, is_runner, invalidated) in &changes {
                 if new == "unavailable" {
                     crate::leases::clear_in_tx(&mut *conn, owner, id, decided_at, correlation_id)
                         .await?;
@@ -1472,7 +1472,7 @@ async fn project(
                         &mut *conn,
                         owner,
                         "machine_availability_changed",
-                        json!({"machine_id":id,"availability":new}),
+                        json!({"machine_id":id,"availability":new,"metrics_invalidated":invalidated}),
                         correlation_id,
                     )
                     .await?;

@@ -140,6 +140,15 @@ it.each(['2026-01-01T00:00:00Z', null, undefined])('preserves old or unknown sam
   expect(store.items.get(id)?.metrics?.observed_at).toBe(observed_at ?? null);
   expect(store.items.get(id)).toMatchObject({ heartbeat_age_ms: 123, heartbeat_received_at: received });
 });
+it('an immediate reconnect invalidates pre-disconnect metrics even at unchanged availability', () => {
+  const id = 'machine';
+  const committed_at = '2026-01-01T01:00:00Z';
+  const store = new MachinesStore({ api: { snapshot: vi.fn(), events: vi.fn() }, connection: {} as never, clock: { now: () => Date.parse(committed_at) } });
+  store.applier.applySnapshot({ items: [{ id, name: 'Машина', os: null, availability: 'available', warnings: [], metrics: { observed_at: committed_at }, harnesses: [] }] }, '0');
+  expect(store.metricsStale(id)).toBe(false);
+  store.applier.applyEvents([{ event: { kind: 'machine_availability_changed', committed_at, payload: { machine_id: id, availability: 'available', metrics_invalidated: true } } }] as never);
+  expect(store.metricsStale(id)).toBe(true);
+});
 it('lease_event_replaces_the_queue_and_unavailability_drops_it', () => {
   const id = '00000000-0000-4000-8000-000000000001';
   const store = new MachinesStore({ api: { snapshot: vi.fn(), events: vi.fn() }, connection: {} as never, clock: { now: () => 0 } });

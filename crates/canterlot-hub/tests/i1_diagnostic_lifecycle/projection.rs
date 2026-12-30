@@ -285,6 +285,56 @@ async fn projection_uses_actual_negotiated_capabilities_including_empty() {
 }
 
 #[tokio::test]
+async fn reconnect_recalibrates_clock_without_refreshing_delayed_sample() {
+    use canterlot_proto::worker::v1::{ControlUp, control_down, control_up};
+    let pool = canterlot_hub::testkit::db().await;
+    let hub = testkit::spawn_test_hub_http(
+        pool.clone(),
+        Default::default(),
+        testkit::test_http_config(),
+    )
+    .await;
+    let seed = wire::installed_wire_seed(&pool, &hub).await;
+    let client = TestClient::in_process(http::router(hub.app().clone())).as_owner();
+    let journal = Uuid::now_v7();
+    for (clock, time, stale_expected) in [(9_000_000, 8_800_000, true), (1000, 1000, false)] {
+        let mut peer = wire::connect_with(&hub, &seed, journal, &["pilot_v1"], clock).await;
+        peer.tx
+            .send(ControlUp {
+                msg: Some(control_up::Msg::MachineMetrics(wire::metrics(time))),
+            })
+            .await
+            .unwrap();
+        peer.tx
+            .send(ControlUp {
+                msg: Some(control_up::Msg::CjRecords(
+                    canterlot_proto::worker::v1::JournalRecords {
+                        journal_id: journal.to_string(),
+                        records: Vec::new(),
+                    },
+                )),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(wire::WAIT, async {
+            while !matches!(
+                peer.stream.message().await.unwrap().unwrap().msg,
+                Some(control_down::Msg::CjAck(_))
+            ) {}
+        })
+        .await
+        .unwrap();
+        let card = view(&client, seed.machine_id).await;
+        assert_eq!(card["metrics"]["machine_time_ms"], time);
+        assert!(card["metrics"]["observed_at"].is_string());
+        assert_eq!(stale(&card), stale_expected);
+        disconnect(peer).await;
+    }
+    hub.shutdown.send(()).unwrap();
+    hub.join.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn stale_and_unknown_times_match_the_live_payload() {
     let pool = canterlot_hub::testkit::db().await;
     let hub = testkit::spawn_test_hub_http(
@@ -313,6 +363,13 @@ async fn stale_and_unknown_times_match_the_live_payload() {
         assert_eq!(outcome, machine_info::MetricsOutcome::Stored);
         let snapshot = view(&client, seed.machine_id).await;
         assert!(stale(&snapshot));
+        let stored = canterlot_hub::snapshot::machines(&pool, seed.owner_id)
+            .await
+            .unwrap();
+        assert_eq!(
+            stored.data.items[0].metrics.as_ref().unwrap(),
+            &snapshot["metrics"]
+        );
         let event:Value=sqlx::query_scalar("select payload from events where kind='machine_metrics' order by scope_seq desc limit 1").fetch_one(&pool).await.unwrap();
         assert!(event.get("observed_at").is_some());
         assert_eq!(event["observed_at"], snapshot["metrics"]["observed_at"]);
