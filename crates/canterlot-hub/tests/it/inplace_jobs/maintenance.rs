@@ -206,3 +206,700 @@ async fn failed_report_commit_changes_nothing_and_can_be_retried() {
     assert_eq!(fx.state(queued).await, "queued");
     assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 2);
 }
+
+// ───────── Устойчивый запрет обслуживания ─────────
+
+use canterlot_hub::maintenance::{
+    self, AttemptKind, HandoffState, MaintenanceError, MaintenanceOwner, MaintenanceState,
+};
+use canterlot_hub::outbox::{self, CommandRow};
+
+const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+
+async fn bind_runner(fx: &Fx) -> Uuid {
+    sqlx::query("update machines set is_carrier=true where id=$1")
+        .bind(fx.a)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update machines set role='runner', parent_machine_id=$2, root_dir='/tmp',
+           capabilities=array['jobs_inplace_v1'], availability='available',
+           accepts_remote_work=true where id=$1",
+    )
+    .bind(fx.b)
+    .bind(fx.a)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into machine_credentials(machine_id, token_sha256)
+         values($1, $2) on conflict do nothing",
+    )
+    .bind(fx.b)
+    .bind(Uuid::now_v7().as_bytes().to_vec())
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    fx.b
+}
+
+async fn installation(fx: &Fx) -> (Uuid, Uuid) {
+    sqlx::query_as("select installation_id, restore_generation from installation")
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap()
+}
+
+async fn owner(fx: &Fx, round: i64, coordinator: Uuid, generation: Uuid) -> MaintenanceOwner {
+    let (installation_id, _) = installation(fx).await;
+    MaintenanceOwner {
+        installation_id,
+        operation_id: Uuid::parse_str("00000000-0000-7000-8000-000000000501").unwrap(),
+        round,
+        coordinator_id: coordinator,
+        coordinator_generation: generation,
+        carrier_id: fx.a,
+    }
+}
+
+async fn add_worker(fx: &Fx, name: &str) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "insert into machines(id, owner_id, name, availability, capabilities, allowed_roots,
+                              accepts_remote_work, jobs_max_running)
+         values($1,$2,$3,'available',array['jobs_inplace_v1'],'[\"/tmp\"]',true,2)",
+    )
+    .bind(id)
+    .bind(fx.owner)
+    .bind(name)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    id
+}
+
+#[tokio::test]
+async fn begin_is_idempotent_fenced_and_binds_exact_scope() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    // Недоступный раннер остаётся участником точного состава.
+    sqlx::query("update machines set availability='unavailable' where id=$1")
+        .bind(fx.b)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let coordinator = Uuid::now_v7();
+    let generation = Uuid::now_v7();
+    let request = owner(&fx, 1, coordinator, generation).await;
+
+    let first = maintenance::begin(&fx.pool, &request, "upgrade 1.83")
+        .await
+        .unwrap();
+    assert_eq!(first.state, MaintenanceState::Held);
+    assert_eq!(first.handoff, HandoffState::None);
+    assert_eq!(first.reason, "upgrade 1.83");
+    assert!(!first.scope_changed, "{first:?}");
+    assert_eq!(first.members.len(), 2, "{first:?}");
+    assert!(
+        first
+            .members
+            .iter()
+            .any(|m| m.machine_id == fx.a && m.role == "carrier")
+    );
+    assert!(
+        first
+            .members
+            .iter()
+            .any(|m| m.machine_id == fx.b && m.role == "runner")
+    );
+    assert_eq!(first.unresolved_attempts, 0);
+    assert_eq!(first.pending_undelivered_starts, 0);
+
+    let again = maintenance::begin(&fx.pool, &request, "upgrade 1.83")
+        .await
+        .unwrap();
+    assert_eq!(again.owner.round, first.owner.round);
+    assert_eq!(again.owner.operation_id, first.owner.operation_id);
+    assert_eq!(again.created_at, first.created_at);
+    assert_eq!(again.scope_digest, first.scope_digest);
+    assert_eq!(again.members, first.members);
+
+    let conflicting = MaintenanceOwner {
+        coordinator_id: Uuid::now_v7(),
+        ..request.clone()
+    };
+    assert!(matches!(
+        maintenance::begin(&fx.pool, &conflicting, "other").await,
+        Err(MaintenanceError::CoordinatorConflict)
+    ));
+    let unrelated = add_worker(&fx, "machine-c").await;
+    let mismatched = MaintenanceOwner {
+        carrier_id: unrelated,
+        ..request.clone()
+    };
+    assert!(matches!(
+        maintenance::begin(&fx.pool, &mismatched, "upgrade").await,
+        Err(MaintenanceError::ScopeMismatch)
+    ));
+    let stale = MaintenanceOwner {
+        round: 0,
+        ..request.clone()
+    };
+    assert!(matches!(
+        maintenance::begin(&fx.pool, &stale, "upgrade").await,
+        Err(MaintenanceError::InvalidRequest)
+    ));
+    let inspected = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(inspected.owner.coordinator_id, coordinator);
+    assert_eq!(inspected.state, MaintenanceState::Held);
+}
+
+#[tokio::test]
+async fn unknown_handoff_keeps_held_and_abort_is_owned_idempotent() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    let coordinator = Uuid::now_v7();
+    let generation = Uuid::now_v7();
+    let request = owner(&fx, 1, coordinator, generation).await;
+    maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+
+    let wrong = MaintenanceOwner {
+        operation_id: Uuid::now_v7(),
+        ..request.clone()
+    };
+    assert!(matches!(
+        maintenance::abort_pre_handoff(&fx.pool, &wrong, "cancel").await,
+        Err(MaintenanceError::NotOwner)
+    ));
+    let wrong_coord = MaintenanceOwner {
+        coordinator_id: Uuid::now_v7(),
+        ..request.clone()
+    };
+    assert!(matches!(
+        maintenance::abort_pre_handoff(&fx.pool, &wrong_coord, "cancel").await,
+        Err(MaintenanceError::CoordinatorConflict)
+    ));
+
+    let unknown = maintenance::mark_handoff_unknown(&fx.pool, &request)
+        .await
+        .unwrap();
+    assert_eq!(unknown.state, MaintenanceState::Held);
+    assert_eq!(unknown.handoff, HandoffState::Unknown);
+    assert!(unknown.handoff_unknown_at.is_some());
+    assert_eq!(
+        maintenance::mark_handoff_unknown(&fx.pool, &request)
+            .await
+            .unwrap()
+            .handoff_unknown_at,
+        unknown.handoff_unknown_at
+    );
+    assert!(matches!(
+        maintenance::abort_pre_handoff(&fx.pool, &request, "cancel").await,
+        Err(MaintenanceError::HandoffUnknown)
+    ));
+    let repeated = maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+    assert_eq!(repeated.state, MaintenanceState::Held);
+    assert_eq!(repeated.handoff, HandoffState::Unknown);
+    let next = MaintenanceOwner {
+        operation_id: Uuid::now_v7(),
+        round: 2,
+        coordinator_id: Uuid::now_v7(),
+        coordinator_generation: Uuid::now_v7(),
+        ..request.clone()
+    };
+    assert!(matches!(
+        maintenance::begin(&fx.pool, &next, "new round").await,
+        Err(MaintenanceError::ActiveHold)
+    ));
+    let inspected = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(inspected.state, MaintenanceState::Held);
+    assert_eq!(inspected.handoff, HandoffState::Unknown);
+}
+
+#[tokio::test]
+async fn pre_handoff_abort_resumes_own_fence_idempotently_and_rounds_are_monotonic() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    let coordinator = Uuid::now_v7();
+    let generation = Uuid::now_v7();
+    let request = owner(&fx, 1, coordinator, generation).await;
+    maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+
+    let aborted = maintenance::abort_pre_handoff(&fx.pool, &request, "pre-handoff cancel")
+        .await
+        .unwrap();
+    assert_eq!(aborted.state, MaintenanceState::Aborted);
+    assert_eq!(aborted.abort_reason.as_deref(), Some("pre-handoff cancel"));
+    assert!(aborted.aborted_at.is_some());
+    let again = maintenance::abort_pre_handoff(&fx.pool, &request, "ignored")
+        .await
+        .unwrap();
+    assert_eq!(again.state, MaintenanceState::Aborted);
+    assert_eq!(again.aborted_at, aborted.aborted_at);
+
+    assert!(matches!(
+        maintenance::begin(&fx.pool, &request, "reuse").await,
+        Err(MaintenanceError::StaleRound)
+    ));
+    let next = MaintenanceOwner {
+        operation_id: Uuid::now_v7(),
+        round: 2,
+        coordinator_id: Uuid::now_v7(),
+        coordinator_generation: Uuid::now_v7(),
+        ..request.clone()
+    };
+    let second = maintenance::begin(&fx.pool, &next, "next").await.unwrap();
+    assert_eq!(second.state, MaintenanceState::Held);
+    assert_eq!(second.owner.round, 2);
+    // Попытка снять прежний раунд не освобождает новый.
+    let old_abort = maintenance::abort_pre_handoff(&fx.pool, &request, "old")
+        .await
+        .unwrap();
+    assert_eq!(old_abort.state, MaintenanceState::Aborted);
+    let current = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(
+        (current.owner.round, current.state),
+        (2, MaintenanceState::Held)
+    );
+}
+
+#[tokio::test]
+async fn changed_membership_fails_closed_and_new_runner_stays_blocked() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+
+    let new_runner = add_worker(&fx, "machine-new-runner").await;
+    sqlx::query(
+        "update machines set role='runner', parent_machine_id=$2, root_dir='/tmp' where id=$1",
+    )
+    .bind(new_runner)
+    .bind(fx.a)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into machine_credentials(machine_id, token_sha256)
+         values($1, $2) on conflict do nothing",
+    )
+    .bind(new_runner)
+    .bind(Uuid::now_v7().as_bytes().to_vec())
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+
+    let inspected = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert!(inspected.scope_changed, "{inspected:?}");
+    assert_eq!(
+        inspected.scope_reason.as_deref(),
+        Some("membership_changed")
+    );
+    assert!(matches!(
+        maintenance::begin(&fx.pool, &request, "upgrade").await,
+        Err(MaintenanceError::MembershipChanged)
+    ));
+    assert!(matches!(
+        maintenance::abort_pre_handoff(&fx.pool, &request, "cancel").await,
+        Err(MaintenanceError::MembershipChanged)
+    ));
+    let reply = fx
+        .call(
+            "job.run",
+            json!({
+                "machine": "machine-new-runner",
+                "workdir": "/tmp/w",
+                "shell": "echo blocked",
+                "wait_seconds": 0
+            }),
+        )
+        .await
+        .unwrap();
+    let id = job_id(&reply);
+    assert_eq!(fx.state(id).await, "queued");
+    assert_eq!(fx.commands(new_runner, "start_inplace_job").await, 0);
+    let inspected = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(inspected.state, MaintenanceState::Held);
+}
+
+async fn command_for_job(fx: &Fx, machine: Uuid, job: Uuid) -> CommandRow {
+    sqlx::query_as(
+        "select * from commands where machine_id=$1 and kind='start_inplace_job'
+           and payload->>'job_id'=$2 order by created_at desc, id desc limit 1",
+    )
+    .bind(machine)
+    .bind(job.to_string())
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn begin_captures_exact_pending_and_claimed_start_commands() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    set_max_running(&fx, fx.b, 2).await;
+
+    let pending_job = job_id(&submit_remote(&fx, "pending", "none").await);
+    let claimed_job = job_id(&submit_remote(&fx, "claimed", "none").await);
+    assert_eq!(fx.state(pending_job).await, "dispatched");
+    assert_eq!(fx.state(claimed_job).await, "dispatched");
+    let pending = command_for_job(&fx, fx.b, pending_job).await;
+    let claimed = command_for_job(&fx, fx.b, claimed_job).await;
+    sqlx::query("update commands set dispatch_claimed_at=clock_timestamp() where id=$1")
+        .bind(claimed.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    let view = maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+    assert_eq!(view.pending_undelivered_starts, 1, "{view:?}");
+    assert_eq!(view.unresolved_attempts, 2, "{view:?}");
+    let first = view
+        .attempts
+        .iter()
+        .find(|a| a.job_id == pending_job)
+        .unwrap();
+    assert_eq!(first.issue, AttemptKind::PendingUndeliveredStart);
+    assert_eq!(first.command_id, Some(pending.id));
+    assert_eq!(
+        first.command_dispatch_attempt,
+        Some(pending.dispatch_attempt)
+    );
+    assert_eq!(first.command_delivery_state.as_deref(), Some("pending"));
+    assert!(first.command_claimed_at.is_none());
+    assert!(!first.resolved);
+    let second = view
+        .attempts
+        .iter()
+        .find(|a| a.job_id == claimed_job)
+        .unwrap();
+    assert_eq!(second.issue, AttemptKind::ClaimedStart);
+    assert_eq!(second.command_id, Some(claimed.id));
+    assert_eq!(
+        second.command_dispatch_attempt,
+        Some(claimed.dispatch_attempt)
+    );
+    assert!(second.command_claimed_at.is_some());
+    assert!(!second.resolved);
+
+    // После begin новая выдача того же ожидающего старта не захватывается.
+    assert!(
+        outbox::claim_for_send(&fx.pool, &pending)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let claimed_at: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+            .bind(pending.id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert!(claimed_at.is_none());
+}
+
+#[tokio::test]
+async fn fence_holds_queued_placement_owner_and_resumes_after_abort_but_not_other_machine() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    set_max_running(&fx, fx.b, 1).await;
+
+    let first = job_id(&submit_remote(&fx, "first", "build").await);
+    assert_eq!(fx.state(first).await, "dispatched");
+    let second = job_id(&submit_remote(&fx, "second", "none").await);
+    let third = job_id(&submit_remote(&fx, "third", "none").await);
+    assert_eq!(fx.state(second).await, "queued");
+    assert_eq!(fx.state(third).await, "queued");
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    let view = maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+    assert_eq!(view.unresolved_attempts, 1, "{view:?}");
+
+    // Новая заявка принимается с прежним порядком и идемпотентностью, но не выдаётся.
+    let held = fx
+        .call(
+            "job.run",
+            json!({
+                "machine": "machine-b",
+                "workdir": "/tmp/w",
+                "shell": "held",
+                "wait_seconds": 0,
+                "idempotency_key": "held-key"
+            }),
+        )
+        .await
+        .unwrap();
+    let held_id = job_id(&held);
+    assert_eq!(held["state"], "queued");
+    let replay = fx
+        .call(
+            "job.run",
+            json!({
+                "machine": "machine-b",
+                "workdir": "/tmp/w",
+                "shell": "held",
+                "wait_seconds": 0,
+                "idempotency_key": "held-key"
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(job_id(&replay), held_id);
+    assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 1);
+    assert_eq!(
+        fx.call("job.cancel", json!({"job_id": held_id}))
+            .await
+            .unwrap()["state"],
+        "canceled"
+    );
+    assert_eq!(
+        fx.call("job.cancel", json!({"job_id": second}))
+            .await
+            .unwrap()["state"],
+        "canceled"
+    );
+    assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 1);
+
+    // Независимая машина вне состава продолжает получать работу.
+    let independent = add_worker(&fx, "machine-independent").await;
+    let free = fx
+        .call(
+            "job.run",
+            json!({
+                "machine": "machine-independent",
+                "workdir": "/tmp/w",
+                "shell": "free",
+                "wait_seconds": 0
+            }),
+        )
+        .await
+        .unwrap();
+    let free_id = job_id(&free);
+    assert_eq!(fx.state(free_id).await, "dispatched");
+    assert_eq!(fx.commands(independent, "start_inplace_job").await, 1);
+
+    // Задачи с исходниками: auto и заявка владельца ждут, не выбирая место.
+    let auto = fx
+        .call(
+            "job.run",
+            json!({
+                "machine": "auto",
+                "shell": "echo auto",
+                "source": {"repo": "/srv/src/app", "rev": REV},
+                "placement": ["runner"],
+                "wait_seconds": 0
+            }),
+        )
+        .await
+        .unwrap();
+    let auto_id = job_id(&auto);
+    assert_eq!(fx.state(auto_id).await, "waiting_runner", "{auto}");
+    let owner_id = canterlot_hub::inplace_jobs::owner::submit(
+        &fx.pool,
+        &fx.registry,
+        fx.a,
+        &json!({
+            "shell": "echo owner",
+            "source": {"repo": "/srv/src/app", "rev": REV},
+            "placement": ["runner"]
+        })
+        .to_string(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(fx.state(owner_id).await, "waiting_runner");
+    assert_eq!(fx.commands(fx.b, "stage_source").await, 0);
+
+    // Слот освободился под запретом: очередь не идёт, пока запрет не снят.
+    let fact = JobWaitingLease {
+        job_id: first.to_string(),
+        attempt: 1,
+        lease: JobLease::Build as i32,
+    };
+    let b = fx.b;
+    fx.apply(move |conn| {
+        Box::pin(async move { facts::apply_waiting_lease(conn, b, &fact, Uuid::now_v7()).await })
+    })
+    .await;
+    fx.finished(fx.b, first, JobOutcome::Succeeded, Some(0))
+        .await;
+    assert_eq!(fx.state(third).await, "queued");
+    assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 1);
+
+    let aborted = maintenance::abort_pre_handoff(&fx.pool, &request, "cancel")
+        .await
+        .unwrap();
+    assert_eq!(aborted.state, MaintenanceState::Aborted);
+    sweep::dispatch_machine(&fx.pool, fx.b).await.unwrap();
+    assert_eq!(fx.state(third).await, "dispatched");
+    assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 2);
+    assert_eq!(fx.state(second).await, "canceled");
+}
+
+#[tokio::test]
+async fn waiting_timeout_excludes_only_overlapping_pause_and_keeps_old_part_hard() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    let view = maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+    assert_eq!(view.state, MaintenanceState::Held);
+
+    let late = fx
+        .call(
+            "job.run",
+            json!({
+                "machine": "auto",
+                "shell": "echo late",
+                "source": {"repo": "/srv/src/app", "rev": REV},
+                "placement": ["runner"],
+                "wait_seconds": 0
+            }),
+        )
+        .await
+        .unwrap();
+    let late_id = job_id(&late);
+    assert_eq!(fx.state(late_id).await, "waiting_runner");
+    // Задача, ждавшая ещё до паузы: время до запрета остаётся жёстким.
+    let old = job_id(
+        &fx.call(
+            "job.run",
+            json!({
+                "machine": "auto",
+                "shell": "echo old",
+                "source": {"repo": "/srv/src/app", "rev": REV},
+                "placement": ["runner"],
+                "wait_seconds": 0
+            }),
+        )
+        .await
+        .unwrap(),
+    );
+    sqlx::query("update jobs set created_at=now()-interval '2 days' where id=$1")
+        .bind(old)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let timeout = Duration::from_secs(60);
+    let later = Utc::now() + chrono::TimeDelta::hours(2);
+    let canceled = sweep::waiting_timeout_sweep(&fx.pool, timeout, later)
+        .await
+        .unwrap();
+    assert_eq!(canceled, 1);
+    assert_eq!(fx.state(old).await, "canceled");
+    assert_eq!(fx.state(late_id).await, "waiting_runner");
+
+    // Возврат в очередь после прерывания начинает ожидание заново, но старая пауза
+    // до его начала не вычитается.
+    sqlx::query("update jobs set placement_waiting_since=now() where id=$1")
+        .bind(late_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep::waiting_timeout_sweep(&fx.pool, timeout, later)
+            .await
+            .unwrap(),
+        0
+    );
+    maintenance::abort_pre_handoff(&fx.pool, &request, "cancel")
+        .await
+        .unwrap();
+    assert_eq!(
+        sweep::waiting_timeout_sweep(&fx.pool, timeout, later)
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(fx.state(late_id).await, "canceled");
+}
+
+#[tokio::test]
+async fn result_commit_failure_leaves_barrier_blocker_until_retry_succeeds() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let id = job_id(&submit_remote(&fx, "blocked_job", "none").await);
+    fx.started(fx.b, id).await;
+    assert_eq!(fx.state(id).await, "running");
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    let begun = maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+    assert_eq!(begun.unresolved_attempts, 1, "{begun:?}");
+    let blocker = begun.attempts.iter().find(|a| a.job_id == id).unwrap();
+    assert_eq!(blocker.issue, AttemptKind::InFlight);
+    assert!(!blocker.resolved);
+
+    sqlx::raw_sql(
+        "create function fail_maintenance_result() returns trigger language plpgsql as $$
+         begin
+           if new.shell = 'blocked_job' then
+             raise exception 'result_commit_failed';
+           end if;
+           return new;
+         end $$;
+         create trigger fail_maintenance_result before update on jobs
+           for each row execute function fail_maintenance_result();",
+    )
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let fact = canterlot_proto::worker::v1::JobFinished {
+        job_id: id.to_string(),
+        attempt: 1,
+        outcome: canterlot_proto::worker::v1::JobOutcome::Succeeded as i32,
+        exit_code: Some(0),
+        duration_ms: 1500,
+        log_bytes: 12,
+        tail: b"hello\nworld\n".to_vec(),
+        truncated: false,
+    };
+    let b = fx.b;
+    let failed = canterlot_hub::db::in_tx(&fx.pool, move |conn| {
+        Box::pin(async move { facts::apply_finished(conn, b, &fact, Uuid::now_v7()).await })
+    })
+    .await;
+    assert!(failed.is_err());
+    let still = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(still.unresolved_attempts, 1, "{still:?}");
+    assert_eq!(fx.state(id).await, "running");
+
+    sqlx::raw_sql(
+        "drop trigger fail_maintenance_result on jobs;
+         drop function fail_maintenance_result();",
+    )
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    fx.finished(fx.b, id, JobOutcome::Succeeded, Some(0)).await;
+    let resolved = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(resolved.state, MaintenanceState::Held);
+    assert_eq!(resolved.unresolved_attempts, 0, "{resolved:?}");
+    assert!(resolved.attempts.iter().all(|a| a.resolved));
+}
