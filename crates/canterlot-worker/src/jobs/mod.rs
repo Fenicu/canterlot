@@ -562,6 +562,64 @@ impl JobManager {
     fn tracked_count(&self) -> usize {
         self.tracked.lock().expect("tracked lock").len()
     }
+
+    /// Снимок для доказательства тишины: какие попытки ещё не имеют устойчивого итога,
+    /// записи факта или выгрузки журнала. Обход диска уходит в `spawn_blocking`, чтобы не
+    /// задерживать управляющий цикл и heartbeat.
+    pub async fn quiet_scan(&self) -> QuietScan {
+        let tracked_jobs = u32::try_from(self.tracked_count()).unwrap_or(u32::MAX);
+        let uploading_jobs =
+            u32::try_from(self.uploading.lock().expect("uploading lock").len()).unwrap_or(u32::MAX);
+        let data_dir = self.rt.data_dir.clone();
+        let scan = tokio::task::spawn_blocking(move || scan_attempts(&data_dir)).await;
+        match scan {
+            Ok(mut scan) => {
+                scan.tracked_jobs = tracked_jobs;
+                scan.uploading_jobs = uploading_jobs;
+                scan
+            }
+            Err(_) => QuietScan {
+                scanned_ok: false,
+                tracked_jobs,
+                uploading_jobs,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+/// Итог обхода попыток перед доказательством тишины. Ошибка обхода закрывает готовность,
+/// а не превращается в пустой список.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuietScan {
+    pub scanned_ok: bool,
+    pub pending_results: u32,
+    pub pending_fact_writes: u32,
+    pub pending_uploads: u32,
+    pub tracked_jobs: u32,
+    pub uploading_jobs: u32,
+}
+
+fn scan_attempts(data_dir: &Path) -> QuietScan {
+    let mut scan = QuietScan {
+        scanned_ok: true,
+        ..Default::default()
+    };
+    for (job_id, attempt) in list_attempts(data_dir) {
+        let dir = attempt_dir(data_dir, &job_id, attempt);
+        if read_json::<Finished>(&dir.join(state::RESULT)).is_none() {
+            scan.pending_results = scan.pending_results.saturating_add(1);
+            continue;
+        }
+        let emitted = read_json::<Emitted>(&dir.join(state::EMITTED));
+        if !emitted.is_some_and(|emitted| emitted.finished) {
+            scan.pending_fact_writes = scan.pending_fact_writes.saturating_add(1);
+        }
+        if !dir.join(state::UPLOADED).exists() {
+            scan.pending_uploads = scan.pending_uploads.saturating_add(1);
+        }
+    }
+    scan
 }
 
 fn claimed_matches(

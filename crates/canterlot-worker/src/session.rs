@@ -61,6 +61,7 @@ mod go_poll;
 mod inbound;
 #[cfg(feature = "test-seams")]
 mod input_audit;
+mod quiet;
 
 /// Код выхода, когда хранилище снова доступно для записи: служба должна
 /// перезапустить воркер штатно, чтобы восстановление после сбоя прошло целиком.
@@ -157,6 +158,9 @@ pub const CAPABILITY_GO_USAGE_POLL_V1: &str = "go_usage_poll_v1";
 /// Воркер принимает адресный авторитетный статус своей локальной учётной записи
 /// OpenCode Go и прекращает для неё старый опрос CodexBar.
 pub const CAPABILITY_GO_LEGACY_SUPPRESSION_V1: &str = "go_legacy_suppression_v1";
+/// Возможность управляющего барьера обслуживания: закрыть допуск, слить прежние
+/// выданные попытки и подтвердить тишину с привязкой поколений и журнала.
+pub const CAPABILITY_JOB_QUIET_V1: &str = canterlot_proto::job_quiet::CAPABILITY_JOB_QUIET_V1;
 
 /// Безопасное представление исхода именованной команды для хаба: только класс и
 /// закрытый код причины, без квитанций и содержимого команды.
@@ -539,6 +543,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_OPENCODE_CATALOG_V1,
     CAPABILITY_OPENCODE_LOGIN_V1,
     CAPABILITY_JOBS_INPLACE_V1,
+    CAPABILITY_JOB_QUIET_V1,
     CAPABILITY_REMOTE_SPAWN_V1,
     CAPABILITY_RUNNERS_V1,
     CAPABILITY_SHUTDOWN_STOP_V1,
@@ -2896,6 +2901,10 @@ impl Worker {
             restore_generation: generation.to_string(),
             protocol_version: PROTOCOL_VERSION,
             data_incarnation: None,
+            job_quiet: Some(JobQuietAnnouncement {
+                process_generation: self.admission.process_generation().to_string(),
+                lease_generation: self.admission.lease_generation().to_string(),
+            }),
             connection_id: connection_id.to_string(),
             cj_journal_id: cursor.journal_id.clone(),
             cursors: candidates
@@ -3415,6 +3424,10 @@ impl Worker {
             restore_generation: generation.to_string(),
             protocol_version: PROTOCOL_VERSION,
             data_incarnation: None,
+            job_quiet: Some(JobQuietAnnouncement {
+                process_generation: self.admission.process_generation().to_string(),
+                lease_generation: self.admission.lease_generation().to_string(),
+            }),
             connection_id: connection_id.to_string(),
             cj_journal_id: cursor.journal_id.clone(),
             cursors: (!cj_pilot)
@@ -3544,6 +3557,7 @@ impl Worker {
                 _ => return Err(failure("control_incarnation", WorkerError::Protocol)),
             };
             hello.truncated.clear();
+            hello.job_quiet = None;
             hello.stream_kind = StreamKind::Data as i32;
             hello.machine_time_ms = crate::machine::now_ms();
             send(
@@ -3964,6 +3978,29 @@ impl Worker {
         let mut heartbeat_seq = 0u64;
         let mut heartbeat_at = Instant::now() + self.config.timers.heartbeat;
         let journal_id = cursor.journal_id;
+        let quiet_enabled = hello
+            .optional_capabilities
+            .iter()
+            .any(|cap| cap == CAPABILITY_JOB_QUIET_V1)
+            && accepted
+                .capabilities
+                .iter()
+                .any(|cap| cap == CAPABILITY_JOB_QUIET_V1);
+        let quiet_local = quiet::QuietLocal {
+            connection_id: hello.connection_id.clone(),
+            installation_id: hello.installation_id.clone(),
+            machine_id: hello.machine_id.clone(),
+            restore_generation: hello.restore_generation.clone(),
+            process_generation: self.admission.process_generation().to_string(),
+            lease_generation: self.admission.lease_generation().to_string(),
+            journal_id: journal_id.clone(),
+        };
+        let quiet_admission = self.admission.clone();
+        let quiet_jobs = self.manager.as_ref().unwrap().jobs();
+        let mut quiet_requests: VecDeque<JobQuietRequest> = VecDeque::new();
+        type QuietFuture = Pin<Box<dyn Future<Output = quiet::QuietEvaluation> + Send>>;
+        let mut quiet_operation: Option<(JobQuietRequest, QuietFuture)> = None;
+        let mut quiet_outbound: VecDeque<ControlUp> = VecDeque::new();
         let mut commands = VecDeque::new();
         // Непостоянные типизированные исходы именованных команд: ограничены,
         // пока не отправлены, приём новых команд приостанавливается.
@@ -4259,6 +4296,19 @@ impl Worker {
         loop {
             self.systemd_watchdog.ping();
             self.systemd_watchdog.phase("control_prepare");
+            if quiet_enabled
+                && quiet_operation.is_none()
+                && quiet_outbound.len() < 8
+                && let Some(request) = quiet_requests.pop_front()
+            {
+                let local = quiet_local.clone();
+                let admission = quiet_admission.clone();
+                let jobs = quiet_jobs.clone();
+                quiet_operation = Some((
+                    request.clone(),
+                    Box::pin(async move { quiet::evaluate(request, local, admission, jobs).await }),
+                ));
+            }
             if !legacy_go_gate.allows_legacy("opencode") || legacy_go_uncertain.is_some() {
                 polls.retain(|(provider, _)| provider != "opencode");
                 legacy_limits_outbound = None;
@@ -4903,6 +4953,7 @@ impl Worker {
                 || report_outbound.is_some()
                 || !named_go_outcomes.is_empty()
                 || !native_go_outcomes.is_empty()
+                || !quiet_outbound.is_empty()
                 || range_outbound.is_some()
                 || (ready_batch.is_some() && pending_batches.len() < 8);
             #[cfg(test)]
@@ -4934,6 +4985,14 @@ impl Worker {
                     let message = message.map_err(hub_error("control_receive"))?.ok_or_else(|| failure("control_eof", WorkerError::Transport))?;
                     if let Some(control_down::Msg::DiagnosticAck(ack))=&message.msg {
                         let _=diagnostic_ack.try_send(ack.clone());
+                        continue;
+                    }
+                    if quiet_enabled
+                        && let Some(control_down::Msg::JobQuietRequest(request)) = &message.msg
+                    {
+                        if quiet_requests.len() < 4 {
+                            quiet_requests.push_back(request.clone());
+                        }
                         continue;
                     }
                     inbound::Inbound {
@@ -5118,6 +5177,24 @@ impl Worker {
                     }
                     dirty = true;
                 }
+                result = async { quiet_operation.as_mut().unwrap().1.as_mut().await }, if quiet_operation.is_some() => {
+                    self.systemd_watchdog.phase("quiet_reply");
+                    let (request, _) = quiet_operation.take().unwrap();
+                    let journal = quiet::QuietJournal {
+                        last_seq: self.store.cj_last_seq(),
+                        acknowledged_seq: acknowledged,
+                        pending_batches: pending_batches.len().min(u32::MAX as usize) as u32,
+                        dirty,
+                        ready_batch: ready_batch.is_some(),
+                        store_ack_pending: store_ack.is_some(),
+                    };
+                    let reply = quiet::build_reply(&request, &quiet_local, result, journal);
+                    if quiet_outbound.len() < 8 {
+                        quiet_outbound.push_back(ControlUp {
+                            msg: Some(control_up::Msg::JobQuietReply(reply)),
+                        });
+                    }
+                }
                 progress = go_poll_lane.wait_progress(), if go_poll_lane.needs_poll() => {
                     let _ = progress;
                 }
@@ -5168,6 +5245,7 @@ impl Worker {
                         selected=Some(message)
                     }
                     else if let Some(message) = range_outbound.take() { selected=Some(message) }
+                    else if let Some(message)=quiet_outbound.pop_front() {selected=Some(message);}
                     else if journal_turn {
                         selected=None;
                     }

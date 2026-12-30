@@ -7,8 +7,8 @@ use crate::support::{Behavior, Observed, ProtocolHub};
 use canterlot_proto::{
     job_quiet::{CAPABILITY_JOB_QUIET_V1, release_proof},
     worker::v1::{
-        control_down::Msg as Down, control_up::Msg as Up, JobQuietAction, JobQuietDrainState,
-        JobQuietFenceState, JobQuietReply, JobQuietRequest,
+        ControlDown, Hello, JobQuietAction, JobQuietDrainState, JobQuietFenceState, JobQuietReply,
+        JobQuietRequest, control_down::Msg as Down, control_up::Msg as Up,
     },
 };
 use canterlot_worker::jobs::state::{self, Emitted, Finished, Spec};
@@ -33,7 +33,10 @@ async fn quiet_connected() -> (
     let Observed::Hello(data, _) = hub.event().await else {
         panic!("missing data hello")
     };
-    assert!(control.job_quiet.is_some(), "worker must announce generations");
+    assert!(
+        control.job_quiet.is_some(),
+        "worker must announce generations"
+    );
     assert!(
         data.job_quiet.is_none(),
         "announcement belongs only to Control"
@@ -298,5 +301,49 @@ async fn quiet_failed_fact_write_and_bad_release_proof_stay_closed() {
     assert_eq!(again.code, "ok", "{again:?}");
     assert_eq!(again.state, JobQuietFenceState::Open as i32);
 
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn quiet_request_burst_keeps_heartbeat_moving_and_replies_bounded() {
+    let (mut hub, hello, stop, _state, join) = quiet_connected().await;
+    let mut ids = Vec::new();
+    for _ in 0..8 {
+        let request = request(&hello, JobQuietAction::Status, 3);
+        ids.push(request.request_id.clone());
+        hub.send(ControlDown {
+            msg: Some(Down::JobQuietRequest(request)),
+        })
+        .await;
+    }
+    hub.send(ControlDown {
+        msg: Some(Down::Heartbeat(Heartbeat {
+            seq: 99,
+            machine_time_ms: 0,
+        })),
+    })
+    .await;
+    let replies = timeout(Duration::from_secs(5), async {
+        let mut replies = 0;
+        loop {
+            match hub.event().await {
+                Observed::Control(message) => match message.msg {
+                    Some(Up::HeartbeatAck(ack)) if ack.seq == 99 => return replies,
+                    Some(Up::JobQuietReply(reply)) => {
+                        assert!(ids.contains(&reply.request_id));
+                        replies += 1;
+                        assert!(replies <= 8);
+                    }
+                    Some(Up::Heartbeat(_) | Up::ReconcileReport(_) | Up::CjRecords(_)) => {}
+                    other => panic!("unexpected control frame: {other:?}"),
+                },
+                Observed::Data(_) => {}
+                Observed::Hello(..) => panic!("unexpected reconnect"),
+            }
+        }
+    })
+    .await
+    .expect("heartbeat ack under quiet requests");
+    assert!(replies <= 8);
     stop_worker(stop, join).await;
 }

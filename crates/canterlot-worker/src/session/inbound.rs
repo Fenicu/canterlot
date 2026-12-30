@@ -578,6 +578,7 @@ impl Inbound<'_, '_> {
                 }
             }
             Some(Down::DiagnosticAck(_)) => self.ignored("diagnostic_disabled"),
+            Some(Down::JobQuietRequest(_)) => self.ignored("job_quiet_disabled"),
             Some(Down::PollLimits(_)) => self.ignored("poll_limits_disabled"),
             Some(Down::GoLegacyDrain(_)) => self.ignored("go_legacy_drain_disabled"),
             Some(Down::LimitsSnapshot(_)) => self.ignored("limits_snapshot_disabled"),
