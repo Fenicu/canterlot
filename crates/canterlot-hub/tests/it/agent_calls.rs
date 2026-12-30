@@ -1292,13 +1292,25 @@ async fn preset_initial_cursor(fx: &Fx, id: &str) -> String {
 async fn preset_catalog_pages_crowded_list_without_drops_or_duplicates() {
     let pool = canterlot_hub::testkit::db().await;
     let fx = Fx::new(pool).await;
+    let seed_id: String = sqlx::query_scalar::<_, Uuid>(
+        "select id from instruction_presets
+          where owner_id=$1 and title=$2 and purpose='instructions' and deleted_at is null",
+    )
+    .bind(fx.owner)
+    .bind(presets::SEED_EXECUTOR_EN.title)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap()
+    .to_string();
+    let mut created = Vec::new();
     for n in 0..80 {
-        presets::create(
+        let title = format!("Длинный каталог {n:02}");
+        let created_entry = presets::create(
             &fx.pool,
             fx.owner,
             &Uuid::now_v7().to_string(),
             presets::NewPreset {
-                title: format!("Длинный каталог {n:02}"),
+                title: title.clone(),
                 description: Some("описание ".repeat(55)),
                 text: "текст".to_owned(),
                 purpose: presets::PresetPurpose::Instructions,
@@ -1308,10 +1320,21 @@ async fn preset_catalog_pages_crowded_list_without_drops_or_duplicates() {
         )
         .await
         .unwrap();
+        created.push((title.to_lowercase(), created_entry.summary.id));
     }
+    created.sort();
+    let mut expected = vec!["clean".to_owned(), "owner".to_owned()];
+    expected.extend(created.into_iter().map(|(_, id)| id));
+    expected.push(seed_id);
+    assert_eq!(
+        expected.len(),
+        2 + 80 + 1,
+        "2 builtins + 80 creates + seeded owner"
+    );
     let mut cursor: Option<String> = None;
     let mut seen = Vec::new();
-    let mut total = None;
+    let mut expected_offset = 0usize;
+    let mut final_reached = false;
     for _ in 0..128 {
         let args = match &cursor {
             Some(cursor) => json!({"limit": 50, "cursor": cursor}),
@@ -1328,35 +1351,42 @@ async fn preset_catalog_pages_crowded_list_without_drops_or_duplicates() {
         let presets = body["presets"].as_array().unwrap();
         assert!(!presets.is_empty(), "{body}");
         assert_eq!(
+            body["page"]["offset"].as_u64().unwrap() as usize,
+            expected_offset
+        );
+        assert_eq!(
             body["page"]["count"].as_u64().unwrap() as usize,
             presets.len()
         );
         assert_eq!(body["page"]["limit"], 50);
-        let page_total = body["page"]["total"].as_u64().unwrap() as usize;
-        if let Some(expected) = total {
-            assert_eq!(page_total, expected);
-        } else {
-            total = Some(page_total);
-            assert_eq!(page_total, 82, "2 builtins + 80 customs");
-        }
+        assert_eq!(
+            body["page"]["total"].as_u64().unwrap() as usize,
+            expected.len()
+        );
         let before = seen.len();
         for preset in presets {
             seen.push(preset["id"].as_str().unwrap().to_owned());
         }
+        assert_eq!(seen.len(), before + presets.len());
         assert!(seen.len() > before, "catalog page must make progress");
-        if body["value_complete"].as_bool().unwrap() {
-            assert_eq!(body["page"]["has_more"], false);
+        expected_offset = seen.len();
+        let has_more = expected_offset < expected.len();
+        assert_eq!(body["page"]["has_more"].as_bool().unwrap(), has_more);
+        if !has_more {
+            assert_eq!(body["value_complete"], true);
             assert_eq!(body["next_cursor"], Value::Null);
             assert_eq!(body["page"]["next_cursor"], Value::Null);
-            assert_eq!(seen.len(), 82, "no dropped or duplicated summaries");
+            final_reached = true;
             break;
         }
-        assert_eq!(body["page"]["has_more"], true);
+        assert_eq!(body["value_complete"], false);
         cursor = Some(body["next_cursor"].as_str().unwrap().to_owned());
         assert_eq!(body["page"]["next_cursor"], body["next_cursor"]);
-        assert!(!presets.is_empty());
     }
-    assert_eq!(seen.len(), 82, "no dropped or duplicated summaries");
+    assert!(final_reached, "final page must be reached within the bound");
+    assert_eq!(seen, expected, "exact membership and builtin-first order");
+    assert_eq!(expected_offset, expected.len());
+    assert_eq!(&seen[..2], &["clean".to_owned(), "owner".to_owned()]);
     let unique: std::collections::BTreeSet<_> = seen.iter().cloned().collect();
     assert_eq!(unique.len(), seen.len(), "no duplicate summaries");
 }
