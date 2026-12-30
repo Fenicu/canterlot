@@ -61,10 +61,6 @@ impl ReleaseState {
         })
     }
 
-    pub fn is_terminal(self) -> bool {
-        matches!(self, Self::Closed | Self::Cancelled)
-    }
-
     pub fn allows_promise_change(self) -> bool {
         matches!(
             self,
@@ -109,15 +105,6 @@ pub struct MemberInput {
 pub enum ProposalOperation {
     Freeze,
     Change,
-}
-
-impl ProposalOperation {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Freeze => "freeze",
-            Self::Change => "change",
-        }
-    }
 }
 
 /// Точная карточка решения владельца: до и после обещания и их разница.

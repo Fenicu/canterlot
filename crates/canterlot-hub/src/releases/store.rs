@@ -875,7 +875,7 @@ pub async fn close_request_in_tx(
     .bind(conversation_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((state, execution_id)) = row.filter(|(state, _)| *state == expected) else {
+    let Some((_, execution_id)) = row.filter(|(state, _)| *state == expected) else {
         return Ok(false);
     };
     sqlx::query("update requests set state=$2, updated_at=clock_timestamp() where id=$1")
