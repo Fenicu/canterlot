@@ -96,10 +96,15 @@ fn projection_for(
     saved: SavedLifecycleFacts,
 ) -> Value {
     let ready = ready(view);
-    let (registered, registration_effect) = match saved.mode {
-        SavedLifecycleMode::None => (false, "not_registered"),
-        SavedLifecycleMode::Legacy => (false, "legacy_pair_not_registered"),
-        SavedLifecycleMode::Named => (true, "registered_named_fresh_pair"),
+    let (registered, registration_effect, transition_reading, limit_alarms) = match saved.mode {
+        SavedLifecycleMode::None => (false, "not_registered", "not_published", "not_evaluated"),
+        SavedLifecycleMode::Legacy => (
+            false,
+            "legacy_pair_not_registered",
+            "not_published",
+            "not_evaluated",
+        ),
+        SavedLifecycleMode::Named => (true, "registered_named_pair", "unknown", "unknown"),
     };
     json!({
         "action": "register",
@@ -128,8 +133,8 @@ fn projection_for(
         },
         "effect": {
             "registration": registration_effect,
-            "transition_reading": "not_published",
-            "limit_alarms": "not_evaluated",
+            "transition_reading": transition_reading,
+            "limit_alarms": limit_alarms,
             "auto": "unchanged",
             "delegates": "unchanged",
             "native_approval": "unchanged",
