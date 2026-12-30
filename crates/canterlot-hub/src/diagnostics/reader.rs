@@ -15,7 +15,7 @@ use sqlx::{PgConnection, PgPool, Row};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::session::Registry;
+use crate::session::{DiagnosticsEvidence, Registry};
 
 pub const DEFAULT_LIMIT: i64 = 20;
 pub const MAX_LIMIT: i64 = 50;
@@ -178,6 +178,7 @@ pub struct DiagnosticsJournalStopView {
 pub struct DiagnosticsMetricsView {
     pub state: String,
     pub source: String,
+    pub stale_after_ms: u64,
     pub observed_at: Option<String>,
     pub received_at: Option<String>,
     pub observed_age_ms: Option<u64>,
@@ -408,15 +409,45 @@ fn age_ms(now: DateTime<Utc>, at: DateTime<Utc>) -> u64 {
 
 fn safe_version(value: Option<&str>) -> Option<String> {
     let value = value?.trim();
-    let token = !value.is_empty()
-        && value.len() <= 32
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'));
-    let semver =
-        value.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) && value.contains('.');
-    let short_word = value.len() <= 8 && value.bytes().all(|b| b.is_ascii_lowercase());
-    (token && (semver || short_word)).then(|| value.to_owned())
+    if value.is_empty() || value.len() > 32 {
+        return None;
+    }
+    let (core, pre) = match value.split_once('-') {
+        Some((core, pre)) if !pre.is_empty() => (core, Some(pre)),
+        Some(_) => return None,
+        None => (value, None),
+    };
+    let mut parts = core.split('.');
+    let (major, minor, patch) = (parts.next()?, parts.next()?, parts.next()?);
+    if parts.next().is_some()
+        || [major, minor, patch]
+            .iter()
+            .any(|part| part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    if let Some(pre) = pre {
+        const LABELS: [&str; 8] = [
+            "alpha", "beta", "rc", "pre", "dev", "next", "canary", "nightly",
+        ];
+        let valid = pre.split('.').all(|segment| {
+            if segment.is_empty() {
+                return false;
+            }
+            if segment.bytes().all(|b| b.is_ascii_digit()) {
+                return true;
+            }
+            LABELS.iter().any(|label| {
+                segment
+                    .strip_prefix(label)
+                    .is_some_and(|rest| rest.is_empty() || rest.bytes().all(|b| b.is_ascii_digit()))
+            })
+        });
+        if !valid {
+            return None;
+        }
+    }
+    Some(value.to_owned())
 }
 
 fn safe_role(role: &str) -> String {
@@ -750,15 +781,12 @@ async fn versions(
 }
 
 fn capabilities(
-    registry: Option<&Registry>,
-    machine_id: Uuid,
+    evidence: Option<&DiagnosticsEvidence>,
     row: &MachineRow,
 ) -> DiagnosticsCapabilitiesView {
-    let (raw, source, reported_at, explanation) = match registry
-        .filter(|registry| registry.connection_id(machine_id).is_some())
-    {
-        Some(registry) => (
-            registry.capabilities(machine_id),
+    let (raw, source, reported_at, explanation) = match evidence {
+        Some(evidence) => (
+            evidence.capabilities.clone(),
             "live_connection",
             None,
             "Capabilities negotiated on the current live connection; an empty list is an explicit empty set.",
@@ -776,8 +804,8 @@ fn capabilities(
             "No live connection or worker report supplies negotiated capabilities.",
         ),
     };
+    let explicit_empty = source != "none" && raw.is_empty();
     let (items, filtered) = known_capabilities(&raw);
-    let explicit_empty = source != "none" && items.is_empty();
     DiagnosticsCapabilitiesView {
         source: source.into(),
         reported_at,
@@ -789,15 +817,17 @@ fn capabilities(
 }
 
 fn connection(
-    machine_id: Uuid,
     row: &MachineRow,
-    registry: Option<&Registry>,
+    registry_present: bool,
+    evidence: Option<&DiagnosticsEvidence>,
     episodes: &[EpisodeRow],
 ) -> DiagnosticsConnectionView {
-    let live_presence = match registry {
-        None => "unknown",
-        Some(registry) if registry.connection_id(machine_id).is_some() => "present",
-        Some(_) => "absent",
+    let live_presence = if !registry_present {
+        "unknown"
+    } else if evidence.is_some() {
+        "present"
+    } else {
+        "absent"
     };
     let availability = match row.availability.as_str() {
         "available" | "degraded" | "unavailable" => row.availability.as_str(),
@@ -821,7 +851,7 @@ fn connection(
         availability_source: "hub_database".into(),
         availability_at: row.availability_at.map(format_time),
         live_presence: live_presence.into(),
-        live_source: if registry.is_some() {
+        live_source: if registry_present {
             "hub_registry".into()
         } else {
             "none".into()
@@ -960,6 +990,7 @@ async fn metrics(
         return Ok(DiagnosticsMetricsView {
             state: "missing".into(),
             source: "hub_database".into(),
+            stale_after_ms: u64::try_from(stale_after.as_millis()).unwrap_or(u64::MAX),
             observed_at: None,
             received_at: None,
             observed_age_ms: None,
@@ -999,6 +1030,7 @@ async fn metrics(
     Ok(DiagnosticsMetricsView {
         state: state.into(),
         source: "hub_database".into(),
+        stale_after_ms: threshold,
         observed_at: observed_at.map(format_time),
         received_at: received_at.map(format_time),
         observed_age_ms,
@@ -1009,11 +1041,10 @@ async fn metrics(
     })
 }
 
-fn heartbeat(registry: Option<&Registry>, machine_id: Uuid) -> DiagnosticsHeartbeatView {
-    let age = registry
-        .filter(|registry| registry.connection_id(machine_id).is_some())
-        .and_then(|registry| registry.session_info(machine_id))
-        .map(|info| u64::try_from(info.last_heartbeat.elapsed().as_millis()).unwrap_or(u64::MAX));
+fn heartbeat(evidence: Option<&DiagnosticsEvidence>) -> DiagnosticsHeartbeatView {
+    let age = evidence
+        .and_then(|evidence| evidence.heartbeat_age)
+        .map(|elapsed| u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX));
     DiagnosticsHeartbeatView {
         age_ms: age,
         source: if age.is_some() {
@@ -1477,10 +1508,13 @@ pub async fn machine_diagnostics(
         .await?;
     let row = read_machine(&mut tx, input.owner_id, input.machine_id).await?;
     let versions = versions(&mut tx, input.machine_id, &row).await?;
-    let capabilities = capabilities(input.registry, input.machine_id, &row);
+    let evidence = input
+        .registry
+        .and_then(|registry| registry.diagnostics_evidence(input.machine_id));
+    let capabilities = capabilities(evidence.as_ref(), &row);
     let facts = read_facts(&mut tx, input.machine_id).await?;
     let episodes = read_episodes(&mut tx, input.machine_id).await?;
-    let connection = connection(input.machine_id, &row, input.registry, &episodes);
+    let connection = connection(&row, input.registry.is_some(), evidence.as_ref(), &episodes);
     let journals = journals(&mut tx, input.machine_id, &row).await?;
     let metrics = metrics(
         &mut tx,
@@ -1489,7 +1523,7 @@ pub async fn machine_diagnostics(
         input.stale_after.unwrap_or(STALE_AFTER_FALLBACK),
     )
     .await?;
-    let heartbeat = heartbeat(input.registry, input.machine_id);
+    let heartbeat = heartbeat(evidence.as_ref());
     let mut sync = sync(&mut tx, input.machine_id).await?;
     sync.gap_occurrences = facts
         .iter()

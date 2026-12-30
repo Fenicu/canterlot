@@ -3,9 +3,9 @@ use std::{
     mem::DropGuard,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use canterlot_proto::{
@@ -216,8 +216,18 @@ pub struct SessionInfo {
     pub connection_id: Uuid,
     pub data_attached: bool,
     pub last_heartbeat: Instant,
+    /// Момент последнего фактического Control heartbeat; регистрация его не создаёт.
+    pub observed_heartbeat: Option<Instant>,
     /// Эпоха хранилища секретов из `Hello`: `<boot_id>:<inode базового каталога>`.
     pub secrets_epoch: Option<String>,
+}
+
+/// Согласованный снимок живого соединения из одной записи реестра.
+#[derive(Debug, Clone)]
+pub struct DiagnosticsEvidence {
+    pub connection_id: Uuid,
+    pub capabilities: Vec<String>,
+    pub heartbeat_age: Option<Duration>,
 }
 
 struct SessionEntry {
@@ -786,6 +796,8 @@ pub struct Registry {
     disconnects: Arc<Mutex<HashMap<Uuid, DateTime<Utc>>>>,
     /// Хаб останавливается: потоки кончаются штатно, и это не обрыв машины.
     shutting_down: Arc<AtomicBool>,
+    /// Настроенный порог устаревания метрик для общей проекции HTTP и MCP.
+    metrics_stale_after: Arc<AtomicU64>,
     suggests: SuggestWaiters,
     histories: ClaudeHistoryWaiters,
     probes: PathProbeWaiters,
@@ -879,6 +891,7 @@ impl Registry {
             changes: broadcast::channel(256).0,
             disconnects: Arc::default(),
             shutting_down: Arc::new(AtomicBool::new(false)),
+            metrics_stale_after: Arc::new(AtomicU64::new(90_000)),
             suggests: Arc::default(),
             histories: Arc::default(),
             probes: Arc::default(),
@@ -897,6 +910,30 @@ impl Registry {
             #[cfg(feature = "testkit")]
             limits_snapshot_pauses: Default::default(),
         }
+    }
+
+    /// Передать хабу настроенный порог `metrics_stale_after` для диагностики.
+    pub fn set_metrics_stale_after(&self, duration: Duration) {
+        let millis = u64::try_from(duration.as_millis()).unwrap_or(u64::MAX);
+        self.metrics_stale_after.store(millis, Ordering::Relaxed);
+    }
+
+    pub fn metrics_stale_after(&self) -> Duration {
+        Duration::from_millis(self.metrics_stale_after.load(Ordering::Relaxed))
+    }
+
+    /// Живые возможности, соединение и фактический heartbeat из одной записи реестра.
+    pub fn diagnostics_evidence(&self, machine_id: Uuid) -> Option<DiagnosticsEvidence> {
+        let entries = self.entries.lock().expect("session registry lock");
+        let entry = entries.get(&machine_id)?;
+        if entry.revoked.load(Ordering::Acquire) || entry.cancel.is_cancelled() {
+            return None;
+        }
+        Some(DiagnosticsEvidence {
+            connection_id: entry.info.connection_id,
+            capabilities: entry.capabilities.clone(),
+            heartbeat_age: entry.info.observed_heartbeat.map(|at| at.elapsed()),
+        })
     }
 
     pub(crate) fn legacy_retirement_instance(&self) -> Uuid {
@@ -3840,6 +3877,7 @@ impl Registry {
                 connection_id,
                 data_attached: false,
                 last_heartbeat: Instant::now(),
+                observed_heartbeat: None,
                 secrets_epoch: None,
             },
             key,
@@ -4034,7 +4072,9 @@ impl Registry {
         if !entry.readiness.is_empty() {
             self.refresh(entry);
         }
-        entry.info.last_heartbeat = Instant::now();
+        let now = Instant::now();
+        entry.info.last_heartbeat = now;
+        entry.info.observed_heartbeat = Some(now);
         self.refresh(entry);
         entry.wake.notify_one();
         true

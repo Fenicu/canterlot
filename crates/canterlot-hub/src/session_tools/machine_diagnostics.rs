@@ -120,7 +120,7 @@ pub async fn diagnostics(
             now: Utc::now(),
             limit,
             cursor: args.cursor.as_deref(),
-            stale_after: None,
+            stale_after: Some(context.registry.metrics_stale_after()),
         },
     )
     .await
@@ -144,7 +144,7 @@ pub async fn config_preflight(
             now: Utc::now(),
             limit: 1,
             cursor: None,
-            stale_after: None,
+            stale_after: Some(context.registry.metrics_stale_after()),
         },
     )
     .await
