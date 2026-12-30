@@ -24,7 +24,7 @@ use crate::{
         MaintenanceState,
     },
     maintenance_external::{
-        DeploymentTarget, ExternalError, ExternalPhase, ExternalStore, LockedRecordView,
+        self, DeploymentTarget, ExternalError, ExternalPhase, ExternalStore, LockedRecordView,
         OperationBinding, PbsSnapshotReceipt, PinnedSnapshot, SnapshotAttempt,
     },
     maintenance_quiet::{self, HandoffDecision, HandoffError, QuietBlocker},
