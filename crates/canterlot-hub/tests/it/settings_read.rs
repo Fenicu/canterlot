@@ -1745,3 +1745,77 @@ async fn schedule_visible_revision_tracks_visible_writes_and_ignores_runtime_fie
     assert_eq!(raw_schedule_revision(&f, id).await.0, 7);
     assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 5);
 }
+
+#[sqlx::test(migrations = false)]
+async fn schedule_visible_revision_migration_keeps_raw_baseline_and_hidden_edits(pool: PgPool) {
+    use canterlot_hub::db;
+    use sqlx::migrate::Migrator;
+
+    let old = Migrator {
+        migrations: db::MIGRATOR
+            .iter()
+            .filter(|entry| entry.version < 251)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..Migrator::DEFAULT
+    };
+    old.run(&pool).await.unwrap();
+    let seed = testkit::seed(&pool).await;
+    let id = Uuid::now_v7();
+    let target = json!({
+        "kind": "new_session",
+        "machine_id": seed.machine_id,
+        "workdir": "/tmp/w",
+        "route": {"task_type": "bugfix"},
+        "permission_mode": "ask"
+    });
+    sqlx::query(
+        "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,precheck,
+                               next_fire_at,memory_domain,enabled,revision)
+         values($1,$2,'Старое','0 3 * * *','UTC',$3,'Безопасный текст','echo old',
+                now() + interval '1 day','work',true,7)",
+    )
+    .bind(id)
+    .bind(seed.owner_id)
+    .bind(target)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    db::MIGRATOR.run(&pool).await.unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    assert_eq!(migration_visible_revision(&mut conn, id).await, 7);
+
+    // Скрытая предпроверка двигает только сырую ревизию, но не видимую.
+    sqlx::query("update schedules set precheck='echo new', revision=revision+1 where id=$1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(migration_visible_revision(&mut conn, id).await, 7);
+
+    // Видимое поле двигает видимую ревизию.
+    sqlx::query("update schedules set name='Новое', revision=revision+1 where id=$1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(migration_visible_revision(&mut conn, id).await, 8);
+
+    // Служебное время не двигает видимую ревизию.
+    sqlx::query("update schedules set next_fire_at=next_fire_at + interval '1 minute' where id=$1")
+        .bind(id)
+        .execute(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(migration_visible_revision(&mut conn, id).await, 8);
+}
+
+async fn migration_visible_revision(conn: &mut sqlx::PgConnection, id: Uuid) -> i64 {
+    sqlx::query_scalar::<_, i64>("select visible_revision from schedules where id=$1")
+        .bind(id)
+        .fetch_one(conn)
+        .await
+        .unwrap()
+}

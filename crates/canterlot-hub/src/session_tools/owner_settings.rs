@@ -2344,103 +2344,6 @@ async fn schedule_target_visible(
     }
 }
 
-fn visible_schedule_payload(payload: &Value) -> Value {
-    let mut visible = Map::new();
-    for key in [
-        "name",
-        "enabled",
-        "cron",
-        "timezone",
-        "target",
-        "prompt",
-        "precheck_timeout_seconds",
-        "catch_up_minutes",
-        "overlap",
-        "title_template",
-        "go_intent",
-        "go_account",
-    ] {
-        if let Some(value) = payload.get(key) {
-            visible.insert(key.to_owned(), value.clone());
-        }
-    }
-    Value::Object(visible)
-}
-
-async fn visible_schedule_revisions(
-    conn: &mut PgConnection,
-    owner: Uuid,
-    rows: &[(Uuid, i64)],
-) -> Result<HashMap<Uuid, i64>, sqlx::Error> {
-    let mut out: HashMap<Uuid, i64> = rows.iter().map(|(id, revision)| (*id, *revision)).collect();
-    if rows.is_empty() {
-        return Ok(out);
-    }
-    let ids: Vec<String> = rows.iter().map(|(id, _)| id.to_string()).collect();
-    let events: Vec<(String, Value)> = sqlx::query_as(
-        "select payload->>'id', payload from events
-          where kind='schedule_changed' and payload->>'owner_id'=$1
-            and payload->>'id' = any($2)
-          order by scope_seq",
-    )
-    .bind(owner.to_string())
-    .bind(&ids)
-    .fetch_all(&mut *conn)
-    .await?;
-    let mut grouped: HashMap<Uuid, Vec<(i64, Value, bool)>> = HashMap::new();
-    for (id, payload) in events {
-        let Ok(id) = Uuid::parse_str(&id) else {
-            continue;
-        };
-        let revision = payload["revision"].as_i64().unwrap_or(0);
-        let first_precheck = payload["precheck"].is_string();
-        let visible = visible_schedule_payload(&payload);
-        grouped
-            .entry(id)
-            .or_default()
-            .push((revision, visible, first_precheck));
-    }
-    for (id, events) in grouped {
-        let Some(raw) = out.get(&id).copied() else {
-            continue;
-        };
-        let Some((first_revision, _, first_precheck)) = events.first() else {
-            continue;
-        };
-        let mut visible_changes = 0_i64;
-        let mut hidden_after_first = 0_i64;
-        for pair in events.windows(2) {
-            if pair[0].1 == pair[1].1 {
-                hidden_after_first += 1;
-            } else {
-                visible_changes += 1;
-            }
-        }
-        let visible = if *first_revision == 1 {
-            1 + visible_changes
-        } else if *first_precheck {
-            (*first_revision - hidden_after_first) - (*first_revision - 1) + visible_changes
-        } else {
-            raw - hidden_after_first
-        };
-        out.insert(id, visible);
-    }
-    Ok(out)
-}
-
-async fn visible_schedule_revision(
-    conn: &mut PgConnection,
-    owner: Uuid,
-    id: Uuid,
-    raw: i64,
-) -> Result<i64, sqlx::Error> {
-    Ok(visible_schedule_revisions(conn, owner, &[(id, raw)])
-        .await?
-        .get(&id)
-        .copied()
-        .unwrap_or(raw))
-}
-
 type ScheduleRow = (
     Uuid,
     String,
@@ -2462,8 +2365,8 @@ async fn schedule_items(
     role: &RoleProjection,
 ) -> Result<Vec<Value>, ToolError> {
     let rows: Vec<ScheduleRow> = sqlx::query_as(
-        "select id,name,enabled,revision,go_intent,go_account,target,prompt,title_template,
-                cron,timezone
+        "select id,name,enabled,visible_revision,go_intent,go_account,target,prompt,
+                title_template,cron,timezone
            from schedules
           where owner_id=$1 and memory_domain=$2 order by created_at desc,id desc",
     )
@@ -2499,11 +2402,6 @@ async fn schedule_items(
             id, name, enabled, revision, go_intent, go_account, cron, timezone,
         ));
     }
-    let revisions: Vec<(Uuid, i64)> = visible_rows
-        .iter()
-        .map(|(id, _, _, revision, _, _, _, _)| (*id, *revision))
-        .collect();
-    let visible_revisions = visible_schedule_revisions(conn, caller.owner_id, &revisions).await?;
     let mut out = Vec::with_capacity(visible_rows.len());
     for (id, name, enabled, revision, go_intent, go_account, cron, timezone) in visible_rows {
         let intent = crate::schedules::ScheduleGoIntent::from_columns(go_intent, go_account)?;
@@ -2520,7 +2418,7 @@ async fn schedule_items(
             "enabled": enabled,
             "cron": cron,
             "timezone": timezone,
-            "revision": visible_revisions.get(&id).copied().unwrap_or(revision),
+            "revision": revision,
             "go_intent": go_intent,
             "go_account": account,
         }));
@@ -2588,9 +2486,14 @@ async fn fetch_current_for_reader(
                 {
                     return Err(not_found());
                 }
-                current.revision =
-                    visible_schedule_revision(conn, caller.owner_id, schedule_id, current.revision)
-                        .await?;
+                let visible_revision: Option<i64> = sqlx::query_scalar(
+                    "select visible_revision from schedules where id=$1 and owner_id=$2",
+                )
+                .bind(schedule_id)
+                .bind(caller.owner_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                current.revision = visible_revision.ok_or_else(not_found)?;
             }
             Ok(current)
         }

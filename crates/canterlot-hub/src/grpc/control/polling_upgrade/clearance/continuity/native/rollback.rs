@@ -89,7 +89,7 @@ async fn snapshot(pool: &PgPool, version: i64) -> Result<Value> {
         'blocks',(select jsonb_agg(to_jsonb(t) order by content) from blocks t),
         'queue',(select jsonb_agg(to_jsonb(t)-array['journal_fatal_pause','auto_resume_arm_revision',
            'auto_resume_cancel_revision'] order by conversation_id) from queue_state t),
-        'schedule',(select to_jsonb(t)-'go_native_choice' from schedules t),
+        'schedule',(select to_jsonb(t)-array['go_native_choice','visible_revision'] from schedules t),
         'permissions',(select to_jsonb(t) from go_account_permissions t),
         'settings',(select to_jsonb(t) from go_selection_settings t),
         'usage',(select jsonb_agg(to_jsonb(t) order by id) from limit_snapshots t),
@@ -138,7 +138,8 @@ async fn snapshot(pool: &PgPool, version: i64) -> Result<Value> {
              and not exists(select from go_confirmed_source_pins)
              and not exists(select from go_legacy_retirement)
              and not exists(select from quota_pair_lifecycle)
-             and not exists(select from schedules where go_native_choice is not null)
+             and not exists(select from schedules where go_native_choice is not null
+                 or visible_revision <> greatest(revision, 1))
              and not exists(select from queue_state where journal_fatal_pause
                  or auto_resume_arm_revision<>0 or auto_resume_cancel_revision<>0)
              and not exists(select from go_usage_snapshots where poll_kind is not null or activation_epoch is not null)
