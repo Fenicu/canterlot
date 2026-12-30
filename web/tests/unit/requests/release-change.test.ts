@@ -1,0 +1,216 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { flushSync, mount, unmount } from 'svelte';
+import { releaseChangeView, releaseOutcome } from '#lib/requests/releaseChangeView.js';
+import ReleaseChangeCard from '#lib/requests/ReleaseChangeCard.svelte';
+import RequestCard from '#lib/requests/RequestCard.svelte';
+import { RequestsModel, requestKind } from '#lib/stores/requests.svelte.js';
+import { waitFactsFromActivity, waitFactsFromRequest, waitHeadText, waitStatusText } from '#lib/requests/waitCopy.js';
+import type { RequestItem } from '#lib/stores/requests.svelte.js';
+
+
+function payload(operation: 'freeze' | 'change') {
+  const before =
+    operation === 'change'
+      ? {
+          version: '1.0',
+          goal: 'Старая цель',
+          tasks: [{ title: 'Импорт', acceptance: 'Старый критерий', task_id: null, revision: null }]
+        }
+      : null;
+  return {
+    release_id: '11111111-1111-7111-8111-111111111111',
+    operation,
+    base_revision: 2,
+    reason: 'Уточнили критерии',
+    before,
+    after: {
+      version: '1.1',
+      goal: 'Новая цель',
+      tasks: [
+        { title: 'Импорт и повтор', acceptance: 'Проверен повтор', task_id: null, revision: null },
+        {
+          title: 'Связанная задача',
+          acceptance: 'Есть пример',
+          task_id: '22222222-2222-7222-8222-222222222222',
+          revision: 3
+        }
+      ]
+    },
+    content_hash: 'abc'
+  };
+}
+
+beforeEach(() => {
+  vi.stubGlobal('matchMedia', (query: string) => ({
+    media: query,
+    matches: false,
+    addEventListener: vi.fn(),
+    removeEventListener: vi.fn(),
+    onchange: null,
+    dispatchEvent: vi.fn(),
+    addListener: vi.fn(),
+    removeListener: vi.fn()
+  }));
+});
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+  document.body.textContent = '';
+});
+
+describe('releaseChangeView', () => {
+  it('shows_a_freeze_with_the_exact_promise_and_criteria', () => {
+    const view = releaseChangeView(payload('freeze'));
+    expect(view.operation).toBe('freeze');
+    expect(view.title).toBe('Зафиксировать выпуск');
+    expect(view.version).toBe('1.1');
+    expect(view.baseRevision).toBe(2);
+    expect(view.after?.goal).toBe('Новая цель');
+    expect(view.after?.tasks[0]?.acceptance).toBe('Проверен повтор');
+    expect(view.after?.tasks[1]?.task_id).toBe('22222222-2222-7222-8222-222222222222');
+    expect(view.lines.length).toBeGreaterThan(0);
+  });
+
+  it('shows_the_exact_old_and_new_diff_for_a_change', () => {
+    const view = releaseChangeView(payload('change'));
+    expect(view.operation).toBe('change');
+    expect(view.title).toBe('Изменить выпуск');
+    expect(view.before?.goal).toBe('Старая цель');
+    expect(view.after?.goal).toBe('Новая цель');
+    const texts = view.lines.map((line: { text: string }) => line.text).join('\n');
+    expect(texts).toContain('Версия: 1.0 → 1.1');
+    expect(texts).toContain('Старая цель');
+    expect(texts).toContain('Новая цель');
+    expect(texts).toContain('Старый критерий');
+    expect(texts).toContain('Проверен повтор');
+    expect(texts).toContain('22222222-2222-7222-8222-222222222222');
+    expect(view.unchanged).toBe(0);
+  });
+
+  it('maps_release_outcomes_to_owner_words', () => {
+    expect(releaseOutcome('allowed')).toMatchObject({ word: 'Применено', tone: 'done' });
+    expect(releaseOutcome('declined')).toMatchObject({ word: 'Отклонено', tone: 'quiet' });
+    expect(releaseOutcome('release_changed')).toMatchObject({
+      word: 'Выпуск уже изменился',
+      tone: 'warning'
+    });
+    expect(releaseOutcome('release_authority_lost')).toMatchObject({
+      word: 'Нет доступа к выпуску',
+      tone: 'danger'
+    });
+    expect(releaseOutcome('job_failed')).toMatchObject({ word: 'Решение не применилось', tone: 'danger' });
+  });
+
+  it('renders_the_exact_promise_and_diff_before_the_owner_decides', async () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const onDecision = vi.fn().mockResolvedValue(undefined);
+    const request: RequestItem = {
+      id: 'req-release',
+      conversationId: 'conv-1',
+      kind: 'release_change',
+      state: 'open',
+      payload: payload('change')
+    };
+    const instance = mount(ReleaseChangeCard, { target, props: { request, onDecision } });
+    flushSync();
+    const text = target.textContent ?? '';
+    expect(text).toContain('Изменить выпуск');
+    expect(text).toContain('Новая цель');
+    expect(text).toContain('Проверен повтор');
+    expect(text).toContain('22222222-2222-7222-8222-222222222222');
+    expect(text).toContain('Старая цель');
+    expect(text).toContain('Версия: 1.0 → 1.1');
+    const allow = target.querySelector<HTMLButtonElement>('[data-action="allow"]')!;
+    expect(allow.textContent).toContain('Разрешить');
+    allow.click();
+    expect(onDecision).toHaveBeenCalledWith({ kind: 'permission', behavior: 'allow' });
+    const deny = target.querySelector<HTMLButtonElement>('[data-action="deny"]')!;
+    deny.click();
+    expect(onDecision).toHaveBeenCalledWith({ kind: 'permission', behavior: 'deny' });
+    void unmount(instance);
+  });
+
+  it('renders_the_release_request_card_in_the_owner_feed', () => {
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const request = {
+      id: 'req-release',
+      conversationId: 'conv-1',
+      kind: 'release_change',
+      state: 'open',
+      payload: payload('freeze')
+    } as RequestItem;
+    const instance = mount(RequestCard, {
+      target,
+      props: { request, onDecision: vi.fn().mockResolvedValue(undefined) }
+    });
+    flushSync();
+    const text = target.textContent ?? '';
+    expect(text).toContain('Зафиксировать выпуск');
+    expect(text).toContain('Новая цель');
+    expect(text).toContain('Зафиксировать');
+    void unmount(instance);
+  });
+});
+
+describe('release_change in requests and wait copy', () => {
+  it('recognizes_the_request_kind_and_closed_outcomes', () => {
+    expect(requestKind('release_change')).toBe('release_change');
+    const model = new RequestsModel('conv-1');
+    model.applyOpened({
+      kind: 'request_opened',
+      conversation_id: 'conv-1',
+      payload: { request_id: 'r1', kind: 'release_change', payload: payload('freeze') }
+    } as never);
+    expect(model.items.get('r1')?.kind).toBe('release_change');
+    expect(model.items.get('r1')?.state).toBe('open');
+    model.applyDecided({ payload: { request_id: 'r1', decision: { behavior: 'allow' } } } as never);
+    model.applyClosed({
+      kind: 'request_closed',
+      conversation_id: 'conv-1',
+      payload: { request_id: 'r1', reason: 'allowed' }
+    } as never);
+    expect(model.items.get('r1')).toMatchObject({ state: 'applied', closedReason: 'allowed' });
+
+    for (const [reason, state] of [
+      ['declined', 'closed'],
+      ['release_changed', 'closed'],
+      ['release_closed', 'closed'],
+      ['release_authority_lost', 'closed'],
+      ['job_failed', 'not_applied']
+    ] as const) {
+      const other = new RequestsModel('conv-1');
+      other.applyOpened({
+        kind: 'request_opened',
+        conversation_id: 'conv-1',
+        payload: { request_id: 'r2', kind: 'release_change', payload: payload('freeze') }
+      } as never);
+      other.applyClosed({
+        kind: 'request_closed',
+        conversation_id: 'conv-1',
+        payload: { request_id: 'r2', reason }
+      } as never);
+      expect(other.items.get('r2'), reason).toMatchObject({ state, closedReason: reason });
+    }
+  });
+
+  it('names_the_release_wait_in_list_and_card_copy', () => {
+    const now = Date.parse('2026-11-14T12:00:00.000Z');
+    const facts = waitFactsFromRequest('release_change', payload('freeze'), new Date(now - 60_000).toISOString());
+    expect(facts.kind).toBe('release_change');
+    expect(waitStatusText(facts, now)).toContain('Ждёт решения по выпуску');
+    expect(waitHeadText(facts, now)).toContain('Выпуск');
+    const fromList = waitFactsFromActivity({
+      state: 'waiting_for_user',
+      evidence: {
+        request_kind: 'release_change',
+        question: 'Ждёт решения по выпуску: 1.1',
+        request_created_at: new Date(now - 120_000).toISOString()
+      },
+      since: new Date(now - 120_000).toISOString()
+    });
+    expect(fromList?.kind).toBe('release_change');
+    expect(waitStatusText(fromList!, now)).toContain('Ждёт решения по выпуску');
+  });
+});
