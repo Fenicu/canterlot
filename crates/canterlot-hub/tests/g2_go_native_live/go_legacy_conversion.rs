@@ -906,7 +906,7 @@ async fn go_legacy_conversion_settings_matches_direct_pwa_and_applies_only_after
         serde_json::to_vec(&read).unwrap().len() <= 32 * 1024,
         "read response must stay bounded"
     );
-    // Safe public parity with the direct PWA preview.
+    // Безопасный публичный паритет с прямым предпросмотром PWA.
     assert_eq!(read["value"]["status"], direct["status"]);
     assert_eq!(
         read["value"]["legacy_scopes"][0]["machine_id"],
@@ -2318,8 +2318,8 @@ async fn scope_enter_leave(f: &Fixture, machine: Uuid) {
 
 #[tokio::test]
 async fn go_legacy_conversion_scope_change_and_return_invalidates_every_consent_stage() {
-    // Proposal stage: the saved proof must not survive a matching scope that
-    // entered and left on an existing owner machine.
+    // Этап предложения: сохранённое доказательство не переживает появление и
+    // исчезновение подходящей области на уже существующей машине владельца.
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
@@ -2354,7 +2354,7 @@ async fn go_legacy_conversion_scope_change_and_return_invalidates_every_consent_
     assert_eq!(conversion_state(&f, ACCOUNT).await, before);
     scheduler.release().await;
 
-    // Owner Allow stage: consent must be rejected terminally before apply.
+    // Этап согласия владельца: согласие должно быть окончательно отклонено до применения.
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
@@ -2394,7 +2394,7 @@ async fn go_legacy_conversion_scope_change_and_return_invalidates_every_consent_
     assert_eq!((enabled, revision, visible), (true, 1, 1));
     scheduler.release().await;
 
-    // Delayed apply stage: the same flip after saved consent must not apply.
+    // Этап отложенного применения: тот же возврат после сохранённого согласия не должен применяться.
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
@@ -2432,7 +2432,7 @@ async fn go_legacy_conversion_scope_change_and_return_invalidates_every_consent_
 
 #[tokio::test]
 async fn go_legacy_conversion_chat_model_binding_and_visibility_changes_return_invalidate() {
-    // Proposal stage with model flip.
+    // Этап предложения со сменой и возвратом модели.
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
@@ -2487,7 +2487,7 @@ async fn go_legacy_conversion_chat_model_binding_and_visibility_changes_return_i
     assert_eq!(conversion_state(&f, ACCOUNT).await, before);
     scheduler.release().await;
 
-    // Delayed apply: model change and return.
+    // Отложенное применение: смена и возврат модели.
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
@@ -2540,7 +2540,7 @@ async fn go_legacy_conversion_chat_model_binding_and_visibility_changes_return_i
     assert_eq!(conversion_state(&f, ACCOUNT).await, before);
     scheduler.release().await;
 
-    // Delayed apply: go_chat_bindings insert and delete.
+    // Отложенное применение: вставка и удаление привязки go_chat_bindings.
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
@@ -2609,7 +2609,7 @@ async fn go_legacy_conversion_chat_model_binding_and_visibility_changes_return_i
     assert_eq!(bindings, 0);
     scheduler.release().await;
 
-    // Delayed apply: side_of visibility change and return.
+    // Отложенное применение: смена и возврат видимости через side_of.
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
@@ -2677,8 +2677,8 @@ async fn go_legacy_conversion_chat_model_binding_and_visibility_changes_return_i
 
 #[tokio::test]
 async fn go_legacy_conversion_unrelated_changes_and_same_machine_refresh_do_not_reject() {
-    // Unrelated changes on another machine/harness and a non-matching model
-    // change on the same harness must not invalidate the proposal.
+    // Несвязанные изменения на другой машине или харнессе и смена несовпадающей
+    // модели на том же харнессе не должны отзывать предложение.
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
@@ -2809,8 +2809,8 @@ async fn go_legacy_conversion_unrelated_changes_and_same_machine_refresh_do_not_
     assert_eq!((enabled, revision, visible), (false, 2, 2));
     scheduler.release().await;
 
-    // A normal machine report with the same harness rows must not churn the
-    // scope membership generation and reject a valid conversion.
+    // Обычный отчёт машины с тем же составом харнессов не должен двигать
+    // поколение состава областей и отклонять правильный перевод.
     let pool = testkit::db().await;
     let (mut f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
