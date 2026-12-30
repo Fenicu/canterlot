@@ -448,7 +448,7 @@ impl AdmissionFence {
     /// неуправляемый — только когда файл или маркер уже есть. Иначе отсутствие файла
     /// оставалось бы прежним поведением и не превращалось в явный отказ.
     pub fn env_path(&self) -> Option<PathBuf> {
-        if self.inner.managed || self.inner.path.exists() || self.inner.marker.exists() {
+        if self.inner.managed || fence_present(&self.inner.path) {
             Some(self.inner.path.clone())
         } else {
             None
@@ -1623,9 +1623,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let fence = AdmissionFence::unmanaged(dir.path());
         assert_eq!(fence.status().state, FenceState::Open);
+        assert_eq!(fence.env_path(), None);
         assert!(fence.initialize().is_ok());
         fs::write(marker_path(fence.path()), b"1\n").unwrap();
         assert_eq!(fence.status().state, FenceState::Corrupt);
+        assert_eq!(fence.env_path(), Some(fence.path().to_path_buf()));
+
+        let managed_dir = tempfile::tempdir().unwrap();
+        let (installation, participant) = ids();
+        let managed = AdmissionFence::managed(managed_dir.path(), installation, participant);
+        assert_eq!(managed.env_path(), Some(managed.path().to_path_buf()));
+        fs::write(managed.path(), b"{broken").unwrap();
+        assert_eq!(managed.status().state, FenceState::Corrupt);
+        assert_eq!(managed.env_path(), Some(managed.path().to_path_buf()));
     }
 
     #[test]
