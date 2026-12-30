@@ -2842,14 +2842,19 @@ impl Actor {
             self.cancel_start().await?;
             return Ok(false);
         }
-        let lease_socket = self.shared.data_dir().await.ok().map(|data_dir| {
+        let data_dir = self.shared.data_dir().await.ok();
+        let lease_socket = data_dir.as_ref().map(|data_dir| {
             crate::lease::socket_path(self.shared.runtime_dir.as_deref(), data_dir)
         });
+        let admission_fence = data_dir
+            .as_ref()
+            .map(|data_dir| crate::admission::fence_path(data_dir));
         let mut child = match spawn::spawn_supervisor(
             &exe,
             &dir,
             self.shared.config.build_jobs,
             lease_socket.as_deref(),
+            admission_fence.as_deref(),
             &worker_bin,
             self.shared.go_execution.load(Ordering::SeqCst),
             native.is_some() && self.shared.go_native_execution.load(Ordering::SeqCst),

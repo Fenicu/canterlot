@@ -200,6 +200,7 @@ pub(super) fn spawn_supervisor(
     dir: &Path,
     configured_build_jobs: Option<u32>,
     lease_socket: Option<&Path>,
+    admission_fence: Option<&Path>,
     worker_bin: &Path,
     test_go_execution: bool,
     test_go_native_execution: bool,
@@ -238,6 +239,9 @@ pub(super) fn spawn_supervisor(
         // Бинарник нужен и без пути сокета: клиент аренды найдёт сокет в `XDG_RUNTIME_DIR`.
         if let Some(socket) = lease_socket {
             command.env(crate::containment::LEASE_SOCKET_ENV, socket);
+        }
+        if let Some(fence) = admission_fence {
+            command.env(crate::containment::ADMISSION_FENCE_ENV, fence);
         }
         command.env(crate::containment::WORKER_BIN_ENV, worker_bin);
         #[cfg(feature = "test-seams")]
@@ -438,6 +442,7 @@ mod tests {
             directory.path(),
             Some(1),
             None,
+            None,
             std::path::Path::new("/bin/true"),
             false,
             false,
@@ -458,6 +463,7 @@ mod tests {
             &script,
             directory.path(),
             Some(1),
+            None,
             None,
             &script,
             false,

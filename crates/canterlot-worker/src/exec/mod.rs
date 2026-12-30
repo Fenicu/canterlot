@@ -2984,6 +2984,9 @@ impl ExecutionManager {
             Err(JobError::Invalid) => {
                 manager::reject(&self.shared, &command, "unsupported_command").await
             }
+            Err(JobError::AdmissionClosed) => {
+                manager::reject(&self.shared, &command, "admission_closed").await
+            }
             // Хранилище или диск не ответили: команда остаётся непогашенной и доиграется
             // при следующем подключении; занятый каталог попытки второй запуск не допустит.
             Err(JobError::Io | JobError::Sink) => {

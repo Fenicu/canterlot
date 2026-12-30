@@ -1222,6 +1222,8 @@ pub struct Worker {
     /// Уборка файлов секретов: живёт столько же, сколько менеджер исполнений.
     sweeper: Option<tokio::task::JoinHandle<()>>,
     lease: Option<crate::lease::server::LeaseServer>,
+    /// Долговечный локальный запрет допуска этого воркера.
+    admission: crate::admission::AdmissionFence,
     /// Версия хаба и время последнего принятого рукопожатия для `canterlot-worker status`.
     hub_link: std::sync::Arc<std::sync::Mutex<(Option<String>, Option<String>)>>,
     /// Сокет `canterlot-worker job run`; только у несущей.
@@ -1813,6 +1815,11 @@ impl Worker {
                 assigned: Some(assigned),
             }
         });
+        let admission = crate::admission::AdmissionFence::managed(
+            &config.data_dir,
+            config.installation_id,
+            config.machine_id,
+        );
         Self {
             config_path: None,
             diagnostic_writer: diagnostics::Writer::default(),
@@ -1838,6 +1845,7 @@ impl Worker {
             native_catalog_tasks: Vec::new(),
             sweeper: None,
             lease: None,
+            admission,
             hub_link: Default::default(),
             owner_jobs: None,
             #[cfg(feature = "fault-injection")]
@@ -2000,6 +2008,11 @@ impl Worker {
         self.state.subscribe()
     }
 
+    /// Долговечный локальный запрет допуска для последующего управляющего слоя.
+    pub fn admission(&self) -> crate::admission::AdmissionFence {
+        self.admission.clone()
+    }
+
     #[cfg(feature = "fault-injection")]
     pub fn with_session_probe(mut self, probe: crate::fault_injection::SessionProbe) -> Self {
         self.probe = probe;
@@ -2128,6 +2141,13 @@ impl Worker {
         // Изоляция агентских деревьев до первого запуска: пробы каталогов и служебные
         // команды запускаются из `control`, а сопровождения должны попасть в `agents`.
         crate::machine::cgroup_isolation::start(&self.config);
+        if let Err(error) = self.admission.initialize() {
+            tracing::error!(
+                kind = "admission_fence_unavailable",
+                error = %error,
+                "admission fence state unavailable; new work is refused"
+            );
+        }
         let _diagnostic_sweep = self.diagnostic_writer.sweeper(self.config.data_dir.clone());
         let configured = self.config.restore_generation;
         self.store
@@ -2298,7 +2318,8 @@ impl Worker {
                 runtime_dir.as_deref(),
                 &self.config.data_dir,
                 lease_slots,
-            );
+            )
+            .with_fence(self.admission.clone());
             lease.worker_status = Some(self.status_source(&manager));
             self.lease = Some(crate::lease::server::LeaseServer::start(
                 lease,
@@ -2385,15 +2406,18 @@ impl Worker {
         manager.set_secrets(self.config.secrets.clone());
         // Задачи на месте: оболочкой попытки служит этот же исполняемый файл. Незавершённые
         // попытки подбираются с диска до первого соединения, факты они пишут уже на согласованном.
-        manager.set_jobs(crate::jobs::JobsRuntime::new(
-            self.config.data_dir.clone(),
-            self.config.execution.allowed_workdir_roots.clone(),
-            self.config.jobs.clone(),
-            self.job_shim_exe
-                .clone()
-                .unwrap_or_else(|| std::env::current_exe().unwrap_or_default()),
-            lease_socket,
-        ));
+        manager.set_jobs(
+            crate::jobs::JobsRuntime::new(
+                self.config.data_dir.clone(),
+                self.config.execution.allowed_workdir_roots.clone(),
+                self.config.jobs.clone(),
+                self.job_shim_exe
+                    .clone()
+                    .unwrap_or_else(|| std::env::current_exe().unwrap_or_default()),
+                lease_socket,
+            )
+            .with_fence(self.admission.clone()),
+        );
         if let Some(jobs) = manager.jobs() {
             jobs.recover().await;
         }

@@ -29,6 +29,7 @@ use super::{
     ClientMessage, EntryView, Kind, ServerMessage, Snapshot, decode, encode,
     scheduler::{Entry, Scheduler},
 };
+use crate::admission::{AdmissionFence, IssuedLease};
 
 const LIVENESS_POLL: Duration = Duration::from_millis(500);
 const BIND_RETRY: Duration = Duration::from_secs(5);
@@ -47,6 +48,8 @@ pub struct ServerConfig {
     pub restore_grace: Duration,
     /// Ответ на `worker_status`; без него запрос получает ошибку.
     pub worker_status: Option<crate::status::StatusSource>,
+    /// Общий локальный запрет допуска воркера.
+    pub fence: AdmissionFence,
 }
 
 impl ServerConfig {
@@ -57,7 +60,13 @@ impl ServerConfig {
             slots,
             restore_grace: RESTORE_GRACE,
             worker_status: None,
+            fence: AdmissionFence::unmanaged(data_dir),
         }
+    }
+
+    pub fn with_fence(mut self, fence: AdmissionFence) -> Self {
+        self.fence = fence;
+        self
     }
 }
 
@@ -127,6 +136,7 @@ struct Shared {
     /// Ошибка чтения `/proc` уже залогирована: не повторять её каждые 500 мс.
     liveness_warned: AtomicBool,
     worker_status: Option<crate::status::StatusSource>,
+    fence: AdmissionFence,
 }
 
 /// Работающий сервер; снимок очереди идёт в хаб.
@@ -139,6 +149,7 @@ impl LeaseServer {
     /// Поднимает сервер в фоне. Занятый другим воркером сокет повторяется раз в 5 с:
     /// живой чужой сокет никогда не удаляется.
     pub fn start(config: ServerConfig, shutdown: watch::Receiver<bool>) -> Self {
+        config.fence.rotate_lease_generation();
         let mut scheduler = Scheduler::new(config.slots);
         let restored = restore(&config.state_file, &mut scheduler);
         let grace = (restored.waiters > 0)
@@ -156,7 +167,14 @@ impl LeaseServer {
             nproc: super::nproc(),
             liveness_warned: AtomicBool::new(false),
             worker_status: config.worker_status.clone(),
+            fence: config.fence.clone(),
         });
+        {
+            let weak = Arc::downgrade(&shared);
+            config.fence.attach_lease_observer(Arc::new(move || {
+                weak.upgrade().map(|shared| shared.fence_leases())
+            }));
+        }
         {
             let state = shared.state.lock().expect("lease state");
             shared.publish(&state);
@@ -372,6 +390,30 @@ fn view(entry: &Entry<Meta>, position: Option<usize>) -> EntryView {
 }
 
 impl Shared {
+    fn fence_leases(&self) -> Vec<IssuedLease> {
+        let state = self.state.lock().expect("lease state");
+        let mut leases = Vec::new();
+        for entry in state.scheduler.holders() {
+            leases.push(IssuedLease {
+                lease_id: Some(entry.id.clone()),
+                wrapper_pid: entry.meta.wrapper_pid,
+                start_ticks: entry.meta.start_ticks,
+                kind: entry.kind.as_str().into(),
+                requested_at_ms: entry.requested_at_ms,
+            });
+        }
+        for entry in state.scheduler.waiters() {
+            leases.push(IssuedLease {
+                lease_id: None,
+                wrapper_pid: entry.meta.wrapper_pid,
+                start_ticks: entry.meta.start_ticks,
+                kind: entry.kind.as_str().into(),
+                requested_at_ms: entry.requested_at_ms,
+            });
+        }
+        leases
+    }
+
     fn snapshot(&self, state: &State) -> Snapshot {
         Snapshot {
             slots: state.scheduler.slots(),
@@ -817,13 +859,35 @@ async fn connection(shared: Arc<Shared>, stream: UnixStream, uid: u32) -> io::Re
             };
             let id = uuid::Uuid::now_v7().to_string();
             let mut changes = shared.changes.subscribe();
-            {
-                let mut state = shared.state.lock().expect("lease state");
-                let now = super::now_ms();
-                release_phantom(&mut state.scheduler, pid, start_ticks, now);
-                state
-                    .scheduler
-                    .request(id.clone(), kind, requested_at_ms, now, meta);
+            let request = crate::admission::LeaseRequest {
+                wrapper_pid: pid,
+                start_ticks,
+                kind: kind.as_str().to_owned(),
+                requested_at_ms,
+            };
+            let denied = {
+                let guard = shared.fence.lock_admission();
+                if guard.admit_lease_request(&request).is_err() {
+                    true
+                } else {
+                    let mut state = shared.state.lock().expect("lease state");
+                    let now = super::now_ms();
+                    release_phantom(&mut state.scheduler, pid, start_ticks, now);
+                    state
+                        .scheduler
+                        .request(id.clone(), kind, requested_at_ms, now, meta);
+                    false
+                }
+            };
+            if denied {
+                send(
+                    &mut write,
+                    ServerMessage::Error {
+                        reason: "admission_closed".into(),
+                    },
+                )
+                .await?;
+                return Ok(());
             }
             // Заявка всегда меняет очередь: в файл идут и держатели, и число ожидающих.
             shared.save().await;
@@ -1007,6 +1071,7 @@ mod tests {
             nproc: 4,
             liveness_warned: AtomicBool::new(false),
             worker_status: None,
+            fence: AdmissionFence::unmanaged(path.parent().unwrap_or(Path::new("."))),
         }
     }
 
@@ -1090,6 +1155,7 @@ mod tests {
             nproc: 4,
             liveness_warned: AtomicBool::new(false),
             worker_status: None,
+            fence: AdmissionFence::unmanaged(directory.path()),
         };
         shared.sweep().await;
         assert_eq!(

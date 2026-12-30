@@ -108,6 +108,9 @@ pub async fn run(dir: PathBuf) -> ExitCode {
     if withdrawn(&dir, &spec) {
         return ExitCode::SUCCESS;
     }
+    if !admission_permits(&dir, &spec) {
+        return finish(&dir, LEASE_REFUSED);
+    }
     let lease = match lease_kind(&spec.lease) {
         None => None,
         Some(kind) => {
@@ -160,6 +163,21 @@ fn withdrawn(dir: &Path, spec: &Spec) -> bool {
             .is_some_and(|job| job.join(format!("cancel.{}", spec.attempt)).exists())
 }
 
+/// Оболочка не доверяет номерам из окружения: разрешение берётся из файла запрета и
+/// точного описания попытки (`job_id`, `attempt`, `command_id`, `dispatch_attempt`).
+fn admission_permits(dir: &Path, spec: &Spec) -> bool {
+    let Some(path) = crate::admission::fence_path_from_attempt_dir(dir) else {
+        return false;
+    };
+    let Some(attempt) = crate::admission::issued_attempt_from_spec(spec) else {
+        return false;
+    };
+    matches!(
+        crate::admission::attempt_admission_at(&path, &attempt),
+        Ok(crate::admission::AttemptAdmission::Open | crate::admission::AttemptAdmission::Prior)
+    )
+}
+
 fn finish(dir: &Path, code: i32) -> ExitCode {
     let _ = write_atomic(
         &dir.join(EXIT_CODE),
@@ -209,12 +227,18 @@ async fn execute(
     if withdrawn(dir, spec) {
         return None;
     }
+    if !admission_permits(dir, spec) {
+        return Some(LEASE_REFUSED);
+    }
     // Команда наследует закреплённый каталог, а не путь: подменить его уже нечем.
     if workdir::enter(workdir).is_err() {
         return Some(NOT_FOUND);
     }
     let log = LogWriter::create(dir, spec.log_max_bytes);
     test_pause(dir).await;
+    if !admission_permits(dir, spec) {
+        return Some(LEASE_REFUSED);
+    }
     let _ = write_atomic(&dir.join(STARTED), state::now_ms().to_string().as_bytes());
     let mut child = match command.spawn() {
         Ok(child) => child,
