@@ -16,23 +16,24 @@
 
 use std::{
     fs::File,
-    io::{self, Read as _, Write as _},
+    io::{self, Read as _},
     os::{
-        fd::{AsRawFd as _, OwnedFd},
+        fd::{AsFd as _, AsRawFd as _, BorrowedFd, OwnedFd},
         unix::net::UnixListener as StdUnixListener,
     },
     path::{Path, PathBuf},
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use canterlot_proto::job_quiet;
 use rustix::{
+    event::{PollFd, PollFlags, Timespec, poll},
     fs::{
         AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, ResolveFlags, Stat, chmod, fchmod,
         flock, fstat, mkdirat, openat, openat2, statat, unlinkat,
     },
-    io::Errno,
+    io::{Errno, read as fd_read, write as fd_write},
     net::{
         AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect as unix_connect,
         socket_with,
@@ -46,7 +47,7 @@ use tokio::{
     net::{UnixListener, UnixStream},
     sync::Semaphore,
     task::JoinSet,
-    time::timeout,
+    time::{timeout, timeout_at},
 };
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -77,6 +78,9 @@ const PROTOCOL_VERSION: u32 = 1;
 const MAX_CONFIG_BYTES: usize = 1024 * 1024;
 const IO_TIMEOUT: Duration = Duration::from_secs(5);
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const CLIENT_RESPONSE_WAIT: Duration = Duration::from_secs(125);
+const DIAGNOSTIC_TIMEOUT: Duration = Duration::from_secs(1);
+const PIPE_CHUNK_BYTES: usize = 1024;
 const MAX_CONNECTIONS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -185,6 +189,125 @@ enum FrameError {
     TooLarge,
     Timeout,
     Io,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FdReadError {
+    TooLarge,
+    Timeout,
+    Io,
+}
+
+fn poll_fd(fd: BorrowedFd<'_>, events: PollFlags, deadline: Instant) -> Result<bool, ()> {
+    loop {
+        let now = Instant::now();
+        let Some(remaining) = deadline.checked_duration_since(now) else {
+            return Ok(false);
+        };
+        if remaining.is_zero() {
+            return Ok(false);
+        }
+        let timeout = Timespec {
+            tv_sec: i64::try_from(remaining.as_secs()).unwrap_or(i64::MAX),
+            tv_nsec: i64::from(remaining.subsec_nanos()),
+        };
+        let mut fds = [PollFd::from_borrowed_fd(fd, events)];
+        match poll(&mut fds, Some(&timeout)) {
+            Ok(0) => continue,
+            Ok(_) => {
+                if fds[0].revents().contains(PollFlags::NVAL) {
+                    return Err(());
+                }
+                return Ok(true);
+            }
+            Err(Errno::INTR) => continue,
+            Err(_) => return Err(()),
+        }
+    }
+}
+
+fn read_fd_bounded(
+    fd: BorrowedFd<'_>,
+    max: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, FdReadError> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; PIPE_CHUNK_BYTES];
+    loop {
+        match poll_fd(fd, PollFlags::IN, deadline) {
+            Ok(true) => {}
+            Ok(false) => return Err(FdReadError::Timeout),
+            Err(()) => return Err(FdReadError::Io),
+        }
+        match fd_read(fd, &mut chunk[..]) {
+            Ok(0) => return Ok(out),
+            Ok(n) => {
+                if out.len().saturating_add(n) > max {
+                    return Err(FdReadError::TooLarge);
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(Errno::INTR) | Err(Errno::AGAIN) | Err(Errno::WOULDBLOCK) => continue,
+            Err(_) => return Err(FdReadError::Io),
+        }
+    }
+}
+
+fn write_fd_bounded(fd: BorrowedFd<'_>, parts: &[&[u8]], deadline: Instant) -> Result<(), ()> {
+    for mut part in parts.iter().copied() {
+        while !part.is_empty() {
+            if !poll_fd(fd, PollFlags::OUT, deadline)? {
+                return Err(());
+            }
+            let len = part.len().min(PIPE_CHUNK_BYTES);
+            match fd_write(fd, &part[..len]) {
+                Ok(0) => return Err(()),
+                Ok(n) => part = &part[n..],
+                Err(Errno::INTR) | Err(Errno::AGAIN) | Err(Errno::WOULDBLOCK) => continue,
+                Err(_) => return Err(()),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn write_stderr_code(code: &str) {
+    let stderr = std::io::stderr();
+    let deadline = Instant::now() + DIAGNOSTIC_TIMEOUT;
+    let _ = write_fd_bounded(
+        stderr.as_fd(),
+        &[b"maintenance-rpc: ", code.as_bytes(), b"\n"],
+        deadline,
+    );
+}
+
+fn uncertain_exit() -> u8 {
+    write_stderr_code("uncertain_delivery");
+    4
+}
+
+async fn read_response_frame(stream: &mut UnixStream) -> Result<Vec<u8>, FrameError> {
+    let first_deadline = tokio::time::Instant::now() + CLIENT_RESPONSE_WAIT;
+    let mut frame_deadline = None;
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        let deadline = frame_deadline.unwrap_or(first_deadline);
+        match timeout_at(deadline, stream.read(&mut chunk)).await {
+            Err(_) => return Err(FrameError::Timeout),
+            Ok(Err(_)) => return Err(FrameError::Io),
+            Ok(Ok(0)) => return Ok(out),
+            Ok(Ok(n)) => {
+                if out.len().saturating_add(n) > MAX_RESPONSE_BYTES {
+                    return Err(FrameError::TooLarge);
+                }
+                out.extend_from_slice(&chunk[..n]);
+                if frame_deadline.is_none() {
+                    frame_deadline = Some(tokio::time::Instant::now() + IO_TIMEOUT);
+                }
+            }
+        }
+    }
 }
 
 async fn read_frame<R: AsyncRead + Unpin>(
@@ -1705,8 +1828,8 @@ enum ClientError {
     Transport(TransportError),
     RequestInvalid,
     RequestTooLarge,
+    RequestTimeout,
     ConfigInvalid,
-    OutputError,
 }
 
 impl ClientError {
@@ -1715,8 +1838,8 @@ impl ClientError {
             Self::Transport(error) => (*error).code(),
             Self::RequestInvalid => "request_invalid",
             Self::RequestTooLarge => "request_too_large",
+            Self::RequestTimeout => "request_timeout",
             Self::ConfigInvalid => "config_invalid",
-            Self::OutputError => "output_error",
         }
     }
 }
@@ -1779,18 +1902,23 @@ fn client_layout(config_path: &Path) -> Result<TransportLayout, ClientError> {
     Ok(TransportLayout { store_dir })
 }
 
-async fn read_stdin_bounded() -> Result<Vec<u8>, ClientError> {
-    let mut stdin = tokio::io::stdin();
-    match read_frame(&mut stdin, MAX_REQUEST_BYTES).await {
+fn read_stdin_bounded() -> Result<Vec<u8>, ClientError> {
+    let stdin = std::io::stdin();
+    match read_fd_bounded(
+        stdin.as_fd(),
+        MAX_REQUEST_BYTES,
+        Instant::now() + IO_TIMEOUT,
+    ) {
         Ok(bytes) => Ok(bytes),
-        Err(FrameError::TooLarge) => Err(ClientError::RequestTooLarge),
-        Err(FrameError::Timeout) | Err(FrameError::Io) => Err(ClientError::RequestInvalid),
+        Err(FdReadError::TooLarge) => Err(ClientError::RequestTooLarge),
+        Err(FdReadError::Timeout) => Err(ClientError::RequestTimeout),
+        Err(FdReadError::Io) => Err(ClientError::RequestInvalid),
     }
 }
 
 async fn run_client_inner(config_path: &Path) -> Result<u8, ClientError> {
     let layout = client_layout(config_path)?;
-    let input = read_stdin_bounded().await?;
+    let input = read_stdin_bounded()?;
     let wire: WireRequest =
         serde_json::from_slice(&input).map_err(|_| ClientError::RequestInvalid)?;
     if wire.request_id.is_nil() {
@@ -1815,37 +1943,29 @@ async fn run_client_inner(config_path: &Path) -> Result<u8, ClientError> {
         stream.shutdown().await
     })
     .await;
-    match written {
-        Ok(Ok(())) => {}
-        _ => {
-            eprintln!("maintenance-rpc: uncertain_delivery");
-            return Ok(4);
-        }
+    if !matches!(written, Ok(Ok(()))) {
+        return Ok(uncertain_exit());
     }
-    let reply_bytes = match read_frame(&mut stream, MAX_RESPONSE_BYTES).await {
+    let reply_bytes = match read_response_frame(&mut stream).await {
         Ok(bytes) => bytes,
-        Err(_) => {
-            eprintln!("maintenance-rpc: uncertain_delivery");
-            return Ok(4);
-        }
+        Err(_) => return Ok(uncertain_exit()),
     };
     let reply: WireResponse = match serde_json::from_slice(&reply_bytes) {
         Ok(reply) => reply,
-        Err(_) => {
-            eprintln!("maintenance-rpc: uncertain_delivery");
-            return Ok(4);
-        }
+        Err(_) => return Ok(uncertain_exit()),
     };
     let reply = match validate_response(reply, &validated) {
         Ok(reply) => reply,
-        Err(()) => {
-            eprintln!("maintenance-rpc: uncertain_delivery");
-            return Ok(4);
-        }
+        Err(()) => return Ok(uncertain_exit()),
     };
-    let line = serde_json::to_string(&reply).map_err(|_| ClientError::OutputError)?;
-    if writeln!(std::io::stdout().lock(), "{line}").is_err() {
-        return Err(ClientError::OutputError);
+    let mut line = match serde_json::to_vec(&reply) {
+        Ok(line) => line,
+        Err(_) => return Ok(uncertain_exit()),
+    };
+    line.push(b'\n');
+    let stdout = std::io::stdout();
+    if write_fd_bounded(stdout.as_fd(), &[&line], Instant::now() + IO_TIMEOUT).is_err() {
+        return Ok(uncertain_exit());
     }
     if reply.result.as_ref().is_some_and(WireResult::is_waiting) {
         return Ok(3);
@@ -1861,8 +1981,7 @@ pub async fn run_client(config: &Path) -> u8 {
     match run_client_inner(config).await {
         Ok(code) => code,
         Err(error) => {
-            let code = error.code();
-            eprintln!("maintenance-rpc: {code}");
+            write_stderr_code(error.code());
             2
         }
     }
