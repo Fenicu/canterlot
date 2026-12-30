@@ -52,6 +52,8 @@ enum Command {
     },
     /// Закрытая проверка готовности: один JSON-отчёт и код выхода.
     Probe(ConfigArgs),
+    /// Локальный запрос обслуживания установщика: один JSON из stdin, ответ в stdout.
+    MaintenanceRpc(ConfigArgs),
     /// Первичная настройка all-in-one установки в compose (контейнеры `secrets` и `init`).
     Bootstrap {
         #[command(subcommand)]
@@ -261,6 +263,12 @@ async fn main() -> ExitCode {
     if let Command::Probe(config) = &args.command {
         return ExitCode::from(canterlot_hub::probe::run(&config.config).await);
     }
+    // Клиент обслуживания не открывает базу и читает только раскладку из конфига.
+    if let Command::MaintenanceRpc(config) = &args.command {
+        return ExitCode::from(
+            canterlot_hub::maintenance_transport::run_client(&config.config).await,
+        );
+    }
     // Конфигурацию `bootstrap` пишет сам, поэтому идёт мимо общего пути с `--config`.
     if let Command::Bootstrap { command } = &args.command {
         return bootstrap_command(command).await;
@@ -365,7 +373,7 @@ async fn run(args: Args) -> Result<(), String> {
             )
             .map_err(|_| "output_error".to_owned());
         }
-        Command::Probe(_) | Command::Bootstrap { .. } => {
+        Command::Probe(_) | Command::MaintenanceRpc(_) | Command::Bootstrap { .. } => {
             unreachable!("handled in main before run")
         }
         Command::Init(config) | Command::Serve(config) | Command::Release { config, .. } => config,
@@ -499,7 +507,7 @@ async fn run(args: Args) -> Result<(), String> {
                 .map_err(|_| "presets_seed_error".to_owned())?;
             serve(pool.clone(), config, installation).await?;
         }
-        Command::Probe(_) | Command::Bootstrap { .. } => {
+        Command::Probe(_) | Command::MaintenanceRpc(_) | Command::Bootstrap { .. } => {
             unreachable!("handled in main before run")
         }
         Command::Openapi | Command::Migrations { .. } => {

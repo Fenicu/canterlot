@@ -5235,3 +5235,6 @@ async fn startup_reconcile_rejects_older_held_round_behind_terminal_abort() {
 
 #[path = "maintenance_quiet/coordinator.rs"]
 mod coordinator;
+
+#[path = "maintenance_quiet/transport.rs"]
+mod transport;

@@ -75,6 +75,7 @@ pub mod maintenance_coordinator;
 pub mod maintenance_external;
 pub mod maintenance_quiet;
 pub mod maintenance_startup;
+pub mod maintenance_transport;
 pub mod media;
 pub mod memory;
 pub mod message_snippets;
