@@ -994,12 +994,6 @@ async fn linked_readiness_recalculates_and_history_survives_adoption_and_deletio
     assert_eq!(regressed["ready"], false);
     assert_eq!(regressed["members"][0]["code"], "task_in_progress");
 
-    fx.ok_as(
-        fx.conversation,
-        "plan.update",
-        json!({"number": 1, "state": "done"}),
-    )
-    .await;
     sqlx::query("update executions set state='stopped' where conversation_id=$1")
         .bind(fx.conversation)
         .execute(&fx.pool)
@@ -1027,6 +1021,16 @@ async fn linked_readiness_recalculates_and_history_survives_adoption_and_deletio
             json!({"release_id":created["id"]}),
         )
         .await;
+    assert_eq!(after_adopt["reasons"][0]["code"], "task_in_progress");
+    fx.ok_as(other, "plan.update", json!({"number": 1, "state": "done"}))
+        .await;
+    let after_adopt = fx
+        .ok_as(
+            other,
+            "release.readiness",
+            json!({"release_id":created["id"]}),
+        )
+        .await;
     assert_eq!(after_adopt["ready"], true);
 
     // Закрытый выпуск больше не управляет задачей: второй выпуск может её занять.
@@ -1043,6 +1047,13 @@ async fn linked_readiness_recalculates_and_history_survives_adoption_and_deletio
         )
         .await;
     assert_eq!(closed["state"], "closed");
+    fx.ok_as(
+        other,
+        "plan.update",
+        json!({"number": 1, "state": "in_progress"}),
+    )
+    .await;
+    let moved = fx.ok_as(other, "plan.list", json!({"number":1})).await["tasks"][0].clone();
     let replacement = fx
         .ok_as(
             other,

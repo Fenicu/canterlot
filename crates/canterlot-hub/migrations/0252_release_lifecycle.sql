@@ -17,7 +17,10 @@ alter table releases
 alter table releases
   add constraint releases_agreed_revision check (
     (state = 'draft' and agreed_revision is null)
-    or (state <> 'draft' and agreed_revision is not null and agreed_revision <= revision)
+    or (state in ('agreed', 'in_progress', 'ready', 'published', 'closed')
+        and agreed_revision is not null and agreed_revision <= revision)
+    or (state = 'cancelled'
+        and (agreed_revision is null or agreed_revision <= revision))
   );
 
 -- Неизменяемая редакция обещания хранит точный снимок независимо от доски.

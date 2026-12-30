@@ -1302,7 +1302,7 @@ async fn allow_job(
                 "owner",
                 Some(parent),
                 Some(request_id),
-                json!({"snapshot": proposal.after}),
+                json!({"snapshot": &proposal.after}),
             )
             .await?;
             Ok(Resolution {
@@ -1398,7 +1398,7 @@ async fn allow_job(
                 Some(request_id),
                 json!({
                     "before_revision": release.revision,
-                    "snapshot": proposal.after,
+                    "snapshot": &proposal.after,
                 }),
             )
             .await?;
