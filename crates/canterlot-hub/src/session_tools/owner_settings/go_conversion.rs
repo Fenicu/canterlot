@@ -371,7 +371,7 @@ fn project(
     }
 }
 
-fn answer(projected: Projected, observed: &str) -> Value {
+fn response_value(projected: Projected, observed: &str) -> Value {
     json!({
         "setting": SETTING_ID,
         "title": TITLE,
@@ -515,17 +515,17 @@ pub(super) async fn read_go_conversion(
     }
     let observed = wire_time(observed_at(conn).await?);
     let projected = project(&view, &selector, false, false);
-    let answer = answer(projected, &observed);
-    if wire_len(&answer)? > MAX_SETTINGS_PAGE_BYTES {
+    let response = response_value(projected, &observed);
+    if wire_len(&response)? > MAX_SETTINGS_PAGE_BYTES {
         let projected = project(&view, &selector, true, true);
-        let answer = answer(projected, &observed);
-        if wire_len(&answer)? > MAX_SETTINGS_PAGE_BYTES {
+        let response = response_value(projected, &observed);
+        if wire_len(&response)? > MAX_SETTINGS_PAGE_BYTES {
             return Err(ToolError::with_message(
                 ToolErrorCode::Internal,
                 "go_conversion_response_too_large",
             ));
         }
-        return Ok(answer);
+        return Ok(response);
     }
-    Ok(answer)
+    Ok(response)
 }
