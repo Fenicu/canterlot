@@ -308,9 +308,15 @@ async fn reader_explains_diagnostics_incident_filters_markers_and_paginates() {
     assert_eq!(first["versions"]["worker"]["value"], "1.2.3");
     assert_eq!(first["versions"]["worker"]["source"], "worker_report");
     let components = first["versions"]["components"].as_array().unwrap();
-    assert_eq!(components.len(), 1);
+    assert_eq!(components.len(), 2);
     assert_eq!(components[0]["id"], "claude_code");
+    assert_eq!(components[0]["status"], "installed");
+    assert_eq!(components[0]["source"], "worker_report");
     assert_eq!(components[0]["installed_version"], "1.0.0");
+    assert_eq!(components[1]["id"], "codex");
+    assert_eq!(components[1]["status"], "missing");
+    assert_eq!(components[1]["source"], "worker_report");
+    assert!(components[1]["installed_version"].is_null());
     assert_eq!(first["capabilities"]["source"], "worker_report");
     assert_eq!(
         first["capabilities"]["items"],
@@ -707,16 +713,9 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
         http_restart["configuration"]["checks"],
         mcp_restart["configuration"]["checks"]
     );
-    // Восстановление: новая связь и свежий замер снова дают наблюдаемое состояние.
-    let recovered_journal = Uuid::now_v7();
-    let mut recovered_peer = wire::connect_with(
-        &restarted,
-        &seed,
-        recovered_journal,
-        &["diagnostic_batches_v1"],
-        1000,
-    )
-    .await;
+    // Восстановление: та же машина с прежним журналом открывает новое соединение.
+    let mut recovered_peer =
+        wire::connect_with(&restarted, &seed, journal, &["diagnostic_batches_v1"], 1000).await;
     let fresh_tick: i64 =
         sqlx::query_scalar("select floor(extract(epoch from clock_timestamp()) * 1000)::bigint")
             .fetch_one(&pool)
@@ -880,9 +879,16 @@ async fn reader_mcp_permissions_role_scope_and_preflight_unknown_evidence() {
     assert_eq!(read_only["machine"]["id"], seed.machine_id.to_string());
 
     // Собственный раннер несущей виден, как и в runners_list; машинный инструмент только читает.
+    sqlx::query(
+        "update machines set role='worker', is_carrier=true, availability='available' where id=$1",
+    )
+    .bind(seed.machine_id)
+    .execute(&pool)
+    .await
+    .unwrap();
     let runner = new_owned_machine(&pool, seed.owner_id).await;
     sqlx::query(
-        "update machines set role='runner', parent_machine_id=$2, is_carrier=false where id=$1",
+        "update machines set role='runner', parent_machine_id=$2, root_dir='/srv/runner', is_carrier=false where id=$1",
     )
     .bind(runner.machine_id)
     .bind(seed.machine_id)
