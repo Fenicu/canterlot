@@ -1395,8 +1395,9 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
         }
         #[cfg(test)]
         let entry = faulted_capture_io(CaptureIoFault::JobEntry, entry);
-        let Ok(entry) = entry else {
-            continue;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => return Err(FenceError::Io(error)),
         };
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
@@ -1417,8 +1418,9 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
                 entry.file_type()
             }
         };
-        let Ok(kind) = kind else {
-            continue;
+        let kind = match kind {
+            Ok(kind) => kind,
+            Err(error) => return Err(FenceError::Io(error)),
         };
         if !kind.is_dir() {
             continue;
@@ -1432,8 +1434,9 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
             }
             #[cfg(test)]
             let attempt = faulted_capture_io(CaptureIoFault::AttemptEntry, attempt);
-            let Ok(attempt) = attempt else {
-                continue;
+            let attempt = match attempt {
+                Ok(attempt) => attempt,
+                Err(error) => return Err(FenceError::Io(error)),
             };
             let Some(name) = attempt.file_name().to_str().map(str::to_owned) else {
                 continue;
@@ -1448,18 +1451,11 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
                     attempt.file_type()
                 }
             };
-            let Ok(kind) = kind else {
-                continue;
+            let kind = match kind {
+                Ok(kind) => kind,
+                Err(error) => return Err(FenceError::Io(error)),
             };
             if !kind.is_dir() {
-                let allowed_cancel = kind.is_file()
-                    && name
-                        .strip_prefix("cancel.")
-                        .and_then(|raw| raw.parse::<u32>().ok())
-                        .is_some_and(|number| number > 0 && format!("cancel.{number}") == name);
-                if allowed_cancel {
-                    continue;
-                }
                 continue;
             }
             let Ok(number) = name.parse::<u32>() else {
