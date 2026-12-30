@@ -132,6 +132,25 @@ async fn get(
     view(&s, id).await
 }
 
+async fn begin_owned_machine(
+    s: &AppState,
+    owner: Uuid,
+    machine: Uuid,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, ApiError> {
+    let mut tx = crate::db::begin(&s.pool).await?;
+    crate::conversations::lock_owner(&mut tx, owner).await?;
+    let owned: Option<Uuid> =
+        sqlx::query_scalar("select id from machines where id=$1 and owner_id=$2 for update")
+            .bind(machine)
+            .bind(owner)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if owned.is_none() {
+        return Err(ApiError::new(ErrorCode::NotFound));
+    }
+    Ok(tx)
+}
+
 #[utoipa::path(put,path="/api/v1/machines/{id}/opencode-catalog",tag="machines",params(("id"=Uuid,Path)),request_body=OpenCodeSetting,responses((status=200,description="Настройка сохранена",body=OpenCodeCatalogView),(status=400,description="Негодное поле"),(status=409,description="Воркер без возможности")))]
 async fn set(
     State(s): State<AppState>,
@@ -139,17 +158,7 @@ async fn set(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<OpenCodeSetting>,
 ) -> Result<Json<OpenCodeCatalogView>, ApiError> {
-    let mut tx = s.pool.begin().await?;
-    crate::conversations::lock_owner(&mut *tx, o.owner_id).await?;
-    let owned: Option<Uuid> =
-        sqlx::query_scalar("select id from machines where id=$1 and owner_id=$2 for update")
-            .bind(id)
-            .bind(o.owner_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if owned.is_none() {
-        return Err(ApiError::new(ErrorCode::NotFound));
-    }
+    let mut tx = begin_owned_machine(&s, o.owner_id, id).await?;
     let setting = canonical(body)?;
     // Машине не на связи настройка уйдёт при подключении; подключённый старый воркер её
     // не примет никогда.
@@ -171,17 +180,7 @@ async fn reset(
     o: Owner,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<OpenCodeCatalogView>, ApiError> {
-    let mut tx = s.pool.begin().await?;
-    crate::conversations::lock_owner(&mut *tx, o.owner_id).await?;
-    let owned: Option<Uuid> =
-        sqlx::query_scalar("select id from machines where id=$1 and owner_id=$2 for update")
-            .bind(id)
-            .bind(o.owner_id)
-            .fetch_optional(&mut *tx)
-            .await?;
-    if owned.is_none() {
-        return Err(ApiError::new(ErrorCode::NotFound));
-    }
+    let mut tx = begin_owned_machine(&s, o.owner_id, id).await?;
     opencode_catalog::save(&mut tx, id, None).await?;
     tx.commit().await?;
     view(&s, id).await

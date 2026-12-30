@@ -123,7 +123,7 @@ async fn replace(
         move |conn| {
             let policy = policy.clone();
             Box::pin(async move {
-                crate::conversations::lock_owner(&mut *conn, owner).await?;
+                crate::conversations::lock_owner(conn, owner).await?;
                 let next = routing::save_policy(conn, owner, policy.as_ref(), Some(revision))
                     .await
                     .map_err(|error| match error {

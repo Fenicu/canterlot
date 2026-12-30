@@ -69,7 +69,7 @@ async fn replace(
         None,
         move |conn| {
             Box::pin(async move {
-                crate::conversations::lock_owner(&mut *conn, owner).await?;
+                crate::conversations::lock_owner(conn, owner).await?;
                 whitelist::replace(conn, owner, entries.as_deref(), None, correlation)
                     .await
                     .map_err(|error| match error {
