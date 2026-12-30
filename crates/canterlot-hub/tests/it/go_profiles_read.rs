@@ -1057,7 +1057,7 @@ async fn go_profiles_projects_mixed_evidence_permissions_and_redacts_nested_fiel
     assert_eq!(missing["evidence"], "none");
     assert!(missing["windows"].is_null());
     assert_eq!(missing["sources"], json!([]));
-    assert_eq!(missing["blockers"].as_array().unwrap().is_empty(), false);
+    assert!(!missing["blockers"].as_array().unwrap().is_empty());
 
     let redacted = detail(
         &f.read(
@@ -1204,8 +1204,7 @@ async fn go_profiles_paging_is_stable_bounded_and_bound_to_caller_role_and_state
         .map(|name| (*name).to_owned())
         .collect::<Vec<_>>();
     let mut cursor = cursor;
-    let mut last_page = first;
-    loop {
+    let last_page = loop {
         let next = f
             .read(
                 f.root,
@@ -1216,17 +1215,14 @@ async fn go_profiles_paging_is_stable_bounded_and_bound_to_caller_role_and_state
         for row in next["value"]["accounts"].as_array().unwrap() {
             seen.push(row["account"].as_str().unwrap().to_owned());
         }
-        cursor = match next["next_cursor"].as_str() {
-            Some(token) => token.to_owned(),
-            None => {
-                last_page = next;
-                break;
-            }
-        };
+        match next["next_cursor"].as_str() {
+            Some(token) => cursor = token.to_owned(),
+            None => break next,
+        }
         if seen.len() > accounts.len() {
             panic!("paging looped or duplicated accounts: {seen:?}");
         }
-    }
+    };
     assert_eq!(seen, accounts);
     assert_eq!(last_page["page"]["has_more"], false);
     assert!(last_page["next_cursor"].is_null());
