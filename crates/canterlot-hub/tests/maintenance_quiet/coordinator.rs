@@ -165,6 +165,15 @@ async fn coordinator_pending_and_claimed_round_parks_finishes_receives_and_dispa
     let verified_bytes = std::fs::read(external_record_path(&dir)).unwrap();
     let verified_record = store.inspect().await.unwrap().unwrap();
     assert_eq!(verified_record.phase, Some(ExternalPhase::PbsVerified));
+    let replayed_pinned = coordinator
+        .record_pbs_receipt(&request, &attempt, &receipt)
+        .await
+        .unwrap();
+    assert_eq!(replayed_pinned, pinned);
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        verified_bytes
+    );
 
     assert_eq!(
         coordinator
@@ -319,7 +328,7 @@ async fn coordinator_open_replays_and_rejects_changed_target_and_db_only_hold() 
 }
 
 #[tokio::test]
-async fn coordinator_competing_opens_bind_failure_and_fresh_round() {
+async fn coordinator_competing_opens_and_bind_failure_fail_closed() {
     let pool = testkit::db().await;
     let (hub, machine, _journal) = setup(&pool).await;
     let dir = tempfile::tempdir().unwrap();
@@ -761,5 +770,30 @@ async fn coordinator_aborts_preintent_releases_exact_round_and_requires_new_back
         CoordinatorError::ReleaseNotMatched
     );
     peer2.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn coordinator_requires_installer_deployment_and_keeps_manual_startup() {
+    let pool = testkit::db().await;
+    let (hub, _machine, _journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let blob = dir.path().join("attachments");
+    std::fs::create_dir_all(&blob).unwrap();
+    let config = startup_config_with_blob(&dir, &blob, "manual");
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
+    let Err(refused) = MaintenanceCoordinator::new(
+        pool.clone(),
+        hub.registry.clone(),
+        &config,
+        hub.installation,
+    )
+    .await
+    else {
+        panic!("manual deployment must not open installer coordinator");
+    };
+    assert_eq!(refused, CoordinatorError::UnsupportedDeployment);
     finish_hub(hub).await;
 }
