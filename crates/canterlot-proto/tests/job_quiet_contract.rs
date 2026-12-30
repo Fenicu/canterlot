@@ -128,10 +128,12 @@ fn job_quiet_wire_fields_are_additive_and_old_readers_skip_them() {
         #[prost(uint32, tag = "36")]
         diagnostic_batch: u32,
     }
-    assert!(OldHello::decode(hello.encode_to_vec().as_slice())
-        .unwrap()
-        .data_incarnation
-        .is_empty());
+    assert!(
+        OldHello::decode(hello.encode_to_vec().as_slice())
+            .unwrap()
+            .data_incarnation
+            .is_empty()
+    );
     assert!(
         OldControlDown::decode(down.encode_to_vec().as_slice())
             .unwrap()
@@ -244,12 +246,14 @@ fn validation_rejects_malformed_bindings_and_requires_exact_release_proof() {
     let mut with_outstanding = good;
     with_outstanding.drain = JobQuietDrainState::Pending as i32;
     with_outstanding.pending_jobs = 1;
-    with_outstanding.outstanding.push(JobQuietOutstandingAttempt {
-        job_id: id(0x501),
-        attempt: 1,
-        command_id: id(0x502),
-        dispatch_attempt: 1,
-        lease: "build".into(),
-    });
+    with_outstanding
+        .outstanding
+        .push(JobQuietOutstandingAttempt {
+            job_id: id(0x501),
+            attempt: 1,
+            command_id: id(0x502),
+            dispatch_attempt: 1,
+            lease: "build".into(),
+        });
     assert!(valid_reply(&with_outstanding));
 }
