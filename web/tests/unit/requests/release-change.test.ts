@@ -186,7 +186,64 @@ describe('releaseChangeView', () => {
     expect(texts.some((line) => line.includes('Позиция 3 → 2') && line.includes('критерий: x'))).toBe(true);
     expect(texts.some((line) => line.includes('Позиция 2 → 3') && line.includes('критерий: b2'))).toBe(true);
     expect(texts.some((line) => line.includes('Позиция 1 → 4') && line.includes('критерий: a1'))).toBe(true);
-    expect(view.unchanged).toBe(0);
+    expect(view.unchanged).toBe(2);
+    expect(view.lines).toHaveLength(4);
+    expect(view.lines.every((line) => line.mark === 'changed')).toBe(true);
+    expect(view.lines.every((line) => line.text.startsWith('Позиция '))).toBe(true);
+  });
+
+  it('rejects_unusable_release_identity_and_scope_fields', () => {
+    const freeze = payload('freeze');
+    const change = payload('change');
+    const manualFreeze = releaseChangeView({
+      ...freeze,
+      after: {
+        version: '1.1',
+        goal: 'Новая цель',
+        tasks: [{ title: 'Ручная задача' }]
+      }
+    });
+    expect(manualFreeze.complete).toBe(true);
+    expect(manualFreeze.after?.tasks).toEqual([
+      { title: 'Ручная задача', acceptance: null, task_id: null, revision: null }
+    ]);
+    const exactChange = releaseChangeView(change);
+    expect(exactChange.complete).toBe(true);
+    expect(exactChange.before).toEqual(change.before);
+    expect(exactChange.after).toEqual(change.after);
+
+    const badFreeze = (patch: Record<string, unknown>) =>
+      releaseChangeView({ ...freeze, ...patch }).complete;
+    expect(badFreeze({})).toBe(true);
+    expect(badFreeze({ release_id: undefined })).toBe(false);
+    expect(badFreeze({ release_id: '' })).toBe(false);
+    expect(badFreeze({ release_id: 'not-a-uuid' })).toBe(false);
+    expect(badFreeze({ release_id: '00000000-0000-0000-0000-000000000000' })).toBe(false);
+    expect(badFreeze({ base_revision: undefined })).toBe(false);
+    expect(badFreeze({ base_revision: 0 })).toBe(false);
+    expect(badFreeze({ base_revision: -1 })).toBe(false);
+    expect(badFreeze({ base_revision: 1.5 })).toBe(false);
+    expect(badFreeze({ base_revision: '2' })).toBe(false);
+    expect(badFreeze({ base_revision: Number.MAX_SAFE_INTEGER + 1 })).toBe(false);
+    expect(releaseChangeView({ ...freeze, before: { oops: true } }).complete).toBe(false);
+    expect(releaseChangeView({ ...freeze, before: freeze.after }).complete).toBe(false);
+
+    const linked = '33333333-3333-7333-8333-333333333333';
+    const withTask = (task: Record<string, unknown>) =>
+      releaseChangeView({
+        ...freeze,
+        after: { ...freeze.after, tasks: [task] }
+      }).complete;
+    expect(withTask({ title: 'Связь', acceptance: 'x', task_id: '', revision: null })).toBe(false);
+    expect(withTask({ title: 'Связь', acceptance: 'x', task_id: 'not-a-uuid', revision: 1 })).toBe(false);
+    expect(withTask({ title: 'Связь', acceptance: 'x', task_id: linked, revision: null })).toBe(false);
+    expect(withTask({ title: 'Связь', acceptance: 'x', task_id: linked, revision: 0 })).toBe(false);
+    expect(withTask({ title: 'Связь', acceptance: 'x', task_id: linked, revision: 1.5 })).toBe(false);
+    expect(withTask({ title: 'Связь', acceptance: 'x', task_id: null, revision: 2 })).toBe(false);
+    expect(withTask({ title: 'Связь', acceptance: 'x', task_id: linked, revision: 2 })).toBe(true);
+    expect(withTask({ title: 'Связь', acceptance: 'x', task_id: linked, revision: Number.MAX_SAFE_INTEGER + 1 })).toBe(false);
+    expect(withTask({ title: 'Связь', acceptance: 'x', task_id: undefined, revision: undefined })).toBe(true);
+    expect(withTask({ title: 'Связь', acceptance: 'x', task_id: null, revision: null })).toBe(true);
   });
 
   it('disables_approval_for_malformed_or_unsupported_cards_but_keeps_denial', () => {
