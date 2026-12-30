@@ -310,7 +310,7 @@ async fn assert_queue_did_not_repeat_issue(f: &Fixture, queue_id: Uuid) {
 
 #[tokio::test]
 async fn ordinary_queued_intent_spawn_dispatch_receipt_and_review_are_distinct() {
-    let mut f = boxed_phase(|| create_scenario_fixture()).await;
+    let mut f = boxed_phase(create_scenario_fixture).await;
     let task_id = boxed_phase(|| seed_scenario_tasks(&f)).await;
     let (mut control, control_turn) = boxed_phase(|| start_control_turn(&mut f)).await;
     boxed_phase(|| refresh_and_check_activity(&f, &control)).await;
