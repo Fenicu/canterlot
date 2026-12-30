@@ -207,6 +207,7 @@ struct StoredCurrent {
 }
 
 #[cfg(feature = "testkit")]
+#[derive(Debug)]
 struct TestPause {
     reached: tokio::sync::oneshot::Sender<()>,
     release: std::sync::mpsc::Receiver<()>,
