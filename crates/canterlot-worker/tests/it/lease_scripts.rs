@@ -688,7 +688,8 @@ fn managed_open_held_script_is_registered_before_begin_and_waits_for_exit() {
             let marker = dir.path().join("held-script");
             let lib = repo().join("scripts/lease.sh");
             let old = fake_worker(dir.path(), false);
-            let mut child = Command::new("bash")
+            let mut command = Command::new("bash");
+            command
                 .arg("-c")
                 .arg(format!(
                     "set -e; source {lib:?}; lease_self_wrap build label true; echo ready; IFS= read -r line; touch '{}'; echo finished",
@@ -705,9 +706,9 @@ fn managed_open_held_script_is_registered_before_begin_and_waits_for_exit() {
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped());
             if old_bin {
-                child.env("CANTERLOT_WORKER_BIN", &old);
+                command.env("CANTERLOT_WORKER_BIN", &old);
             }
-            let mut child = child.spawn().unwrap();
+            let mut child = command.spawn().unwrap();
             let mut stdout = BufReader::new(child.stdout.take().unwrap());
             let mut line = String::new();
             stdout.read_line(&mut line).unwrap();
