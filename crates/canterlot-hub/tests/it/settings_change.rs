@@ -7371,6 +7371,340 @@ async fn text_locks_valid_controls_apply() {
     );
 }
 
+/// Ожидание строки облака не должно применять бюджет после истечения срока.
+#[tokio::test]
+async fn cloud_budget_row_wait_after_deadline_expires_without_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new_cloud(pool).await;
+    let before: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let (request, _, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks":100_000,"auto_mode":false}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from cloud_budget where singleton for update")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    cross_deadline(&f.pool, deadline).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    let after: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+    let closed: Vec<Option<String>> = sqlx::query_scalar(
+        "select payload->>'reason' from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, vec![Some("expired".to_owned())]);
+}
+
+/// Ожидание строки облака не должно снимать блок после истечения срока.
+#[tokio::test]
+async fn cloud_block_row_wait_after_deadline_expires_without_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new_cloud(pool).await;
+    sqlx::query(
+        "update cloud_budget
+            set provider_block_code='quota',provider_block_at='2026-12-07T00:00:00Z'
+          where singleton",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let blocked = f.read_setting("cloud_block").await;
+    let base_revision = blocked["revision"].as_i64().unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"cloud_block","reason":"квота снята","base_revision":base_revision,
+                   "after":null}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from cloud_budget where singleton for update")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    cross_deadline(&f.pool, deadline).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    let block = f.get("/api/v1/cloud/budget").await;
+    assert_eq!(block["provider_block_code"], "quota");
+    assert_eq!(block["provider_block_at"], "2026-12-07T00:00:00Z");
+}
+
+/// Первое согласие на снятие блока ждёт строку облака; смена и возврат того же
+/// кода и времени оставляют неавторизующий след и не снимают блок.
+#[tokio::test]
+async fn cloud_block_first_consent_waits_and_stays_refused_after_restore() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new_cloud(pool).await;
+    sqlx::query(
+        "update cloud_budget
+            set provider_block_code='quota',provider_block_at='2026-12-07T00:00:00Z'
+          where singleton",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let blocked = f.read_setting("cloud_block").await;
+    let base_revision = blocked["revision"].as_i64().unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"cloud_block","reason":"квота снята","base_revision":base_revision,
+                   "after":null}),
+        )
+        .await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from cloud_budget where singleton for update")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let client = f.client.clone();
+    let path = format!(
+        "/api/v1/conversations/{}/requests/{request}/decision",
+        f.conversation
+    );
+    let allow = tokio::spawn(async move {
+        client
+            .send(
+                Method::POST,
+                &path,
+                Some(&format!("decision-{request}")),
+                Some(json!({"kind":"permission","behavior":"allow","message":null})),
+            )
+            .await
+    });
+    let mut observed_wait = false;
+    for _ in 0..200_000 {
+        if allow.is_finished() {
+            break;
+        }
+        let waiting: bool = sqlx::query_scalar(
+            "select exists(select 1 from pg_stat_activity
+              where datname=current_database() and $1=any(pg_blocking_pids(pid)))",
+        )
+        .bind(holder_pid)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        if waiting {
+            observed_wait = true;
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    sqlx::query(
+        "update cloud_budget
+            set provider_block_code='temporary',provider_block_at='2026-12-08T00:00:00Z'
+          where singleton",
+    )
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update cloud_budget
+            set provider_block_code='quota',provider_block_at='2026-12-07T00:00:00Z'
+          where singleton",
+    )
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    holder.commit().await.unwrap();
+    let response = allow.await.unwrap();
+    assert_eq!(u16::from(response.status), 200);
+    assert!(observed_wait, "first consent must wait for the cloud row");
+    assert_eq!(
+        consent_rejection_reason(&f, request).await.as_deref(),
+        Some("setting_changed")
+    );
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let block = f.get("/api/v1/cloud/budget").await;
+    assert_eq!(block["provider_block_code"], "quota");
+    assert_eq!(block["provider_block_at"], "2026-12-07T00:00:00Z");
+}
+
+/// Смена и возврат бюджета под ожиданием задания гасят карточку по поколению.
+#[tokio::test]
+async fn cloud_budget_change_restore_while_blocked_stays_setting_changed() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new_cloud(pool).await;
+    let before: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let (request, _, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks":100_000,"auto_mode":false}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from cloud_budget where singleton for update")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    sqlx::query("update cloud_budget set monthly_budget_kopecks=$1 where singleton")
+        .bind(before.0 + 50_000)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("update cloud_budget set monthly_budget_kopecks=$1 where singleton")
+        .bind(before.0)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let after: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+}
+
+/// Несвязанные поля облака не гасят действительные бюджета и блока.
+#[tokio::test]
+async fn cloud_unrelated_runtime_changes_keep_valid_controls() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new_cloud(pool).await;
+    let (budget, _, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks":100_000,"auto_mode":false}),
+        )
+        .await;
+    sqlx::query(
+        "update cloud_budget
+            set alert_80_month='2026-01', quote_carrier=null, quote_rank=1,
+                quote_at=clock_timestamp()
+          where singleton",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.allow(budget).await;
+    assert_eq!(f.request_state(budget).await, "decision_applied");
+    let view = f.get("/api/v1/cloud/budget").await;
+    assert_eq!(view["monthly_budget_kopecks"], 100_000);
+
+    sqlx::query(
+        "update cloud_budget
+            set provider_block_code='quota',provider_block_at='2026-12-07T00:00:00Z'
+          where singleton",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let blocked = f.read_setting("cloud_block").await;
+    let (clear, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"cloud_block","reason":"квота снята",
+                   "base_revision":blocked["revision"],"after":null}),
+        )
+        .await;
+    sqlx::query(
+        "update cloud_budget set alert_100_month='2026-02', quote_at=clock_timestamp()
+          where singleton",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.allow(clear).await;
+    assert_eq!(f.request_state(clear).await, "decision_applied");
+    assert_eq!(
+        f.get("/api/v1/cloud/budget").await["provider_block_code"],
+        Value::Null
+    );
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
