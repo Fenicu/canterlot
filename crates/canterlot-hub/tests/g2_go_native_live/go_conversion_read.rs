@@ -495,69 +495,93 @@ async fn go_conversion_read_conversion_matches_direct_preview_blockers_and_summa
 
     let now = f.now().await;
     let _ = f.reading_at("usage-main", now, now).await;
-    sqlx::query(
-        "insert into quota_pair_lifecycle(owner_id,provider,account,mode,origin)
-         values($1,'opencode','usage-main','legacy','converted')",
-    )
-    .bind(owner)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "insert into quota_pair_legacy_scopes(owner_id,provider,account,machine_id,harness)
-         values($1,'opencode','usage-main',$2,'opencode')",
-    )
-    .bind(owner)
-    .bind(machine)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "insert into machine_harnesses(machine_id,harness,provider,title,account)
-         values($1,'opencode','opencode','OpenCode','usage-main')
-         on conflict (machine_id,harness) do update set
-           provider=excluded.provider,title=excluded.title,account=excluded.account",
-    )
-    .bind(machine)
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    assert_eq!(
+        sqlx::query(
+            "insert into quota_pair_lifecycle(owner_id,provider,account,mode,origin)
+             values($1,'opencode','usage-main','legacy','converted')",
+        )
+        .bind(owner)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    assert_eq!(
+        sqlx::query(
+            "insert into quota_pair_legacy_scopes(owner_id,provider,account,machine_id,harness)
+             values($1,'opencode','usage-main',$2,'opencode')",
+        )
+        .bind(owner)
+        .bind(machine)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    assert_eq!(
+        sqlx::query(
+            "insert into machine_harnesses(machine_id,harness,provider,title,account)
+             values($1,'opencode','opencode','OpenCode','usage-main')
+             on conflict (machine_id,harness) do update set
+               provider=excluded.provider,title=excluded.title,account=excluded.account",
+        )
+        .bind(machine)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
     let chat = testkit::seed_conversation(&f.pool, owner, machine).await;
-    sqlx::query(
-        "update conversations set harness='opencode', model=$2, pending_settings=null,
-                title='private-chat-title', workdir='/tmp/work'
-          where id=$1",
-    )
-    .bind(chat)
-    .bind("opencode-go/deepseek-v4.1-flash")
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    assert_eq!(
+        sqlx::query(
+            "update conversations set harness='opencode', model=$2,
+                    title='private-chat-title', workdir='/tmp/work'
+              where id=$1",
+        )
+        .bind(chat)
+        .bind("opencode-go/deepseek-v4.1-flash")
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
     let schedule = Uuid::now_v7();
-    sqlx::query(
-        "insert into schedules(id,owner_id,name,enabled,cron,timezone,target,prompt,next_fire_at)
-         values($1,$2,'private-schedule-name',true,'0 9 * * *','UTC',
-                jsonb_build_object('kind','existing_session','conversation_id',$3::text),
-                'private schedule prompt', now()+interval '1 day')",
-    )
-    .bind(schedule)
-    .bind(owner)
-    .bind(chat)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "insert into quota_binding_overrides
-           (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
-            target_subscription,target_account,revision)
-         values($1,$2,'opencode','prefix','opencode-go','pair',
-                'opencode','usage-main',1)",
-    )
-    .bind(owner)
-    .bind(machine)
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    assert_eq!(
+        sqlx::query(
+            "insert into schedules(id,owner_id,name,enabled,cron,timezone,target,prompt,next_fire_at)
+             values($1,$2,'private-schedule-name',true,'0 9 * * *','UTC',
+                    jsonb_build_object('kind','existing_session','conversation_id',$3::uuid::text),
+                    'private schedule prompt', now()+interval '1 day')",
+        )
+        .bind(schedule)
+        .bind(owner)
+        .bind(chat)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    assert_eq!(
+        sqlx::query(
+            "insert into quota_binding_overrides
+               (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
+                target_subscription,target_account,revision)
+             values($1,$2,'opencode','prefix','opencode-go','pair',
+                    'opencode','usage-main',1)",
+        )
+        .bind(owner)
+        .bind(machine)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
 
     let before = side_effects(&f).await;
     let direct = direct_preview(&f, "conversion", "usage-main", machine).await;
@@ -618,39 +642,51 @@ async fn go_conversion_read_conversion_matches_direct_preview_blockers_and_summa
     assert_no_markers(&read.to_string(), &markers);
     assert_eq!(side_effects(&f).await, before);
 
-    sqlx::query(
-        "insert into machine_harnesses(machine_id,harness,provider,title,account)
-         select $1,'h'||i,'opencode','Synthetic','usage-main'
-           from generate_series(0,8) i",
-    )
-    .bind(machine)
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "insert into conversations(id,owner_id,machine_id,harness,workdir,model)
-         select gen_random_uuid(),$1,$2,'h'||i,'/tmp/w',$3
-           from generate_series(0,8) i",
-    )
-    .bind(owner)
-    .bind(machine)
-    .bind("opencode-go/deepseek-v4.1-flash")
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "insert into quota_binding_overrides
-           (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
-            target_subscription,target_account,revision)
-         select $1,$2,'h'||i,'prefix','opencode-go','pair',
-                'opencode','usage-main',1
-           from generate_series(0,8) i",
-    )
-    .bind(owner)
-    .bind(machine)
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    assert_eq!(
+        sqlx::query(
+            "insert into machine_harnesses(machine_id,harness,provider,title,account)
+             select $1,'h'||i,'opencode','Synthetic','usage-main'
+               from generate_series(0,8) i",
+        )
+        .bind(machine)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        9
+    );
+    assert_eq!(
+        sqlx::query(
+            "insert into conversations(id,owner_id,machine_id,harness,workdir,model)
+             select gen_random_uuid(),$1,$2,'h'||i,'/tmp/w',$3
+               from generate_series(0,8) i",
+        )
+        .bind(owner)
+        .bind(machine)
+        .bind("opencode-go/deepseek-v4.1-flash")
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        9
+    );
+    assert_eq!(
+        sqlx::query(
+            "insert into quota_binding_overrides
+               (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
+                target_subscription,target_account,revision)
+             select $1,$2,'h'||i,'prefix','opencode-go','pair',
+                    'opencode','usage-main',1
+               from generate_series(0,8) i",
+        )
+        .bind(owner)
+        .bind(machine)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        9
+    );
     let bounded_before = side_effects(&f).await;
     let bounded_direct = direct_preview(&f, "conversion", "usage-main", machine).await;
     let bounded = read_conversion_ok(
@@ -705,15 +741,19 @@ async fn go_conversion_read_conversion_matches_direct_preview_blockers_and_summa
     assert_eq!(side_effects(&f).await, bounded_before);
 
     let stale_before = side_effects(&f).await;
-    sqlx::query(
-        "update go_usage_snapshots
-            set hub_started_at=hub_started_at - interval '10 minutes'
-          where owner_id=$1 and account='usage-main'",
-    )
-    .bind(owner)
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    assert_eq!(
+        sqlx::query(
+            "update go_usage_snapshots
+                set hub_started_at=hub_started_at - interval '10 minutes'
+              where owner_id=$1 and account='usage-main'",
+        )
+        .bind(owner)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
     let stale_direct = direct_preview(&f, "conversion", "usage-main", machine).await;
     assert_eq!(stale_direct["status"], "stale", "{stale_direct}");
     let stale = read_conversion_ok(
@@ -733,20 +773,24 @@ async fn go_conversion_read_conversion_matches_direct_preview_blockers_and_summa
     let other = machines::add(&f.pool, owner, "synthetic-other")
         .await
         .unwrap();
-    sqlx::query(
-        "insert into go_profile_sources
-           (machine_id,account,profile_id,binding_revision,source_state,account_revision,
-            connection_id,restore_generation,reported_at)
-         values($1,'usage-main',$2,$3,'ready',1,$4,$5,clock_timestamp())",
-    )
-    .bind(other.machine_id)
-    .bind(Uuid::now_v7())
-    .bind(Uuid::now_v7())
-    .bind(Uuid::now_v7())
-    .bind(f.scope().restore)
-    .execute(&f.pool)
-    .await
-    .unwrap();
+    assert_eq!(
+        sqlx::query(
+            "insert into go_profile_sources
+               (machine_id,account,profile_id,binding_revision,source_state,account_revision,
+                connection_id,restore_generation,reported_at)
+             values($1,'usage-main',$2,$3,'ready',1,$4,$5,clock_timestamp())",
+        )
+        .bind(other.machine_id)
+        .bind(Uuid::now_v7())
+        .bind(Uuid::now_v7())
+        .bind(Uuid::now_v7())
+        .bind(f.scope().restore)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
     let conflict_before = side_effects(&f).await;
     let conflict_direct = direct_preview(&f, "conversion", "usage-main", machine).await;
     let conflict = read_conversion_ok(
