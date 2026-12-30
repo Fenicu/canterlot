@@ -1321,6 +1321,18 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), FenceError> {
     result.map_err(FenceError::Io)
 }
 
+fn spec_matches_directory(dir: &Path, job_id: Uuid, attempt: u32) -> bool {
+    matches!(
+        state::read_json_bounded::<Spec>(
+            &dir.join(state::SPEC),
+            state::MAX_SPEC_EVIDENCE_BYTES,
+        ),
+        Ok(Some(spec))
+            if issued_from_spec(&spec)
+                .is_some_and(|item| item.job_id == job_id && item.attempt == attempt)
+    )
+}
+
 fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknown>), FenceError> {
     let root = state::jobs_root(data_dir);
     let mut issued = Vec::new();
@@ -1399,7 +1411,6 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
             };
             let completed = result_present.as_ref().is_some_and(|meta| {
                 meta.file_type().is_file()
-                    && !meta.file_type().is_symlink()
                     && matches!(
                         state::read_json_bounded::<state::Finished>(
                             &result,
@@ -1407,6 +1418,7 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
                         ),
                         Ok(Some(_))
                     )
+                    && spec_matches_directory(&dir, parsed_job, number)
             });
             if completed {
                 continue;
