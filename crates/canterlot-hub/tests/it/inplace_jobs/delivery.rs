@@ -29,6 +29,9 @@ async fn block_waiter(fx: &Fx, elapsed: Duration) -> (Uuid, Transaction<'static,
     .await;
     let mut finish = db::begin(&fx.pool).await.unwrap();
     inplace_jobs::lock_machine(&mut finish, fx.a).await.unwrap();
+    inplace_jobs::lock_dispatch_admissions(&mut finish, fx.a, &[fx.conversation])
+        .await
+        .unwrap();
     let job = inplace_jobs::lock_row(&mut finish, id)
         .await
         .unwrap()
@@ -76,6 +79,51 @@ async fn waiter_crossing_the_default_deadline_under_the_row_lock_sends_one_messa
     assert_eq!(job_id(&reply), id);
     assert_eq!(fx.job(id).await.delivery.as_deref(), Some("message"));
     assert!(reply.get("output_tail").is_none(), "{reply}");
+    assert_eq!(fx.messages(id).await, 1);
+}
+
+/// Срок под замком именно строки задачи: держатель держит только строку (без допуска),
+/// поэтому ждущий уже взял допуск и стоит на строке; после сдвига часов выбор — сообщение.
+#[tokio::test]
+async fn waiter_crossing_the_deadline_on_a_row_only_lock_sends_one_message() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let call = fx.call("job.run", request());
+    let interlock = async {
+        let mut id = None;
+        until("the job row to appear", || async {
+            if id.is_none() {
+                id = sqlx::query_scalar::<_, Uuid>(
+                    "select id from jobs where delivery is null order by created_at desc limit 1",
+                )
+                .fetch_optional(&fx.pool)
+                .await
+                .unwrap();
+            }
+            id.is_some()
+        })
+        .await;
+        let id = id.unwrap();
+        let mut holder = db::begin(&fx.pool).await.unwrap();
+        let job = inplace_jobs::lock_row(&mut holder, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.delivery, None);
+        let pid = locks::pid(&mut holder).await;
+        locks::waiting_behind(&fx.pool, pid, 1).await;
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        holder.commit().await.unwrap();
+        id
+    };
+    let (reply, id) = tokio::join!(call, interlock);
+    let reply = reply.unwrap();
+    assert_eq!(job_id(&reply), id);
+    assert_eq!(fx.job(id).await.delivery.as_deref(), Some("message"));
+    assert!(reply.get("output_tail").is_none(), "{reply}");
+    fx.finished(fx.a, id, JobOutcome::Succeeded, Some(0)).await;
     assert_eq!(fx.messages(id).await, 1);
 }
 
