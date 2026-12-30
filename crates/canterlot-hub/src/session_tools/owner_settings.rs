@@ -771,10 +771,7 @@ pub async fn apply(
         return apply_cloud_budget(&mut *conn, cloud_configured, change).await;
     }
     if id == SettingId::CloudBlock {
-        if request_expired_in_tx(&mut *conn, request).await? {
-            return Ok(Applied::Expired);
-        }
-        return apply_cloud_block(&mut *conn, cloud_configured, change).await;
+        return apply_cloud_block(&mut *conn, cloud_configured, request, change).await;
     }
     let after = match canonical(id, &change.after) {
         Ok(after) => after,
@@ -1088,6 +1085,7 @@ async fn apply_cloud_budget(
 async fn apply_cloud_block(
     conn: &mut PgConnection,
     cloud_configured: bool,
+    request: Uuid,
     change: &SettingChange,
 ) -> Result<Applied, sqlx::Error> {
     if !cloud_configured {
@@ -1114,6 +1112,9 @@ async fn apply_cloud_block(
         return Ok(Applied::Invalid(
             "cloud_block: there is no provider block to clear".to_owned(),
         ));
+    }
+    if request_expired_in_tx(&mut *conn, request).await? {
+        return Ok(Applied::Expired);
     }
     windows::clear_provider_block(&mut *conn).await?;
     Ok(Applied::Done)
