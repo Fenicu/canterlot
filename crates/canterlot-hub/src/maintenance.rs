@@ -12,13 +12,15 @@
 //! закрытым; таймера, автоматического снятия и публичного способа возобновления нет.
 
 use chrono::{DateTime, Utc};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgConnection, PgPool};
 use uuid::Uuid;
 
-use crate::inplace_jobs::{State, lock_machine};
+use crate::inplace_jobs::{Job, State, emit_changed, load, lock_admission, lock_machine, lock_row};
 
 const MAX_REASON_CHARS: usize = 200;
+const WITHDRAWN_START_STATUS: &str = "withdrawn_before_delivery";
 
 type StagingCommandRow = (
     String,
@@ -223,6 +225,42 @@ struct AttemptRow {
     command_claimed_at: Option<DateTime<Utc>>,
 }
 
+#[derive(Clone, Debug, FromRow)]
+struct WithdrawalRow {
+    command_id: Uuid,
+    installation_id: Uuid,
+    round: i64,
+    operation_id: Uuid,
+    coordinator_id: Uuid,
+    coordinator_generation: Uuid,
+    job_id: Uuid,
+    attempt: i32,
+    machine_id: Uuid,
+    command_dispatch_attempt: i32,
+}
+
+#[derive(Clone, Debug, FromRow)]
+struct StartCommandRow {
+    id: Uuid,
+    machine_id: Uuid,
+    conversation_id: Option<Uuid>,
+    execution_id: Option<Uuid>,
+    execution_generation: Option<i64>,
+    target_command_id: Option<Uuid>,
+    kind: String,
+    payload: Value,
+    delivery_state: String,
+    dispatch_attempt: i32,
+    proven_unsent_through: i32,
+    dispatch_claimed_at: Option<DateTime<Utc>>,
+    stored_at: Option<DateTime<Utc>>,
+    machine_stored_at_ms: Option<i64>,
+    completed_at: Option<DateTime<Utc>>,
+    last_status: Option<String>,
+    last_status_rank: i32,
+    result: Option<Value>,
+}
+
 fn validate_owner(owner: &MaintenanceOwner) -> Result<(), MaintenanceError> {
     if owner.installation_id.is_nil()
         || owner.operation_id.is_nil()
@@ -230,6 +268,18 @@ fn validate_owner(owner: &MaintenanceOwner) -> Result<(), MaintenanceError> {
         || owner.coordinator_generation.is_nil()
         || owner.carrier_id.is_nil()
         || owner.round <= 0
+    {
+        return Err(MaintenanceError::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn validate_start(start: &MaintenanceStart) -> Result<(), MaintenanceError> {
+    if start.job_id.is_nil()
+        || start.machine_id.is_nil()
+        || start.command_id.is_nil()
+        || start.attempt <= 0
+        || start.dispatch_attempt < 0
     {
         return Err(MaintenanceError::InvalidRequest);
     }
@@ -376,6 +426,26 @@ async fn fetch_fence_in_tx(
     .await
 }
 
+async fn lock_fence_in_tx(
+    conn: &mut PgConnection,
+    installation_id: Uuid,
+    round: i64,
+) -> Result<Option<FenceRow>, sqlx::Error> {
+    sqlx::query_as(
+        "select installation_id, round, operation_id, coordinator_id,
+                coordinator_generation, restore_generation, carrier_id, scope_digest,
+                state, handoff, reason, abort_reason, created_at, updated_at,
+                aborted_at, handoff_unknown_at
+           from maintenance_fences
+          where installation_id=$1 and round=$2
+          for update",
+    )
+    .bind(installation_id)
+    .bind(round)
+    .fetch_optional(conn)
+    .await
+}
+
 async fn fetch_active_in_tx(
     conn: &mut PgConnection,
     installation_id: Uuid,
@@ -437,6 +507,307 @@ fn parse_handoff(value: &str) -> HandoffState {
     }
 }
 
+async fn fetch_withdrawal_for_attempt_in_tx(
+    conn: &mut PgConnection,
+    installation_id: Uuid,
+    round: i64,
+    job_id: Uuid,
+    attempt: i32,
+) -> Result<Option<WithdrawalRow>, sqlx::Error> {
+    sqlx::query_as(
+        "select command_id, installation_id, round, operation_id, coordinator_id,
+                coordinator_generation, job_id, attempt, machine_id,
+                command_dispatch_attempt
+           from maintenance_fence_withdrawals
+          where installation_id=$1 and round=$2 and job_id=$3 and attempt=$4",
+    )
+    .bind(installation_id)
+    .bind(round)
+    .bind(job_id)
+    .bind(attempt)
+    .fetch_optional(conn)
+    .await
+}
+
+async fn fetch_withdrawal_by_command_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+) -> Result<Option<WithdrawalRow>, sqlx::Error> {
+    sqlx::query_as(
+        "select command_id, installation_id, round, operation_id, coordinator_id,
+                coordinator_generation, job_id, attempt, machine_id,
+                command_dispatch_attempt
+           from maintenance_fence_withdrawals
+          where command_id=$1",
+    )
+    .bind(command_id)
+    .fetch_optional(conn)
+    .await
+}
+
+async fn fetch_start_command_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+) -> Result<Option<StartCommandRow>, sqlx::Error> {
+    sqlx::query_as(
+        "select id, machine_id, conversation_id, execution_id, execution_generation,
+                target_command_id, kind, payload, delivery_state, dispatch_attempt,
+                proven_unsent_through, dispatch_claimed_at, stored_at, machine_stored_at_ms,
+                completed_at, last_status, last_status_rank, result
+           from commands where id=$1",
+    )
+    .bind(command_id)
+    .fetch_optional(conn)
+    .await
+}
+
+async fn lock_start_command_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+) -> Result<Option<StartCommandRow>, sqlx::Error> {
+    sqlx::query_as(
+        "select id, machine_id, conversation_id, execution_id, execution_generation,
+                target_command_id, kind, payload, delivery_state, dispatch_attempt,
+                proven_unsent_through, dispatch_claimed_at, stored_at, machine_stored_at_ms,
+                completed_at, last_status, last_status_rank, result
+           from commands where id=$1 for update",
+    )
+    .bind(command_id)
+    .fetch_optional(conn)
+    .await
+}
+
+fn parsed_start_attempt(value: Option<&Value>) -> Option<i32> {
+    value
+        .and_then(Value::as_i64)
+        .and_then(|attempt| i32::try_from(attempt).ok())
+        .filter(|attempt| *attempt > 0)
+}
+
+fn payload_identity_matches(command: &StartCommandRow, job_id: Uuid, attempt: i32) -> bool {
+    command.payload.get("job_id").and_then(Value::as_str) == Some(job_id.to_string().as_str())
+        && command.payload.get("attempt").and_then(Value::as_i64) == Some(i64::from(attempt))
+}
+
+fn command_identity_matches(
+    command: &StartCommandRow,
+    job: &Job,
+    start: &MaintenanceStart,
+    capture: &AttemptRow,
+) -> bool {
+    command.id == start.command_id
+        && command.kind == "start_inplace_job"
+        && command.machine_id == start.machine_id
+        && command.conversation_id.is_none()
+        && command.execution_id.is_none()
+        && command.execution_generation.is_none()
+        && command.target_command_id.is_none()
+        && command.dispatch_attempt == start.dispatch_attempt
+        && command.proven_unsent_through == start.dispatch_attempt
+        && command_identity_matches_capture(capture, start)
+        && job.id == start.job_id
+        && job.attempt == start.attempt
+        && job.machine_id == Some(start.machine_id)
+        && job.carrier_id == capture.carrier_id
+        && payload_identity_matches(command, job.id, job.attempt)
+        && command.payload.get("workdir").and_then(Value::as_str) == job.workdir.as_deref()
+        && command.payload.get("shell").and_then(Value::as_str) == Some(job.shell.as_str())
+        && command
+            .payload
+            .get("timeout_seconds")
+            .and_then(Value::as_i64)
+            == Some(i64::from(job.timeout_seconds))
+        && command.payload.get("lease").and_then(Value::as_str) == Some(job.lease.as_str())
+        && command.payload.get("env") == Some(&job.env)
+}
+
+fn command_identity_matches_capture(capture: &AttemptRow, start: &MaintenanceStart) -> bool {
+    capture.job_id == start.job_id
+        && capture.attempt == start.attempt
+        && capture.machine_id == start.machine_id
+        && capture.job_state_snapshot == "dispatched"
+        && capture.issue_kind == "pending_undelivered_start"
+        && capture.command_id == Some(start.command_id)
+        && capture.command_dispatch_attempt == Some(start.dispatch_attempt)
+        && capture.command_kind.as_deref() == Some("start_inplace_job")
+        && capture.command_delivery_state.as_deref() == Some("pending")
+        && capture.command_claimed_at.is_none()
+}
+
+fn command_is_pristine_unsent(command: &StartCommandRow, start: &MaintenanceStart) -> bool {
+    start.dispatch_attempt >= 0
+        && command.dispatch_attempt == start.dispatch_attempt
+        && command.proven_unsent_through == start.dispatch_attempt
+        && command.delivery_state == "pending"
+        && command.dispatch_claimed_at.is_none()
+        && command.stored_at.is_none()
+        && command.machine_stored_at_ms.is_none()
+        && command.completed_at.is_none()
+        && command.last_status.is_none()
+        && command.last_status_rank == 0
+        && command.result.is_none()
+}
+
+fn command_is_withdrawn_proof(command: &StartCommandRow, start: &MaintenanceStart) -> bool {
+    command.dispatch_attempt == start.dispatch_attempt
+        && command.proven_unsent_through == start.dispatch_attempt
+        && command.delivery_state == "completed"
+        && command.dispatch_claimed_at.is_none()
+        && command.stored_at.is_none()
+        && command.machine_stored_at_ms.is_none()
+        && command.completed_at.is_some()
+        && command.last_status.as_deref() == Some(WITHDRAWN_START_STATUS)
+        && command.last_status_rank == 3
+        && command
+            .result
+            .as_ref()
+            .and_then(|value| value.get("status"))
+            .and_then(Value::as_str)
+            == Some(WITHDRAWN_START_STATUS)
+}
+
+fn job_has_no_worker_evidence(job: &Job) -> bool {
+    job.cancel_requested_at.is_none()
+        && job.cancel_reason.is_none()
+        && job.started_at.is_none()
+        && job.pid.is_none()
+        && job.proc_start_time.is_none()
+        && job.finished_at.is_none()
+        && job.end_reason.is_none()
+        && job.exit_code.is_none()
+        && job.duration_ms.is_none()
+        && job.output_bytes == 0
+        && !job.truncated
+        && job.tail.is_none()
+        && job.live_tail.is_empty()
+        && job.live_offset == 0
+        && job.log_media_id.is_none()
+        && job.log_size.is_none()
+        && job.log_expired_at.is_none()
+        && job.late_report.is_none()
+        && job.finish_report.is_none()
+        && job.finish_reported_at.is_none()
+        && job.outcome_state.is_none()
+        && job.outcome_reason.is_none()
+        && job.collecting_at.is_none()
+        && job.outputs_dir.is_none()
+        && job.outputs_note.is_none()
+        && job.outputs_files.is_none()
+        && job.cleanup_attempts == 0
+        && job.cleanup_sent_at.is_none()
+        && job.cleaned_at.is_none()
+        && job.result_input_id.is_none()
+        && job.result_handled_at.is_none()
+        && job.result_closed_at.is_none()
+        && job.result_close_reason.is_none()
+}
+
+fn withdrawal_matches(
+    fence: &FenceRow,
+    start: &MaintenanceStart,
+    withdrawal: &WithdrawalRow,
+) -> bool {
+    withdrawal.installation_id == fence.installation_id
+        && withdrawal.round == fence.round
+        && withdrawal.operation_id == fence.operation_id
+        && withdrawal.coordinator_id == fence.coordinator_id
+        && withdrawal.coordinator_generation == fence.coordinator_generation
+        && withdrawal.job_id == start.job_id
+        && withdrawal.attempt == start.attempt
+        && withdrawal.machine_id == start.machine_id
+        && withdrawal.command_id == start.command_id
+        && withdrawal.command_dispatch_attempt == start.dispatch_attempt
+}
+
+async fn active_start_rows_in_tx(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+) -> Result<Vec<(Uuid, Uuid, Option<Value>)>, sqlx::Error> {
+    sqlx::query_as(
+        "select c.id, c.machine_id, c.payload->'attempt'
+           from commands c
+          where c.kind='start_inplace_job'
+            and c.payload->>'job_id'=$1
+            and not exists(select 1 from maintenance_fence_withdrawals w
+                            where w.command_id=c.id)
+          order by c.id",
+    )
+    .bind(job_id.to_string())
+    .fetch_all(conn)
+    .await
+}
+
+async fn has_cancel_command_in_tx(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "select exists(select 1 from commands
+                        where kind='cancel_inplace_job'
+                          and payload->>'job_id'=$1)",
+    )
+    .bind(job_id.to_string())
+    .fetch_one(conn)
+    .await
+}
+
+async fn parked_start_resolved_in_tx(
+    conn: &mut PgConnection,
+    fence: &FenceRow,
+    row: &AttemptRow,
+) -> Result<bool, sqlx::Error> {
+    if row.issue_kind != "pending_undelivered_start" || row.job_state_snapshot != "dispatched" {
+        return Ok(false);
+    }
+    let Some(command_id) = row.command_id else {
+        return Ok(false);
+    };
+    let Some(dispatch_attempt) = row.command_dispatch_attempt else {
+        return Ok(false);
+    };
+    let Some(withdrawal) = fetch_withdrawal_for_attempt_in_tx(
+        conn,
+        fence.installation_id,
+        fence.round,
+        row.job_id,
+        row.attempt,
+    )
+    .await?
+    else {
+        return Ok(false);
+    };
+    let start = MaintenanceStart {
+        job_id: row.job_id,
+        attempt: row.attempt,
+        machine_id: row.machine_id,
+        command_id,
+        dispatch_attempt,
+    };
+    if !withdrawal_matches(fence, &start, &withdrawal) {
+        return Ok(false);
+    }
+    let Some(command) = fetch_start_command_in_tx(conn, command_id).await? else {
+        return Ok(false);
+    };
+    if command.kind != "start_inplace_job"
+        || command.machine_id != row.machine_id
+        || !payload_identity_matches(&command, row.job_id, row.attempt)
+        || !command_is_withdrawn_proof(&command, &start)
+    {
+        return Ok(false);
+    }
+    let rows = active_start_rows_in_tx(conn, row.job_id).await?;
+    for (_, _, attempt) in rows {
+        let Some(attempt) = parsed_start_attempt(attempt.as_ref()) else {
+            return Ok(false);
+        };
+        if attempt >= row.attempt {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 async fn staging_resolved(conn: &mut PgConnection, row: &AttemptRow) -> Result<bool, sqlx::Error> {
     let Some(command_id) = row.command_id else {
         return Ok(false);
@@ -467,10 +838,13 @@ async fn staging_resolved(conn: &mut PgConnection, row: &AttemptRow) -> Result<b
         return Ok(false);
     }
     let started: bool = sqlx::query_scalar(
-        "select exists(select 1 from commands
-                        where kind='start_inplace_job'
-                          and payload->>'job_id'=$1
-                          and (payload->>'attempt')::int=$2)",
+        "select exists(select 1 from commands c
+                        where c.kind='start_inplace_job'
+                          and c.payload->>'job_id'=$1
+                          and case when c.payload->>'attempt' ~ '^[0-9]+$'
+                                   then (c.payload->>'attempt')::int end=$2
+                          and not exists(select 1 from maintenance_fence_withdrawals w
+                                          where w.command_id=c.id))",
     )
     .bind(row.job_id.to_string())
     .bind(row.attempt)
@@ -530,6 +904,12 @@ async fn build_view(
             // Пропавшая или неоднозначная команда не закрывается одним лишь
             // терминальным состоянием строки задачи.
             false
+        } else if issue == AttemptKind::PendingUndeliveredStart
+            && row.job_state_snapshot == "dispatched"
+            && current_same_attempt
+            && current.as_ref().is_some_and(|(_, state)| state == "queued")
+        {
+            parked_start_resolved_in_tx(&mut *conn, fence, &row).await?
         } else {
             safe_terminal
         };
@@ -767,10 +1147,15 @@ async fn capture_attempts(
         } else {
             sqlx::query_as(
                 "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
-                       from commands
+                       from commands c
                       where machine_id=$1 and kind='start_inplace_job'
                         and payload->>'job_id'=$2
                         and (payload->>'attempt')::int=$3
+                        and not exists(select 1 from maintenance_fence_withdrawals w
+                                        where w.command_id=c.id
+                                          and w.job_id::text=$2
+                                          and w.attempt=$3
+                                          and w.machine_id=$1)
                       order by created_at desc, id desc for share",
             )
             .bind(machine_id)
@@ -1029,16 +1414,261 @@ pub async fn abort_pre_handoff(
 }
 
 /// Явно отозвать доказанно невыданную команду старта и вернуть задачу в очередь.
+/// Повтор точного запроса идемпотентен; любое расхождение или свидетельство выдачи
+/// закрывают операцию без изменений.
 pub async fn park_undelivered_start(
     pool: &PgPool,
     owner: &MaintenanceOwner,
     start: &MaintenanceStart,
     reason: &str,
 ) -> Result<MaintenanceView, MaintenanceError> {
-    let _ = (pool, owner, start, reason);
-    Err(MaintenanceError::Db(sqlx::Error::Protocol(
-        "maintenance withdrawal is not implemented".into(),
-    )))
+    validate_owner(owner)?;
+    validate_start(start)?;
+    let owner = owner.clone();
+    let start = start.clone();
+    let reason = clean_reason(reason, "withdrawn_before_delivery");
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            lock_maintenance(conn).await?;
+            let Some((installation_id, restore_generation)) = installation_in_tx(conn).await?
+            else {
+                return Err(MaintenanceError::InstallationMismatch);
+            };
+            if owner.installation_id != installation_id {
+                return Err(MaintenanceError::InstallationMismatch);
+            }
+            let Some(pre_fence) = fetch_fence_in_tx(conn, installation_id, owner.round).await?
+            else {
+                return Err(MaintenanceError::NotFound);
+            };
+            verify_owner(&pre_fence, &owner)?;
+            if pre_fence.restore_generation != restore_generation {
+                return Err(MaintenanceError::GenerationChanged);
+            }
+            if pre_fence.handoff == "unknown" {
+                return Err(MaintenanceError::HandoffUnknown);
+            }
+            if pre_fence.state != "held" {
+                return Err(MaintenanceError::StaleRound);
+            }
+            let Some((pre_machine, pre_conversation)): Option<(Option<Uuid>, Option<Uuid>)> =
+                sqlx::query_as("select machine_id, conversation_id from jobs where id=$1")
+                    .bind(start.job_id)
+                    .fetch_optional(&mut *conn)
+                    .await?
+            else {
+                return Err(MaintenanceError::NotWithdrawable);
+            };
+            if pre_machine != Some(start.machine_id) {
+                return Err(MaintenanceError::NotWithdrawable);
+            }
+            let mut machines = vec![pre_fence.carrier_id, start.machine_id];
+            machines.sort_unstable();
+            machines.dedup();
+            for machine in &machines {
+                lock_machine(conn, *machine).await?;
+            }
+            if let Some(conversation) = pre_conversation {
+                lock_admission(conn, &[conversation]).await?;
+            }
+            let fence = lock_fence_in_tx(conn, installation_id, owner.round)
+                .await?
+                .ok_or(MaintenanceError::NotFound)?;
+            verify_owner(&fence, &owner)?;
+            if fence.restore_generation != restore_generation {
+                return Err(MaintenanceError::GenerationChanged);
+            }
+            if fence.handoff == "unknown" {
+                return Err(MaintenanceError::HandoffUnknown);
+            }
+            if fence.state != "held" {
+                return Err(MaintenanceError::StaleRound);
+            }
+            let mut stored_members = member_rows_in_tx(conn, installation_id, owner.round).await?;
+            stored_members.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            if let Some(reason) = scope_changed_reason_in_tx(conn, &fence).await? {
+                return Err(scope_error(&reason));
+            }
+            let mut current_members = membership_in_tx(conn, fence.carrier_id).await?;
+            current_members.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            if current_members != stored_members
+                || fence.scope_digest != scope_digest(&stored_members)
+            {
+                return Err(MaintenanceError::MembershipChanged);
+            }
+            let capture: Option<AttemptRow> = sqlx::query_as(
+                "select job_id, attempt, machine_id, carrier_id, job_state_snapshot,
+                        issue_kind, command_id, command_dispatch_attempt, command_kind,
+                        command_delivery_state, command_claimed_at
+                   from maintenance_fence_attempts
+                  where installation_id=$1 and round=$2 and job_id=$3 and attempt=$4",
+            )
+            .bind(installation_id)
+            .bind(owner.round)
+            .bind(start.job_id)
+            .bind(start.attempt)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some(job) = lock_row(conn, start.job_id).await? else {
+                return Err(MaintenanceError::NotWithdrawable);
+            };
+            if job.conversation_id != pre_conversation {
+                return Err(MaintenanceError::NotWithdrawable);
+            }
+            let command = lock_start_command_in_tx(conn, start.command_id).await?;
+            let Some(capture) = capture else {
+                return Err(MaintenanceError::NotWithdrawable);
+            };
+            if !command_identity_matches_capture(&capture, &start) {
+                return Err(MaintenanceError::NotWithdrawable);
+            }
+            if job.id != start.job_id
+                || job.attempt != start.attempt
+                || job.machine_id != Some(start.machine_id)
+                || job.carrier_id != capture.carrier_id
+                || !job_has_no_worker_evidence(&job)
+            {
+                return Err(MaintenanceError::NotWithdrawable);
+            }
+            let Some(command) = command else {
+                return Err(MaintenanceError::NotWithdrawable);
+            };
+            if !command_identity_matches(&command, &job, &start, &capture) {
+                return Err(MaintenanceError::NotWithdrawable);
+            }
+
+            let by_key = fetch_withdrawal_for_attempt_in_tx(
+                conn,
+                installation_id,
+                owner.round,
+                start.job_id,
+                start.attempt,
+            )
+            .await?;
+            let by_command = fetch_withdrawal_by_command_in_tx(conn, start.command_id).await?;
+            if let (Some(a), Some(b)) = (&by_key, &by_command)
+                && (a.command_id != b.command_id
+                    || a.installation_id != b.installation_id
+                    || a.round != b.round
+                    || a.job_id != b.job_id
+                    || a.attempt != b.attempt)
+            {
+                return Err(MaintenanceError::WithdrawalConflict);
+            }
+            let evidence = by_key.or(by_command);
+            if let Some(evidence) = evidence {
+                if !withdrawal_matches(&fence, &start, &evidence)
+                    || job.state != "queued"
+                    || !command_is_withdrawn_proof(&command, &start)
+                {
+                    return Err(MaintenanceError::WithdrawalConflict);
+                }
+                for (_, _, attempt) in active_start_rows_in_tx(conn, start.job_id).await? {
+                    let Some(attempt) = parsed_start_attempt(attempt.as_ref()) else {
+                        return Err(MaintenanceError::WithdrawalConflict);
+                    };
+                    if attempt >= start.attempt {
+                        return Err(MaintenanceError::WithdrawalConflict);
+                    }
+                }
+                return Ok(build_view(conn, &fence).await?);
+            }
+
+            if job.state != "dispatched"
+                || !command_is_pristine_unsent(&command, &start)
+                || has_cancel_command_in_tx(conn, start.job_id).await?
+            {
+                return Err(MaintenanceError::NotWithdrawable);
+            }
+            let mut matched = 0usize;
+            for (id, machine, attempt) in active_start_rows_in_tx(conn, start.job_id).await? {
+                let Some(attempt) = parsed_start_attempt(attempt.as_ref()) else {
+                    return Err(MaintenanceError::NotWithdrawable);
+                };
+                if attempt > start.attempt {
+                    return Err(MaintenanceError::NotWithdrawable);
+                }
+                if attempt == start.attempt {
+                    if id != start.command_id || machine != start.machine_id {
+                        return Err(MaintenanceError::NotWithdrawable);
+                    }
+                    matched += 1;
+                }
+            }
+            if matched != 1 {
+                return Err(MaintenanceError::NotWithdrawable);
+            }
+
+            let changed = sqlx::query(
+                "update commands
+                    set delivery_state='completed',
+                        completed_at=clock_timestamp(),
+                        last_status='withdrawn_before_delivery',
+                        last_status_rank=3,
+                        result=jsonb_build_object('status','withdrawn_before_delivery')
+                  where id=$1 and kind='start_inplace_job' and machine_id=$2
+                    and delivery_state='pending'
+                    and dispatch_attempt=$3 and dispatch_attempt>=0
+                    and proven_unsent_through=$3
+                    and dispatch_claimed_at is null
+                    and stored_at is null and machine_stored_at_ms is null
+                    and completed_at is null and last_status is null
+                    and last_status_rank=0 and result is null",
+            )
+            .bind(start.command_id)
+            .bind(start.machine_id)
+            .bind(start.dispatch_attempt)
+            .execute(&mut *conn)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(MaintenanceError::NotWithdrawable);
+            }
+            sqlx::query(
+                "insert into maintenance_fence_withdrawals
+                   (command_id, installation_id, round, operation_id, coordinator_id,
+                    coordinator_generation, job_id, attempt, machine_id,
+                    command_dispatch_attempt, reason)
+                 values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+            )
+            .bind(start.command_id)
+            .bind(installation_id)
+            .bind(owner.round)
+            .bind(fence.operation_id)
+            .bind(fence.coordinator_id)
+            .bind(fence.coordinator_generation)
+            .bind(start.job_id)
+            .bind(start.attempt)
+            .bind(start.machine_id)
+            .bind(start.dispatch_attempt)
+            .bind(&reason)
+            .execute(&mut *conn)
+            .await?;
+            let moved = sqlx::query(
+                "update jobs
+                    set state='queued', dispatched_at=null, last_fact_at=null,
+                        updated_at=clock_timestamp()
+                  where id=$1 and state='dispatched' and attempt=$2 and machine_id=$3
+                    and cancel_requested_at is null and cancel_reason is null",
+            )
+            .bind(start.job_id)
+            .bind(start.attempt)
+            .bind(start.machine_id)
+            .execute(&mut *conn)
+            .await?;
+            if moved.rows_affected() != 1 {
+                return Err(MaintenanceError::NotWithdrawable);
+            }
+            let moved = load(conn, start.job_id)
+                .await?
+                .ok_or(MaintenanceError::NotWithdrawable)?;
+            emit_changed(conn, &moved, Uuid::now_v7()).await?;
+            let refreshed = fetch_fence_in_tx(conn, installation_id, owner.round)
+                .await?
+                .ok_or(MaintenanceError::NotFound)?;
+            Ok(build_view(conn, &refreshed).await?)
+        })
+    })
+    .await
 }
 
 /// Проверка под замком машины: закрыт ли путь для этой машины сейчас. Учитывает и

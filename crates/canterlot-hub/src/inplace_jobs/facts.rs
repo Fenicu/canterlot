@@ -382,7 +382,9 @@ async fn lose_unknown_in_tx(
                           and c.payload->>'job_id' = j.id::text
                           and (c.payload->>'attempt')::int = j.attempt
                           and c.delivery_state = 'completed'
-                          and c.completed_at < clock_timestamp() - make_interval(secs => $4))
+                          and c.completed_at < clock_timestamp() - make_interval(secs => $4)
+                          and not exists(select 1 from maintenance_fence_withdrawals w
+                                          where w.command_id = c.id))
           order by j.id",
     )
     .bind(machine_id)
