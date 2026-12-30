@@ -1604,6 +1604,16 @@ async fn go_legacy_conversion_hides_private_fields_and_blocks_invisible_or_overs
     assert!(hidden["read_proof"].is_null());
     assert_eq!(hidden["actions"], json!(["read"]));
     assert_eq!(hidden["value"]["affected"]["complete"], false);
+    assert_eq!(
+        hidden["value"]["affected"],
+        json!({
+            "complete": false,
+            "chats_count": 1,
+            "rules_count": 1,
+            "schedules_count": 2,
+            "enabled_schedules_count": 1
+        })
+    );
     let incomplete: Vec<&str> = hidden["value"]["incomplete"]
         .as_array()
         .unwrap()
@@ -1688,6 +1698,16 @@ async fn go_legacy_conversion_hides_private_fields_and_blocks_invisible_or_overs
     assert_eq!(oversized["actions"], json!(["read"]));
     assert!(oversized["read_proof"].is_null());
     assert_eq!(oversized["value"]["affected"]["complete"], false);
+    assert_eq!(
+        oversized["value"]["affected"],
+        json!({
+            "complete": false,
+            "chats_count": 141,
+            "rules_count": 141,
+            "schedules_count": 2,
+            "enabled_schedules_count": 1
+        })
+    );
     assert_eq!(oversized["value"]["incomplete"], json!(["response_budget"]));
     assert!(oversized["value"]["affected"].get("chats").is_none());
     assert!(oversized["value"]["affected"].get("rules").is_none());
@@ -2129,5 +2149,703 @@ async fn go_legacy_conversion_deadline_during_write_rolls_back_everything_and_re
     assert_eq!(conversion_state(&f, ACCOUNT).await, before);
     assert_eq!(request_count(&f).await, 1);
     assert!(scheduler.still_held().await);
+    scheduler.release().await;
+}
+
+async fn add_hidden_rows(
+    f: &Fixture,
+    setup: &LegacySetup,
+    now: DateTime<Utc>,
+    count: usize,
+    tag: &str,
+) -> Vec<Uuid> {
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let mut ids = Vec::new();
+    for index in 0..count {
+        let schedule = Uuid::now_v7();
+        ids.push(schedule);
+        assert_eq!(
+            sqlx::query(
+                "insert into schedules(id,owner_id,name,enabled,cron,timezone,target,prompt,
+                                        next_fire_at,memory_domain)
+                 values($1,$2,$3,true,'0 11 * * *','UTC',
+                        jsonb_build_object('kind','existing_session',
+                                           'conversation_id',$4::uuid::text),
+                        'private hidden prompt', $5, 'personal')",
+            )
+            .bind(schedule)
+            .bind(owner)
+            .bind(format!("private-hidden-{tag}-schedule-{index}"))
+            .bind(setup.chat)
+            .bind(now + chrono::TimeDelta::days(1))
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
+        );
+        let chat = Uuid::now_v7();
+        ids.push(chat);
+        assert_eq!(
+            sqlx::query(
+                "insert into conversations
+                   (id,owner_id,machine_id,harness,workdir,model,title,memory_domain)
+                 values($1,$2,$3,'opencode','/tmp/private-hidden',$4,$5,'personal')",
+            )
+            .bind(chat)
+            .bind(owner)
+            .bind(machine)
+            .bind(MODEL)
+            .bind(format!("private-hidden-{tag}-chat-{index}"))
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
+        );
+        assert_eq!(
+            sqlx::query(
+                "insert into quota_binding_overrides
+                   (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
+                    target_subscription,target_account,revision)
+                 values($1,$2,'opencode','prefix',$3,'pair','opencode',$4,1)",
+            )
+            .bind(owner)
+            .bind(machine)
+            .bind(format!("hidden..{tag}-{index}"))
+            .bind(ACCOUNT)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
+        );
+    }
+    ids
+}
+
+#[tokio::test]
+async fn go_legacy_conversion_incomplete_counts_only_visible_items() {
+    let expected_affected = json!({
+        "complete": false,
+        "chats_count": 1,
+        "rules_count": 1,
+        "schedules_count": 2,
+        "enabled_schedules_count": 1
+    });
+    let mut reads = Vec::new();
+    for (count, tag) in [(1usize, "one"), (3usize, "three")] {
+        let pool = testkit::db().await;
+        let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+        let owner = f.scope().owner;
+        let machine = f.scope().machine;
+        let (_, execution, generation) = reader(&f, owner, "ask", None).await;
+        let now = f.now().await;
+        let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+        let hidden_ids = add_hidden_rows(&f, &setup, now, count, tag).await;
+        let before = conversion_state(&f, ACCOUNT).await;
+        let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+        assert_eq!(read["value_complete"], false);
+        assert!(read["read_proof"].is_null());
+        assert_eq!(read["actions"], json!(["read"]));
+        assert_eq!(read["value"]["affected"], expected_affected);
+        let incomplete: Vec<&str> = read["value"]["incomplete"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(incomplete.contains(&"hidden_chat"), "{read}");
+        assert!(incomplete.contains(&"hidden_schedule"), "{read}");
+        assert!(incomplete.contains(&"hidden_rule"), "{read}");
+        let text = read.to_string();
+        for id in &hidden_ids {
+            assert!(!text.contains(&id.to_string()), "{id}: {text}");
+        }
+        assert!(!text.contains("private-hidden-"));
+        assert!(!text.contains("hidden.."));
+        assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+        reads.push(read);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+    assert_eq!(reads[0]["value"]["affected"], reads[1]["value"]["affected"]);
+}
+
+async fn scope_enter_leave(f: &Fixture, machine: Uuid) {
+    assert_eq!(
+        sqlx::query(
+            "insert into machine_harnesses(machine_id,harness,provider,title,account)
+             values($1,'pi','opencode','OpenCode',$2)",
+        )
+        .bind(machine)
+        .bind(ACCOUNT)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    let middle = direct_preview_conversion(f, ACCOUNT, machine).await;
+    assert_eq!(middle["status"], "ready", "{middle}");
+    assert_eq!(
+        middle["required_legacy_scopes"].as_array().unwrap().len(),
+        2,
+        "{middle}"
+    );
+    assert_eq!(
+        sqlx::query("delete from machine_harnesses where machine_id=$1 and harness='pi'")
+            .bind(machine)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let end = direct_preview_conversion(f, ACCOUNT, machine).await;
+    assert_eq!(end["status"], "ready", "{end}");
+    assert_eq!(
+        end["required_legacy_scopes"].as_array().unwrap().len(),
+        1,
+        "{end}"
+    );
+    assert_eq!(
+        end["required_legacy_scopes"],
+        direct_preview_conversion(f, ACCOUNT, machine).await["required_legacy_scopes"]
+    );
+}
+
+#[tokio::test]
+async fn go_legacy_conversion_scope_change_and_return_invalidates_every_consent_stage() {
+    // Proposal stage: the saved proof must not survive a matching scope that
+    // entered and left on an existing owner machine.
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (_, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let _ = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let before = conversion_state(&f, ACCOUNT).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    scope_enter_leave(&f, machine).await;
+    let response = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.propose",
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "scope changed at proposal",
+            "legacy-conversion-scope-proposal",
+        ),
+    )
+    .await;
+    assert_eq!(response.error_code, "invalid_arguments", "{response:?}");
+    assert!(
+        response.error_message.contains("refresh_selection"),
+        "{}",
+        response.error_message
+    );
+    assert_eq!(request_count(&f).await, 0);
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    scheduler.release().await;
+
+    // Owner Allow stage: consent must be rejected terminally before apply.
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let before = conversion_state(&f, ACCOUNT).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    let pending = propose_ok(
+        &f,
+        execution,
+        generation,
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "scope changed at consent",
+            "legacy-conversion-scope-consent",
+        ),
+    )
+    .await;
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    scope_enter_leave(&f, machine).await;
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    let rejection: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(rejection.as_deref(), Some("setting_changed"));
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    let (enabled, revision, visible) = schedule_row(&f, setup.schedule_enabled).await;
+    assert_eq!((enabled, revision, visible), (true, 1, 1));
+    scheduler.release().await;
+
+    // Delayed apply stage: the same flip after saved consent must not apply.
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let before = conversion_state(&f, ACCOUNT).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    let pending = propose_ok(
+        &f,
+        execution,
+        generation,
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "scope changed at apply",
+            "legacy-conversion-scope-apply",
+        ),
+    )
+    .await;
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    scope_enter_leave(&f, machine).await;
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    let (enabled, revision, visible) = schedule_row(&f, setup.schedule_enabled).await;
+    assert_eq!((enabled, revision, visible), (true, 1, 1));
+    assert_eq!(schedule_event_count(&f, setup.schedule_enabled).await, 0);
+    scheduler.release().await;
+}
+
+#[tokio::test]
+async fn go_legacy_conversion_chat_model_binding_and_visibility_changes_return_invalidate() {
+    // Proposal stage with model flip.
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (_, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let before = conversion_state(&f, ACCOUNT).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    assert_eq!(
+        sqlx::query("update conversations set model='private-non-go-model' where id=$1")
+            .bind(setup.chat)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let middle = direct_preview_conversion(&f, ACCOUNT, machine).await;
+    assert_eq!(middle["affected"]["chats"].as_array().unwrap().len(), 0);
+    assert_eq!(middle["affected"]["schedules"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        sqlx::query("update conversations set model=$2 where id=$1")
+            .bind(setup.chat)
+            .bind(MODEL)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let end = direct_preview_conversion(&f, ACCOUNT, machine).await;
+    assert_eq!(end["affected"]["chats"].as_array().unwrap().len(), 1);
+    assert_eq!(end["affected"]["schedules"].as_array().unwrap().len(), 2);
+    let response = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.propose",
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "model changed at proposal",
+            "legacy-conversion-model-proposal",
+        ),
+    )
+    .await;
+    assert_eq!(response.error_code, "invalid_arguments");
+    assert!(response.error_message.contains("refresh_selection"));
+    assert_eq!(request_count(&f).await, 0);
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    scheduler.release().await;
+
+    // Delayed apply: model change and return.
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let before = conversion_state(&f, ACCOUNT).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    let pending = propose_ok(
+        &f,
+        execution,
+        generation,
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "model changed at apply",
+            "legacy-conversion-model-apply",
+        ),
+    )
+    .await;
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(
+        sqlx::query("update conversations set model='private-non-go-model' where id=$1")
+            .bind(setup.chat)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let middle = direct_preview_conversion(&f, ACCOUNT, machine).await;
+    assert_eq!(middle["affected"]["chats"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        sqlx::query("update conversations set model=$2 where id=$1")
+            .bind(setup.chat)
+            .bind(MODEL)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let end = direct_preview_conversion(&f, ACCOUNT, machine).await;
+    assert_eq!(end["affected"]["chats"].as_array().unwrap().len(), 1);
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    scheduler.release().await;
+
+    // Delayed apply: go_chat_bindings insert and delete.
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let before = conversion_state(&f, ACCOUNT).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    let pending = propose_ok(
+        &f,
+        execution,
+        generation,
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "binding changed at apply",
+            "legacy-conversion-binding-apply",
+        ),
+    )
+    .await;
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(
+        sqlx::query(
+            "insert into go_chat_bindings
+               (conversation_id,owner_id,machine_id,harness,account,profile_id,
+                current_binding_revision,last_account_revision,last_catalog_generation)
+             values($1,$2,$3,'opencode',$4,$5,$6,1,1)",
+        )
+        .bind(setup.chat)
+        .bind(owner)
+        .bind(machine)
+        .bind(ACCOUNT)
+        .bind(Uuid::now_v7())
+        .bind(Uuid::now_v7())
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    let middle = direct_preview_conversion(&f, ACCOUNT, machine).await;
+    assert_eq!(middle["affected"]["chats"].as_array().unwrap().len(), 0);
+    assert_eq!(middle["affected"]["schedules"].as_array().unwrap().len(), 0);
+    assert_eq!(
+        sqlx::query("delete from go_chat_bindings where conversation_id=$1")
+            .bind(setup.chat)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let end = direct_preview_conversion(&f, ACCOUNT, machine).await;
+    assert_eq!(end["affected"]["chats"].as_array().unwrap().len(), 1);
+    assert_eq!(end["affected"]["schedules"].as_array().unwrap().len(), 2);
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    let bindings: i64 = sqlx::query_scalar("select count(*) from go_chat_bindings")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(bindings, 0);
+    scheduler.release().await;
+
+    // Delayed apply: side_of visibility change and return.
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let before = conversion_state(&f, ACCOUNT).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    let pending = propose_ok(
+        &f,
+        execution,
+        generation,
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "visibility changed at apply",
+            "legacy-conversion-visibility-apply",
+        ),
+    )
+    .await;
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(
+        sqlx::query("update conversations set side_of=$2 where id=$1")
+            .bind(setup.chat)
+            .bind(conversation)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let hidden = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    assert_eq!(hidden["value_complete"], false);
+    assert!(hidden["read_proof"].is_null());
+    assert_eq!(hidden["value"]["affected"]["chats_count"], 0);
+    assert_eq!(hidden["value"]["affected"]["schedules_count"], 0);
+    assert!(
+        hidden["value"]["incomplete"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "hidden_chat"),
+        "{hidden}"
+    );
+    assert_eq!(
+        sqlx::query("update conversations set side_of=null where id=$1")
+            .bind(setup.chat)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    let end = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    assert_eq!(end["value_complete"], true);
+    assert!(end["read_proof"].is_string());
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    scheduler.release().await;
+}
+
+#[tokio::test]
+async fn go_legacy_conversion_unrelated_changes_and_same_machine_refresh_do_not_reject() {
+    // Unrelated changes on another machine/harness and a non-matching model
+    // change on the same harness must not invalidate the proposal.
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    let pending = propose_ok(
+        &f,
+        execution,
+        generation,
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "unrelated changes stay applied",
+            "legacy-conversion-unrelated-apply",
+        ),
+    )
+    .await;
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    let other = machines::add(&f.pool, owner, "synthetic-unrelated-machine")
+        .await
+        .unwrap();
+    let other_chat = Uuid::now_v7();
+    assert_eq!(
+        sqlx::query(
+            "insert into conversations
+               (id,owner_id,machine_id,harness,workdir,model,title,memory_domain)
+             values($1,$2,$3,'opencode','/tmp/unrelated',$4,'unrelated chat','work')",
+        )
+        .bind(other_chat)
+        .bind(owner)
+        .bind(other.machine_id)
+        .bind(MODEL)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    let same_machine_non_go = Uuid::now_v7();
+    assert_eq!(
+        sqlx::query(
+            "insert into conversations
+               (id,owner_id,machine_id,harness,workdir,model,title,memory_domain)
+             values($1,$2,$3,'opencode','/tmp/unrelated','claude/private-model',
+                    'same machine non-go','work')",
+        )
+        .bind(same_machine_non_go)
+        .bind(owner)
+        .bind(machine)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    assert_eq!(
+        sqlx::query("update conversations set model='other/private-model' where id=$1")
+            .bind(same_machine_non_go)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    assert_eq!(
+        sqlx::query(
+            "insert into quota_binding_overrides
+               (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
+                target_subscription,target_account,revision)
+             values($1,$2,'opencode','prefix','opencode-go','pair','opencode',
+                    'other-account',1)",
+        )
+        .bind(owner)
+        .bind(other.machine_id)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    let unrelated_schedule = Uuid::now_v7();
+    assert_eq!(
+        sqlx::query(
+            "insert into schedules(id,owner_id,name,enabled,cron,timezone,target,prompt,
+                                    next_fire_at,memory_domain)
+             values($1,$2,'unrelated schedule',true,'0 12 * * *','UTC',
+                    jsonb_build_object('kind','existing_session',
+                                       'conversation_id',$3::uuid::text),
+                    'unrelated prompt', $4, 'work')",
+        )
+        .bind(unrelated_schedule)
+        .bind(owner)
+        .bind(other_chat)
+        .bind(now + chrono::TimeDelta::days(1))
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    assert_eq!(
+        sqlx::query("update schedules set name='renamed unrelated schedule' where id=$1")
+            .bind(unrelated_schedule)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "decision_applied");
+    let lifecycle_mode: String = sqlx::query_scalar(
+        "select mode from quota_pair_lifecycle
+          where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(owner)
+    .bind(ACCOUNT)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(lifecycle_mode, "named");
+    let (enabled, revision, visible) = schedule_row(&f, setup.schedule_enabled).await;
+    assert_eq!((enabled, revision, visible), (false, 2, 2));
+    scheduler.release().await;
+
+    // A normal machine report with the same harness rows must not churn the
+    // scope membership generation and reject a valid conversion.
+    let pool = testkit::db().await;
+    let (mut f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    let pending = propose_ok(
+        &f,
+        execution,
+        generation,
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "same refresh stays applied",
+            "legacy-conversion-refresh-apply",
+        ),
+    )
+    .await;
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    let mut same_report = report("same-refresh", Some(launch_declarations()), Some(catalog()));
+    same_report.harnesses.push(pb::HarnessInfo {
+        harness: "opencode".into(),
+        provider: "opencode".into(),
+        title: "OpenCode".into(),
+        account: ACCOUNT.into(),
+        ..Default::default()
+    });
+    publish(&f.hub, &f.machine, &mut f.peer, same_report).await;
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "decision_applied");
+    let (enabled, revision, visible) = schedule_row(&f, setup.schedule_enabled).await;
+    assert_eq!((enabled, revision, visible), (false, 2, 2));
     scheduler.release().await;
 }
