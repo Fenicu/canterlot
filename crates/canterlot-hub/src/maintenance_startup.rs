@@ -7,7 +7,6 @@
 //! ввод-вывод при этом не выполняется под блокировками SQL.
 
 use std::{
-    collections::BTreeMap,
     ffi::OsStr,
     fmt,
     path::{Component, Path, PathBuf},
@@ -126,7 +125,11 @@ struct StartupFence {
 struct StartupSnapshot {
     installation_id: Uuid,
     restore_generation: Uuid,
-    fences: Vec<StartupFence>,
+    owner_id: Uuid,
+    latest: Option<StartupFence>,
+    latest_aborted: Option<StartupFence>,
+    local_held_rounds: Vec<i64>,
+    foreign_held: bool,
     current_members: Option<Vec<BoundMember>>,
 }
 
@@ -157,6 +160,7 @@ pub fn installer_record_store_dir(config: &HubConfig) -> Result<PathBuf, Startup
 pub async fn reconcile_installer_startup(
     pool: &PgPool,
     config: &HubConfig,
+    installation: &Installation,
 ) -> Result<(), StartupReconcileError> {
     if config.deployment.kind != DeploymentKind::Installer {
         return Ok(());
@@ -169,6 +173,15 @@ pub async fn reconcile_installer_startup(
     // Замок записи удерживается до конца сверки; файловый ввод-вывод уже завершён
     // до начала снимка базы, под блокировками SQL файлы не читаются.
     let snapshot = load_startup_snapshot(pool).await?;
+    if snapshot.installation_id != installation.installation_id {
+        return Err(StartupReconcileError::InstallationMismatch);
+    }
+    if snapshot.restore_generation != installation.restore_generation {
+        return Err(StartupReconcileError::RestoreGenerationMismatch);
+    }
+    if snapshot.owner_id != installation.owner_id {
+        return Err(StartupReconcileError::InstallationOwnerMismatch);
+    }
     reconcile_view(locked.view(), &snapshot)
 }
 
@@ -209,69 +222,79 @@ async fn load_startup_snapshot(pool: &PgPool) -> Result<StartupSnapshot, Startup
 async fn load_snapshot_in_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
 ) -> Result<StartupSnapshot, StartupReconcileError> {
-    let installation: Option<(Uuid, Uuid)> = sqlx::query_as(
-        "select installation_id, restore_generation from installation where singleton",
+    let installation: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+        "select installation_id, restore_generation, owner_id
+           from installation where singleton",
     )
     .fetch_optional(&mut **tx)
     .await
     .map_err(|_| StartupReconcileError::DbError)?;
-    let Some((installation_id, restore_generation)) = installation else {
+    let Some((installation_id, restore_generation, owner_id)) = installation else {
         return Err(StartupReconcileError::DbError);
     };
-    let rows: Vec<FenceRow> = sqlx::query_as(
+    let latest_row: Option<FenceRow> = sqlx::query_as(
         "select installation_id, round, operation_id, coordinator_id,
                 coordinator_generation, restore_generation, carrier_id, scope_digest,
                 state, handoff
            from maintenance_fences
           where installation_id=$1
+          order by round desc
+          limit 1",
+    )
+    .bind(installation_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| StartupReconcileError::DbError)?;
+    let latest_aborted_row: Option<FenceRow> = sqlx::query_as(
+        "select installation_id, round, operation_id, coordinator_id,
+                coordinator_generation, restore_generation, carrier_id, scope_digest,
+                state, handoff
+           from maintenance_fences
+          where installation_id=$1 and state='aborted'
+          order by round desc
+          limit 1",
+    )
+    .bind(installation_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| StartupReconcileError::DbError)?;
+    let foreign_held: bool = sqlx::query_scalar(
+        "select exists(
+           select 1 from maintenance_fences
+            where state='held' and installation_id<>$1
+         )",
+    )
+    .bind(installation_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|_| StartupReconcileError::DbError)?;
+    let local_held_rounds: Vec<i64> = sqlx::query_scalar(
+        "select round from maintenance_fences
+          where installation_id=$1 and state='held'
           order by round",
     )
     .bind(installation_id)
     .fetch_all(&mut **tx)
     .await
     .map_err(|_| StartupReconcileError::DbError)?;
-    let member_rows: Vec<MemberRow> = sqlx::query_as(
-        "select round, machine_id, role, admission_generation
-           from maintenance_fence_members
-          where installation_id=$1
-          order by round, machine_id, role",
-    )
-    .bind(installation_id)
-    .fetch_all(&mut **tx)
-    .await
-    .map_err(|_| StartupReconcileError::DbError)?;
-    let mut members_by_round: BTreeMap<i64, Vec<BoundMember>> = BTreeMap::new();
-    for row in member_rows {
-        members_by_round
-            .entry(row.round)
-            .or_default()
-            .push(BoundMember {
-                machine_id: row.machine_id,
-                role: row.role,
-                admission_generation: row.admission_generation,
-            });
-    }
-    let mut fences = Vec::with_capacity(rows.len());
-    for row in rows {
-        let members = members_by_round.remove(&row.round).unwrap_or_default();
-        fences.push(StartupFence {
-            installation_id: row.installation_id,
-            round: row.round,
-            operation_id: row.operation_id,
-            coordinator_id: row.coordinator_id,
-            coordinator_generation: row.coordinator_generation,
-            restore_generation: row.restore_generation,
-            carrier_id: row.carrier_id,
-            scope_digest: row.scope_digest,
-            state: row.state,
-            handoff: row.handoff,
-            members,
-        });
-    }
-    if !members_by_round.is_empty() {
-        return Err(StartupReconcileError::DbError);
-    }
-    let current_members = if let Some(latest) = fences.last() {
+    let latest_members = match &latest_row {
+        Some(row) => load_members(&mut **tx, installation_id, row.round).await?,
+        None => Vec::new(),
+    };
+    let aborted_members = match &latest_aborted_row {
+        Some(row)
+            if latest_row
+                .as_ref()
+                .is_some_and(|latest| latest.round == row.round) =>
+        {
+            latest_members.clone()
+        }
+        Some(row) => load_members(&mut **tx, installation_id, row.round).await?,
+        None => Vec::new(),
+    };
+    let latest = latest_row.map(|row| startup_fence(row, latest_members));
+    let latest_aborted = latest_aborted_row.map(|row| startup_fence(row, aborted_members));
+    let current_members = if let Some(latest) = latest.as_ref() {
         let mut current = maintenance::membership_in_tx(&mut **tx, latest.carrier_id)
             .await
             .map_err(|_| StartupReconcileError::DbError)?;
@@ -292,9 +315,55 @@ async fn load_snapshot_in_tx(
     Ok(StartupSnapshot {
         installation_id,
         restore_generation,
-        fences,
+        owner_id,
+        latest,
+        latest_aborted,
+        local_held_rounds,
+        foreign_held,
         current_members,
     })
+}
+
+fn startup_fence(row: FenceRow, members: Vec<BoundMember>) -> StartupFence {
+    StartupFence {
+        installation_id: row.installation_id,
+        round: row.round,
+        operation_id: row.operation_id,
+        coordinator_id: row.coordinator_id,
+        coordinator_generation: row.coordinator_generation,
+        restore_generation: row.restore_generation,
+        carrier_id: row.carrier_id,
+        scope_digest: row.scope_digest,
+        state: row.state,
+        handoff: row.handoff,
+        members,
+    }
+}
+
+async fn load_members(
+    conn: &mut sqlx::PgConnection,
+    installation_id: Uuid,
+    round: i64,
+) -> Result<Vec<BoundMember>, StartupReconcileError> {
+    let rows: Vec<MemberRow> = sqlx::query_as(
+        "select round, machine_id, role, admission_generation
+           from maintenance_fence_members
+          where installation_id=$1 and round=$2
+          order by machine_id, role",
+    )
+    .bind(installation_id)
+    .bind(round)
+    .fetch_all(conn)
+    .await
+    .map_err(|_| StartupReconcileError::DbError)?;
+    Ok(rows
+        .into_iter()
+        .map(|row| BoundMember {
+            machine_id: row.machine_id,
+            role: row.role,
+            admission_generation: row.admission_generation,
+        })
+        .collect())
 }
 
 fn reconcile_view(
@@ -302,7 +371,10 @@ fn reconcile_view(
     snapshot: &StartupSnapshot,
 ) -> Result<(), StartupReconcileError> {
     let Some(view) = view else {
-        if snapshot.fences.is_empty() {
+        if snapshot.foreign_held {
+            return Err(StartupReconcileError::HeldFenceConflict);
+        }
+        if snapshot.latest.is_none() {
             return Ok(());
         }
         return Err(StartupReconcileError::RecordMissing);
@@ -310,9 +382,12 @@ fn reconcile_view(
     if view.installation_id != snapshot.installation_id {
         return Err(StartupReconcileError::InstallationMismatch);
     }
+    if snapshot.foreign_held {
+        return Err(StartupReconcileError::HeldFenceConflict);
+    }
     if let Some(binding) = view.binding.as_ref() {
         let phase = view.phase.ok_or(StartupReconcileError::StateMismatch)?;
-        let Some(latest) = snapshot.fences.last() else {
+        let Some(latest) = snapshot.latest.as_ref() else {
             return Err(StartupReconcileError::RecordOrphan);
         };
         if latest.round != binding.round {
@@ -321,6 +396,9 @@ fn reconcile_view(
             } else {
                 StartupReconcileError::RecordOrphan
             });
+        }
+        if snapshot.local_held_rounds != vec![binding.round] {
+            return Err(StartupReconcileError::HeldFenceConflict);
         }
         validate_fence_binding(latest, binding, snapshot, true)?;
         match phase {
@@ -358,7 +436,7 @@ fn reconcile_view(
     if last.restore_generation != snapshot.restore_generation {
         return Err(StartupReconcileError::RestoreGenerationMismatch);
     }
-    let Some(latest) = snapshot.fences.last() else {
+    let Some(latest) = snapshot.latest.as_ref() else {
         return Err(StartupReconcileError::RecordOrphan);
     };
     if latest.round != last.round {
@@ -367,6 +445,9 @@ fn reconcile_view(
         } else {
             StartupReconcileError::RoundMismatch
         });
+    }
+    if !snapshot.local_held_rounds.is_empty() {
+        return Err(StartupReconcileError::HeldFenceConflict);
     }
     if latest.state != "aborted" || latest.handoff != "none" {
         return Err(StartupReconcileError::StateMismatch);
@@ -380,12 +461,7 @@ fn validate_history(
     view: &ExternalOperationView,
     snapshot: &StartupSnapshot,
 ) -> Result<(), StartupReconcileError> {
-    let latest_aborted = snapshot
-        .fences
-        .iter()
-        .rev()
-        .find(|fence| fence.state == "aborted");
-    match (view.last_aborted.as_ref(), latest_aborted) {
+    match (view.last_aborted.as_ref(), snapshot.latest_aborted.as_ref()) {
         (None, None) => Ok(()),
         (Some(binding), Some(fence)) => {
             if binding.installation_id != snapshot.installation_id {
