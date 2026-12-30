@@ -1827,8 +1827,7 @@ async fn task_edit_and_first_publication_serialize_under_journal_lock() {
         .expect("publication must wait for the task edit lock");
         tx.commit().await.unwrap();
     };
-    let result = async { fx.call("release.stage", publish_args).await };
-    let ((), result) = tokio::join!(conflict, result);
+    let ((), result) = tokio::join!(conflict, fx.call("release.stage", publish_args));
     assert_eq!(result.unwrap_err().code, ToolErrorCode::ReleaseConflict);
     let still = fx
         .ok("release.get", json!({"release_id":release["id"]}))
