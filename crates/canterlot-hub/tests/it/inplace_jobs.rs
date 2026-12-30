@@ -28,6 +28,8 @@ use uuid::Uuid;
 
 #[path = "inplace_jobs/delivery.rs"]
 mod delivery;
+#[path = "inplace_jobs/maintenance.rs"]
+mod maintenance;
 #[path = "inplace_jobs/reconnect.rs"]
 mod reconnect;
 
