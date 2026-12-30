@@ -249,6 +249,50 @@ async fn sweep_revalidates_the_waiter_deadline_under_the_row_lock() {
     assert_eq!(fx.job(id).await.delivery, None);
 }
 
+/// Подбор берёт допуск заказчика раньше строки задачи: иначе он держит строку и ждёт
+/// допуск, который встречная заявка/итог держит до строки. Держим допуск заказчика, пока
+/// подбор обязан стоять на нём, и проверяем, что строка ещё свободна.
+#[tokio::test]
+async fn sweep_takes_the_caller_admission_before_the_job_row() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let id = job_id(&fx.run("job").await);
+    let now = Utc::now();
+    sqlx::query(
+        "update jobs set delivery=null, waiter_instance=$2, waiter_deadline=$3 where id=$1",
+    )
+    .bind(id)
+    .bind(inplace_jobs::hub_instance())
+    .bind(now - chrono::TimeDelta::seconds(1))
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    fx.finished(fx.a, id, JobOutcome::Succeeded, Some(0)).await;
+    let mut holder = db::begin(&fx.pool).await.unwrap();
+    inplace_jobs::lock_admission(&mut holder, &[fx.conversation])
+        .await
+        .unwrap();
+    let holder_pid = locks::pid(&mut holder).await;
+    let sweep_pool = fx.pool.clone();
+    let sweep = tokio::spawn(async move { sweep::undelivered_sweep(&sweep_pool, now).await });
+    locks::waiting_behind(&fx.pool, holder_pid, 1).await;
+    let row_free =
+        sqlx::query_scalar::<_, Uuid>("select id from jobs where id=$1 for update nowait")
+            .bind(id)
+            .fetch_optional(&mut *holder)
+            .await;
+    holder.commit().await.unwrap();
+    assert_eq!(sweep.await.unwrap().unwrap(), 1);
+    assert!(
+        row_free.is_ok(),
+        "sweep took the job row before caller admission: {row_free:?}"
+    );
+    assert_eq!(fx.job(id).await.delivery.as_deref(), Some("message"));
+    assert_eq!(fx.messages(id).await, 1);
+    assert_eq!(sweep::undelivered_sweep(&fx.pool, now).await.unwrap(), 0);
+    assert_eq!(fx.messages(id).await, 1);
+}
+
 /// Наблюдение можно менять в повторе, исполнение — нет; изменённый env отклоняется без
 /// выдачи старого итога и без секрета в ошибке.
 #[tokio::test]
