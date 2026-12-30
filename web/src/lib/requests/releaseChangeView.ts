@@ -55,6 +55,17 @@ export interface ReleaseOutcome {
   note: string;
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const NIL_UUID = '00000000-0000-0000-0000-000000000000';
+
+function usableUuid(value: unknown): value is string {
+  return typeof value === 'string' && UUID_PATTERN.test(value) && value.toLowerCase() !== NIL_UUID;
+}
+
+function positiveSafeInteger(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 1;
+}
+
 function record(value: unknown): Record<string, unknown> {
   return value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -72,17 +83,17 @@ function memberOf(raw: unknown): ReleaseMember | null {
   if (item.acceptance !== undefined && item.acceptance !== null && typeof item.acceptance !== 'string') {
     return null;
   }
-  if (item.task_id !== undefined && item.task_id !== null && typeof item.task_id !== 'string') {
-    return null;
+  if (item.task_id !== undefined && item.task_id !== null) {
+    if (!usableUuid(item.task_id)) return null;
   }
   if (
     item.revision !== undefined &&
     item.revision !== null &&
-    (typeof item.revision !== 'number' || !Number.isFinite(item.revision) || item.revision < 1)
+    !positiveSafeInteger(item.revision)
   ) {
     return null;
   }
-  const taskId = typeof item.task_id === 'string' && item.task_id ? item.task_id : null;
+  const taskId = typeof item.task_id === 'string' ? item.task_id : null;
   const revision = typeof item.revision === 'number' ? item.revision : null;
   if ((taskId === null) !== (revision === null)) return null;
   return {
@@ -220,22 +231,31 @@ export function releaseChangeView(payload: unknown): ReleaseChangeView {
   const raw = record(payload) as ReleaseCardPayload;
   const operation =
     raw.operation === 'freeze' ? 'freeze' : raw.operation === 'change' ? 'change' : 'unknown';
+  const hasBefore = raw.before !== null && raw.before !== undefined;
   const after = promiseOf(raw.after);
-  const before = raw.before === null || raw.before === undefined ? null : promiseOf(raw.before);
+  const before = promiseOf(raw.before);
   let complete = false;
   let problem = '';
-  if (operation === 'unknown') {
+  if (!usableUuid(raw.release_id)) {
+    problem = 'В карточке нет корректного идентификатора выпуска.';
+  } else if (!positiveSafeInteger(raw.base_revision)) {
+    problem = 'В карточке нет корректной ревизии выпуска.';
+  } else if (operation === 'unknown') {
     problem = 'Неизвестный вид решения по выпуску.';
   } else if (!after) {
     problem = 'В карточке не удалось разобрать новое обещание выпуска.';
-  } else if (operation === 'change' && !before) {
+  } else if (operation === 'freeze') {
+    if (hasBefore) {
+      problem = 'Карточка фиксации содержит лишнее прежнее обещание.';
+    } else {
+      complete = true;
+    }
+  } else if (!hasBefore || !before) {
     problem = 'В карточке не удалось разобрать прежнее обещание выпуска.';
-  } else if (operation === 'freeze' && before) {
-    problem = 'Карточка фиксации содержит лишнее прежнее обещание.';
   } else {
     complete = true;
   }
-  const shownBefore = complete ? before : null;
+  const shownBefore = complete && operation === 'change' ? before : null;
   const shownAfter = complete ? after : null;
   const diff =
     complete && shownAfter
@@ -246,7 +266,7 @@ export function releaseChangeView(payload: unknown): ReleaseChangeView {
     title:
       operation === 'freeze' ? 'Зафиксировать выпуск' : operation === 'change' ? 'Изменить выпуск' : 'Выпуск',
     version: shownAfter?.version ?? '',
-    baseRevision: typeof raw.base_revision === 'number' ? raw.base_revision : null,
+    baseRevision: positiveSafeInteger(raw.base_revision) ? raw.base_revision : null,
     reason: text(raw.reason).trim(),
     before: shownBefore,
     after: shownAfter,
