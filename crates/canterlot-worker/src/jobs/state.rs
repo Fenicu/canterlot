@@ -7,7 +7,7 @@
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, File, OpenOptions},
-    io::{self, Write},
+    io::{self, Read as _, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
 };
@@ -164,6 +164,74 @@ pub fn write_json<T: Serialize>(path: &Path, value: &T) -> io::Result<()> {
 
 pub fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_slice(&fs::read(path).ok()?).ok()
+}
+
+/// Верхние границы файлов свидетельств для путей обслуживания. Спецификация несёт
+/// сериализованные команду/окружение/корни в пределах сообщения воркера, результат и
+/// отметка фактов малы, а файл личности процесса — несколько десятков байт.
+pub(crate) const MAX_SPEC_EVIDENCE_BYTES: u64 = 8 * 1024 * 1024;
+pub(crate) const MAX_RESULT_EVIDENCE_BYTES: u64 = 64 * 1024;
+pub(crate) const MAX_EMITTED_EVIDENCE_BYTES: u64 = 4 * 1024;
+pub(crate) const MAX_IDENTITY_EVIDENCE_BYTES: u64 = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct EvidenceInvalid;
+
+/// Читает обычный файл не длиннее `limit` байт: не идёт по ссылке, не открывает
+/// FIFO/каталоги, не выделяет память по заявленному размеру и ограничивает само
+/// чтение, даже если файл растёт во время чтения. `Ok(None)` — файла нет.
+pub(crate) fn read_bounded(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, EvidenceInvalid> {
+    let mut file = match OpenOptions::new()
+        .read(true)
+        .custom_flags((rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(EvidenceInvalid),
+    };
+    let metadata = file.metadata().map_err(|_| EvidenceInvalid)?;
+    if !metadata.file_type().is_file() || metadata.len() > limit {
+        return Err(EvidenceInvalid);
+    }
+    let mut bytes = Vec::new();
+    let mut limited = (&mut file).take(limit.saturating_add(1));
+    limited
+        .read_to_end(&mut bytes)
+        .map_err(|_| EvidenceInvalid)?;
+    if bytes.len() as u64 > limit {
+        return Err(EvidenceInvalid);
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn read_json_bounded<T: for<'de> Deserialize<'de>>(
+    path: &Path,
+    limit: u64,
+) -> Result<Option<T>, EvidenceInvalid> {
+    let Some(bytes) = read_bounded(path, limit)? else {
+        return Ok(None);
+    };
+    serde_json::from_slice(&bytes)
+        .map(Some)
+        .map_err(|_| EvidenceInvalid)
+}
+
+pub(crate) fn read_leader_bounded(dir: &Path) -> Result<Option<Leader>, EvidenceInvalid> {
+    let Some(bytes) = read_bounded(&dir.join(PID), MAX_IDENTITY_EVIDENCE_BYTES)? else {
+        return Ok(None);
+    };
+    let text = std::str::from_utf8(&bytes).map_err(|_| EvidenceInvalid)?;
+    let mut parts = text.split_whitespace();
+    let pid = parts
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or(EvidenceInvalid)?;
+    let start_ticks = parts
+        .next()
+        .and_then(|value| value.parse().ok())
+        .ok_or(EvidenceInvalid)?;
+    Ok(Some(Leader { pid, start_ticks }))
 }
 
 /// Метка без содержимого, созданная атомарно: повтор — не ошибка.

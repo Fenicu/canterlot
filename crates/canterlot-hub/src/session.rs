@@ -62,6 +62,9 @@ pub const CAPABILITY_SESSION_TOOLS_V1: &str = "session_tools_v1";
 pub const CAPABILITY_REMOTE_SPAWN_V1: &str = "remote_spawn_v1";
 /// Воркер выполняет команды оболочки на месте (`StartInPlaceJob`) и пишет факты задач.
 pub const CAPABILITY_JOBS_INPLACE_V1: &str = "jobs_inplace_v1";
+/// Управляющий барьер обслуживания: закрыть допуск, слить выданные попытки и
+/// подтвердить тишину с привязкой поколений и границы журнала.
+pub const CAPABILITY_JOB_QUIET_V1: &str = canterlot_proto::job_quiet::CAPABILITY_JOB_QUIET_V1;
 pub const CAPABILITY_SEND_NOW_V1: &str = "send_now_v1";
 /// Воркер проверяет ход и отметку прогресса охранного `interrupt` и отказывает при расхождении.
 pub const CAPABILITY_GUARDED_INTERRUPT_V1: &str = "guarded_interrupt_v1";
@@ -306,6 +309,8 @@ struct SessionEntry {
     report_scope_apply_token: u64,
     /// Последний живой снимок нативного каталога Go ровно для этого соединения.
     native_catalog: Option<NativeCatalogSnapshot>,
+    /// Живые доказательства `job_quiet_v1` этого соединения; в базу не пишутся.
+    quiet: crate::maintenance_quiet::QuietSessionState,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -2166,6 +2171,175 @@ impl Registry {
             .map(|entry| entry.capabilities.clone())
     }
 
+    pub(crate) fn set_quiet_session(
+        &self,
+        lease: &ControlLease,
+        hello: &Hello,
+        capabilities: &[String],
+    ) {
+        use crate::maintenance_quiet::CAPABILITY;
+        let negotiated = capabilities.iter().any(|cap| cap == CAPABILITY);
+        let announcement = if negotiated {
+            hello.job_quiet.clone()
+        } else {
+            None
+        };
+        let journal_id = if negotiated {
+            Uuid::parse_str(&hello.cj_journal_id).ok()
+        } else {
+            None
+        };
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&lease.machine_id).filter(|entry| {
+            entry.key == lease.key
+                && !entry.revoked.load(Ordering::Acquire)
+                && !entry.cancel.is_cancelled()
+        }) {
+            let connection_id = entry.info.connection_id;
+            entry.quiet.install(announcement, journal_id, connection_id);
+        }
+    }
+
+    pub(crate) fn quiet_peer(
+        &self,
+        machine_id: Uuid,
+    ) -> Result<crate::maintenance_quiet::QuietPeer, crate::maintenance_quiet::QuietPeerError> {
+        use crate::maintenance_quiet::{CAPABILITY, QuietPeerError};
+        let entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get(&machine_id) else {
+            return Err(QuietPeerError::NoSession);
+        };
+        if entry.revoked.load(Ordering::Acquire)
+            || entry.cancel.is_cancelled()
+            || entry.info.last_heartbeat.elapsed() >= self.timers.unavailable_after
+        {
+            return Err(QuietPeerError::NoSession);
+        }
+        if !entry.capabilities.iter().any(|cap| cap == CAPABILITY) {
+            return Err(QuietPeerError::CapabilityMissing);
+        }
+        entry.quiet.peer(entry.info.connection_id)
+    }
+
+    pub(crate) fn send_quiet_request(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        request: canterlot_proto::worker::v1::JobQuietRequest,
+    ) -> Result<
+        crate::maintenance_quiet::QuietReplyReceiver,
+        crate::maintenance_quiet::QuietSendError,
+    > {
+        use crate::maintenance_quiet::{CAPABILITY, QuietSendError};
+        let (waiter, receiver) = oneshot::channel();
+        let request_id = request.request_id.clone();
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&machine_id) else {
+            return Err(QuietSendError::NoSession);
+        };
+        if entry.info.connection_id != connection_id
+            || entry.revoked.load(Ordering::Acquire)
+            || entry.cancel.is_cancelled()
+            || entry.info.last_heartbeat.elapsed() >= self.timers.unavailable_after
+        {
+            return Err(QuietSendError::NoSession);
+        }
+        if !entry.capabilities.iter().any(|cap| cap == CAPABILITY) {
+            return Err(QuietSendError::CapabilityMissing);
+        }
+        entry.quiet.begin_request(request.clone(), waiter)?;
+        let frame = ControlDown {
+            msg: Some(canterlot_proto::worker::v1::control_down::Msg::JobQuietRequest(request)),
+        };
+        match entry.commands.try_send(frame) {
+            Ok(()) => Ok(receiver),
+            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
+                entry.quiet.cancel_request(&request_id);
+                Err(QuietSendError::Closed)
+            }
+            Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                entry.quiet.cancel_request(&request_id);
+                Err(QuietSendError::Full)
+            }
+        }
+    }
+
+    pub(crate) fn receive_quiet_reply(
+        &self,
+        lease: &ControlLease,
+        reply: &canterlot_proto::worker::v1::JobQuietReply,
+    ) -> bool {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        let Some(entry) = entries.get_mut(&lease.machine_id).filter(|entry| {
+            entry.key == lease.key
+                && !entry.revoked.load(Ordering::Acquire)
+                && !entry.cancel.is_cancelled()
+        }) else {
+            return false;
+        };
+        entry.quiet.receive_reply(reply)
+    }
+
+    pub(crate) fn cancel_quiet_request(
+        &self,
+        machine_id: Uuid,
+        connection_id: Uuid,
+        request_id: &str,
+    ) {
+        let mut entries = self.entries.lock().expect("session registry lock");
+        if let Some(entry) = entries.get_mut(&machine_id)
+            && entry.info.connection_id == connection_id
+            && !entry.revoked.load(Ordering::Acquire)
+            && !entry.cancel.is_cancelled()
+        {
+            entry.quiet.cancel_request(request_id);
+        }
+    }
+
+    /// Одна синхронная проверка всех участников под общим замком реестра:
+    /// текущее соединение, возможность, поколения и (для тишины) сохранённое
+    /// доказательство ещё живы. Возвращает первую машину, не прошедшую проверку.
+    pub(crate) fn quiet_members_current(
+        &self,
+        checks: &[crate::maintenance_quiet::QuietMemberCheck],
+        require_proof: bool,
+    ) -> Option<Uuid> {
+        use crate::maintenance_quiet::CAPABILITY;
+        let entries = self.entries.lock().expect("session registry lock");
+        for check in checks {
+            let Some(entry) = entries.get(&check.machine_id) else {
+                return Some(check.machine_id);
+            };
+            if entry.revoked.load(Ordering::Acquire)
+                || entry.cancel.is_cancelled()
+                || entry.info.last_heartbeat.elapsed() >= self.timers.unavailable_after
+                || entry.info.connection_id != check.connection_id
+                || !entry.capabilities.iter().any(|cap| cap == CAPABILITY)
+            {
+                return Some(check.machine_id);
+            }
+            let Ok(peer) = entry.quiet.peer(entry.info.connection_id) else {
+                return Some(check.machine_id);
+            };
+            if peer.connection_id != check.connection_id
+                || peer.journal_id != check.journal_id
+                || peer.process_generation != check.process_generation
+                || peer.lease_generation != check.lease_generation
+            {
+                return Some(check.machine_id);
+            }
+            if require_proof
+                && !check
+                    .reply
+                    .as_ref()
+                    .is_some_and(|reply| entry.quiet.proof_matches(reply))
+            {
+                return Some(check.machine_id);
+            }
+        }
+        None
+    }
+
     pub fn observe_clock(
         &self,
         machine_id: Uuid,
@@ -3925,6 +4099,7 @@ impl Registry {
             report_apply_active: BTreeSet::new(),
             report_scope_apply_token: 0,
             native_catalog: None,
+            quiet: Default::default(),
         };
         self.refresh(&mut entry);
         entries.insert(machine_id, entry);

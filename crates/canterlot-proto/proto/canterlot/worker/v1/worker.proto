@@ -54,6 +54,9 @@ message Hello {
   repeated JournalTruncation truncated = 14;
   // Только в Data: UUID из Accepted управляющего потока.
   optional string data_incarnation = 15;
+  // Только в Control и только при предложенной возможности `job_quiet_v1`:
+  // поколения процесса и аренды воркера для привязки запросов обслуживания.
+  optional JobQuietAnnouncement job_quiet = 16;
 }
 
 message JournalTruncation {
@@ -125,6 +128,106 @@ message DiagnosticAck {
   string connection_id = 1;
   uint64 seq = 2;
   bool accepted = 3;
+}
+
+// `job_quiet_v1`: необязательная возможность управляющего потока. Воркер
+// предлагает её в Hello и объявляет поколения процесса и аренды; хаб согласует её
+// только для Control и только при предложении воркера. Без согласия обеих сторон
+// новые кадры не отправляются и тишина не доказывается.
+message JobQuietAnnouncement {
+  string process_generation = 1;
+  string lease_generation = 2;
+}
+
+enum JobQuietAction {
+  JOB_QUIET_ACTION_UNSPECIFIED = 0;
+  JOB_QUIET_ACTION_BEGIN = 1;
+  JOB_QUIET_ACTION_STATUS = 2;
+  JOB_QUIET_ACTION_RELEASE = 3;
+}
+
+enum JobQuietFenceState {
+  JOB_QUIET_FENCE_STATE_UNSPECIFIED = 0;
+  JOB_QUIET_FENCE_STATE_OPEN = 1;
+  JOB_QUIET_FENCE_STATE_CLOSED = 2;
+  JOB_QUIET_FENCE_STATE_CORRUPT = 3;
+}
+
+enum JobQuietDrainState {
+  JOB_QUIET_DRAIN_STATE_UNSPECIFIED = 0;
+  JOB_QUIET_DRAIN_STATE_OPEN = 1;
+  JOB_QUIET_DRAIN_STATE_DRAINED = 2;
+  JOB_QUIET_DRAIN_STATE_PENDING = 3;
+  JOB_QUIET_DRAIN_STATE_UNKNOWN = 4;
+  JOB_QUIET_DRAIN_STATE_CORRUPT = 5;
+}
+
+message JobQuietRequest {
+  string request_id = 1;
+  string challenge = 2;
+  JobQuietAction action = 3;
+  string installation_id = 4;
+  string machine_id = 5;
+  string restore_generation = 6;
+  string operation_id = 7;
+  uint64 round = 8;
+  int64 admission_generation = 9;
+  string connection_id = 10;
+  string process_generation = 11;
+  string lease_generation = 12;
+  // Только для RELEASE: непустое доказательство `pre_handoff_abort:<hex>`.
+  string release_proof = 13;
+  // Точный отпечаток области обслуживания (32 байта hex), записываемый при BEGIN
+  // и сверяемый при STATUS, RELEASE и переподключении.
+  string scope_digest = 14;
+}
+
+message JobQuietOutstandingAttempt {
+  string job_id = 1;
+  uint32 attempt = 2;
+  string command_id = 3;
+  uint32 dispatch_attempt = 4;
+  string lease = 5;
+}
+
+message JobQuietReply {
+  string request_id = 1;
+  string challenge = 2;
+  string installation_id = 3;
+  string machine_id = 4;
+  string restore_generation = 5;
+  string operation_id = 6;
+  uint64 round = 7;
+  int64 admission_generation = 8;
+  string connection_id = 9;
+  string process_generation = 10;
+  string lease_generation = 11;
+  string fence_process_generation = 12;
+  string fence_lease_generation = 13;
+  JobQuietFenceState state = 14;
+  JobQuietDrainState drain = 15;
+  uint32 pending_jobs = 16;
+  uint32 unknown_jobs = 17;
+  uint32 pending_leases = 18;
+  uint32 pending_fallbacks = 19;
+  repeated JobQuietOutstandingAttempt outstanding = 20;
+  string cj_journal_id = 21;
+  uint64 cj_last_seq = 22;
+  uint64 cj_acknowledged_seq = 23;
+  uint32 cj_pending_batches = 24;
+  bool cj_dirty = 25;
+  bool cj_ready_batch = 26;
+  bool cj_store_ack_pending = 27;
+  uint32 pending_results = 28;
+  uint32 pending_fact_writes = 29;
+  uint32 pending_uploads = 30;
+  uint32 tracked_jobs = 31;
+  uint32 uploading_jobs = 32;
+  // Закрытый короткий код: ok, bad_request, bad_binding, proof_required,
+  // stale, not_closed, corrupt, io, busy, timeout, overflow.
+  string code = 33;
+  // Фактический отпечаток области, сохранённый запретом воркера.
+  string scope_digest = 34;
 }
 
 message ControlUp {
@@ -212,6 +315,9 @@ message ControlUp {
     GoNativeInputReadinessReply go_native_input_readiness_reply = 34;
     GoNativeInputReconcileReply go_native_input_reconcile_reply = 35;
     DiagnosticBatch diagnostic_batch = 36;
+    // Только при согласованной возможности `job_quiet_v1`: ответ на запрос
+    // обслуживания с привязкой поколений и границей журнала.
+    JobQuietReply job_quiet_reply = 37;
   }
 }
 
@@ -590,6 +696,9 @@ message ControlDown {
     GoNativeInputDelivery go_native_input_delivery = 32;
     GoNativeInputReconcileRequest go_native_input_reconcile_request = 33;
     DiagnosticAck diagnostic_ack = 34;
+    // Только при согласованной возможности `job_quiet_v1`: ограниченный запрос
+    // обслуживания к допуску воркера.
+    JobQuietRequest job_quiet_request = 35;
   }
 }
 

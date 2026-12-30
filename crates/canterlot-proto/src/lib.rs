@@ -54,6 +54,7 @@ pub mod go_native_input_readiness;
 pub mod go_native_input_reconcile;
 pub mod goals;
 pub mod harness;
+pub mod job_quiet;
 pub mod limits;
 pub mod release;
 pub mod requests;

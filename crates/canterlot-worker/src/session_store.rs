@@ -128,6 +128,10 @@ impl StoreThread {
     }
 
     /// Журнал управления вырос: сеансу пора собрать следующий пакет.
+    pub(crate) fn cj_last_seq(&self) -> u64 {
+        self.tail.last.load(Ordering::Acquire)
+    }
+
     pub(crate) fn cj_grown(&self) -> Arc<Notify> {
         self.cj_grown.clone()
     }

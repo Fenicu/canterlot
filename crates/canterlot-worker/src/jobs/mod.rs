@@ -562,6 +562,218 @@ impl JobManager {
     fn tracked_count(&self) -> usize {
         self.tracked.lock().expect("tracked lock").len()
     }
+
+    /// Строгий снимок для доказательства тишины. Вызывать только из
+    /// `spawn_blocking` после долговечного закрытия допуска: обход диска не должен
+    /// задерживать управляющий цикл, а любая ошибка чтения закрывает готовность.
+    pub(crate) fn quiet_scan_blocking(&self) -> QuietScan {
+        let tracked_jobs = u32::try_from(self.tracked_count()).unwrap_or(u32::MAX);
+        let uploading_jobs =
+            u32::try_from(self.uploading.lock().expect("uploading lock").len()).unwrap_or(u32::MAX);
+        let mut scan = scan_attempts_strict(&self.rt.data_dir);
+        scan.tracked_jobs = tracked_jobs;
+        scan.uploading_jobs = uploading_jobs;
+        scan
+    }
+}
+
+/// Итог обхода попыток перед доказательством тишины. Ошибка обхода закрывает готовность,
+/// а не превращается в пустой список.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuietScan {
+    pub scanned_ok: bool,
+    pub pending_results: u32,
+    pub pending_fact_writes: u32,
+    pub pending_uploads: u32,
+    pub tracked_jobs: u32,
+    pub uploading_jobs: u32,
+}
+
+const MAX_QUIET_SCAN_ATTEMPTS: usize = 4096;
+const MAX_QUIET_SCAN_ENTRIES: usize = 8192;
+
+fn scan_attempts_strict(data_dir: &Path) -> QuietScan {
+    let mut scan = QuietScan {
+        scanned_ok: true,
+        ..Default::default()
+    };
+    let root = jobs_root(data_dir);
+    match fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return scan,
+        Err(_) => {
+            scan.scanned_ok = false;
+            return scan;
+        }
+        Ok(meta) => {
+            if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                scan.scanned_ok = false;
+                return scan;
+            }
+        }
+    }
+    let mut entries_seen = 0usize;
+    let mut attempts_seen = 0usize;
+    let jobs = match fs::read_dir(&root) {
+        Ok(jobs) => jobs,
+        Err(_) => {
+            scan.scanned_ok = false;
+            return scan;
+        }
+    };
+    for job in jobs {
+        entries_seen += 1;
+        if entries_seen > MAX_QUIET_SCAN_ENTRIES {
+            scan.scanned_ok = false;
+            return scan;
+        }
+        let job = match job {
+            Ok(job) => job,
+            Err(_) => {
+                scan.scanned_ok = false;
+                return scan;
+            }
+        };
+        let Some(name) = job.file_name().to_str().map(str::to_owned) else {
+            scan.scanned_ok = false;
+            return scan;
+        };
+        let Some(job_id) = canonical_job_id(&name) else {
+            scan.scanned_ok = false;
+            return scan;
+        };
+        if name != job_id || !job.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            scan.scanned_ok = false;
+            return scan;
+        }
+        let Ok(dir_job) = Uuid::parse_str(&name) else {
+            scan.scanned_ok = false;
+            return scan;
+        };
+        let mut job_entries = 0usize;
+        let attempts = match fs::read_dir(job.path()) {
+            Ok(attempts) => attempts,
+            Err(_) => {
+                scan.scanned_ok = false;
+                return scan;
+            }
+        };
+        for attempt in attempts {
+            entries_seen += 1;
+            job_entries += 1;
+            if entries_seen > MAX_QUIET_SCAN_ENTRIES {
+                scan.scanned_ok = false;
+                return scan;
+            }
+            let attempt = match attempt {
+                Ok(attempt) => attempt,
+                Err(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            };
+            let Some(name) = attempt.file_name().to_str().map(str::to_owned) else {
+                scan.scanned_ok = false;
+                return scan;
+            };
+            let kind = match attempt.file_type() {
+                Ok(kind) => kind,
+                Err(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            };
+            if !kind.is_dir() {
+                let allowed_cancel = kind.is_file()
+                    && name
+                        .strip_prefix("cancel.")
+                        .and_then(|raw| raw.parse::<u32>().ok())
+                        .is_some_and(|number| number > 0 && format!("cancel.{number}") == name);
+                if !allowed_cancel {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+                continue;
+            }
+            let Ok(attempt_number) = name.parse::<u32>() else {
+                scan.scanned_ok = false;
+                return scan;
+            };
+            if attempt_number == 0 || attempt_number.to_string() != name {
+                scan.scanned_ok = false;
+                return scan;
+            }
+            attempts_seen += 1;
+            if attempts_seen > MAX_QUIET_SCAN_ATTEMPTS {
+                scan.scanned_ok = false;
+                return scan;
+            }
+            let dir = attempt.path();
+            let spec = match state::read_json_bounded::<Spec>(
+                &dir.join(state::SPEC),
+                state::MAX_SPEC_EVIDENCE_BYTES,
+            ) {
+                Ok(Some(spec)) => spec,
+                _ => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            };
+            let Some(issued) = crate::admission::issued_from_spec(&spec) else {
+                scan.scanned_ok = false;
+                return scan;
+            };
+            if issued.job_id != dir_job || issued.attempt != attempt_number {
+                scan.scanned_ok = false;
+                return scan;
+            }
+            let finished = match state::read_json_bounded::<Finished>(
+                &dir.join(state::RESULT),
+                state::MAX_RESULT_EVIDENCE_BYTES,
+            ) {
+                Ok(finished) => finished,
+                Err(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            };
+            if finished.is_none() {
+                scan.pending_results = scan.pending_results.saturating_add(1);
+                continue;
+            }
+            match state::read_json_bounded::<Emitted>(
+                &dir.join(state::EMITTED),
+                state::MAX_EMITTED_EVIDENCE_BYTES,
+            ) {
+                Ok(Some(emitted)) if emitted.finished => {}
+                Ok(_) => {
+                    scan.pending_fact_writes = scan.pending_fact_writes.saturating_add(1);
+                }
+                Err(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            }
+            match fs::symlink_metadata(dir.join(state::UPLOADED)) {
+                Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    scan.pending_uploads = scan.pending_uploads.saturating_add(1);
+                }
+                Err(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            }
+        }
+        if job_entries == 0 {
+            scan.scanned_ok = false;
+            return scan;
+        }
+    }
+    scan
 }
 
 fn claimed_matches(

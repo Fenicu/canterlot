@@ -1,0 +1,1014 @@
+//! Живой барьер тишины обслуживания: `job_quiet_v1` на Control, память доказательств
+//! только в живом сеансе и проверка границы журнала и фактов задач в PostgreSQL.
+//!
+//! Модуль не выдаёт разрешение на передачу или установщик: он лишь возвращает
+//! типизированный [`VerifiedQuiet`] для следующего координатора и закрывается при
+//! любом расхождении состава, поколений, соединения или незавершённых записях.
+
+use std::time::Duration;
+
+use canterlot_proto::{
+    job_quiet::{self, CODE_OK},
+    worker::v1::{
+        JobQuietAction, JobQuietDrainState, JobQuietFenceState, JobQuietReply, JobQuietRequest,
+    },
+};
+use sqlx::{PgConnection, PgPool};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+use crate::{
+    maintenance::{self, HandoffState, MaintenanceError, MaintenanceOwner, MaintenanceState},
+    session::Registry,
+};
+
+pub use canterlot_proto::job_quiet::CAPABILITY_JOB_QUIET_V1 as CAPABILITY;
+const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const READ_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
+
+/// Приватное живое свидетельство соединения: объявление поколений из Hello и
+/// текущая граница журнала. Хранится только в памяти записи реестра.
+pub(crate) type QuietReplyWaiter = oneshot::Sender<Result<JobQuietReply, &'static str>>;
+pub(crate) type QuietReplyReceiver = oneshot::Receiver<Result<JobQuietReply, &'static str>>;
+
+#[derive(Default)]
+pub(crate) struct QuietSessionState {
+    announcement: Option<canterlot_proto::worker::v1::JobQuietAnnouncement>,
+    journal_id: Option<Uuid>,
+    connection_id: Option<Uuid>,
+    pending: Option<PendingQuiet>,
+    proof: Option<JobQuietReply>,
+}
+
+struct PendingQuiet {
+    request: JobQuietRequest,
+    waiter: QuietReplyWaiter,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct QuietPeer {
+    pub connection_id: Uuid,
+    pub journal_id: Uuid,
+    pub process_generation: String,
+    pub lease_generation: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct QuietMemberCheck {
+    pub machine_id: Uuid,
+    pub connection_id: Uuid,
+    pub process_generation: String,
+    pub lease_generation: String,
+    pub journal_id: Uuid,
+    pub reply: Option<JobQuietReply>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuietPeerError {
+    NoSession,
+    CapabilityMissing,
+    MissingAnnouncement,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QuietSendError {
+    NoSession,
+    CapabilityMissing,
+    MissingAnnouncement,
+    Busy,
+    Closed,
+    Full,
+}
+
+impl QuietSessionState {
+    pub(crate) fn install(
+        &mut self,
+        announcement: Option<canterlot_proto::worker::v1::JobQuietAnnouncement>,
+        journal_id: Option<Uuid>,
+        connection_id: Uuid,
+    ) {
+        *self = Self {
+            announcement,
+            journal_id,
+            connection_id: Some(connection_id),
+            pending: None,
+            proof: None,
+        };
+    }
+
+    pub(crate) fn peer(&self, connection_id: Uuid) -> Result<QuietPeer, QuietPeerError> {
+        if self.connection_id != Some(connection_id) {
+            return Err(QuietPeerError::NoSession);
+        }
+        let Some(announcement) = &self.announcement else {
+            return Err(QuietPeerError::MissingAnnouncement);
+        };
+        let Some(journal_id) = self.journal_id else {
+            return Err(QuietPeerError::MissingAnnouncement);
+        };
+        Ok(QuietPeer {
+            connection_id,
+            journal_id,
+            process_generation: announcement.process_generation.clone(),
+            lease_generation: announcement.lease_generation.clone(),
+        })
+    }
+
+    pub(crate) fn begin_request(
+        &mut self,
+        request: JobQuietRequest,
+        waiter: QuietReplyWaiter,
+    ) -> Result<(), QuietSendError> {
+        if self.pending.is_some() {
+            return Err(QuietSendError::Busy);
+        }
+        if self.announcement.is_none() || self.journal_id.is_none() || self.connection_id.is_none()
+        {
+            return Err(QuietSendError::MissingAnnouncement);
+        }
+        self.proof = None;
+        self.pending = Some(PendingQuiet { request, waiter });
+        Ok(())
+    }
+
+    pub(crate) fn cancel_request(&mut self, request_id: &str) {
+        if self
+            .pending
+            .as_ref()
+            .is_some_and(|pending| pending.request.request_id == request_id)
+        {
+            self.pending = None;
+        }
+        if self
+            .proof
+            .as_ref()
+            .is_some_and(|proof| proof.request_id == request_id)
+        {
+            self.proof = None;
+        }
+    }
+
+    pub(crate) fn receive_reply(&mut self, reply: &JobQuietReply) -> bool {
+        let Some(pending) = self.pending.take() else {
+            // Поздний ответ без ожидающего запроса не становится доказательством.
+            self.proof = None;
+            return false;
+        };
+        let request = &pending.request;
+        let binding_matches = request.request_id == reply.request_id
+            && request.challenge == reply.challenge
+            && request.installation_id == reply.installation_id
+            && request.machine_id == reply.machine_id
+            && request.restore_generation == reply.restore_generation
+            && request.operation_id == reply.operation_id
+            && request.round == reply.round
+            && request.admission_generation == reply.admission_generation
+            && request.connection_id == reply.connection_id
+            && request.process_generation == reply.process_generation
+            && request.lease_generation == reply.lease_generation
+            && request.scope_digest == reply.scope_digest
+            && self.connection_id == Some(reply.connection_id.parse().unwrap_or_default());
+        if !binding_matches {
+            self.proof = None;
+            let _ = pending.waiter.send(Err("binding_mismatch"));
+            return false;
+        }
+        if reply.code != CODE_OK {
+            self.proof = None;
+            let _ = pending.waiter.send(Ok(reply.clone()));
+            return true;
+        }
+        let ready = quiet_reply_is_ready(reply);
+        let delivered = pending.waiter.send(Ok(reply.clone())).is_ok();
+        if ready && delivered {
+            self.proof = Some(reply.clone());
+        } else {
+            self.proof = None;
+        }
+        true
+    }
+
+    pub(crate) fn proof_matches(&self, reply: &JobQuietReply) -> bool {
+        self.proof.as_ref() == Some(reply)
+            && self.announcement.as_ref().is_some_and(|announcement| {
+                announcement.process_generation == reply.process_generation
+                    && announcement.lease_generation == reply.lease_generation
+            })
+            && self
+                .journal_id
+                .is_some_and(|journal| journal.to_string() == reply.cj_journal_id)
+    }
+}
+
+fn quiet_reply_is_ready(reply: &JobQuietReply) -> bool {
+    reply.code == CODE_OK
+        && reply.state == JobQuietFenceState::Closed as i32
+        && reply.drain == JobQuietDrainState::Drained as i32
+        && reply.pending_jobs == 0
+        && reply.unknown_jobs == 0
+        && reply.pending_leases == 0
+        && reply.pending_fallbacks == 0
+        && reply.outstanding.is_empty()
+        && reply.cj_pending_batches == 0
+        && !reply.cj_dirty
+        && !reply.cj_ready_batch
+        && !reply.cj_store_ack_pending
+        && reply.cj_acknowledged_seq == reply.cj_last_seq
+        && reply.pending_results == 0
+        && reply.pending_fact_writes == 0
+        && reply.pending_uploads == 0
+        && reply.tracked_jobs == 0
+        && reply.uploading_jobs == 0
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum QuietBlocker {
+    NoActiveFence,
+    FenceNotHeld,
+    HandoffUnknown,
+    NotAborted,
+    ScopeChanged {
+        reason: String,
+    },
+    UnresolvedAttempts {
+        count: usize,
+    },
+    PendingStarts {
+        count: usize,
+    },
+    MissingCapability {
+        machine_id: Uuid,
+    },
+    MissingSession {
+        machine_id: Uuid,
+    },
+    MissingAnnouncement {
+        machine_id: Uuid,
+    },
+    RequestFailed {
+        machine_id: Uuid,
+        reason: &'static str,
+    },
+    WorkerReplyRejected {
+        machine_id: Uuid,
+        reason: &'static str,
+    },
+    WorkerNotQuiet {
+        machine_id: Uuid,
+        reason: &'static str,
+    },
+    GenerationMismatch {
+        machine_id: Uuid,
+    },
+    JournalNotCommitted {
+        machine_id: Uuid,
+        local: u64,
+        committed: Option<u64>,
+    },
+    JournalStopped {
+        machine_id: Uuid,
+    },
+    JournalInvalid {
+        machine_id: Uuid,
+    },
+    JournalNotCurrent {
+        machine_id: Uuid,
+    },
+    EvidenceChanged {
+        machine_id: Uuid,
+    },
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifiedQuietMember {
+    pub machine_id: Uuid,
+    pub admission_generation: i64,
+    pub reply: JobQuietReply,
+}
+
+/// Живое доказательство тишины ровно этого раунда. Создаётся только проверкой
+/// текущих ответов и базы; не хранится в PostgreSQL.
+#[derive(Clone, Debug, PartialEq)]
+pub struct VerifiedQuiet {
+    owner: MaintenanceOwner,
+    restore_generation: Uuid,
+    scope_digest: Vec<u8>,
+    members: Vec<VerifiedQuietMember>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuietReadiness {
+    pub ready: bool,
+    pub blockers: Vec<QuietBlocker>,
+    pub token: Option<VerifiedQuiet>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct QuietRelease {
+    pub released: bool,
+    pub blockers: Vec<QuietBlocker>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct QuietExpectation {
+    machine_id: Uuid,
+    connection_id: Uuid,
+    process_generation: String,
+    lease_generation: String,
+    journal_id: Uuid,
+    reply: JobQuietReply,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct QuietBoundary {
+    owner: MaintenanceOwner,
+    restore_generation: Uuid,
+    scope_digest: Vec<u8>,
+    members: Vec<(Uuid, i64)>,
+    expectations: Vec<QuietExpectation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundaryPurpose {
+    HeldQuiet,
+    Release,
+}
+
+fn owner_matches(view: &maintenance::MaintenanceView, owner: &MaintenanceOwner) -> bool {
+    view.owner.installation_id == owner.installation_id
+        && view.owner.operation_id == owner.operation_id
+        && view.owner.round == owner.round
+        && view.owner.coordinator_id == owner.coordinator_id
+        && view.owner.coordinator_generation == owner.coordinator_generation
+        && view.owner.carrier_id == owner.carrier_id
+}
+
+fn boundary_view_blockers(
+    view: &maintenance::MaintenanceView,
+    boundary: &QuietBoundary,
+    purpose: BoundaryPurpose,
+) -> Vec<QuietBlocker> {
+    let mut blockers = Vec::new();
+    if !owner_matches(view, &boundary.owner) {
+        blockers.push(QuietBlocker::ScopeChanged {
+            reason: "owner_mismatch".into(),
+        });
+    }
+    if view.scope_changed {
+        blockers.push(QuietBlocker::ScopeChanged {
+            reason: view
+                .scope_reason
+                .clone()
+                .unwrap_or_else(|| "membership_changed".into()),
+        });
+    }
+    if view.restore_generation != boundary.restore_generation {
+        blockers.push(QuietBlocker::ScopeChanged {
+            reason: "restore_generation_changed".into(),
+        });
+    }
+    if view.scope_digest != boundary.scope_digest {
+        blockers.push(QuietBlocker::ScopeChanged {
+            reason: "scope_digest_changed".into(),
+        });
+    }
+    match purpose {
+        BoundaryPurpose::HeldQuiet => {
+            if view.state != MaintenanceState::Held {
+                blockers.push(QuietBlocker::FenceNotHeld);
+            }
+            if view.handoff != HandoffState::None {
+                blockers.push(QuietBlocker::HandoffUnknown);
+            }
+            if view.unresolved_attempts > 0 {
+                blockers.push(QuietBlocker::UnresolvedAttempts {
+                    count: view.unresolved_attempts,
+                });
+            }
+            if view.pending_undelivered_starts > 0 {
+                blockers.push(QuietBlocker::PendingStarts {
+                    count: view.pending_undelivered_starts,
+                });
+            }
+        }
+        BoundaryPurpose::Release => {
+            if view.handoff != HandoffState::None {
+                blockers.push(QuietBlocker::HandoffUnknown);
+            }
+            if view.state != MaintenanceState::Aborted {
+                blockers.push(QuietBlocker::NotAborted);
+            }
+        }
+    }
+    let mut members = view.members.clone();
+    members.sort_by_key(|member| member.machine_id);
+    let expected: Vec<(Uuid, i64)> = members
+        .iter()
+        .map(|member| (member.machine_id, member.admission_generation))
+        .collect();
+    if expected != boundary.members {
+        blockers.push(QuietBlocker::ScopeChanged {
+            reason: "membership_changed".into(),
+        });
+    }
+    blockers
+}
+
+fn reply_matches_boundary(
+    reply: &JobQuietReply,
+    expectation: &QuietExpectation,
+    boundary: &QuietBoundary,
+) -> bool {
+    let scope_hex = job_quiet::scope_digest_hex(&boundary.scope_digest);
+    let admission_generation = boundary
+        .members
+        .iter()
+        .find(|(machine_id, _)| *machine_id == expectation.machine_id)
+        .map(|(_, generation)| *generation);
+    admission_generation == Some(reply.admission_generation)
+        && reply.installation_id == boundary.owner.installation_id.to_string()
+        && reply.machine_id == expectation.machine_id.to_string()
+        && reply.restore_generation == boundary.restore_generation.to_string()
+        && reply.operation_id == boundary.owner.operation_id.to_string()
+        && reply.round == u64::try_from(boundary.owner.round).unwrap_or(0)
+        && reply.scope_digest == scope_hex
+        && reply.connection_id == expectation.connection_id.to_string()
+        && reply.process_generation == expectation.process_generation
+        && reply.lease_generation == expectation.lease_generation
+        && reply.cj_journal_id == expectation.journal_id.to_string()
+}
+
+async fn journal_boundary(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    journal_id: Uuid,
+    expected_seq: u64,
+) -> Result<Option<QuietBlocker>, sqlx::Error> {
+    let current_journal: Option<Uuid> =
+        sqlx::query_scalar("select cj_journal_id from machines where id=$1")
+            .bind(machine_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if current_journal != Some(journal_id) {
+        return Ok(Some(QuietBlocker::JournalNotCurrent { machine_id }));
+    }
+    let duplicate_current: bool = sqlx::query_scalar(
+        "select exists(select 1 from machines where id<>$1 and cj_journal_id=$2)",
+    )
+    .bind(machine_id)
+    .bind(journal_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if duplicate_current {
+        return Ok(Some(QuietBlocker::JournalNotCurrent { machine_id }));
+    }
+    let stopped: bool =
+        sqlx::query_scalar("select exists(select 1 from journal_stops where journal_id=$1)")
+            .bind(journal_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if stopped {
+        return Ok(Some(QuietBlocker::JournalStopped { machine_id }));
+    }
+    let row: Option<(Uuid, String, i64, bool, bool)> = sqlx::query_as(
+        "select machine_id, kind, committed_seq, discarded, closed
+           from journal_cursors
+          where journal_id=$1",
+    )
+    .bind(journal_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let committed = match row {
+        Some((owner, kind, seq, discarded, closed)) => {
+            if owner != machine_id {
+                return Ok(Some(QuietBlocker::JournalNotCurrent { machine_id }));
+            }
+            if kind != "cj" || discarded || closed || seq < 0 {
+                return Ok(Some(QuietBlocker::JournalInvalid { machine_id }));
+            }
+            let Ok(seq) = u64::try_from(seq) else {
+                return Ok(Some(QuietBlocker::JournalInvalid { machine_id }));
+            };
+            Some(seq)
+        }
+        None => (expected_seq == 0).then_some(0),
+    };
+    if committed != Some(expected_seq) {
+        return Ok(Some(QuietBlocker::JournalNotCommitted {
+            machine_id,
+            local: expected_seq,
+            committed,
+        }));
+    }
+    Ok(None)
+}
+
+async fn load_view(
+    pool: &PgPool,
+) -> Result<Option<maintenance::MaintenanceView>, MaintenanceError> {
+    let mut tx = crate::db::begin_with(pool, READ_SNAPSHOT)
+        .await
+        .map_err(MaintenanceError::Db)?;
+    let view = maintenance::inspect_in_tx(&mut tx).await;
+    match view {
+        Ok(view) => {
+            tx.commit().await.map_err(MaintenanceError::Db)?;
+            Ok(view)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(MaintenanceError::Db(error))
+        }
+    }
+}
+
+async fn validate_boundary_snapshot(
+    pool: &PgPool,
+    boundary: &QuietBoundary,
+    purpose: BoundaryPurpose,
+) -> Result<Vec<QuietBlocker>, MaintenanceError> {
+    let mut tx = crate::db::begin_with(pool, READ_SNAPSHOT)
+        .await
+        .map_err(MaintenanceError::Db)?;
+    let result: Result<Vec<QuietBlocker>, MaintenanceError> = async {
+        let Some(view) = maintenance::inspect_in_tx(&mut tx)
+            .await
+            .map_err(MaintenanceError::Db)?
+        else {
+            return Ok(vec![QuietBlocker::NoActiveFence]);
+        };
+        let mut blockers = boundary_view_blockers(&view, boundary, purpose);
+        if !blockers.is_empty() {
+            return Ok(blockers);
+        }
+        for expectation in &boundary.expectations {
+            let reply = &expectation.reply;
+            if !reply_matches_boundary(reply, expectation, boundary) {
+                blockers.push(QuietBlocker::EvidenceChanged {
+                    machine_id: expectation.machine_id,
+                });
+                continue;
+            }
+            if purpose == BoundaryPurpose::HeldQuiet {
+                if reply.fence_process_generation != reply.process_generation
+                    || reply.fence_lease_generation != reply.lease_generation
+                {
+                    blockers.push(QuietBlocker::GenerationMismatch {
+                        machine_id: expectation.machine_id,
+                    });
+                    continue;
+                }
+                if reply.code != CODE_OK {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "error_code",
+                    });
+                    continue;
+                }
+                if reply.state != JobQuietFenceState::Closed as i32 {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "not_closed",
+                    });
+                    continue;
+                }
+                if reply.drain != JobQuietDrainState::Drained as i32 {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "not_drained",
+                    });
+                    continue;
+                }
+                if !quiet_reply_is_ready(reply) {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "pending_evidence",
+                    });
+                    continue;
+                }
+                if let Some(blocker) = journal_boundary(
+                    &mut tx,
+                    expectation.machine_id,
+                    expectation.journal_id,
+                    reply.cj_last_seq,
+                )
+                .await
+                .map_err(MaintenanceError::Db)?
+                {
+                    blockers.push(blocker);
+                }
+            } else if reply.code != CODE_OK || reply.state != JobQuietFenceState::Open as i32 {
+                blockers.push(QuietBlocker::WorkerNotQuiet {
+                    machine_id: expectation.machine_id,
+                    reason: "not_released",
+                });
+            }
+        }
+        Ok(blockers)
+    }
+    .await;
+    match result {
+        Ok(blockers) => {
+            tx.commit().await.map_err(MaintenanceError::Db)?;
+            Ok(blockers)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
+}
+
+async fn validate_boundary(
+    pool: &PgPool,
+    registry: &Registry,
+    boundary: &QuietBoundary,
+    purpose: BoundaryPurpose,
+) -> Result<Vec<QuietBlocker>, MaintenanceError> {
+    let blockers = validate_boundary_snapshot(pool, boundary, purpose).await?;
+    if !blockers.is_empty() {
+        return Ok(blockers);
+    }
+    // Свежая финальная сверка после чтения журналов: изменения запрета или
+    // журналов во время проверки не маскируются старым снимком.
+    let blockers = validate_boundary_snapshot(pool, boundary, purpose).await?;
+    if !blockers.is_empty() {
+        return Ok(blockers);
+    }
+    let checks: Vec<QuietMemberCheck> = boundary
+        .expectations
+        .iter()
+        .map(|expectation| QuietMemberCheck {
+            machine_id: expectation.machine_id,
+            connection_id: expectation.connection_id,
+            process_generation: expectation.process_generation.clone(),
+            lease_generation: expectation.lease_generation.clone(),
+            journal_id: expectation.journal_id,
+            reply: (purpose == BoundaryPurpose::HeldQuiet).then(|| expectation.reply.clone()),
+        })
+        .collect();
+    // Последняя проверка всех участников — один синхронный захват реестра без
+    // последующих await: обрыв, замена или новая попытка уже не проскочат.
+    if let Some(machine_id) =
+        registry.quiet_members_current(&checks, purpose == BoundaryPurpose::HeldQuiet)
+    {
+        return Ok(vec![QuietBlocker::EvidenceChanged { machine_id }]);
+    }
+    Ok(Vec::new())
+}
+
+struct ProbeGuard {
+    registry: Registry,
+    touched: Vec<(Uuid, Uuid, String)>,
+    armed: bool,
+}
+
+impl ProbeGuard {
+    fn new(registry: &Registry) -> Self {
+        Self {
+            registry: registry.clone(),
+            touched: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn track(&mut self, machine_id: Uuid, connection_id: Uuid, request_id: String) {
+        self.touched.push((machine_id, connection_id, request_id));
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.touched.clear();
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for (machine_id, connection_id, request_id) in &self.touched {
+            self.registry
+                .cancel_quiet_request(*machine_id, *connection_id, request_id);
+        }
+    }
+}
+
+async fn probe(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+    action: JobQuietAction,
+) -> Result<QuietReadiness, MaintenanceError> {
+    let Some(view) = load_view(pool).await? else {
+        return Ok(QuietReadiness {
+            ready: false,
+            blockers: vec![QuietBlocker::NoActiveFence],
+            token: None,
+        });
+    };
+    let purpose = if action == JobQuietAction::Release {
+        BoundaryPurpose::Release
+    } else {
+        BoundaryPurpose::HeldQuiet
+    };
+    let members: Vec<(Uuid, i64)> = {
+        let mut sorted = view.members.clone();
+        sorted.sort_by_key(|member| member.machine_id);
+        sorted
+            .iter()
+            .map(|member| (member.machine_id, member.admission_generation))
+            .collect()
+    };
+    let initial_boundary = QuietBoundary {
+        owner: (*owner).clone(),
+        restore_generation: view.restore_generation,
+        scope_digest: view.scope_digest.clone(),
+        members: members.clone(),
+        expectations: Vec::new(),
+    };
+    let mut blockers = boundary_view_blockers(&view, &initial_boundary, purpose);
+    let begin_with_work_only = action == JobQuietAction::Begin
+        && !blockers.is_empty()
+        && blockers.iter().all(|blocker| {
+            matches!(
+                blocker,
+                QuietBlocker::UnresolvedAttempts { .. } | QuietBlocker::PendingStarts { .. }
+            )
+        });
+    if !blockers.is_empty() && !begin_with_work_only {
+        return Ok(QuietReadiness {
+            ready: false,
+            blockers,
+            token: None,
+        });
+    }
+    let scope_hex = job_quiet::scope_digest_hex(&view.scope_digest);
+    let mut members_sorted = view.members.clone();
+    members_sorted.sort_by_key(|member| member.machine_id);
+    let mut evidence = Vec::new();
+    let mut guard = ProbeGuard::new(registry);
+    for member in &members_sorted {
+        let peer = match registry.quiet_peer(member.machine_id) {
+            Ok(peer) => peer,
+            Err(QuietPeerError::NoSession) => {
+                blockers.push(QuietBlocker::MissingSession {
+                    machine_id: member.machine_id,
+                });
+                continue;
+            }
+            Err(QuietPeerError::CapabilityMissing) => {
+                blockers.push(QuietBlocker::MissingCapability {
+                    machine_id: member.machine_id,
+                });
+                continue;
+            }
+            Err(QuietPeerError::MissingAnnouncement) => {
+                blockers.push(QuietBlocker::MissingAnnouncement {
+                    machine_id: member.machine_id,
+                });
+                continue;
+            }
+        };
+        let request = JobQuietRequest {
+            request_id: Uuid::now_v7().to_string(),
+            challenge: Uuid::now_v7().to_string(),
+            action: action as i32,
+            installation_id: view.owner.installation_id.to_string(),
+            machine_id: member.machine_id.to_string(),
+            restore_generation: view.restore_generation.to_string(),
+            operation_id: view.owner.operation_id.to_string(),
+            round: u64::try_from(view.owner.round).unwrap_or(0),
+            admission_generation: member.admission_generation,
+            connection_id: peer.connection_id.to_string(),
+            process_generation: peer.process_generation.clone(),
+            lease_generation: peer.lease_generation.clone(),
+            release_proof: if action == JobQuietAction::Release {
+                job_quiet::release_proof(&view.scope_digest)
+            } else {
+                String::new()
+            },
+            scope_digest: scope_hex.clone(),
+        };
+        let receiver = match registry.send_quiet_request(
+            member.machine_id,
+            peer.connection_id,
+            request.clone(),
+        ) {
+            Ok(receiver) => receiver,
+            Err(QuietSendError::NoSession) => {
+                blockers.push(QuietBlocker::MissingSession {
+                    machine_id: member.machine_id,
+                });
+                continue;
+            }
+            Err(QuietSendError::CapabilityMissing) => {
+                blockers.push(QuietBlocker::MissingCapability {
+                    machine_id: member.machine_id,
+                });
+                continue;
+            }
+            Err(QuietSendError::MissingAnnouncement) => {
+                blockers.push(QuietBlocker::MissingAnnouncement {
+                    machine_id: member.machine_id,
+                });
+                continue;
+            }
+            Err(QuietSendError::Busy | QuietSendError::Closed | QuietSendError::Full) => {
+                blockers.push(QuietBlocker::RequestFailed {
+                    machine_id: member.machine_id,
+                    reason: "unavailable",
+                });
+                continue;
+            }
+        };
+        guard.track(
+            member.machine_id,
+            peer.connection_id,
+            request.request_id.clone(),
+        );
+        let reply = tokio::time::timeout(REPLY_TIMEOUT, receiver).await;
+        let reply = match reply {
+            Ok(Ok(Ok(reply))) => reply,
+            Ok(Ok(Err(reason))) => {
+                blockers.push(QuietBlocker::WorkerReplyRejected {
+                    machine_id: member.machine_id,
+                    reason,
+                });
+                continue;
+            }
+            Ok(Err(_)) => {
+                blockers.push(QuietBlocker::RequestFailed {
+                    machine_id: member.machine_id,
+                    reason: "disconnected",
+                });
+                continue;
+            }
+            Err(_) => {
+                registry.cancel_quiet_request(
+                    member.machine_id,
+                    peer.connection_id,
+                    &request.request_id,
+                );
+                blockers.push(QuietBlocker::RequestFailed {
+                    machine_id: member.machine_id,
+                    reason: "timeout",
+                });
+                continue;
+            }
+        };
+        if !job_quiet::valid_reply(&reply) {
+            blockers.push(QuietBlocker::WorkerReplyRejected {
+                machine_id: member.machine_id,
+                reason: "malformed",
+            });
+            continue;
+        }
+        let binding = reply.request_id == request.request_id
+            && reply.challenge == request.challenge
+            && reply.installation_id == request.installation_id
+            && reply.machine_id == request.machine_id
+            && reply.restore_generation == request.restore_generation
+            && reply.operation_id == request.operation_id
+            && reply.round == request.round
+            && reply.admission_generation == request.admission_generation
+            && reply.connection_id == request.connection_id
+            && reply.process_generation == request.process_generation
+            && reply.lease_generation == request.lease_generation
+            && reply.scope_digest == request.scope_digest
+            && reply.cj_journal_id == peer.journal_id.to_string();
+        if !binding {
+            blockers.push(QuietBlocker::WorkerReplyRejected {
+                machine_id: member.machine_id,
+                reason: "binding_mismatch",
+            });
+            continue;
+        }
+        evidence.push(QuietExpectation {
+            machine_id: member.machine_id,
+            connection_id: peer.connection_id,
+            process_generation: peer.process_generation.clone(),
+            lease_generation: peer.lease_generation.clone(),
+            journal_id: peer.journal_id,
+            reply,
+        });
+    }
+    if !blockers.is_empty() {
+        return Ok(QuietReadiness {
+            ready: false,
+            blockers,
+            token: None,
+        });
+    }
+    let boundary = QuietBoundary {
+        owner: (*owner).clone(),
+        restore_generation: view.restore_generation,
+        scope_digest: view.scope_digest.clone(),
+        members,
+        expectations: evidence,
+    };
+    blockers = validate_boundary(pool, registry, &boundary, purpose).await?;
+    if !blockers.is_empty() {
+        return Ok(QuietReadiness {
+            ready: false,
+            blockers,
+            token: None,
+        });
+    }
+    if action == JobQuietAction::Release {
+        guard.disarm();
+        return Ok(QuietReadiness {
+            ready: true,
+            blockers: Vec::new(),
+            token: None,
+        });
+    }
+    let token = VerifiedQuiet {
+        owner: (*owner).clone(),
+        restore_generation: view.restore_generation,
+        scope_digest: view.scope_digest,
+        members: boundary
+            .expectations
+            .iter()
+            .map(|expectation| VerifiedQuietMember {
+                machine_id: expectation.machine_id,
+                admission_generation: expectation.reply.admission_generation,
+                reply: expectation.reply.clone(),
+            })
+            .collect(),
+    };
+    guard.disarm();
+    Ok(QuietReadiness {
+        ready: true,
+        blockers: Vec::new(),
+        token: Some(token),
+    })
+}
+
+/// Закрыть допуск всех участников точного состава и получить живое доказательство.
+pub async fn begin_worker_quiet(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+) -> Result<QuietReadiness, MaintenanceError> {
+    probe(pool, registry, owner, JobQuietAction::Begin).await
+}
+
+/// Свежий запрос состояния без изменения запрета; готовность считается только по
+/// закрытому и слитому ответу с совпавшей границей журнала.
+pub async fn check_worker_quiet(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+) -> Result<QuietReadiness, MaintenanceError> {
+    probe(pool, registry, owner, JobQuietAction::Status).await
+}
+
+/// Освободить допуск воркера только по доказанной отмене этого раунда до передачи.
+pub async fn release_worker_after_abort(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+) -> Result<QuietRelease, MaintenanceError> {
+    let readiness = probe(pool, registry, owner, JobQuietAction::Release).await?;
+    Ok(QuietRelease {
+        released: readiness.ready,
+        blockers: readiness.blockers,
+    })
+}
+
+/// Повторная проверка ранее выданного токена: доказательство должно всё ещё жить
+/// в том же соединении, а состав, раунд и граница журнала — не измениться.
+pub async fn verify_quiet_token(
+    pool: &PgPool,
+    registry: &Registry,
+    token: &VerifiedQuiet,
+) -> Result<bool, MaintenanceError> {
+    let members = {
+        let mut members = token.members.clone();
+        members.sort_by_key(|member| member.machine_id);
+        members
+    };
+    let boundary = QuietBoundary {
+        owner: token.owner.clone(),
+        restore_generation: token.restore_generation,
+        scope_digest: token.scope_digest.clone(),
+        members: members
+            .iter()
+            .map(|member| (member.machine_id, member.admission_generation))
+            .collect(),
+        expectations: members
+            .iter()
+            .map(|member| QuietExpectation {
+                machine_id: member.machine_id,
+                connection_id: Uuid::parse_str(&member.reply.connection_id).unwrap_or_default(),
+                process_generation: member.reply.process_generation.clone(),
+                lease_generation: member.reply.lease_generation.clone(),
+                journal_id: Uuid::parse_str(&member.reply.cj_journal_id).unwrap_or_default(),
+                reply: member.reply.clone(),
+            })
+            .collect(),
+    };
+    let blockers = validate_boundary(pool, registry, &boundary, BoundaryPurpose::HeldQuiet).await?;
+    Ok(blockers.is_empty())
+}
