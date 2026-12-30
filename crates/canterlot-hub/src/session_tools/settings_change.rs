@@ -451,13 +451,15 @@ async fn revalidate_live_binding_live(
                 conn,
                 caller,
                 role,
-                id,
-                (expected.kind == "snippet")
-                    .then_some(expected.resource_id)
-                    .flatten(),
-                (expected.kind == "schedule")
-                    .then_some(expected.resource_id)
-                    .flatten(),
+                owner_settings::SettingTarget {
+                    id,
+                    snippet: (expected.kind == "snippet")
+                        .then_some(expected.resource_id)
+                        .flatten(),
+                    schedule: (expected.kind == "schedule")
+                        .then_some(expected.resource_id)
+                        .flatten(),
+                },
                 limits,
                 cloud_configured,
                 config,
@@ -500,9 +502,11 @@ async fn revalidate_live_binding_live(
                 conn,
                 caller,
                 role,
-                id,
-                None,
-                None,
+                owner_settings::SettingTarget {
+                    id,
+                    snippet: None,
+                    schedule: None,
+                },
                 limits,
                 cloud_configured,
                 config,

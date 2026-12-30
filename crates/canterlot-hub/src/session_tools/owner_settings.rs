@@ -2815,16 +2815,27 @@ async fn schedule_items(
     Ok(out)
 }
 
+/// Проверенный вид настройки и выбранный объект: общая группа для чтения и доказательств.
+#[derive(Clone, Copy)]
+pub(crate) struct SettingTarget {
+    pub(crate) id: SettingId,
+    pub(crate) snippet: Option<Uuid>,
+    pub(crate) schedule: Option<Uuid>,
+}
+
 async fn fetch_current_for_reader(
     limits: &LimitsConfig,
     config: &SessionToolsConfig,
     caller: &Caller,
     role: &RoleProjection,
-    id: SettingId,
-    snippet: Option<Uuid>,
-    schedule: Option<Uuid>,
+    target: SettingTarget,
     conn: &mut PgConnection,
 ) -> Result<Current, ToolError> {
+    let SettingTarget {
+        id,
+        snippet,
+        schedule,
+    } = target;
     match id {
         SettingId::Snippet => {
             let Some(snippet_id) = snippet else {
@@ -3032,9 +3043,11 @@ pub(crate) async fn setting_evidence(
         conn,
         caller,
         role,
-        id,
-        snippet,
-        schedule,
+        SettingTarget {
+            id,
+            snippet,
+            schedule,
+        },
         &context.limits,
         context.cloud.is_some(),
         &context.config,
@@ -3046,13 +3059,16 @@ pub(crate) async fn setting_evidence_live(
     conn: &mut PgConnection,
     caller: &Caller,
     role: &RoleProjection,
-    id: SettingId,
-    snippet: Option<Uuid>,
-    schedule: Option<Uuid>,
+    target: SettingTarget,
     limits: &LimitsConfig,
     cloud_configured: bool,
     config: &SessionToolsConfig,
 ) -> Result<SettingEvidence, ToolError> {
+    let SettingTarget {
+        id,
+        snippet,
+        schedule,
+    } = target;
     match id {
         SettingId::DictationTerms => {
             let raw = current(conn, caller.owner_id, limits, id, None, None, None)
@@ -3205,9 +3221,11 @@ pub(crate) async fn setting_evidence_live(
                     config,
                     caller,
                     role,
-                    id,
-                    None,
-                    Some(schedule_id),
+                    SettingTarget {
+                        id,
+                        snippet: None,
+                        schedule: Some(schedule_id),
+                    },
                     conn,
                 )
                 .await?;
@@ -3248,9 +3266,19 @@ pub(crate) async fn setting_evidence_live(
             }
         },
         _ => {
-            let visible =
-                fetch_current_for_reader(limits, config, caller, role, id, snippet, schedule, conn)
-                    .await?;
+            let visible = fetch_current_for_reader(
+                limits,
+                config,
+                caller,
+                role,
+                SettingTarget {
+                    id,
+                    snippet,
+                    schedule,
+                },
+                conn,
+            )
+            .await?;
             let (source, saved) = source_and_saved(
                 conn,
                 caller.owner_id,
@@ -3306,12 +3334,15 @@ async fn attach_setting_proof(
     conn: &mut PgConnection,
     caller: &Caller,
     role: &RoleProjection,
-    id: SettingId,
-    snippet: Option<Uuid>,
-    schedule: Option<Uuid>,
+    target: SettingTarget,
     evidence: &SettingEvidence,
     answer: &mut Value,
 ) -> Result<(), ToolError> {
+    let SettingTarget {
+        id,
+        snippet,
+        schedule,
+    } = target;
     if wire_len(answer)? + 96 > MAX_SETTINGS_PAGE_BYTES {
         mark_setting_read_incomplete(conn, caller, id, snippet, schedule).await?;
         answer["read_proof"] = Value::Null;
@@ -3733,9 +3764,11 @@ async fn finish_dictation_answer(
             conn,
             caller,
             role,
-            SettingId::DictationTerms,
-            None,
-            None,
+            SettingTarget {
+                id: SettingId::DictationTerms,
+                snippet: None,
+                schedule: None,
+            },
             evidence,
             &mut answer,
         )
@@ -3904,9 +3937,11 @@ async fn read_one(
                 conn,
                 caller,
                 role,
-                id,
-                snippet,
-                schedule,
+                SettingTarget {
+                    id,
+                    snippet,
+                    schedule,
+                },
                 &evidence,
                 &mut answer,
             )
@@ -3942,9 +3977,11 @@ async fn read_one(
         conn,
         caller,
         role,
-        id,
-        snippet,
-        schedule,
+        SettingTarget {
+            id,
+            snippet,
+            schedule,
+        },
         &evidence,
         &mut answer,
     )
@@ -4109,9 +4146,11 @@ async fn resume_text(
             conn,
             caller,
             &role,
-            id,
-            snippet,
-            schedule,
+            SettingTarget {
+                id,
+                snippet,
+                schedule,
+            },
             &evidence,
             &mut answer,
         )
