@@ -20,6 +20,18 @@ use crate::inplace_jobs::{State, lock_machine};
 
 const MAX_REASON_CHARS: usize = 200;
 
+type StagingCommandRow = (
+    String,
+    Uuid,
+    i32,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+type CapturedCommandRow = (Uuid, String, i32, String, Option<DateTime<Utc>>);
+type MachinePauseInterval = (Uuid, DateTime<Utc>, Option<DateTime<Utc>>);
+
 /// Владелец раунда запрета: установка, операция, монотонный раунд, координатор и несущая.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct MaintenanceOwner {
@@ -414,15 +426,7 @@ async fn staging_resolved(conn: &mut PgConnection, row: &AttemptRow) -> Result<b
     let Some(carrier) = row.carrier_id else {
         return Ok(false);
     };
-    let live: Option<(
-        String,
-        Uuid,
-        i32,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    )> = sqlx::query_as(
+    let live: Option<StagingCommandRow> = sqlx::query_as(
         "select kind, machine_id, dispatch_attempt, delivery_state,
                 payload->>'job_id', payload->>'attempt', payload->>'target_machine_id'
            from commands where id=$1",
@@ -721,43 +725,42 @@ async fn capture_attempts(
     .fetch_all(&mut *conn)
     .await?;
     for (job_id, attempt, job_state, machine_id, carrier_id) in jobs {
-        let mut commands: Vec<(Uuid, String, i32, String, Option<DateTime<Utc>>)> =
-            if job_state == "staging" {
-                match carrier_id {
-                    Some(carrier) => {
-                        sqlx::query_as(
-                            "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
+        let mut commands: Vec<CapturedCommandRow> = if job_state == "staging" {
+            match carrier_id {
+                Some(carrier) => {
+                    sqlx::query_as(
+                        "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
                                from commands
                               where machine_id=$1 and kind='stage_source'
                                 and payload->>'job_id'=$2
                                 and payload->>'attempt'=$3
                                 and payload->>'target_machine_id'=$4
                               order by created_at desc, id desc for share",
-                        )
-                        .bind(carrier)
-                        .bind(job_id.to_string())
-                        .bind(attempt.to_string())
-                        .bind(machine_id.to_string())
-                        .fetch_all(&mut *conn)
-                        .await?
-                    }
-                    None => Vec::new(),
+                    )
+                    .bind(carrier)
+                    .bind(job_id.to_string())
+                    .bind(attempt.to_string())
+                    .bind(machine_id.to_string())
+                    .fetch_all(&mut *conn)
+                    .await?
                 }
-            } else {
-                sqlx::query_as(
-                    "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
+                None => Vec::new(),
+            }
+        } else {
+            sqlx::query_as(
+                "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
                        from commands
                       where machine_id=$1 and kind='start_inplace_job'
                         and payload->>'job_id'=$2
                         and (payload->>'attempt')::int=$3
                       order by created_at desc, id desc for share",
-                )
-                .bind(machine_id)
-                .bind(job_id.to_string())
-                .bind(attempt)
-                .fetch_all(&mut *conn)
-                .await?
-            };
+            )
+            .bind(machine_id)
+            .bind(job_id.to_string())
+            .bind(attempt)
+            .fetch_all(&mut *conn)
+            .await?
+        };
         // Пропавшая или неоднозначная команда — не доказательство; оставляем блокером.
         let command = if commands.len() == 1 {
             commands.pop()
@@ -791,10 +794,7 @@ async fn capture_attempts(
     Ok(())
 }
 
-fn classify_issue(
-    job_state: &str,
-    command: Option<&(Uuid, String, i32, String, Option<DateTime<Utc>>)>,
-) -> AttemptKind {
+fn classify_issue(job_state: &str, command: Option<&CapturedCommandRow>) -> AttemptKind {
     match job_state {
         "staging" => {
             if command.is_some() {
@@ -1117,7 +1117,7 @@ fn pause_overlap(
 pub(crate) async fn pause_intervals_in_tx(
     conn: &mut PgConnection,
     now: DateTime<Utc>,
-) -> Result<Vec<(Uuid, DateTime<Utc>, Option<DateTime<Utc>>)>, sqlx::Error> {
+) -> Result<Vec<MachinePauseInterval>, sqlx::Error> {
     sqlx::query_as(
         "select m.machine_id, f.created_at, f.aborted_at
            from maintenance_fences f
@@ -1132,7 +1132,7 @@ pub(crate) async fn pause_intervals_in_tx(
 }
 
 pub(crate) fn overlap_for_machine(
-    intervals: &[(Uuid, DateTime<Utc>, Option<DateTime<Utc>>)],
+    intervals: &[MachinePauseInterval],
     carrier_id: Uuid,
     start: DateTime<Utc>,
     end: DateTime<Utc>,

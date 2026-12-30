@@ -222,7 +222,8 @@ pub async fn waiting_timeout_sweep(
     }
     let timeout_duration = chrono::Duration::from_std(timeout)
         .unwrap_or_else(|_| chrono::Duration::seconds(365 * 24 * 3600));
-    let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>, DateTime<Utc>)> = sqlx::query_as(
+    type WaitingRunnerRow = (Uuid, Option<Uuid>, Option<Uuid>, DateTime<Utc>);
+    let rows: Vec<WaitingRunnerRow> = sqlx::query_as(
         "select id, carrier_id, conversation_id,
                 coalesce(placement_waiting_since, created_at)
            from jobs
