@@ -1810,6 +1810,18 @@ fn load_continuation(token: &str) -> Option<Continuation> {
         .cloned()
 }
 
+#[cfg(feature = "testkit")]
+pub fn testkit_forget_settings_continuation(token: &str) {
+    let mut map = CONTINUATIONS.lock().expect("settings continuation lock");
+    map.remove(token);
+}
+
+#[cfg(feature = "testkit")]
+pub fn testkit_clear_settings_continuations() {
+    let mut map = CONTINUATIONS.lock().expect("settings continuation lock");
+    map.clear();
+}
+
 pub(crate) fn make_named_list_cursor(state: NamedListState) -> String {
     store_continuation(Continuation::NamedList(state))
 }

@@ -2976,6 +2976,1022 @@ async fn schedule_go_intent_mcp_owner_change_closes_card(pool: PgPool) {
     assert_eq!(stored, ("Правка владельца".into(), None, None));
 }
 
+fn proof_of(answer: &Value) -> String {
+    answer["read_proof"]
+        .as_str()
+        .unwrap_or_else(|| panic!("missing read_proof: {answer}"))
+        .to_owned()
+}
+
+fn assert_refresh(error: &session_tools::ToolError) {
+    assert_eq!(error.code.as_str(), "invalid_arguments", "{error:?}");
+    assert!(
+        error.message.contains("refresh_selection")
+            || error.message.contains("read the setting again"),
+        "{}",
+        error.message
+    );
+}
+
+async fn request_count(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("select count(*) from requests where kind='settings_change'")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+/// Полное чтение даёт доказательство, привязанное к владельцу, разговору, исполнению,
+/// роли и ревизии; маленький старый вызов без доказательства остаётся разрешён.
+async fn evidence_complete_read_principal_role_and_old_client(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let read = f.read_setting("hibernate").await;
+    assert_eq!(read["value_complete"], true);
+    let proof = proof_of(&read);
+    let revision = read["revision"].as_i64().unwrap();
+
+    // Чужой разговор и чужое исполнение не принимают доказательство.
+    let other_conversation = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
+    let other_execution = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,1,'running')",
+    )
+    .bind(other_execution)
+    .bind(other_conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let args = |proof: &str, base: i64| {
+        json!({
+            "setting":"hibernate",
+            "after":{"idle_minutes":30},
+            "reason":"проверка доказательства",
+            "base_revision":base,
+            "read_proof":proof,
+        })
+    };
+    let cross = f
+        .call_as(
+            other_conversation,
+            other_execution,
+            "settings.propose",
+            args(&proof, revision),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&cross);
+
+    let new_execution = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,2,'running')",
+    )
+    .bind(new_execution)
+    .bind(f.conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let changed_execution = f
+        .call_as(
+            f.conversation,
+            new_execution,
+            "settings.propose",
+            args(&proof, revision),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&changed_execution);
+
+    // Смена роли и рабочего каталога ломает привязку.
+    sqlx::query("update conversations set permission_mode='read_only' where id=$1")
+        .bind(f.conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let narrow = f
+        .call("settings.propose", args(&proof, revision))
+        .await
+        .unwrap_err();
+    assert!(
+        narrow.code.as_str() == "read_only_session" || narrow.message.contains("refresh_selection"),
+        "{narrow:?}"
+    );
+    sqlx::query("update conversations set permission_mode='ask',workdir='/tmp/other' where id=$1")
+        .bind(f.conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let moved = f
+        .call("settings.propose", args(&proof, revision))
+        .await
+        .unwrap_err();
+    assert_refresh(&moved);
+    sqlx::query("update conversations set workdir='/tmp/w' where id=$1")
+        .bind(f.conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(request_count(&f.pool).await, 0);
+
+    // Поддельное, пустое и просроченное доказательство закрываются.
+    for bad in [json!(null), json!("forged-proof")] {
+        let error = f
+            .call(
+                "settings.propose",
+                json!({
+                    "setting":"hibernate",
+                    "after":{"idle_minutes":30},
+                    "reason":"проверка",
+                    "base_revision":revision,
+                    "read_proof":bad,
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert_refresh(&error);
+    }
+    sqlx::query(
+        "update settings_read_proofs set expires_at=now() - interval '1 minute' where token=$1",
+    )
+    .bind(&proof)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let expired = f
+        .call("settings.propose", args(&proof, revision))
+        .await
+        .unwrap_err();
+    assert_refresh(&expired);
+    assert_eq!(request_count(&f.pool).await, 0);
+
+    // Старый клиент без поля доказательства на маленькой настройке работает.
+    let old = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":30},
+                "reason":"старый клиент",
+                "base_revision":revision,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(old["status"], "pending_approval");
+    let old_request: Uuid = serde_json::from_value(old["request_id"].clone()).unwrap();
+    f.allow(old_request).await;
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        30
+    );
+
+    // Свежее полное чтение снова разрешает безопасное предложение.
+    let fresh = f.read_setting("hibernate").await;
+    let fresh_proof = proof_of(&fresh);
+    let fresh_revision = fresh["revision"].as_i64().unwrap();
+    let (request, payload) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":60},
+                "reason":"новое доказательство",
+                "base_revision":fresh_revision,
+                "read_proof":fresh_proof,
+            }),
+        )
+        .await;
+    assert_eq!(payload["before"], json!({"idle_minutes":30}));
+    f.allow(request).await;
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        60
+    );
+}
+
+/// Частичное чтение длинного текста не даёт доказательства; потерянный курсор и
+/// частичная метка переживают потерю памяти процесса, а полное чтение заново разрешает правку.
+async fn evidence_partial_text_restart_and_fresh_refresh(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let id = Uuid::now_v7();
+    let body = format!("{}конец", "я".repeat(2_500));
+    sqlx::query(
+        "insert into message_snippets(id,owner_id,scope,project_key,title,body,revision)
+         values($1,$2,'global','','Длинная',$3,1)",
+    )
+    .bind(id)
+    .bind(f.owner)
+    .bind(&body)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let first = f
+        .call(
+            "settings.read",
+            json!({"setting":"snippet","snippet_id":id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(first["value_complete"], false);
+    assert_eq!(first["text_read"]["complete"], false);
+    assert_eq!(first["read_proof"], Value::Null);
+    let first_content = first["text_read"]["content"].as_str().unwrap();
+    assert!(!first_content.is_empty());
+    assert!(body.starts_with(first_content));
+    assert!(!first.to_string().contains("конец"));
+    let revision = first["revision"].as_i64().unwrap();
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+
+    let after = json!({"title":"Длинная","body":"короткая замена"});
+    for args in [
+        json!({"setting":"snippet","snippet_id":id,"after":after,"reason":"x","base_revision":revision}),
+        json!({"setting":"snippet","snippet_id":id,"after":after,"reason":"x","base_revision":revision,"read_proof":null}),
+        json!({"setting":"snippet","snippet_id":id,"after":after,"reason":"x","base_revision":revision,"read_proof":"forged"}),
+    ] {
+        let error = f.call("settings.propose", args).await.unwrap_err();
+        assert_refresh(&error);
+    }
+    assert_eq!(request_count(&f.pool).await, 0);
+
+    // Потеря процесса/вытеснение курсора закрывает продолжение, а не открывает обход.
+    canterlot_hub::session_tools::owner_settings::testkit_forget_settings_continuation(&cursor);
+    let lost = f
+        .call(
+            "settings.read",
+            json!({"setting":"snippet","snippet_id":id,"cursor":cursor}),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&lost);
+    let no_bypass = f
+        .call(
+            "settings.propose",
+            json!({"setting":"snippet","snippet_id":id,"after":after,"reason":"x","base_revision":revision}),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&no_bypass);
+    assert_eq!(request_count(&f.pool).await, 0);
+
+    // Новое чтение с начала до последней страницы собирает все части и даёт доказательство.
+    let mut pieces = Vec::new();
+    let mut proof = None;
+    let mut next = f
+        .call(
+            "settings.read",
+            json!({"setting":"snippet","snippet_id":id}),
+        )
+        .await
+        .unwrap();
+    loop {
+        let read = &next["text_read"];
+        pieces.push(read["content"].as_str().unwrap().to_owned());
+        if read["complete"] == true {
+            assert_eq!(next["value_complete"], true);
+            proof = Some(proof_of(&next));
+            break;
+        }
+        assert_eq!(next["read_proof"], Value::Null);
+        let cursor = next["next_cursor"].as_str().unwrap().to_owned();
+        next = f
+            .call(
+                "settings.read",
+                json!({"setting":"snippet","snippet_id":id,"cursor":cursor}),
+            )
+            .await
+            .unwrap();
+    }
+    let collected = pieces.concat();
+    assert_eq!(collected, body);
+    let proof = proof.unwrap();
+    let new_body = format!("{collected}!");
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"snippet","snippet_id":id,
+                "after":{"title":"Длинная","body":new_body},
+                "reason":"полное чтение","base_revision":revision,"read_proof":proof,
+            }),
+        )
+        .await;
+    f.allow(request).await;
+    let stored: String = sqlx::query_scalar("select body from message_snippets where id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, new_body);
+}
+
+/// Огромная политика маршрутизации не читается целиком агентом и не проходит без
+/// доказательства; прямой путь владельца по-прежнему сохраняет её, а малое чтение даёт доказательство.
+async fn evidence_huge_routing_and_complete_refresh(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let mut task_types = serde_json::Map::new();
+    for n in 0..32 {
+        task_types.insert(
+            format!("task_{n:02}"),
+            json!({
+                "title": "Т".repeat(3_000),
+                "candidates": [{"harness":"claude_code","model":"sonnet"}],
+                "expected_minutes": 30,
+            }),
+        );
+    }
+    let huge = json!({"task_types": task_types});
+    assert!(serde_json::to_vec(&huge).unwrap().len() > 32 * 1024);
+    let saved = f
+        .put(
+            "/api/v1/routing-policy",
+            json!({"policy": huge, "revision": 0}),
+        )
+        .await;
+    assert_eq!(saved["revision"], 1);
+
+    let read = f.call("settings.routing", json!({})).await.unwrap();
+    assert!(serde_json::to_vec(&read).unwrap().len() <= 32 * 1024);
+    assert_eq!(read["value_complete"], false);
+    assert!(read["policy"].is_null());
+    assert_eq!(read["read_proof"], Value::Null);
+    let base = read["revision"].clone();
+
+    let denied = f
+        .call(
+            "settings.propose_routing",
+            json!({"policy": huge, "reason":"огромная","base_revision":base}),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&denied);
+    let denied_null = f
+        .call(
+            "settings.propose_routing",
+            json!({"policy": huge, "reason":"огромная","base_revision":base,"read_proof":null}),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&denied_null);
+    assert_eq!(request_count(&f.pool).await, 0);
+
+    let small = json!({"task_types":{"review":{"title":"Проверка","candidates":[
+        {"harness":"claude_code","model":"sonnet"}],"expected_minutes":30}}});
+    let reset = f
+        .put(
+            "/api/v1/routing-policy",
+            json!({"policy": small, "revision": 1}),
+        )
+        .await;
+    assert_eq!(reset["revision"], 2);
+    let complete = f.call("settings.routing", json!({})).await.unwrap();
+    assert_eq!(complete["value_complete"], true);
+    let proof = proof_of(&complete);
+    let after = json!({"task_types":{"review":{"title":"Новая проверка","candidates":[
+        {"harness":"claude_code","model":"sonnet"}],"expected_minutes":30}}});
+    let (request, _) = f
+        .proposal(
+            "settings.propose_routing",
+            json!({
+                "policy": after,
+                "reason":"полное чтение",
+                "base_revision": complete["revision"],
+                "read_proof": proof,
+            }),
+        )
+        .await;
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+}
+
+/// Скрытая правка расписания (предпроверка) не двигает видимую ревизию, но гасит старое
+/// доказательство; свежее чтение снова разрешает правку и не показывает маркер.
+async fn evidence_schedule_hidden_and_visible_edits(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let (create, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(f.machine, "/tmp/w"), None, 0),
+        )
+        .await;
+    f.allow(create).await;
+    let list = f.get("/api/v1/schedules").await;
+    let id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+    let marker = "echo OWNER-ONLY-PRECHECK-MARKER";
+
+    let detail = f
+        .call(
+            "settings.read",
+            json!({"setting":"schedule","schedule_id":id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(detail["value_complete"], true);
+    let proof = proof_of(&detail);
+    let visible_revision = detail["revision"].as_i64().unwrap();
+    let mut after = detail["value"].clone();
+    after["name"] = json!("Имя после скрытой правки");
+    sqlx::query("update schedules set precheck=$2,revision=revision+1 where id=$1")
+        .bind(id)
+        .bind(marker)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update schedules set precheck=null,revision=revision+1 where id=$1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let stale = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"schedule","schedule_id":id,"after":after,"reason":"x",
+                "base_revision":visible_revision,"read_proof":proof,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&stale);
+    assert!(!stale.message.contains("OWNER-ONLY-PRECHECK-MARKER"));
+    assert_eq!(request_count(&f.pool).await, 1);
+
+    let fresh = f
+        .call(
+            "settings.read",
+            json!({"setting":"schedule","schedule_id":id}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh["revision"].as_i64(), Some(visible_revision));
+    assert!(!fresh.to_string().contains("OWNER-ONLY-PRECHECK-MARKER"));
+    let fresh_proof = proof_of(&fresh);
+    let (edit, payload) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"schedule","schedule_id":id,"after":after,"reason":"скрытая правка",
+                "base_revision":visible_revision,"read_proof":fresh_proof,
+            }),
+        )
+        .await;
+    assert!(!payload.to_string().contains("OWNER-ONLY-PRECHECK-MARKER"));
+    f.allow(edit).await;
+    let stored_name: String = sqlx::query_scalar("select name from schedules where id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored_name, "Имя после скрытой правки");
+
+    // Видимая правка владельца тоже гасит старое доказательство.
+    let visible = f
+        .call(
+            "settings.read",
+            json!({"setting":"schedule","schedule_id":id}),
+        )
+        .await
+        .unwrap();
+    let old_proof = proof_of(&visible);
+    let old_revision = visible["revision"].as_i64().unwrap();
+    sqlx::query("update schedules set name='Правка владельца',revision=revision+1 where id=$1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut edit_after = visible["value"].clone();
+    edit_after["name"] = json!("Правка агента");
+    let stale_visible = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"schedule","schedule_id":id,"after":edit_after,"reason":"x",
+                "base_revision":old_revision,"read_proof":old_proof,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&stale_visible);
+    let refreshed = f
+        .call(
+            "settings.read",
+            json!({"setting":"schedule","schedule_id":id}),
+        )
+        .await
+        .unwrap();
+    let new_proof = proof_of(&refreshed);
+    let new_revision = refreshed["revision"].as_i64().unwrap();
+    let mut refreshed_after = refreshed["value"].clone();
+    refreshed_after["name"] = json!("Правка агента");
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"schedule","schedule_id":id,"after":refreshed_after,"reason":"видимая",
+                "base_revision":new_revision,"read_proof":new_proof,
+            }),
+        )
+        .await;
+    f.allow(request).await;
+    let stored_name: String = sqlx::query_scalar("select name from schedules where id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored_name, "Правка агента");
+}
+
+/// Скрытые записи словаря и OpenCode не показываются и не затираются; изменение скрытой
+/// части после открытия карточки отказывает в применении без потери данных и без маркера.
+async fn evidence_hidden_markers_and_apply_preserves_state(pool: PgPool) {
+    use canterlot_hub::opencode_catalog::{self, OpenCodeSetting};
+
+    let f = Fx::new(pool).await;
+    let marker = "sk-abcdefghijklmnop1234";
+    let marker2 = "sk-zyxwvutsrqponmlk9876";
+    sqlx::query(
+        "insert into dictation_terms(owner_id,position,pattern,replacement) values
+         ($1,0,'мейн','main'),($1,1,$2,$2)",
+    )
+    .bind(f.owner)
+    .bind(marker)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let dictation = f.read_setting("dictation_terms").await;
+    assert!(!dictation.to_string().contains(marker));
+    assert_eq!(dictation["value_complete"], true);
+    let dictation_proof = proof_of(&dictation);
+    let dictation_revision = dictation["revision"].as_i64().unwrap();
+    let hidden_edit = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"dictation_terms",
+                "after":{"terms":[{"pattern":"мейн","replacement":"main2"}]},
+                "reason":"словарь","base_revision":dictation_revision,
+                "read_proof":dictation_proof,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!hidden_edit.message.contains(marker));
+    assert!(!hidden_edit.message.contains("скрыт"));
+    assert_eq!(request_count(&f.pool).await, 0);
+    let hidden_terms: i64 =
+        sqlx::query_scalar("select count(*) from dictation_terms where owner_id=$1 and pattern=$2")
+            .bind(f.owner)
+            .bind(marker)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(hidden_terms, 1);
+
+    // Скрытая правка словаря гасит доказательство; свежее чтение снова безопасно отказывает.
+    let before_hidden = f.read_setting("dictation_terms").await;
+    let old_dictation_proof = proof_of(&before_hidden);
+    sqlx::query(
+        "update dictation_terms set pattern=$2,replacement=$2 where owner_id=$1 and pattern=$3",
+    )
+    .bind(f.owner)
+    .bind(marker2)
+    .bind(marker)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let stale = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"dictation_terms",
+                "after":{"terms":[{"pattern":"мейн","replacement":"main2"}]},
+                "reason":"словарь",
+                "base_revision":before_hidden["revision"],
+                "read_proof":old_dictation_proof,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&stale);
+    assert!(!stale.message.contains(marker2));
+    let fresh_dictation = f.read_setting("dictation_terms").await;
+    assert!(!fresh_dictation.to_string().contains(marker2));
+    let fresh_refusal = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"dictation_terms",
+                "after":{"terms":[{"pattern":"мейн","replacement":"main2"}]},
+                "reason":"словарь",
+                "base_revision":fresh_dictation["revision"],
+                "read_proof":proof_of(&fresh_dictation),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!fresh_refusal.message.contains(marker2));
+
+    // OpenCode: скрытый провайдер/шаблон не видны и не удаляются предложением.
+    let machine = f.add_machine(false).await;
+    let _worker = opencode::answering_with_agent_catalog(&f.context.registry, machine);
+    let raw = OpenCodeSetting {
+        providers: vec!["openrouter".into(), marker.into()],
+        provider_models: [("openrouter".into(), vec!["*".into()])].into(),
+        only_free: false,
+        default_model: None,
+    };
+    let mut conn = f.pool.acquire().await.unwrap();
+    opencode_catalog::save(&mut conn, machine, Some(&raw))
+        .await
+        .unwrap();
+    drop(conn);
+    let opencode_read = f
+        .call("settings.opencode", json!({"machine_id":machine}))
+        .await
+        .unwrap();
+    assert!(!opencode_read.to_string().contains(marker));
+    assert!(opencode_read["read_proof"].is_string());
+    let opencode_refusal = f
+        .call(
+            "settings.propose_opencode",
+            json!({
+                "machine_id":machine,
+                "setting":{"providers":["openrouter"],"only_free":true},
+                "reason":"модели","base_revision":opencode_read["revision"],
+                "read_proof":proof_of(&opencode_read),
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(!opencode_refusal.message.contains(marker));
+    assert_eq!(request_count(&f.pool).await, 0);
+    let stored_raw: Option<Value> =
+        sqlx::query_scalar("select setting from machine_opencode_catalog where machine_id=$1")
+            .bind(machine)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert!(stored_raw.unwrap().to_string().contains(marker));
+
+    // Правка словаря владельцем после открытия карточки сохраняет скрытую запись.
+    sqlx::query("delete from dictation_terms where owner_id=$1 and pattern=$2")
+        .bind(f.owner)
+        .bind(marker2)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let dictation2 = f.read_setting("dictation_terms").await;
+    let (dictation_card, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"dictation_terms",
+                "after":{"terms":[{"pattern":"мейн","replacement":"main3"}]},
+                "reason":"карточка",
+                "base_revision":dictation2["revision"],
+                "read_proof":proof_of(&dictation2),
+            }),
+        )
+        .await;
+    sqlx::query(
+        "insert into dictation_terms(owner_id,position,pattern,replacement)
+         values($1,2,'скрытый-2','скрытый-2-маркер-OWNER-MARKER')",
+    )
+    .bind(f.owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    f.allow(dictation_card).await;
+    assert_eq!(f.request_state(dictation_card).await, "setting_changed");
+    let marker_count: i64 =
+        sqlx::query_scalar("select count(*) from dictation_terms where owner_id=$1 and pattern=$2")
+            .bind(f.owner)
+            .bind("скрытый-2")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker_count, 1);
+    let notes = f.notes().await;
+    assert!(notes.iter().all(|note| !note.contains("OWNER-MARKER")));
+
+    // OpenCode: скрытая запись, добавленная после карточки, не теряется.
+    let machine2 = f.add_machine(false).await;
+    let _worker2 = opencode::answering_with_agent_catalog(&f.context.registry, machine2);
+    let visible = OpenCodeSetting {
+        providers: vec!["openrouter".into()],
+        only_free: false,
+        ..Default::default()
+    };
+    let mut conn = f.pool.acquire().await.unwrap();
+    opencode_catalog::save(&mut conn, machine2, Some(&visible))
+        .await
+        .unwrap();
+    drop(conn);
+    let read2 = f
+        .call("settings.opencode", json!({"machine_id":machine2}))
+        .await
+        .unwrap();
+    let (opencode_card, _) = f
+        .proposal(
+            "settings.propose_opencode",
+            json!({
+                "machine_id":machine2,
+                "setting":{"providers":["openrouter"],"only_free":true},
+                "reason":"карточка","base_revision":read2["revision"],
+                "read_proof":proof_of(&read2),
+            }),
+        )
+        .await;
+    let changed = OpenCodeSetting {
+        providers: vec!["openrouter".into(), marker2.into()],
+        only_free: false,
+        ..Default::default()
+    };
+    let mut conn = f.pool.acquire().await.unwrap();
+    opencode_catalog::save(&mut conn, machine2, Some(&changed))
+        .await
+        .unwrap();
+    drop(conn);
+    f.allow(opencode_card).await;
+    assert_eq!(f.request_state(opencode_card).await, "setting_changed");
+    let stored_after: Value =
+        sqlx::query_scalar("select setting from machine_opencode_catalog where machine_id=$1")
+            .bind(machine2)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert!(stored_after.to_string().contains(marker2));
+
+    // Расписание: предпроверка, появившаяся после открытия карточки, не затирается.
+    let (schedule_card, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(f.machine, "/tmp/w"), None, 0),
+        )
+        .await;
+    f.allow(schedule_card).await;
+    let list = f.get("/api/v1/schedules").await;
+    let schedule_id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+    let schedule_read = f
+        .call(
+            "settings.read",
+            json!({"setting":"schedule","schedule_id":schedule_id}),
+        )
+        .await
+        .unwrap();
+    let mut after = schedule_read["value"].clone();
+    after["name"] = json!("Не должно примениться");
+    let (schedule_edit, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"schedule","schedule_id":schedule_id,"after":after,"reason":"x",
+                "base_revision":schedule_read["revision"],
+                "read_proof":proof_of(&schedule_read),
+            }),
+        )
+        .await;
+    sqlx::query("update schedules set precheck='echo SCHEDULE-HIDDEN-APPLY-MARKER' where id=$1")
+        .bind(schedule_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.allow(schedule_edit).await;
+    assert_eq!(f.request_state(schedule_edit).await, "setting_changed");
+    let (name, precheck): (String, Option<String>) =
+        sqlx::query_as("select name,precheck from schedules where id=$1")
+            .bind(schedule_id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(name, "Ночная проверка");
+    assert_eq!(
+        precheck.as_deref(),
+        Some("echo SCHEDULE-HIDDEN-APPLY-MARKER")
+    );
+    let notes = f.notes().await;
+    assert!(notes.iter().all(|note| !note.contains("APPLY-MARKER")));
+}
+
+/// Недоступная цель, чужой каталог и смена роли закрывают карточку и старое доказательство.
+async fn evidence_inaccessible_target_and_role_change(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let snippet = Uuid::now_v7();
+    sqlx::query(
+        "insert into message_snippets(id,owner_id,scope,project_key,title,body,revision)
+         values($1,$2,'project','/tmp/w','Проект','текст',1)",
+    )
+    .bind(snippet)
+    .bind(f.owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let read = f
+        .call(
+            "settings.read",
+            json!({"setting":"snippet","snippet_id":snippet}),
+        )
+        .await
+        .unwrap();
+    let proof = proof_of(&read);
+    let revision = read["revision"].as_i64().unwrap();
+    sqlx::query("update conversations set workdir='/tmp/other' where id=$1")
+        .bind(f.conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let moved = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"snippet","snippet_id":snippet,
+                "after":{"title":"Проект","body":"новый"},
+                "reason":"x","base_revision":revision,"read_proof":proof,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        moved.message.contains("not_found") || moved.message.contains("refresh_selection"),
+        "{moved:?}"
+    );
+    let hidden = f
+        .call(
+            "settings.read",
+            json!({"setting":"snippet","snippet_id":snippet}),
+        )
+        .await
+        .unwrap_err();
+    assert!(hidden.message.contains("not_found"), "{}", hidden.message);
+    sqlx::query("update conversations set workdir='/tmp/w' where id=$1")
+        .bind(f.conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // Временная цель расписания теряет доступ по смене домена.
+    let target = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
+    let schedule_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,next_fire_at,memory_domain)
+         values($1,$2,'Отчёт','0 3 * * *','Europe/Moscow',$3,'текст',now()+interval '1 day','work')",
+    )
+    .bind(schedule_id)
+    .bind(f.owner)
+    .bind(json!({"kind":"session_report","conversation_id":target}))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let schedule_read = f
+        .call(
+            "settings.read",
+            json!({"setting":"schedule","schedule_id":schedule_id}),
+        )
+        .await
+        .unwrap();
+    let schedule_proof = proof_of(&schedule_read);
+    let schedule_revision = schedule_read["revision"].as_i64().unwrap();
+    sqlx::query("update conversations set memory_domain='personal' where id=$1")
+        .bind(target)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let mut after = schedule_read["value"].clone();
+    after["name"] = json!("Недоступная цель");
+    let denied = f
+        .call(
+            "settings.propose",
+            json!({
+                "setting":"schedule","schedule_id":schedule_id,"after":after,"reason":"x",
+                "base_revision":schedule_revision,"read_proof":schedule_proof,
+            }),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        denied.message.contains("not_found") || denied.message.contains("refresh_selection"),
+        "{denied:?}"
+    );
+    let hidden_schedule = f
+        .call(
+            "settings.read",
+            json!({"setting":"schedule","schedule_id":schedule_id}),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        hidden_schedule.message.contains("not_found"),
+        "{}",
+        hidden_schedule.message
+    );
+    assert_eq!(request_count(&f.pool).await, 0);
+}
+
+/// Старый воркер с неизвестными счётчиками не превращает их в ноль; первая из страниц
+/// OpenCode не даёт доказательства, а полный проход страниц даёт.
+async fn evidence_opencode_pages_and_old_worker_unknown_counts(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let machine = f.add_machine(false).await;
+    let _worker = opencode::answering_with_agent_catalog(&f.context.registry, machine);
+    let first = f
+        .call("settings.opencode", json!({"machine_id":machine,"limit":1}))
+        .await
+        .unwrap();
+    assert_eq!(first["value_complete"], false);
+    assert_eq!(first["read_proof"], Value::Null);
+    let revision = first["revision"].clone();
+    let after = json!({"providers":["openrouter"],"only_free":true});
+    let denied = f
+        .call(
+            "settings.propose_opencode",
+            json!({"machine_id":machine,"setting":after,"reason":"x","base_revision":revision}),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&denied);
+    let denied_null = f
+        .call(
+            "settings.propose_opencode",
+            json!({"machine_id":machine,"setting":after,"reason":"x","base_revision":revision,"read_proof":null}),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&denied_null);
+    assert_eq!(request_count(&f.pool).await, 0);
+
+    let mut next = first;
+    let mut proof = None;
+    loop {
+        if next["value_complete"] == true {
+            proof = Some(proof_of(&next));
+            break;
+        }
+        let cursor = next["next_cursor"].as_str().unwrap().to_owned();
+        next = f
+            .call(
+                "settings.opencode",
+                json!({"machine_id":machine,"limit":1,"cursor":cursor}),
+            )
+            .await
+            .unwrap();
+    }
+    let (request, _) = f
+        .proposal(
+            "settings.propose_opencode",
+            json!({
+                "machine_id":machine,"setting":after,"reason":"страницы",
+                "base_revision":next["revision"],"read_proof":proof.unwrap(),
+            }),
+        )
+        .await;
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let stored = stored_opencode(&f, machine).await.expect("setting");
+    assert_eq!(stored["only_free"], true);
+
+    // Старый воркер без полного каталога: счётчики неизвестны, а не нули.
+    let old_machine = f.add_machine(false).await;
+    let _old_worker = opencode::answering(&f.context.registry, old_machine);
+    let old_read = f
+        .call("settings.opencode", json!({"machine_id":old_machine}))
+        .await
+        .unwrap();
+    assert!(old_read["read_proof"].is_string());
+    for provider in old_read["providers"].as_array().unwrap() {
+        assert!(provider["models"].is_null());
+        assert!(provider["free"].is_null());
+    }
+    let (old_request, old_payload) = f
+        .proposal(
+            "settings.propose_opencode",
+            json!({
+                "machine_id":old_machine,
+                "setting":json!({"providers":["openrouter"],"only_free":true}),
+                "reason":"старый воркер",
+                "base_revision":old_read["revision"],
+                "read_proof":proof_of(&old_read),
+            }),
+        )
+        .await;
+    assert!(old_payload["models_before"].is_null());
+    assert!(old_payload["models_after"].is_null());
+    f.allow(old_request).await;
+    assert_eq!(f.request_state(old_request).await, "decision_applied");
+}
+
+#[tokio::test]
+async fn settings_proposal_evidence_cases() {
+    let pool = canterlot_hub::testkit::db().await;
+    Snapshot::take(&pool).await;
+    run_cases!(pool.clone(), before = restore;
+        evidence_complete_read_principal_role_and_old_client,
+        evidence_partial_text_restart_and_fresh_refresh,
+        evidence_huge_routing_and_complete_refresh,
+        evidence_schedule_hidden_and_visible_edits,
+        evidence_hidden_markers_and_apply_preserves_state,
+        evidence_inaccessible_target_and_role_change,
+        evidence_opencode_pages_and_old_worker_unknown_counts,
+    );
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;

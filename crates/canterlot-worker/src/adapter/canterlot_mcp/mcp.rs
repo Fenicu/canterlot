@@ -2249,6 +2249,19 @@ mod tests {
                 let tool = tools.iter().find(|tool| tool["name"] == *name).unwrap();
                 assert_eq!(tool["annotations"]["readOnlyHint"], true, "{name}");
             }
+            for name in propose {
+                let tool = tools.iter().find(|tool| tool["name"] == *name).unwrap();
+                assert_eq!(
+                    tool["inputSchema"]["properties"]["read_proof"]["type"], "string",
+                    "{provider}: {name}"
+                );
+                assert_eq!(tool["inputSchema"]["additionalProperties"], false, "{name}");
+                let required = tool["inputSchema"]["required"].as_array().unwrap();
+                assert!(
+                    !required.iter().any(|field| field == "read_proof"),
+                    "{provider}: {name}"
+                );
+            }
         }
         for (name, hub) in [
             ("canterlot_routing_policy", "settings.routing"),

@@ -917,6 +917,7 @@ async fn long_snippet_body_is_losslessly_paged_and_bound_to_revision() {
     assert_eq!(first["value"]["title"], "Длинная 1");
     assert!(first["value"].get("body").is_none());
     assert_eq!(first["value_complete"], false);
+    assert_eq!(first["read_proof"], Value::Null);
     assert_eq!(first["text_read"]["complete"], false);
     assert_eq!(first["text_read"]["offset"], 0);
     assert!(first["text_read"]["content"].as_str().unwrap().len() < body.len());
@@ -942,6 +943,10 @@ async fn long_snippet_body_is_losslessly_paged_and_bound_to_revision() {
         if read["complete"] == true {
             assert!(page["next_cursor"].is_null());
             assert_eq!(page["value_complete"], true);
+            assert!(
+                page["read_proof"].is_string(),
+                "final text page has proof: {page}"
+            );
             break;
         }
         assert_eq!(read["complete"], false);
@@ -1296,6 +1301,7 @@ async fn opencode_evidence_controls_counts_and_old_worker_stays_unknown() {
         json!({"providers": [], "provider_models": {}, "only_free": false, "default_model": null})
     );
     assert_eq!(old_view["models"], 1);
+    assert!(old_view["read_proof"].is_string());
     assert!(!old_view.to_string().contains(MARKER));
 
     let mut fresh = opencode_overview(visible.clone(), &selected, &OpenCodeSetting::default());
@@ -1320,6 +1326,7 @@ async fn opencode_evidence_controls_counts_and_old_worker_stays_unknown() {
         ])
     );
     assert_eq!(first["revision"], revision);
+    assert!(first["read_proof"].is_string());
     assert!(!first.to_string().contains(MARKER));
 
     let mut hidden_changed = fresh.clone();
@@ -1342,7 +1349,15 @@ async fn opencode_evidence_controls_counts_and_old_worker_stays_unknown() {
         )
         .await
         .unwrap();
-    assert_eq!(first, second, "hidden catalog rows changed agent view");
+    assert!(second["read_proof"].is_string());
+    let mut first_view = first.clone();
+    let mut second_view = second.clone();
+    first_view.as_object_mut().unwrap().remove("read_proof");
+    second_view.as_object_mut().unwrap().remove("read_proof");
+    assert_eq!(
+        first_view, second_view,
+        "hidden catalog rows changed agent view"
+    );
 
     // Страница OpenCode ограничена, курсор привязан к видимому срезу.
     let mut paged_setting = projected.clone();
@@ -1369,6 +1384,7 @@ async fn opencode_evidence_controls_counts_and_old_worker_stays_unknown() {
     page_is_bounded(&first_page);
     assert_eq!(first_page["page"]["total"], 26);
     assert_eq!(first_page["page"]["count"], 10);
+    assert_eq!(first_page["read_proof"], Value::Null);
     let cursor = first_page["next_cursor"].as_str().unwrap().to_owned();
     let mut hidden_old = paged_old.clone();
     hidden_old
