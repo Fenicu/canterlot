@@ -2054,7 +2054,6 @@ fn wire_len(value: &Value) -> Result<usize, ToolError> {
         .map_err(|_| ToolError::new(ToolErrorCode::Internal))
 }
 
-#[allow(clippy::too_many_arguments)]
 fn too_large_response(
     id: SettingId,
     role: &RoleProjection,
@@ -2566,7 +2565,6 @@ fn project_dictation(current: Current) -> DictationProjection {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn serve_list(
     context: &ToolContext,
     caller: &Caller,
@@ -2778,7 +2776,6 @@ fn text_read_json(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn render_terms(
     context: &ToolContext,
     caller: &Caller,
@@ -2915,13 +2912,16 @@ async fn render_terms(
 async fn read_one(
     context: &ToolContext,
     caller: &Caller,
-    id: SettingId,
-    snippet: Option<Uuid>,
-    schedule: Option<Uuid>,
+    selection: SettingSelection,
     role: &RoleProjection,
     conn: &mut PgConnection,
-    requested_limit: Option<usize>,
 ) -> Result<Value, ToolError> {
+    let SettingSelection {
+        id,
+        snippet,
+        schedule,
+        limit: requested_limit,
+    } = selection;
     let meta = meta(id);
     let cloud_configured = context.cloud.is_some();
     if matches!(id, SettingId::CloudBudget | SettingId::CloudBlock) && !cloud_configured {
@@ -3122,19 +3122,21 @@ fn validate_text_owner_args(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn resume_text(
     context: &ToolContext,
     caller: &Caller,
-    args: &SettingReadArgs,
-    id: SettingId,
-    snippet: Option<Uuid>,
-    schedule: Option<Uuid>,
+    selection: SettingSelection,
     state: TextState,
     conn: &mut PgConnection,
 ) -> Result<Value, ToolError> {
+    let SettingSelection {
+        id,
+        snippet,
+        schedule,
+        limit,
+    } = selection;
     validate_text_owner_args(id, snippet, schedule, &state)?;
-    if args.limit.is_some() {
+    if limit.is_some() {
         return Err(invalid("limit is only for list reads"));
     }
     let role = current_role(conn, caller).await?;
@@ -3262,13 +3264,16 @@ async fn resume_text(
 async fn resume_cursor(
     context: &ToolContext,
     caller: &Caller,
-    args: &SettingReadArgs,
-    id: SettingId,
-    snippet: Option<Uuid>,
-    schedule: Option<Uuid>,
+    selection: SettingSelection,
     token: &str,
     conn: &mut PgConnection,
 ) -> Result<Value, ToolError> {
+    let SettingSelection {
+        id,
+        snippet,
+        schedule,
+        limit,
+    } = selection;
     let Some(state) = load_continuation(token) else {
         return Err(refresh());
     };
@@ -3277,7 +3282,6 @@ async fn resume_cursor(
             if snippet.is_some() || schedule.is_some() || id != state.setting {
                 return Err(refresh());
             }
-            let requested_limit = args.limit.map(|value| value as usize);
             let role = current_role(conn, caller).await?;
             serve_list(
                 context,
@@ -3285,7 +3289,7 @@ async fn resume_cursor(
                 id,
                 &role,
                 conn,
-                requested_limit,
+                limit,
                 Some((token, &state)),
             )
             .await
@@ -3327,21 +3331,18 @@ async fn resume_cursor(
             };
             let observation =
                 observe(conn, caller, &role, id, &current.value, &source, saved).await?;
-            let requested_limit = args.limit.map(|value| value as usize);
             render_terms(
                 context,
                 caller,
                 &role,
                 current,
                 &observation,
-                requested_limit,
+                limit,
                 Some(&state),
             )
             .await
         }
-        Continuation::Text(state) => {
-            resume_text(context, caller, args, id, snippet, schedule, state, conn).await
-        }
+        Continuation::Text(state) => resume_text(context, caller, selection, state, conn).await,
     }
 }
 
@@ -3389,6 +3390,15 @@ struct SettingReadArgs {
     cursor: Option<String>,
 }
 
+/// Проверенный выбор настройки: вид, выбранный объект и допустимый предел страницы.
+#[derive(Clone, Copy)]
+struct SettingSelection {
+    id: SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+    limit: Option<usize>,
+}
+
 async fn read_catalog(caller: &Caller, conn: &mut PgConnection) -> Result<Value, ToolError> {
     let role = current_role(conn, caller).await?;
     Ok(json!({
@@ -3426,29 +3436,34 @@ async fn read_setting_in_tx(
         Some(_) => return Err(invalid("limit must be between 1 and 50")),
         None => None,
     };
-    if let Some(token) = args.cursor.as_deref() {
-        return resume_cursor(context, caller, &args, id, snippet, schedule, token, conn).await;
-    }
-    let role = current_role(conn, caller).await?;
-    if (id == SettingId::Snippet && snippet.is_none())
-        || (id == SettingId::Schedule && schedule.is_none())
-    {
-        return serve_list(context, caller, id, &role, conn, requested_limit, None).await;
-    }
-    if requested_limit.is_some() && id != SettingId::DictationTerms {
-        return Err(invalid("limit is only for list reads"));
-    }
-    read_one(
-        context,
-        caller,
+    let selection = SettingSelection {
         id,
         snippet,
         schedule,
-        &role,
-        conn,
-        requested_limit,
-    )
-    .await
+        limit: requested_limit,
+    };
+    if let Some(token) = args.cursor.as_deref() {
+        return resume_cursor(context, caller, selection, token, conn).await;
+    }
+    let role = current_role(conn, caller).await?;
+    if (selection.id == SettingId::Snippet && selection.snippet.is_none())
+        || (selection.id == SettingId::Schedule && selection.schedule.is_none())
+    {
+        return serve_list(
+            context,
+            caller,
+            selection.id,
+            &role,
+            conn,
+            selection.limit,
+            None,
+        )
+        .await;
+    }
+    if selection.limit.is_some() && selection.id != SettingId::DictationTerms {
+        return Err(invalid("limit is only for list reads"));
+    }
+    read_one(context, caller, selection, &role, conn).await
 }
 
 /// Чтение настроек владельца для `canterlot_settings` (`settings.read`): опись видов,
