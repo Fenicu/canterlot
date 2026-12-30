@@ -689,3 +689,299 @@ async fn quiet_failed_scan_closes_durably_and_retries_after_cleanup() {
     assert_eq!(clean.drain, JobQuietDrainState::Drained as i32);
     stop_worker(stop, join).await;
 }
+
+fn completed_fixture(
+    data_dir: &Path,
+    dir_job: Uuid,
+    dir_attempt: u32,
+    spec_job: Uuid,
+    spec_attempt: u32,
+    command_id: Uuid,
+    dispatch_attempt: u32,
+) -> std::path::PathBuf {
+    let dir = state::attempt_dir(data_dir, &dir_job.to_string(), dir_attempt);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = Spec {
+        job_id: spec_job.to_string(),
+        attempt: spec_attempt,
+        command_id: command_id.to_string(),
+        dispatch_attempt,
+        workdir: data_dir.display().to_string(),
+        allowed_roots: vec![data_dir.to_path_buf()],
+        shell: "true".into(),
+        env: vec![],
+        timeout_seconds: 60,
+        lease: "build".into(),
+        lease_socket: None,
+        log_max_bytes: 1024,
+        label: "quiet".into(),
+    };
+    state::write_json(&dir.join(state::SPEC), &spec).unwrap();
+    state::write_json(
+        &dir.join(state::RESULT),
+        &Finished {
+            outcome: "succeeded".into(),
+            exit_code: Some(0),
+            duration_ms: 1,
+            log_bytes: 0,
+            truncated: false,
+            finished_at_ms: 2,
+        },
+    )
+    .unwrap();
+    state::write_json(
+        &dir.join(state::EMITTED),
+        &Emitted {
+            dispatched: true,
+            waiting_lease: false,
+            started: true,
+            finished: true,
+        },
+    )
+    .unwrap();
+    state::touch(&dir.join(state::UPLOADED)).unwrap();
+    dir
+}
+
+fn quiet_fence_is_closed(data_dir: &Path, hello: &Hello) -> bool {
+    let installation = Uuid::parse_str(&hello.installation_id).unwrap();
+    let machine = Uuid::parse_str(&hello.machine_id).unwrap();
+    AdmissionFence::managed(data_dir, installation, machine)
+        .status()
+        .state
+        == FenceState::Closed
+}
+
+#[tokio::test]
+async fn quiet_rejects_wrong_spec_job_and_attempt_and_recovers() {
+    for (round, wrong_job) in [(21u64, true), (22, false)] {
+        let (mut hub, hello, stop, _state, join) = quiet_connected().await;
+        let dir_job = Uuid::now_v7();
+        let spec_job = if wrong_job { Uuid::now_v7() } else { dir_job };
+        let dir_attempt = 2;
+        let spec_attempt = if wrong_job {
+            dir_attempt
+        } else {
+            dir_attempt + 1
+        };
+        let command_id = Uuid::now_v7();
+        let dir = completed_fixture(
+            &hub.config.data_dir,
+            dir_job,
+            dir_attempt,
+            spec_job,
+            spec_attempt,
+            command_id,
+            1,
+        );
+        let begin = request(&hello, JobQuietAction::Begin, round);
+        hub.send(ControlDown {
+            msg: Some(Down::JobQuietRequest(begin.clone())),
+        })
+        .await;
+        let bad = reply(&mut hub, &begin.request_id).await;
+        assert_ne!(bad.code, "ok", "wrong fixture identity must not drain");
+        assert!(
+            !(bad.drain == JobQuietDrainState::Drained as i32
+                && bad.pending_jobs == 0
+                && bad.unknown_jobs == 0
+                && bad.pending_results == 0)
+        );
+        assert!(quiet_fence_is_closed(&hub.config.data_dir, &hello));
+
+        let spec = Spec {
+            job_id: dir_job.to_string(),
+            attempt: dir_attempt,
+            command_id: command_id.to_string(),
+            dispatch_attempt: 1,
+            workdir: hub.config.data_dir.display().to_string(),
+            allowed_roots: vec![hub.config.data_dir.clone()],
+            shell: "true".into(),
+            env: vec![],
+            timeout_seconds: 60,
+            lease: "build".into(),
+            lease_socket: None,
+            log_max_bytes: 1024,
+            label: "quiet".into(),
+        };
+        state::write_json(&dir.join(state::SPEC), &spec).unwrap();
+        let status = request(&hello, JobQuietAction::Status, round);
+        hub.send(ControlDown {
+            msg: Some(Down::JobQuietRequest(status.clone())),
+        })
+        .await;
+        let recovered = reply(&mut hub, &status.request_id).await;
+        assert_eq!(recovered.code, "ok", "{recovered:?}");
+        assert_eq!(recovered.state, JobQuietFenceState::Closed as i32);
+        assert_eq!(recovered.drain, JobQuietDrainState::Drained as i32);
+        assert_eq!(recovered.pending_jobs, 0);
+        stop_worker(stop, join).await;
+    }
+}
+
+#[tokio::test]
+async fn quiet_rejects_captured_attempt_mismatch_after_begin() {
+    let (mut hub, hello, stop, _state, join) = quiet_connected().await;
+    let job_id = Uuid::now_v7();
+    let command_id = Uuid::now_v7();
+    let dir = state::attempt_dir(&hub.config.data_dir, &job_id.to_string(), 1);
+    std::fs::create_dir_all(&dir).unwrap();
+    let spec = Spec {
+        job_id: job_id.to_string(),
+        attempt: 1,
+        command_id: command_id.to_string(),
+        dispatch_attempt: 4,
+        workdir: hub.config.data_dir.display().to_string(),
+        allowed_roots: vec![hub.config.data_dir.clone()],
+        shell: "true".into(),
+        env: vec![],
+        timeout_seconds: 60,
+        lease: "build".into(),
+        lease_socket: None,
+        log_max_bytes: 1024,
+        label: "quiet".into(),
+    };
+    state::write_json(&dir.join(state::SPEC), &spec).unwrap();
+    let begin = request(&hello, JobQuietAction::Begin, 23);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(begin.clone())),
+    })
+    .await;
+    let begun = reply(&mut hub, &begin.request_id).await;
+    assert_eq!(begun.code, "ok", "{begun:?}");
+    assert_eq!(begun.pending_jobs, 1);
+
+    state::write_json(
+        &dir.join(state::RESULT),
+        &Finished {
+            outcome: "succeeded".into(),
+            exit_code: Some(0),
+            duration_ms: 1,
+            log_bytes: 0,
+            truncated: false,
+            finished_at_ms: 2,
+        },
+    )
+    .unwrap();
+    state::write_json(
+        &dir.join(state::EMITTED),
+        &Emitted {
+            dispatched: true,
+            waiting_lease: false,
+            started: true,
+            finished: true,
+        },
+    )
+    .unwrap();
+    state::touch(&dir.join(state::UPLOADED)).unwrap();
+    let mut mismatched = spec.clone();
+    mismatched.command_id = Uuid::now_v7().to_string();
+    mismatched.dispatch_attempt = 5;
+    state::write_json(&dir.join(state::SPEC), &mismatched).unwrap();
+    let status = request(&hello, JobQuietAction::Status, 23);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(status.clone())),
+    })
+    .await;
+    let held = reply(&mut hub, &status.request_id).await;
+    assert_eq!(held.code, "ok", "{held:?}");
+    assert_ne!(
+        held.drain,
+        JobQuietDrainState::Drained as i32,
+        "mismatched captured attempt must not drain"
+    );
+    assert!(held.pending_jobs + held.unknown_jobs > 0);
+
+    state::write_json(&dir.join(state::SPEC), &spec).unwrap();
+    let status = request(&hello, JobQuietAction::Status, 23);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(status.clone())),
+    })
+    .await;
+    let recovered = reply(&mut hub, &status.request_id).await;
+    assert_eq!(recovered.code, "ok", "{recovered:?}");
+    assert_eq!(recovered.drain, JobQuietDrainState::Drained as i32);
+    assert_eq!(recovered.pending_jobs, 0);
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn quiet_rejects_oversized_result_and_emitted_trailing_whitespace_and_recovers() {
+    for (round, overlay_result) in [(24u64, true), (25, false)] {
+        let (mut hub, hello, stop, _state, join) = quiet_connected().await;
+        let job_id = Uuid::now_v7();
+        let command_id = Uuid::now_v7();
+        let dir = completed_fixture(&hub.config.data_dir, job_id, 1, job_id, 1, command_id, 1);
+        let path = if overlay_result {
+            dir.join(state::RESULT)
+        } else {
+            dir.join(state::EMITTED)
+        };
+        let base = if overlay_result {
+            serde_json::to_vec(&Finished {
+                outcome: "succeeded".into(),
+                exit_code: Some(0),
+                duration_ms: 1,
+                log_bytes: 0,
+                truncated: false,
+                finished_at_ms: 2,
+            })
+            .unwrap()
+        } else {
+            serde_json::to_vec(&Emitted {
+                dispatched: true,
+                waiting_lease: false,
+                started: true,
+                finished: true,
+            })
+            .unwrap()
+        };
+        let mut oversized = base;
+        oversized.extend(std::iter::repeat_n(
+            b' ',
+            if overlay_result { 96 * 1024 } else { 8 * 1024 },
+        ));
+        std::fs::write(&path, &oversized).unwrap();
+        let begin = request(&hello, JobQuietAction::Begin, round);
+        hub.send(ControlDown {
+            msg: Some(Down::JobQuietRequest(begin.clone())),
+        })
+        .await;
+        let failed = reply(&mut hub, &begin.request_id).await;
+        assert_ne!(failed.code, "ok", "oversized valid JSON must fail closed");
+        assert!(quiet_fence_is_closed(&hub.config.data_dir, &hello));
+
+        state::write_json(
+            &path,
+            if overlay_result {
+                serde_json::to_value(Finished {
+                    outcome: "succeeded".into(),
+                    exit_code: Some(0),
+                    duration_ms: 1,
+                    log_bytes: 0,
+                    truncated: false,
+                    finished_at_ms: 2,
+                })
+                .unwrap()
+            } else {
+                serde_json::to_value(Emitted {
+                    dispatched: true,
+                    waiting_lease: false,
+                    started: true,
+                    finished: true,
+                })
+                .unwrap()
+            },
+        )
+        .unwrap();
+        let status = request(&hello, JobQuietAction::Status, round);
+        hub.send(ControlDown {
+            msg: Some(Down::JobQuietRequest(status.clone())),
+        })
+        .await;
+        let recovered = reply(&mut hub, &status.request_id).await;
+        assert_eq!(recovered.code, "ok", "{recovered:?}");
+        assert_eq!(recovered.drain, JobQuietDrainState::Drained as i32);
+        stop_worker(stop, join).await;
+    }
+}
