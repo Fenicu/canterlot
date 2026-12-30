@@ -1138,7 +1138,7 @@ pub(crate) fn validate_target(target: &DeploymentTarget) -> Result<(), &'static 
     Ok(())
 }
 
-fn validate_binding(binding: &OperationBinding) -> Result<(), &'static str> {
+pub(crate) fn validate_binding(binding: &OperationBinding) -> Result<(), &'static str> {
     validate_target(&binding.target).map_err(|_| "binding_target")?;
     if binding.installation_id.is_nil()
         || binding.operation_id.is_nil()
@@ -1244,7 +1244,7 @@ fn check_receipt_shape(receipt: &PbsSnapshotReceipt) -> Result<(), &'static str>
     Ok(())
 }
 
-fn check_receipt_for_attempt(
+pub(crate) fn check_receipt_for_attempt(
     receipt: &PbsSnapshotReceipt,
     binding: &OperationBinding,
     attempt_id: Uuid,

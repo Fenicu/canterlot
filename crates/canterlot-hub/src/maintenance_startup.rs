@@ -136,10 +136,18 @@ impl StartupSnapshot {
 /// Единый путь каталога внешней записи для текущей раскладки установщика:
 /// родитель абсолютного `/.../attachments` из `[attachments].blob_dir`.
 pub fn installer_record_store_dir(config: &HubConfig) -> Result<PathBuf, StartupReconcileError> {
-    if config.deployment.kind != DeploymentKind::Installer {
+    installer_record_store_dir_for(config.deployment.kind, &config.attachments.blob_dir)
+}
+
+/// Общая раскладка каталога записи для полного конфига и раннего клиента:
+/// клиент разбирает только `[deployment]` и `[attachments]`, не читая секретов.
+pub(crate) fn installer_record_store_dir_for(
+    kind: DeploymentKind,
+    blobs: &Path,
+) -> Result<PathBuf, StartupReconcileError> {
+    if kind != DeploymentKind::Installer {
         return Err(StartupReconcileError::LayoutInvalid);
     }
-    let blobs = &config.attachments.blob_dir;
     if !blobs.is_absolute()
         || blobs.file_name() != Some(OsStr::new("attachments"))
         || blobs

@@ -414,16 +414,27 @@ impl MaintenanceCoordinator {
         config: &HubConfig,
         installation: Installation,
     ) -> Result<Self, CoordinatorError> {
+        if config.deployment.kind != DeploymentKind::Installer {
+            return Err(CoordinatorError::UnsupportedDeployment);
+        }
+        let store_dir = maintenance_startup::installer_record_store_dir(config)?;
+        Self::new_for_installer(pool, registry, store_dir, installation).await
+    }
+
+    /// Тот же координатор для уже проверенной раскладки установщика: каталог
+    /// записи получен общим путём `installer_record_store_dir` в `serve`.
+    pub(crate) async fn new_for_installer(
+        pool: PgPool,
+        registry: Registry,
+        store_dir: PathBuf,
+        installation: Installation,
+    ) -> Result<Self, CoordinatorError> {
         if installation.installation_id.is_nil()
             || installation.restore_generation.is_nil()
             || installation.owner_id.is_nil()
         {
             return Err(CoordinatorError::InvalidInput);
         }
-        if config.deployment.kind != DeploymentKind::Installer {
-            return Err(CoordinatorError::UnsupportedDeployment);
-        }
-        let store_dir = maintenance_startup::installer_record_store_dir(config)?;
         let store = ExternalStore::open(&store_dir).await?;
         Ok(Self {
             pool,
