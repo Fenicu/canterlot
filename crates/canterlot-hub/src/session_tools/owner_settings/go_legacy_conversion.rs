@@ -132,6 +132,10 @@ pub(crate) struct ImpactFacts {
     pub(crate) free_blocks: Vec<FreeBlockSnapshot>,
     pub(crate) machine_names: BTreeMap<Uuid, Option<String>>,
     pub(crate) incomplete: Vec<&'static str>,
+    pub(crate) visible_chats: usize,
+    pub(crate) visible_rules: usize,
+    pub(crate) visible_schedules: usize,
+    pub(crate) visible_enabled_schedules: usize,
 }
 
 async fn free_blocks_in_tx(
@@ -269,6 +273,10 @@ async fn impact_facts_in_tx(
         &chat_ids,
     )
     .await?;
+    let visible_chats = chat_ids
+        .iter()
+        .filter(|id| chat_visible.get(id).copied().unwrap_or(false))
+        .count();
     if chat_visible.values().any(|visible| !visible) {
         incomplete.insert("hidden_chat");
     }
@@ -311,10 +319,7 @@ async fn impact_facts_in_tx(
                 continue;
             }
         };
-        if !domain_visible {
-            incomplete.insert("hidden_schedule");
-        }
-        parsed_schedules.push((*id, target_chat));
+        parsed_schedules.push((*id, domain_visible, target_chat));
     }
     let target_visible = visible_conversations_in_tx(
         &mut *conn,
@@ -324,15 +329,28 @@ async fn impact_facts_in_tx(
         &target_chats,
     )
     .await?;
-    for (_, target_chat) in parsed_schedules {
-        if let Some(chat) = target_chat
-            && !target_visible.get(&chat).copied().unwrap_or(false)
-        {
+    let mut visible_schedule_ids = BTreeSet::new();
+    for (id, domain_visible, target_chat) in parsed_schedules {
+        let target_visible =
+            target_chat.is_none_or(|chat| target_visible.get(&chat).copied().unwrap_or(false));
+        if domain_visible && target_visible {
+            visible_schedule_ids.insert(id);
+        } else {
             incomplete.insert("hidden_schedule");
         }
     }
+    let visible_schedules = visible_schedule_ids.len();
+    let visible_enabled_schedules = view
+        .affected
+        .schedules
+        .iter()
+        .filter(|schedule| schedule.enabled && visible_schedule_ids.contains(&schedule.schedule_id))
+        .count();
+    let mut visible_rules = 0;
     for rule in &view.affected.rules {
-        if super::go_profiles::safe_label(&rule.provider_group, 64).is_none() {
+        if super::go_profiles::safe_label(&rule.provider_group, 64).is_some() {
+            visible_rules += 1;
+        } else {
             incomplete.insert("hidden_rule");
         }
     }
@@ -340,6 +358,10 @@ async fn impact_facts_in_tx(
         free_blocks,
         machine_names,
         incomplete: incomplete.into_iter().collect(),
+        visible_chats,
+        visible_rules,
+        visible_schedules,
+        visible_enabled_schedules,
     })
 }
 
@@ -587,12 +609,6 @@ fn projection_incomplete(
     let converted = saved.mode == SavedLifecycleMode::Named;
     let (pending_work, work_blockers) = pending_facts(view);
     let blockers = go_registration::blocker_codes(view);
-    let enabled_schedules = view
-        .affected
-        .schedules
-        .iter()
-        .filter(|schedule| schedule.enabled)
-        .count();
     let machine_name = safe_machine_name(impact, view, selector.polling_machine_id);
     let (effect_conversion, effect_transition, effect_alarms) = if converted {
         ("converted_named_pair", "unknown", "unknown")
@@ -633,10 +649,10 @@ fn projection_incomplete(
         "work_blockers": work_blockers,
         "affected": {
             "complete": false,
-            "chats_count": view.affected.chats.len(),
-            "rules_count": view.affected.rules.len(),
-            "schedules_count": view.affected.schedules.len(),
-            "enabled_schedules_count": enabled_schedules,
+            "chats_count": impact.visible_chats,
+            "rules_count": impact.visible_rules,
+            "schedules_count": impact.visible_schedules,
+            "enabled_schedules_count": impact.visible_enabled_schedules,
         },
         "carry_over": {
             "free_blocks": {
@@ -1430,10 +1446,10 @@ pub(super) async fn read_go_legacy_conversion(
             projection,
             &observed,
             false,
-            "Влияние перевода неполно из-за скрытых или невидимых элементов; показаны только счётчики, доказательство и предложение недоступны.",
+            "Влияние перевода неполно из-за скрытых или невидимых элементов; показаны счётчики только доступных элементов, доказательство и предложение недоступны.",
         );
         answer["value"]["notice"] = json!(
-            "Влияние перевода неполно из-за скрытых или невидимых элементов; показаны только счётчики, доказательство и предложение недоступны."
+            "Влияние перевода неполно из-за скрытых или невидимых элементов; показаны счётчики только доступных элементов, доказательство и предложение недоступны."
         );
         settings_evidence::mark_read_incomplete(
             conn,
@@ -1457,10 +1473,10 @@ pub(super) async fn read_go_legacy_conversion(
             projection,
             &observed,
             false,
-            "Полный охват перевода не помещается в ответ; показатели неполны, доказательство и предложение недоступны.",
+            "Полный охват перевода не помещается в ответ; показаны счётчики только доступных элементов, доказательство и предложение недоступны.",
         );
         answer["value"]["notice"] = json!(
-            "Полный охват перевода не помещается в ответ; показатели неполны, доказательство и предложение недоступны."
+            "Полный охват перевода не помещается в ответ; показаны счётчики только доступных элементов, доказательство и предложение недоступны."
         );
         settings_evidence::mark_read_incomplete(
             conn,
