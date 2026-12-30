@@ -28,20 +28,15 @@ pub struct ReleaseRow {
     pub revision: i64,
     pub agreed_revision: Option<i64>,
     pub published_build_id: Option<String>,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, FromRow)]
 pub struct MemberRow {
-    pub release_id: Uuid,
     pub position: i32,
     pub title: String,
     pub acceptance: Option<String>,
     pub task_id: Option<Uuid>,
     pub task_revision: Option<i64>,
-    pub project_id: Option<Uuid>,
-    pub controlling: bool,
 }
 
 #[derive(Debug, Clone, FromRow)]
@@ -243,7 +238,7 @@ pub async fn load_members(
     release_id: Uuid,
 ) -> Result<Vec<MemberRow>, sqlx::Error> {
     sqlx::query_as::<_, MemberRow>(
-        "select release_id,position,title,acceptance,task_id,task_revision,project_id,controlling
+        "select position,title,acceptance,task_id,task_revision
          from release_members where release_id=$1 order by position",
     )
     .bind(release_id)
@@ -301,6 +296,7 @@ pub fn evidence_json(row: &EvidenceRow) -> Value {
         "member_position": row.member_position,
         "build_id": row.build_id,
         "note": row.note,
+        "origin_conversation_id": row.actor_conversation_id,
         "recorded_at": crate::conversations::time(row.recorded_at),
     })
 }
@@ -410,6 +406,7 @@ async fn view_detail_with(
     }))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn append_history(
     conn: &mut PgConnection,
     release: &ReleaseRow,
@@ -460,6 +457,7 @@ pub async fn append_history(
     Ok(HistoryWrite::Written)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn require_history(
     conn: &mut PgConnection,
     release: &ReleaseRow,
@@ -706,6 +704,7 @@ pub async fn find_execution(
     latest.ok_or_else(|| ToolError::new(ToolErrorCode::ConversationClosed))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn open_release_request(
     conn: &mut PgConnection,
     caller: &Caller,
@@ -870,6 +869,19 @@ pub async fn close_request_in_tx(
     Ok(true)
 }
 
+#[derive(FromRow)]
+struct ConversationAuthority {
+    memory_domain: Option<String>,
+    permission_mode: Option<String>,
+    pending_settings: Option<Value>,
+    spawn_depth: i32,
+    side_of: Option<Uuid>,
+    trashed_at: Option<DateTime<Utc>>,
+    archived_at: Option<DateTime<Utc>>,
+    machine_id: Uuid,
+    workdir: Option<String>,
+}
+
 /// Перепроверка допуска разговора к выпуску под замками решения владельца.
 pub async fn conversation_has_authority(
     conn: &mut PgConnection,
@@ -877,17 +889,7 @@ pub async fn conversation_has_authority(
     owner_id: Uuid,
     conversation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
-    let row: Option<(
-        Option<String>,
-        Option<String>,
-        Option<Value>,
-        i32,
-        Option<Uuid>,
-        Option<DateTime<Utc>>,
-        Option<DateTime<Utc>>,
-        Uuid,
-        Option<String>,
-    )> = sqlx::query_as(
+    let row: Option<ConversationAuthority> = sqlx::query_as(
         "select memory_domain,permission_mode,pending_settings,spawn_depth,side_of,
                 trashed_at,archived_at,machine_id,workdir
          from conversations where id=$1 and owner_id=$2",
@@ -896,31 +898,21 @@ pub async fn conversation_has_authority(
     .bind(owner_id)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((
-        domain,
-        permission_mode,
-        pending_settings,
-        spawn_depth,
-        side_of,
-        trashed_at,
-        archived_at,
-        machine_id,
-        workdir,
-    )) = row
-    else {
+    let Some(row) = row else {
         return Ok(false);
     };
-    if domain.as_deref() != Some(release.memory_domain.as_str())
-        || permission_mode.as_deref() == Some("read_only")
-        || pending_settings
+    if row.memory_domain.as_deref() != Some(release.memory_domain.as_str())
+        || row.permission_mode.as_deref() == Some("read_only")
+        || row
+            .pending_settings
             .as_ref()
             .and_then(|value| value.get("permission_mode"))
             .and_then(Value::as_str)
             == Some("read_only")
-        || spawn_depth != 0
-        || side_of.is_some()
-        || trashed_at.is_some()
-        || archived_at.is_some()
+        || row.spawn_depth != 0
+        || row.side_of.is_some()
+        || row.trashed_at.is_some()
+        || row.archived_at.is_some()
     {
         return Ok(false);
     }
@@ -936,8 +928,8 @@ pub async fn conversation_has_authority(
     )
     .bind(conversation_id)
     .bind(project_id)
-    .bind(machine_id)
-    .bind(workdir.unwrap_or_default())
+    .bind(row.machine_id)
+    .bind(row.workdir.unwrap_or_default())
     .bind(owner_id)
     .bind(&release.memory_domain)
     .fetch_one(&mut *conn)

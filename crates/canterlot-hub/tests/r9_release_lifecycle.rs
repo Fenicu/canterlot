@@ -44,7 +44,7 @@ impl Fx {
             .execute(&pool)
             .await
             .unwrap();
-        let conversation = Key::conversation(&pool, owner, machine).await;
+        let conversation = new_conversation(&pool, owner, machine).await;
         let context = ToolContext {
             pool: pool.clone(),
             config: Default::default(),
@@ -108,7 +108,7 @@ impl Fx {
     }
 
     async fn sibling(&self) -> Uuid {
-        Key::conversation(&self.pool, self.owner, self.machine).await
+        new_conversation(&self.pool, self.owner, self.machine).await
     }
 
     async fn bind(&self, conversation: Uuid, project: Uuid, repository: Uuid) {
@@ -338,24 +338,20 @@ impl Fx {
     }
 }
 
-struct Key;
-
-impl Key {
-    async fn conversation(pool: &PgPool, owner: Uuid, machine: Uuid) -> Uuid {
-        let conversation = testkit::seed_conversation(pool, owner, machine).await;
-        sqlx::query(
-            "update conversations set permission_mode='ask', memory_domain='work', workdir='/tmp/w'
-             where id=$1",
-        )
-        .bind(conversation)
-        .execute(pool)
+async fn new_conversation(pool: &PgPool, owner: Uuid, machine: Uuid) -> Uuid {
+    let conversation = testkit::seed_conversation(pool, owner, machine).await;
+    sqlx::query(
+        "update conversations set permission_mode='ask', memory_domain='work', workdir='/tmp/w'
+         where id=$1",
+    )
+    .bind(conversation)
+    .execute(pool)
+    .await
+    .unwrap();
+    executions::start(pool, owner, conversation, Uuid::now_v7())
         .await
         .unwrap();
-        executions::start(pool, owner, conversation, Uuid::now_v7())
-            .await
-            .unwrap();
-        conversation
-    }
+    conversation
 }
 
 fn uuid(value: &Value) -> Uuid {
@@ -1117,9 +1113,7 @@ async fn scope_edit_is_draft_only_and_terminal_tasks_are_released() {
     let fx = Fx::new(pool).await;
     let project = Uuid::now_v7();
     let repository = Uuid::now_v7();
-    let other = fx.sibling().await;
     fx.bind(fx.conversation, project, repository).await;
-    fx.bind(other, project, repository).await;
     let task = fx.add_task(fx.conversation, "Задача").await;
     let release = fx
         .ok(
@@ -1156,8 +1150,7 @@ async fn scope_edit_is_draft_only_and_terminal_tasks_are_released() {
     assert_eq!(updated["revision"], 2);
     assert_eq!(updated["tasks"][0]["task_id"], Value::Null);
     let second = fx
-        .ok_as(
-            other,
+        .ok(
             "release.create",
             linked(project, &task, "scope-other", "Другой"),
         )
@@ -1183,8 +1176,7 @@ async fn scope_edit_is_draft_only_and_terminal_tasks_are_released() {
         .code,
         ToolErrorCode::ReleaseConflict
     );
-    fx.ok_as(
-        other,
+    fx.ok(
         "release.stage",
         json!({
             "idempotency_key": "cancel-second",
@@ -1477,12 +1469,13 @@ async fn change_after_freeze_requires_exact_diff_and_new_evidence() {
         "Выпустить импорт без потерь"
     );
     assert_eq!(payload["diff"]["goal"]["after"], "Новая цель выпуска");
-    assert_eq!(payload["diff"]["tasks"][0]["change"], "changed");
-    assert_eq!(payload["diff"]["tasks"][0]["before"]["title"], "Импорт");
-    assert_eq!(
-        payload["diff"]["tasks"][0]["after"]["title"],
-        "Новый импорт"
-    );
+    let changes = payload["diff"]["tasks"].as_array().unwrap();
+    assert!(changes.iter().any(|change| {
+        change["change"] == "removed" && change["before"]["title"] == "Импорт"
+    }));
+    assert!(changes.iter().any(|change| {
+        change["change"] == "added" && change["after"]["title"] == "Новый импорт"
+    }));
     assert_eq!(
         payload["after"]["tasks"][0]["acceptance"],
         "Проверено на стенде"

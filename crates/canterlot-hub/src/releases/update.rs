@@ -978,6 +978,7 @@ pub(crate) async fn queue_decision_in_tx(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn history_job(
     conn: &mut PgConnection,
     release: &ReleaseRow,
@@ -1196,6 +1197,34 @@ async fn save_revision_job(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn stale_job_history(
+    conn: &mut PgConnection,
+    release: &ReleaseRow,
+    request_id: Uuid,
+    base_revision: i64,
+    state: ReleaseState,
+    parent: Uuid,
+    reason: &'static str,
+) -> Result<(), sqlx::Error> {
+    history_job(
+        conn,
+        release,
+        "change_stale",
+        release.revision,
+        state,
+        "owner",
+        Some(parent),
+        Some(request_id),
+        json!({
+            "request_id": request_id,
+            "base_revision": base_revision,
+            "reason": reason,
+        }),
+    )
+    .await
+}
+
 async fn allow_job(
     conn: &mut PgConnection,
     owner_id: Uuid,
@@ -1262,27 +1291,46 @@ async fn allow_job(
             "The release changed while the card was open; the new revision was not changed. Read release_get and propose again.",
         ),
     };
+    let closed = |reason: &'static str| Resolution {
+        state: RequestState::DecisionNotApplied,
+        reason,
+        text: outcome_text(
+            request_id,
+            "not applied",
+            "The release is closed for this decision; the new revision was not changed.",
+        ),
+    };
     match proposal.operation {
         ProposalOperation::Freeze => {
+            if matches!(
+                state,
+                ReleaseState::Published | ReleaseState::Closed | ReleaseState::Cancelled
+            ) {
+                stale_job_history(
+                    conn,
+                    &release,
+                    request_id,
+                    proposal.base_revision,
+                    state,
+                    parent,
+                    "release_closed",
+                )
+                .await?;
+                return Ok(closed("release_closed"));
+            }
             if state != ReleaseState::Draft
                 || release.revision != proposal.base_revision
                 || proposal.before.is_some()
                 || proposal.after != current
             {
-                history_job(
+                stale_job_history(
                     conn,
                     &release,
-                    "change_stale",
-                    release.revision,
+                    request_id,
+                    proposal.base_revision,
                     state,
-                    "owner",
-                    Some(parent),
-                    Some(request_id),
-                    json!({
-                        "request_id": request_id,
-                        "base_revision": proposal.base_revision,
-                        "reason": "release_changed",
-                    }),
+                    parent,
+                    "release_changed",
                 )
                 .await?;
                 return Ok(stale("release_changed"));
@@ -1317,6 +1365,22 @@ async fn allow_job(
             })
         }
         ProposalOperation::Change => {
+            if matches!(
+                state,
+                ReleaseState::Published | ReleaseState::Closed | ReleaseState::Cancelled
+            ) {
+                stale_job_history(
+                    conn,
+                    &release,
+                    request_id,
+                    proposal.base_revision,
+                    state,
+                    parent,
+                    "release_closed",
+                )
+                .await?;
+                return Ok(closed("release_closed"));
+            }
             let before = proposal.before.as_ref();
             if !matches!(
                 state,
@@ -1325,40 +1389,28 @@ async fn allow_job(
                 || before != Some(&current)
                 || proposal.after == current
             {
-                history_job(
+                stale_job_history(
                     conn,
                     &release,
-                    "change_stale",
-                    release.revision,
+                    request_id,
+                    proposal.base_revision,
                     state,
-                    "owner",
-                    Some(parent),
-                    Some(request_id),
-                    json!({
-                        "request_id": request_id,
-                        "base_revision": proposal.base_revision,
-                        "reason": "release_changed",
-                    }),
+                    parent,
+                    "release_changed",
                 )
                 .await?;
                 return Ok(stale("release_changed"));
             }
             let before = before.expect("checked");
             if !validate_apply_links(conn, owner_id, before, &proposal.after).await? {
-                history_job(
+                stale_job_history(
                     conn,
                     &release,
-                    "change_stale",
-                    release.revision,
+                    request_id,
+                    proposal.base_revision,
                     state,
-                    "owner",
-                    Some(parent),
-                    Some(request_id),
-                    json!({
-                        "request_id": request_id,
-                        "base_revision": proposal.base_revision,
-                        "reason": "release_changed",
-                    }),
+                    parent,
+                    "release_changed",
                 )
                 .await?;
                 return Ok(stale("release_changed"));
@@ -1416,6 +1468,19 @@ async fn allow_job(
     }
 }
 
+fn valid_proposal(proposal: &ReleaseProposal) -> bool {
+    proposal.base_revision > 0
+        && proposal.diff == diff_payload(proposal.before.as_ref(), &proposal.after)
+        && proposal_hash(
+            proposal.operation,
+            proposal.base_revision,
+            proposal.before.as_ref(),
+            &proposal.after,
+        )
+        .ok()
+        .is_some_and(|hash| hash.as_str() == proposal.content_hash.as_str())
+}
+
 pub async fn run_job(
     conn: &mut PgConnection,
     job: &ClaimedJob,
@@ -1452,7 +1517,10 @@ pub async fn run_job(
     let Some((RequestState::DecisionSaved, payload, decision)) = row else {
         return Ok(JobOutcome::Done(json!({"skipped": true})));
     };
-    let resolution = if let Ok(proposal) = serde_json::from_value::<ReleaseProposal>(payload) {
+    let proposal = serde_json::from_value::<ReleaseProposal>(payload)
+        .ok()
+        .filter(valid_proposal);
+    let resolution = if let Some(proposal) = proposal {
         match decision.and_then(|value| serde_json::from_value::<DecisionPayload>(value).ok()) {
             Some(DecisionPayload::Permission {
                 behavior: PermissionBehavior::Deny,
