@@ -5201,7 +5201,7 @@ async fn hibernate_expiry_rechecked_after_blocked_resource_lock() {
         .await
         .unwrap();
     let holder_pid = pid(&mut holder).await;
-    let deadline: DateTime<Utc> =
+    let deadline: chrono::DateTime<Utc> =
         sqlx::query_scalar("select clock_timestamp() + interval '2 seconds'")
             .fetch_one(&f.pool)
             .await
@@ -5227,16 +5227,21 @@ async fn hibernate_expiry_rechecked_after_blocked_resource_lock() {
         .await
         .unwrap();
     assert!(still_live, "the job must wait while the deadline is live");
-    let _ = tokio::time::timeout(
-        std::time::Duration::from_secs(3),
-        std::future::pending::<()>(),
-    )
-    .await;
-    let crossed: bool = sqlx::query_scalar("select clock_timestamp() >= $1")
-        .bind(deadline)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
+    let crossed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let crossed: bool = sqlx::query_scalar("select clock_timestamp() >= $1")
+                .bind(deadline)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+            if crossed {
+                break true;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deadline predicate must become true within the safety bound");
     assert!(crossed, "the deadline must have crossed");
     holder.commit().await.unwrap();
     let _ = task.await.unwrap();
