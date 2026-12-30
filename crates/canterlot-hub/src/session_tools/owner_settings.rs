@@ -765,9 +765,15 @@ pub async fn apply(
         .await;
     }
     if id == SettingId::CloudBudget {
+        if request_expired_in_tx(&mut *conn, request).await? {
+            return Ok(Applied::Expired);
+        }
         return apply_cloud_budget(&mut *conn, cloud_configured, change).await;
     }
     if id == SettingId::CloudBlock {
+        if request_expired_in_tx(&mut *conn, request).await? {
+            return Ok(Applied::Expired);
+        }
         return apply_cloud_block(&mut *conn, cloud_configured, change).await;
     }
     let after = match canonical(id, &change.after) {

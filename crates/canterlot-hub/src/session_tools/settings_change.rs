@@ -2742,6 +2742,15 @@ pub(crate) async fn consent_check_in_tx(
         basis: stored_basis.basis.0.clone(),
         access_fingerprint: stored_basis.access_fingerprint.clone(),
     };
+    let cloud_row = matches!(
+        expected_binding.kind.as_str(),
+        "setting:cloud_budget" | "setting:cloud_block"
+    );
+    if cloud_row {
+        sqlx::query("select 1 from cloud_budget where singleton for update")
+            .execute(&mut *conn)
+            .await?;
+    }
     let revalidation = revalidate_live_binding_live(
         conn,
         &caller,
@@ -2752,6 +2761,9 @@ pub(crate) async fn consent_check_in_tx(
         config,
     )
     .await?;
+    if cloud_row && request_expired_in_tx(conn, request).await? {
+        return Ok(ConsentVerdict::Expired);
+    }
     if matches!(revalidation, Revalidation::Stale) {
         return Ok(ConsentVerdict::Stale);
     }
@@ -2991,6 +3003,14 @@ async fn apply(
         access_fingerprint: stored_basis.access_fingerprint.clone(),
     };
     let schedule_target = proposed_schedule_target(&proposal);
+    if matches!(
+        &proposal,
+        SettingsProposal::CloudBudget(_) | SettingsProposal::CloudBlock(_)
+    ) {
+        sqlx::query("select 1 from cloud_budget where singleton for update")
+            .execute(&mut *conn)
+            .await?;
+    }
     let revalidation = revalidate_live_binding_live(
         conn,
         &caller,
