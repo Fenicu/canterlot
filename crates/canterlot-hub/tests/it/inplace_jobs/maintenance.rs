@@ -1043,18 +1043,22 @@ async fn remote_source_staged_attempt_resolves_only_with_exact_committed_stage_f
     let pool = canterlot_hub::testkit::db().await;
     let fx = Fx::new(pool).await;
     bind_runner(&fx).await;
-    fx.switch(true).await;
+    fx.switch(false).await;
     set_max_running(&fx, fx.b, 3).await;
 
     let first = source_auto_job(&fx, "echo staged-one").await;
     let second = source_auto_job(&fx, "echo staged-two").await;
     assert_eq!(fx.state(first).await, "waiting_runner");
     assert_eq!(fx.state(second).await, "waiting_runner");
-    canterlot_hub::inplace_jobs::place::place_carrier(&fx.pool, &fx.registry, fx.a)
+    assert_eq!(fx.commands(fx.a, "stage_source").await, 0);
+    fx.switch(true).await;
+    let placed = canterlot_hub::inplace_jobs::place::place_carrier(&fx.pool, &fx.registry, fx.a)
         .await
         .unwrap();
+    assert_eq!(placed, 2);
     assert_eq!(fx.state(first).await, "staging");
     assert_eq!(fx.state(second).await, "staging");
+    assert_eq!(fx.commands(fx.a, "stage_source").await, 2);
     let first_stage = stage_command(&fx, fx.a, first).await;
     let second_stage = stage_command(&fx, fx.a, second).await;
 
