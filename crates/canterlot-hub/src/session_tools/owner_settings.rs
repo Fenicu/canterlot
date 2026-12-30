@@ -20,6 +20,7 @@ use super::{
     settings_evidence::EvidenceBinding,
 };
 
+pub(crate) mod go_native_pair;
 mod go_profiles;
 
 use crate::{
@@ -129,9 +130,12 @@ impl SettingId {
 
 /// Русское название по строке из payload карточки; `None` — неизвестный будущий вид.
 pub fn title_of(setting: &str) -> Option<&'static str> {
-    // У каталога OpenCode свои инструменты: в `SettingId` его нет.
+    // У каталога OpenCode и нативной пары Go свои ветки: в `SettingId` их нет.
     if setting == "opencode_catalog" {
         return Some("Модели OpenCode");
+    }
+    if setting == go_native_pair::SETTING_ID {
+        return Some("Связка профиля Go");
     }
     SettingId::parse(setting).map(SettingId::title)
 }
@@ -1656,6 +1660,16 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "actions": ["read"],
             "note": "Только чтение в живой корневой сессии с правом предложения настроек; без записи, запуска и предложений.",
         }));
+        references.push(json!({
+            "id": "go_native_pair",
+            "title": "Связка профиля Go",
+            "read_tool": "canterlot_settings",
+            "read_rpc": "settings.read",
+            "propose_rpc": "settings.propose",
+            "propose_tool": "settings_propose",
+            "actions": ["read", "propose"],
+            "note": "Только явное подтверждение одной нативной пары для чатов владельца; без Авто, делегатов и платной готовности.",
+        }));
     }
     json!(references)
 }
@@ -1664,7 +1678,7 @@ fn catalog_exclusions() -> Value {
     json!([
         {"id": "prompt_suggestion_consent", "title": "Личное согласие на подсказки Pi, Codex и OpenCode", "reason": "Личное согласие CLI; только владелец в PWA."},
         {"id": "continuation_settings", "title": "Продолжение после временной ошибки API", "reason": "Только владелец в PWA."},
-        {"id": "limit_sources", "title": "Источники лимитов", "reason": "Правила источников и пар — только владелец в PWA."},
+        {"id": "limit_sources", "title": "Источники лимитов", "reason": "Правила источников лимитов — только владелец в PWA."},
         {"id": "device_login", "title": "Устройство, вход и ключи", "reason": "Только владелец в PWA; секреты и вход не читаются."},
         {"id": "local_preferences", "title": "Внешний вид, Enter и рассуждения", "reason": "Хранятся в браузере на устройстве, не на хабе."},
         {"id": "machine_app", "title": "Машины, установка, обновления и история лимитов", "reason": "Собственные разделы вне каталога."}
@@ -4309,6 +4323,7 @@ struct SettingReadArgs {
     snippet_id: Option<String>,
     schedule_id: Option<String>,
     go_account: Option<String>,
+    go_pair: Option<go_native_pair::GoPairSelectorArgs>,
     limit: Option<i64>,
     cursor: Option<String>,
 }
@@ -4350,11 +4365,20 @@ async fn read_setting_in_tx(
         if args.go_account.is_some() {
             return Err(invalid("go_account needs setting 'go_profiles'"));
         }
+        if args.go_pair.is_some() {
+            return Err(invalid("go_pair needs setting 'go_native_pair'"));
+        }
         if args.limit.is_some() || args.cursor.is_some() {
             return Err(invalid("limit and cursor need a setting"));
         }
         return read_catalog(caller, conn).await;
     };
+    if raw == go_native_pair::SETTING_ID {
+        return go_native_pair::read_go_native_pair(context, caller, args, conn, go_live).await;
+    }
+    if args.go_pair.is_some() {
+        return Err(invalid("go_pair is only for the go_native_pair setting"));
+    }
     if raw == "go_profiles" {
         return go_profiles::read_go_profiles(context, caller, args, conn, go_live).await;
     }

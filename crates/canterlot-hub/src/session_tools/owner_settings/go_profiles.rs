@@ -329,7 +329,7 @@ fn path_like(value: &str) -> bool {
         || value.starts_with('~')
 }
 
-fn safe_name(value: &str) -> Option<String> {
+pub(super) fn safe_name(value: &str) -> Option<String> {
     if !value.is_empty()
         && value.chars().count() <= MAX_MACHINE_NAME_CHARS
         && !value.chars().any(char::is_control)

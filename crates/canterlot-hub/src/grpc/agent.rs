@@ -307,6 +307,19 @@ async fn handle(
                     ),
                 )
                 .await
+            } else if tool == "settings.propose" {
+                Box::pin(
+                    crate::session_tools::settings_change::propose_setting_authenticated(
+                        &context,
+                        &caller,
+                        arguments,
+                        crate::session_tools::owner_settings::GoLiveReadContext {
+                            enabled: grpc.go_native_execution,
+                            restore_generation: grpc.installation.restore_generation,
+                        },
+                    ),
+                )
+                .await
             } else if tool == "sessions.spawn" && grpc.go_native_execution {
                 #[cfg(not(feature = "testkit"))]
                 let release = canterlot_proto::release::ReleaseGates::RELEASE;
