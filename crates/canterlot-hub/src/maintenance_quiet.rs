@@ -28,6 +28,9 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Приватное живое свидетельство соединения: объявление поколений из Hello и
 /// текущая граница журнала. Хранится только в памяти записи реестра.
 #[derive(Default)]
+pub(crate) type QuietReplyWaiter = oneshot::Sender<Result<JobQuietReply, &'static str>>;
+pub(crate) type QuietReplyReceiver = oneshot::Receiver<Result<JobQuietReply, &'static str>>;
+
 pub(crate) struct QuietSessionState {
     announcement: Option<canterlot_proto::worker::v1::JobQuietAnnouncement>,
     journal_id: Option<Uuid>,
@@ -38,7 +41,7 @@ pub(crate) struct QuietSessionState {
 
 struct PendingQuiet {
     request: JobQuietRequest,
-    waiter: oneshot::Sender<Result<JobQuietReply, &'static str>>,
+    waiter: QuietReplyWaiter,
 }
 
 #[derive(Clone, Debug)]
@@ -103,7 +106,7 @@ impl QuietSessionState {
     pub(crate) fn begin_request(
         &mut self,
         request: JobQuietRequest,
-        waiter: oneshot::Sender<Result<JobQuietReply, &'static str>>,
+        waiter: QuietReplyWaiter,
     ) -> Result<(), QuietSendError> {
         if self.pending.is_some() {
             return Err(QuietSendError::Busy);
@@ -339,16 +342,13 @@ async fn probe(
     registry: &Registry,
     owner: &MaintenanceOwner,
     action: JobQuietAction,
-) -> Result<(QuietReadiness, Vec<(Uuid, JobQuietReply)>), MaintenanceError> {
+) -> Result<QuietReadiness, MaintenanceError> {
     let Some((view, mut blockers)) = load_view(pool, owner).await? else {
-        return Ok((
-            QuietReadiness {
-                ready: false,
-                blockers: vec![QuietBlocker::NoActiveFence],
-                token: None,
-            },
-            Vec::new(),
-        ));
+        return Ok(QuietReadiness {
+            ready: false,
+            blockers: vec![QuietBlocker::NoActiveFence],
+            token: None,
+        });
     };
     if view.handoff == HandoffState::Unknown {
         blockers.push(QuietBlocker::HandoffUnknown);
@@ -376,14 +376,11 @@ async fn probe(
         }
     }
     if !blockers.is_empty() {
-        return Ok((
-            QuietReadiness {
-                ready: false,
-                blockers,
-                token: None,
-            },
-            Vec::new(),
-        ));
+        return Ok(QuietReadiness {
+            ready: false,
+            blockers,
+            token: None,
+        });
     }
     let mut members = view.members.clone();
     members.sort_by_key(|member| member.machine_id);
@@ -585,14 +582,11 @@ async fn probe(
     }
     if blockers.is_empty() {
         let Some((after, after_blockers)) = load_view(pool, owner).await? else {
-            return Ok((
-                QuietReadiness {
-                    ready: false,
-                    blockers: vec![QuietBlocker::NoActiveFence],
-                    token: None,
-                },
-                Vec::new(),
-            ));
+            return Ok(QuietReadiness {
+                ready: false,
+                blockers: vec![QuietBlocker::NoActiveFence],
+                token: None,
+            });
         };
         if !after_blockers.is_empty() {
             blockers.extend(after_blockers);
@@ -618,14 +612,11 @@ async fn probe(
         }
     }
     if action == JobQuietAction::Release {
-        return Ok((
-            QuietReadiness {
-                ready: blockers.is_empty(),
-                blockers,
-                token: None,
-            },
-            evidence,
-        ));
+        return Ok(QuietReadiness {
+            ready: blockers.is_empty(),
+            blockers,
+            token: None,
+        });
     }
     if blockers.is_empty() && evidence.len() == members.len() {
         let verified_members = members
@@ -642,27 +633,21 @@ async fn probe(
                 }
             })
             .collect();
-        return Ok((
-            QuietReadiness {
-                ready: true,
-                blockers: Vec::new(),
-                token: Some(VerifiedQuiet {
-                    owner: (*owner).clone(),
-                    scope_digest: view.scope_digest,
-                    members: verified_members,
-                }),
-            },
-            evidence,
-        ));
+        return Ok(QuietReadiness {
+            ready: true,
+            blockers: Vec::new(),
+            token: Some(VerifiedQuiet {
+                owner: (*owner).clone(),
+                scope_digest: view.scope_digest,
+                members: verified_members,
+            }),
+        });
     }
-    Ok((
-        QuietReadiness {
-            ready: false,
-            blockers,
-            token: None,
-        },
-        evidence,
-    ))
+    Ok(QuietReadiness {
+        ready: false,
+        blockers,
+        token: None,
+    })
 }
 
 /// Закрыть допуск всех участников точного состава и получить живое доказательство.
@@ -671,7 +656,7 @@ pub async fn begin_worker_quiet(
     registry: &Registry,
     owner: &MaintenanceOwner,
 ) -> Result<QuietReadiness, MaintenanceError> {
-    Ok(probe(pool, registry, owner, JobQuietAction::Begin).await?.0)
+    probe(pool, registry, owner, JobQuietAction::Begin).await
 }
 
 /// Свежий запрос состояния без изменения запрета; готовность считается только по
@@ -681,9 +666,7 @@ pub async fn check_worker_quiet(
     registry: &Registry,
     owner: &MaintenanceOwner,
 ) -> Result<QuietReadiness, MaintenanceError> {
-    Ok(probe(pool, registry, owner, JobQuietAction::Status)
-        .await?
-        .0)
+    probe(pool, registry, owner, JobQuietAction::Status).await
 }
 
 /// Освободить допуск воркера только по доказанной отмене этого раунда до передачи.
@@ -692,9 +675,7 @@ pub async fn release_worker_after_abort(
     registry: &Registry,
     owner: &MaintenanceOwner,
 ) -> Result<QuietRelease, MaintenanceError> {
-    let readiness = probe(pool, registry, owner, JobQuietAction::Release)
-        .await?
-        .0;
+    let readiness = probe(pool, registry, owner, JobQuietAction::Release).await?;
     Ok(QuietRelease {
         released: readiness.ready,
         blockers: readiness.blockers,

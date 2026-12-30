@@ -75,18 +75,27 @@ struct QuietPeer {
     state: Arc<ReplyState>,
 }
 
+struct PeerSpec {
+    journal: Uuid,
+    last_seq: u64,
+    process_generation: Uuid,
+    lease_generation: Uuid,
+    fence_process_generation: Uuid,
+    fence_lease_generation: Uuid,
+    offer_quiet: bool,
+}
+
 impl QuietPeer {
-    async fn connect(
-        hub: &TestHub,
-        machine: &NewMachine,
-        journal: Uuid,
-        last_seq: u64,
-        process_generation: Uuid,
-        lease_generation: Uuid,
-        fence_process_generation: Uuid,
-        fence_lease_generation: Uuid,
-        offer_quiet: bool,
-    ) -> Self {
+    async fn connect(hub: &TestHub, machine: &NewMachine, spec: PeerSpec) -> Self {
+        let PeerSpec {
+            journal,
+            last_seq,
+            process_generation,
+            lease_generation,
+            fence_process_generation,
+            fence_lease_generation,
+            offer_quiet,
+        } = spec;
         let connection = Uuid::now_v7();
         let hello = pb::Hello {
             installation_id: hub.installation.installation_id.to_string(),
@@ -303,7 +312,17 @@ async fn real_control_proof_verifies_boundary_and_invalidates_on_replacement_or_
     let process = Uuid::now_v7();
     let lease = Uuid::now_v7();
     let peer = QuietPeer::connect(
-        &hub, &machine, journal, 4, process, lease, process, lease, true,
+        &hub,
+        &machine,
+        PeerSpec {
+            journal,
+            last_seq: 4,
+            process_generation: process,
+            lease_generation: lease,
+            fence_process_generation: process,
+            fence_lease_generation: lease,
+            offer_quiet: true,
+        },
     )
     .await;
 
@@ -386,13 +405,15 @@ async fn real_control_proof_verifies_boundary_and_invalidates_on_replacement_or_
     let restarted = QuietPeer::connect(
         &hub,
         &machine,
-        journal,
-        4,
-        new_process,
-        lease,
-        process,
-        lease,
-        true,
+        PeerSpec {
+            journal,
+            last_seq: 4,
+            process_generation: new_process,
+            lease_generation: lease,
+            fence_process_generation: process,
+            fence_lease_generation: lease,
+            offer_quiet: true,
+        },
     )
     .await;
     let cross_restart = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
@@ -418,7 +439,17 @@ async fn lost_reply_and_missing_capability_do_not_prove_quiet() {
     let owner = owner_for(&hub, machine.machine_id, 1).await;
     maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
     let peer = QuietPeer::connect(
-        &hub, &machine, journal, 4, process, lease, process, lease, true,
+        &hub,
+        &machine,
+        PeerSpec {
+            journal,
+            last_seq: 4,
+            process_generation: process,
+            lease_generation: lease,
+            fence_process_generation: process,
+            fence_lease_generation: lease,
+            offer_quiet: true,
+        },
     )
     .await;
     peer.set_mode(Mode::Silent);
@@ -441,7 +472,17 @@ async fn lost_reply_and_missing_capability_do_not_prove_quiet() {
 
     // Соединение без согласованной возможности не доказывает тишину.
     let plain = QuietPeer::connect(
-        &hub, &machine, journal, 4, process, lease, process, lease, false,
+        &hub,
+        &machine,
+        PeerSpec {
+            journal,
+            last_seq: 4,
+            process_generation: process,
+            lease_generation: lease,
+            fence_process_generation: process,
+            fence_lease_generation: lease,
+            offer_quiet: false,
+        },
     )
     .await;
     let missing = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
@@ -467,7 +508,17 @@ async fn release_requires_exact_abort_and_unknown_handoff_stays_closed() {
     let owner = owner_for(&hub, machine.machine_id, 1).await;
     maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
     let peer = QuietPeer::connect(
-        &hub, &machine, journal, 4, process, lease, process, lease, true,
+        &hub,
+        &machine,
+        PeerSpec {
+            journal,
+            last_seq: 4,
+            process_generation: process,
+            lease_generation: lease,
+            fence_process_generation: process,
+            fence_lease_generation: lease,
+            offer_quiet: true,
+        },
     )
     .await;
 

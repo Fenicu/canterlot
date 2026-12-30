@@ -2179,10 +2179,16 @@ impl Registry {
     ) {
         use crate::maintenance_quiet::CAPABILITY;
         let negotiated = capabilities.iter().any(|cap| cap == CAPABILITY);
-        let announcement = negotiated.then(|| hello.job_quiet.clone()).flatten();
-        let journal_id = negotiated
-            .then(|| Uuid::parse_str(&hello.cj_journal_id).ok())
-            .flatten();
+        let announcement = if negotiated {
+            hello.job_quiet.clone()
+        } else {
+            None
+        };
+        let journal_id = if negotiated {
+            Uuid::parse_str(&hello.cj_journal_id).ok()
+        } else {
+            None
+        };
         let mut entries = self.entries.lock().expect("session registry lock");
         if let Some(entry) = entries.get_mut(&lease.machine_id).filter(|entry| {
             entry.key == lease.key
@@ -2222,7 +2228,7 @@ impl Registry {
         connection_id: Uuid,
         request: canterlot_proto::worker::v1::JobQuietRequest,
     ) -> Result<
-        oneshot::Receiver<Result<canterlot_proto::worker::v1::JobQuietReply, &'static str>>,
+        crate::maintenance_quiet::QuietReplyReceiver,
         crate::maintenance_quiet::QuietSendError,
     > {
         use crate::maintenance_quiet::{CAPABILITY, QuietSendError};
