@@ -505,6 +505,18 @@ pub async fn create_in_tx(
         .map(|(id, _)| id)
 }
 
+async fn create_in_tx_prelocked(
+    conn: &mut PgConnection,
+    config: &CloudConfig,
+    pricing: Pricing,
+    request: CreateRequest,
+    auto: Option<AutoGuard<'_>>,
+) -> Result<WindowId, CreateRefusal> {
+    create_detailed_inner(conn, config, pricing, request, auto, true)
+        .await
+        .map(|(id, _)| id)
+}
+
 /// То же, но вместе с резервом, записанным в окно: пуш и карточка говорят о нём, а не о
 /// числе, посчитанном до транзакции.
 pub async fn create_detailed_in_tx(
@@ -513,6 +525,17 @@ pub async fn create_detailed_in_tx(
     pricing: Pricing,
     request: CreateRequest,
     auto: Option<AutoGuard<'_>>,
+) -> Result<(WindowId, i64), CreateRefusal> {
+    create_detailed_inner(conn, config, pricing, request, auto, false).await
+}
+
+async fn create_detailed_inner(
+    conn: &mut PgConnection,
+    config: &CloudConfig,
+    pricing: Pricing,
+    request: CreateRequest,
+    auto: Option<AutoGuard<'_>>,
+    admission_prelocked: bool,
 ) -> Result<(WindowId, i64), CreateRefusal> {
     if request.hard_cap_minutes == 0 || request.hard_cap_minutes > MAX_HARD_CAP_MINUTES {
         return Err(CreateRefusal::Invalid("hard_cap_minutes"));
@@ -533,7 +556,7 @@ pub async fn create_detailed_in_tx(
     // общий порядок блокировок. Ручное создание карточки спрос не читает и машин не ждёт.
     let needs_admission = request.replaces_window_id.is_some()
         || (auto.is_some() && request.trigger == Trigger::Auto);
-    if needs_admission {
+    if needs_admission && !admission_prelocked {
         let _ =
             crate::inplace_jobs::place::lock_candidates(conn, config.carrier_machine_id).await?;
     }
@@ -833,6 +856,40 @@ pub async fn request_delete(
     .await
 }
 
+async fn cloud_machine_and_carrier(
+    conn: &mut PgConnection,
+) -> Result<Option<(Uuid, Option<Uuid>)>, sqlx::Error> {
+    let row: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "select b.cloud_machine_id, m.parent_machine_id
+           from cloud_budget b
+           left join machines m on m.id = b.cloud_machine_id
+          where b.singleton",
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.and_then(|(cloud, carrier)| cloud.map(|cloud| (cloud, carrier))))
+}
+
+async fn lock_cleanup_scope_before_window_in_tx(
+    conn: &mut PgConnection,
+) -> Result<(), sqlx::Error> {
+    let Some((cloud, carrier)) = cloud_machine_and_carrier(conn).await? else {
+        return Ok(());
+    };
+    match carrier {
+        Some(carrier) => {
+            let _ = crate::inplace_jobs::place::lock_cleanup_admission_in_tx(
+                conn,
+                carrier,
+                Some(cloud),
+            )
+            .await?;
+        }
+        None => crate::inplace_jobs::lock_machine(conn, cloud).await?,
+    }
+    Ok(())
+}
+
 /// Переход «удалить сейчас» в чужой транзакции. Переход в `deleting` сам отзывает раннера
 /// `cloud`: только текущее живое окно владеет его строкой.
 pub async fn request_delete_in_tx(
@@ -841,6 +898,7 @@ pub async fn request_delete_in_tx(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<DeleteRequested, sqlx::Error> {
+    lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
     let Some(window) = load_for_update(conn, id).await? else {
         return Ok(DeleteRequested::NotFound);
     };
@@ -851,7 +909,7 @@ pub async fn request_delete_in_tx(
         }
         "create_intent" | "create_unknown" => Ok(DeleteRequested::NotYet),
         "identified" | "ready" | "draining" => {
-            begin_cleanup_in_tx(conn, id, Cleanup::because(reason), now).await?;
+            begin_cleanup_window_locked_in_tx(conn, id, Cleanup::because(reason), now).await?;
             Ok(DeleteRequested::Deleting)
         }
         // Поздний снос уже идёт: это то же удаление, только без места в правиле одного окна.
@@ -907,6 +965,16 @@ impl<'a> Cleanup<'a> {
 /// вне её мог бы погасить токен уже следующего окна. Его незаконченные задачи при этом
 /// становятся `lost`; причина сноса (`cleanup.reason`) в этот момент известна.
 pub async fn begin_cleanup_in_tx(
+    conn: &mut PgConnection,
+    id: Uuid,
+    cleanup: Cleanup<'_>,
+    now: DateTime<Utc>,
+) -> Result<bool, sqlx::Error> {
+    lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
+    begin_cleanup_window_locked_in_tx(conn, id, cleanup, now).await
+}
+
+async fn begin_cleanup_window_locked_in_tx(
     conn: &mut PgConnection,
     id: Uuid,
     cleanup: Cleanup<'_>,
@@ -1079,6 +1147,7 @@ pub async fn confirm_server_gone_in_tx(
     id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
+    lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
     let Some(window) = load_for_update(conn, id).await? else {
         return Ok(Vec::new());
     };
@@ -1108,6 +1177,13 @@ pub async fn release_cloud_retry_pending_in_tx(
     let Some(machine) = cloud_machine_id(&mut *conn).await? else {
         return Ok(Vec::new());
     };
+    release_cloud_retry_pending_for_in_tx(conn, machine).await
+}
+
+async fn release_cloud_retry_pending_for_in_tx(
+    conn: &mut PgConnection,
+    machine: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
     crate::inplace_jobs::retry::release_retry_pending_in_tx(conn, machine).await
 }
 
@@ -1129,10 +1205,34 @@ pub async fn on_preempted_cleanup_done_in_tx(
     window: &Window,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
+    let cloud = cloud_machine_id(&mut *conn).await?;
+    let stable = crate::inplace_jobs::place::lock_cleanup_admission_in_tx(
+        conn,
+        config.carrier_machine_id,
+        cloud,
+    )
+    .await?;
+    on_preempted_cleanup_done_prelocked_in_tx(conn, config, window, now, cloud, stable).await
+}
+
+pub(crate) async fn on_preempted_cleanup_done_prelocked_in_tx(
+    conn: &mut PgConnection,
+    config: &CloudConfig,
+    window: &Window,
+    now: DateTime<Utc>,
+    cloud_machine: Option<Uuid>,
+    admission_stable: bool,
+) -> Result<(), sqlx::Error> {
     // Снос машины мог подтвердиться раньше, чем окно закончилось, и тогда задачи уже
     // выпущены. Если же хаб упал между отзывом и отметкой, pending остались: выпускаем их
     // здесь, в транзакции конца. Выпуск идемпотентен.
-    release_cloud_retry_pending_in_tx(conn).await?;
+    if let Some(machine) = cloud_machine {
+        release_cloud_retry_pending_for_in_tx(conn, machine).await?;
+    }
+    if !admission_stable {
+        enqueue_replacement_skipped(conn, window, "unavailable").await?;
+        return Ok(());
+    }
     if window.replaces_window_id.is_some() {
         enqueue_replacement_skipped(conn, window, "window_exists").await?;
         return Ok(());
@@ -1191,7 +1291,7 @@ pub async fn on_preempted_cleanup_done_in_tx(
     sqlx::query("savepoint cloud_replacement")
         .execute(&mut *conn)
         .await?;
-    match create_in_tx(&mut *conn, config, pricing, request, None).await {
+    match create_in_tx_prelocked(&mut *conn, config, pricing, request, None).await {
         Ok(id) => {
             sqlx::query("release savepoint cloud_replacement")
                 .execute(&mut *conn)

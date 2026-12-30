@@ -2255,6 +2255,15 @@ impl CloudService {
         let config = self.config.clone();
         crate::db::in_tx(&self.pool, move |conn| {
             Box::pin(async move {
+                // Машинный допуск берётся до строки окна: выпуск ждущих повтора и замена
+                // не должны ждать машину под замком окна, задачи или бюджета.
+                let old_cloud = windows::cloud_machine_id(&mut *conn).await?;
+                let admission_stable = crate::inplace_jobs::place::lock_cleanup_admission_in_tx(
+                    conn,
+                    config.carrier_machine_id,
+                    old_cloud,
+                )
+                .await?;
                 let Some(window) = windows::load_for_update(&mut *conn, id).await? else {
                     return Ok::<_, sqlx::Error>(());
                 };
@@ -2281,7 +2290,15 @@ impl CloudService {
                 // Место единственного живого окна уже свободно: замена встаёт после перевода
                 // родителя в конечное состояние.
                 if window.delete_reason.as_deref() == Some(windows::REASON_PREEMPTED) {
-                    windows::on_preempted_cleanup_done_in_tx(conn, &config, &window, now).await?;
+                    windows::on_preempted_cleanup_done_prelocked_in_tx(
+                        conn,
+                        &config,
+                        &window,
+                        now,
+                        old_cloud,
+                        admission_stable,
+                    )
+                    .await?;
                 }
                 Ok(())
             })

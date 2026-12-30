@@ -535,6 +535,46 @@ pub(crate) async fn lock_candidates(
     Ok(all)
 }
 
+/// Сортированный машинный допуск для сноса облачного окна и выпуска ждущих повтора:
+/// несущая, текущие кандидаты и старый cloud id (даже если раннер уже отозван).
+/// Возвращает false, если состав или cloud id изменились, пока ждали замки; новые
+/// машины после этого не добираются.
+pub(crate) async fn lock_cleanup_admission_in_tx(
+    conn: &mut PgConnection,
+    carrier: Uuid,
+    old_cloud: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
+    let mut ids: Vec<Uuid> = candidates(conn, carrier)
+        .await?
+        .into_iter()
+        .map(|candidate| candidate.id)
+        .collect();
+    if let Some(cloud) = old_cloud {
+        ids.push(cloud);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    for id in &ids {
+        lock_machine(conn, *id).await?;
+    }
+    let mut after: Vec<Uuid> = candidates(conn, carrier)
+        .await?
+        .into_iter()
+        .map(|candidate| candidate.id)
+        .collect();
+    let current_cloud: Option<Uuid> =
+        sqlx::query_scalar("select cloud_machine_id from cloud_budget where singleton")
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+    if let Some(cloud) = current_cloud {
+        after.push(cloud);
+    }
+    after.sort_unstable();
+    after.dedup();
+    Ok(ids == after)
+}
+
 /// Задача, которую можно когда-нибудь разместить: есть настроенное место с её метками среди
 /// разрешённых видов. Включённость, связь и свободные места не считаются: это отказ при
 /// подаче, а не ожидание. Настроенный облачный профиль — тоже место (`cloud`): его строка
