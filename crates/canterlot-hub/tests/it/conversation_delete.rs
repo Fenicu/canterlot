@@ -507,6 +507,72 @@ async fn seed_everything(
         &[request, owner],
     )
     .await;
+    // Доказательства настроек и приватное основание предложения привязаны к разговору,
+    // исполнению и запросу; удаление разговора должно унести все три строки.
+    let proof_token = format!("seed-proof-{conversation}");
+    sqlx::query(
+        "insert into settings_read_proofs
+           (token,owner_id,conversation_id,execution_id,machine_id,setting_kind,resource_id,
+            role_fingerprint,access_fingerprint,projection_hash,visible_revision,basis_hash,
+            basis,issued_at,expires_at)
+         values($1,$2,$3,$4,$5,'setting:hibernate',$6,$7,$8,$9,1,$10,$11,now(),
+                now()+interval '1 day')",
+    )
+    .bind(&proof_token)
+    .bind(owner)
+    .bind(conversation)
+    .bind(execution)
+    .bind(machine)
+    .bind(execution)
+    .bind(format!("role-{conversation}"))
+    .bind(format!("access-{conversation}"))
+    .bind(format!("projection-{conversation}"))
+    .bind(format!("basis-hash-{conversation}"))
+    .bind(sqlx::types::Json(json!({
+        "seed": "proof",
+        "conversation": conversation,
+    })))
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into settings_read_states
+           (owner_id,conversation_id,execution_id,setting_kind,resource_id,complete)
+         values($1,$2,$3,$4,$5,true)",
+    )
+    .bind(owner)
+    .bind(conversation)
+    .bind(execution)
+    .bind(format!("seed-{conversation}"))
+    .bind(execution)
+    .execute(pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into settings_proposal_bases
+           (request_id,proof_token,owner_id,conversation_id,execution_id,machine_id,
+            setting_kind,resource_id,role_fingerprint,access_fingerprint,projection_hash,
+            visible_revision,basis_hash,basis)
+         values($1,$2,$3,$4,$5,$6,'setting:hibernate',$7,$8,$9,$10,1,$11,$12)",
+    )
+    .bind(request)
+    .bind(&proof_token)
+    .bind(owner)
+    .bind(conversation)
+    .bind(execution)
+    .bind(machine)
+    .bind(execution)
+    .bind(format!("role-{conversation}"))
+    .bind(format!("access-{conversation}"))
+    .bind(format!("projection-{conversation}"))
+    .bind(format!("basis-hash-{conversation}"))
+    .bind(sqlx::types::Json(json!({
+        "seed": "proposal",
+        "conversation": conversation,
+    })))
+    .execute(pool)
+    .await
+    .unwrap();
     exec(
         pool,
         "insert into runs(input_command_id,execution_id,conversation_id) values($1,$2,$3)",
@@ -1085,6 +1151,9 @@ async fn delete_leaves_no_row_in_any_table_that_references_the_conversation(pool
         let tasks = &rows["go_native_delegate_tasks"];
         assert_eq!(tasks.len(), 1);
         assert!(tasks[0].contains(&native_task_brief(conversation)));
+        assert_eq!(rows["settings_read_proofs"].len(), 1);
+        assert_eq!(rows["settings_read_states"].len(), 1);
+        assert_eq!(rows["settings_proposal_bases"].len(), 1);
     }
     for rows in [&seeded, &untouched] {
         assert_eq!(rows["go_native_input_probes"].len(), 1);
