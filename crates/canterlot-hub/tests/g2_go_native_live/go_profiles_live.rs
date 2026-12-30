@@ -246,7 +246,8 @@ fn generic_caller(f: &Fixture, conversation: Uuid, execution: Uuid) -> Caller {
 #[tokio::test]
 async fn go_profiles_live_authenticated_read_reports_preview_choices_and_privacy() {
     let pool = testkit::db().await;
-    let (mut f, _data_tx, _data_down) = Fixture::with_start_data(pool, live_catalog()).await;
+    let (mut f, _data_tx, _data_down) =
+        Fixture::with_start_data_session_tools(pool, live_catalog()).await;
     activate(&f).await;
     let (root_conversation, root_execution, root_generation) =
         reader(&f, f.scope().owner, "ask", None).await;

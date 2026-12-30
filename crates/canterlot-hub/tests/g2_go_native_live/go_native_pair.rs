@@ -42,6 +42,16 @@ async fn active_fixture(
     (f, data_tx, data_down)
 }
 
+async fn active_fixture_with_session_tools(
+    pool: PgPool,
+) -> (Fixture, mpsc::Sender<pb::DataUp>, Streaming<pb::DataDown>) {
+    let (f, data_tx, data_down) =
+        Fixture::with_start_data_scheduler_session_tools(pool, catalog(), long_scheduler()).await;
+    activate(&f).await;
+    reading_now(&f).await;
+    (f, data_tx, data_down)
+}
+
 async fn reader(f: &Fixture, owner: Uuid, mode: &str, parent: Option<Uuid>) -> (Uuid, Uuid, i64) {
     let conversation = testkit::seed_conversation(&f.pool, owner, f.machine.machine_id).await;
     sqlx::query(
@@ -726,7 +736,7 @@ async fn go_native_pair_owner_denial_is_idempotent_and_distinct_keys_work() {
 #[tokio::test]
 async fn go_native_pair_refuses_forged_inputs_missing_context_and_roles() {
     let pool = testkit::db().await;
-    let (mut f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (mut f, _data_tx, _data_down) = active_fixture_with_session_tools(pool).await;
     let (root_conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     let read = read_ok(
         &f,

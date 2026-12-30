@@ -225,19 +225,56 @@ impl Fixture {
         .await
     }
 
+    pub(crate) async fn with_start_data_session_tools(
+        pool: PgPool,
+        catalog: pb::GoNativeCatalog,
+    ) -> (Self, mpsc::Sender<pb::DataUp>, Streaming<pb::DataDown>) {
+        Self::with_start_data_scheduler_session_tools(
+            pool,
+            catalog,
+            canterlot_hub::config::SchedulerConfig::default(),
+        )
+        .await
+    }
+
     pub(crate) async fn with_start_data_scheduler(
         pool: PgPool,
         catalog: pb::GoNativeCatalog,
         scheduler: canterlot_hub::config::SchedulerConfig,
     ) -> (Self, mpsc::Sender<pb::DataUp>, Streaming<pb::DataDown>) {
-        let mut g = GrantFixture::new_with_scheduler(
+        Self::with_start_data_scheduler_capabilities(
             pool,
-            &[canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1],
-            None,
-            |_| {},
+            catalog,
             scheduler,
+            &[canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1],
         )
-        .await;
+        .await
+    }
+
+    pub(crate) async fn with_start_data_scheduler_session_tools(
+        pool: PgPool,
+        catalog: pb::GoNativeCatalog,
+        scheduler: canterlot_hub::config::SchedulerConfig,
+    ) -> (Self, mpsc::Sender<pb::DataUp>, Streaming<pb::DataDown>) {
+        Self::with_start_data_scheduler_capabilities(
+            pool,
+            catalog,
+            scheduler,
+            &[
+                canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1,
+                canterlot_hub::session::CAPABILITY_SESSION_TOOLS_V1,
+            ],
+        )
+        .await
+    }
+
+    async fn with_start_data_scheduler_capabilities(
+        pool: PgPool,
+        catalog: pb::GoNativeCatalog,
+        scheduler: canterlot_hub::config::SchedulerConfig,
+        extra: &[&str],
+    ) -> (Self, mpsc::Sender<pb::DataUp>, Streaming<pb::DataDown>) {
+        let mut g = GrantFixture::new_with_scheduler(pool, extra, None, |_| {}, scheduler).await;
         g.f.report("initial", declarations(), catalog).await;
         (g.f, g.data_tx.unwrap(), g._data_down)
     }
