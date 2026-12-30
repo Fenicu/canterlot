@@ -810,6 +810,7 @@ async fn serve(
             canterlot_hub::pricing::PriceBook::with_overrides(&pricing),
         ));
     let registry = Registry::new(timers.clone()).with_named_authority(named_authority.clone());
+    registry.set_metrics_stale_after(machines.metrics_stale_after);
     let cloud = canterlot_hub::cloud::service::from_config(&pool, &registry, runners.cloud).await;
     // Проверка выпусков: тот же экземпляр у HTTP (ручной запуск) и у фоновой задачи.
     let release_check = std::sync::Arc::new(canterlot_hub::updates::Checker::new(

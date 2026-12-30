@@ -1225,6 +1225,8 @@ fn expected_session_rules() -> Vec<(&'static str, Value)> {
                 {"action": "canterlot_canterlot_opencode_catalog", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_settings_propose_opencode", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_runners_list", "resource": "*", "effect": "allow"},
+                {"action": "canterlot_machine_diagnostics", "resource": "*", "effect": "allow"},
+                {"action": "canterlot_machine_config_preflight", "resource": "*", "effect": "allow"},
             ]),
         ),
         (
@@ -1263,6 +1265,8 @@ fn expected_session_rules() -> Vec<(&'static str, Value)> {
                 {"action": "canterlot_canterlot_opencode_catalog", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_settings_propose_opencode", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_runners_list", "resource": "*", "effect": "allow"},
+                {"action": "canterlot_machine_diagnostics", "resource": "*", "effect": "allow"},
+                {"action": "canterlot_machine_config_preflight", "resource": "*", "effect": "allow"},
             ]),
         ),
     ]
@@ -1311,6 +1315,8 @@ fn permission_modes_shape_the_session_rules() {
             "canterlot_release_get",
             "canterlot_release_readiness",
             "canterlot_history_search",
+            "canterlot_machine_diagnostics",
+            "canterlot_machine_config_preflight",
         ] {
             assert_eq!(effect(tool), read_like, "{mode} {tool}");
         }
@@ -7763,7 +7769,9 @@ async fn relay_sees_the_preset_tools_and_the_opencode_budget() {
             "job_cancel",
             "jobs_list",
             "runners_list",
-            "runner_propose"
+            "runner_propose",
+            "machine_diagnostics",
+            "machine_config_preflight"
         ]
     );
     bench.close(CloseMode::Graceful).await;

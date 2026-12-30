@@ -172,7 +172,7 @@ pub enum ToolKind {
 }
 
 /// Агентские инструменты: имя MCP → имя инструмента хаба.
-pub const AGENT_TOOLS: [(&str, &str); 55] = [
+pub const AGENT_TOOLS: [(&str, &str); 57] = [
     ("canterlot_presets_list", "presets.list"),
     ("canterlot_preset_save", "presets.save"),
     ("canterlot_preset_apply", "presets.apply"),
@@ -228,6 +228,8 @@ pub const AGENT_TOOLS: [(&str, &str); 55] = [
     ("jobs_list", "jobs.list"),
     ("runners_list", "runners.list"),
     ("runner_propose", "runners.propose"),
+    ("machine_diagnostics", "machines.diagnostics"),
+    ("machine_config_preflight", "machines.config_preflight"),
 ];
 
 /// Инструменты команд на месте: оболочка на машине с воркером. Это самый сильный класс:
@@ -250,7 +252,7 @@ pub const JOB_TOOLS: [&str; 5] = [
 /// `session_interrupt`, `session_stop`, `session_accept`, `spawn_cancel`, `nudge_set`,
 /// `nudge_clear`, `share_file`, `canterlot_preset_save`, `canterlot_preset_apply`,
 /// `plan_adopt`, `release_create`, `release_update`, `release_stage`, `release_evidence`), решает режим. Имена без префикса сервера: адаптер добавляет свой.
-pub const MODE_FREE_TOOLS: [&str; 30] = [
+pub const MODE_FREE_TOOLS: [&str; 32] = [
     "canterlot_limits",
     "canterlot_presets_list",
     "sessions_list",
@@ -282,6 +284,8 @@ pub const MODE_FREE_TOOLS: [&str; 30] = [
     // Только открывает карточку: применяет владелец, поэтому и `read_only` может предложить.
     "settings_propose_opencode",
     "runners_list",
+    "machine_diagnostics",
+    "machine_config_preflight",
 ];
 
 fn is_session_tool(mcp_name: &str) -> bool {
@@ -339,6 +343,8 @@ fn is_session_tool(mcp_name: &str) -> bool {
             | "jobs_list"
             | "runners_list"
             | "runner_propose"
+            | "machine_diagnostics"
+            | "machine_config_preflight"
     )
 }
 
@@ -524,6 +530,12 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
         }
         "runners_list" => {
             "List the runners of this machine's carrier and this machine itself as `local`: name, role, availability with the age of the last observation, rank, labels, slots used and max, queued and running counts, live cloud windows with their cost so far and the monthly budget remainder. Read-only. Use it to see which labels `job_run` with machine \"auto\" can place; do not call it in a loop to wait for a job."
+        }
+        "machine_diagnostics" => {
+            "Read the safe bounded diagnostics of a machine: hub and worker versions, negotiated capabilities (including an explicit empty set), connection and reconnect history, journal sync and gaps, metric and heartbeat ages, incident chronology, and configuration applicability. Uses persisted hub evidence when the worker is offline or after a hub restart; unknown values stay null. `machine` defaults to this session's machine and may name only it or its carrier's runners. Do not pass logs, commands, IDs, paths or secrets; they are never returned. Read-only."
+        }
+        "machine_config_preflight" => {
+            "Check whether configuration capabilities apply to a machine using available structured hub metadata only: versions, negotiated capabilities and reported harness components. It never opens configuration files, contacts the worker or changes anything; unavailable evidence is reported as unknown. `machine` defaults to this session's machine. Do not expect credentials or file contents."
         }
         "runner_propose" => {
             "Propose to the owner that a cloud runner window be started for queued work: `hours` (1..=4) and a short `reason`. It creates an approval card, not a window; the owner decides in the app and the outcome arrives later as a [canterlot] message. Returns the request id, the exact reservation in kopecks, whether the card is over budget, and when it expires. An optional `prepare` adds apt `packages`, installed with direct network before the carrier arrives, and a root `script` that runs after the egress proxy is up and before the runner starts, within the window's ready timeout; if the script fails the window closes and you get the exit code and the output tail. Do not call it in a loop; one open card at a time."
@@ -1158,6 +1170,22 @@ fn session_input_schema(mcp_name: &str) -> Value {
             "properties": {},
             "additionalProperties": false,
         }),
+        "machine_diagnostics" => json!({
+            "type": "object",
+            "properties": {
+                "machine": {"type": "string", "description": "Machine name or id; omit for this session's machine."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 20, "description": "Chronology page size."},
+                "cursor": {"type": "string", "description": "Opaque next_cursor from the previous page."},
+            },
+            "additionalProperties": false,
+        }),
+        "machine_config_preflight" => json!({
+            "type": "object",
+            "properties": {
+                "machine": {"type": "string", "description": "Machine name or id; omit for this session's machine."},
+            },
+            "additionalProperties": false,
+        }),
         "runner_propose" => json!({
             "type": "object",
             "properties": {
@@ -1533,6 +1561,8 @@ fn tools_list(tool_set: ToolSet, provider: &str) -> Value {
                     | "canterlot_spawn_whitelist"
                     | "canterlot_settings"
                     | "canterlot_opencode_catalog"
+                    | "machine_diagnostics"
+                    | "machine_config_preflight"
             ) {
                 tool.as_object_mut()
                     .expect("tool object")
@@ -2670,6 +2700,73 @@ mod tests {
         let listing = tools_list(ToolSet::LimitsOnly, "pi");
         let text = serde_json::to_string_pretty(&listing).expect("tools/list JSON");
         std::fs::write(&path, text).expect("write tools/list dump");
+    }
+
+    #[test]
+    fn machine_diagnostics_tools_are_read_only_and_absent_from_side() {
+        for (set, provider) in [
+            (ToolSet::ApproveAndLimits, "claude"),
+            (ToolSet::LimitsOnly, "codex"),
+            (ToolSet::LimitsOnly, "opencode"),
+            (ToolSet::LimitsOnly, "pi"),
+        ] {
+            let listing = tools_list(set, provider);
+            let tools = listing["tools"].as_array().expect("tools");
+            for name in ["machine_diagnostics", "machine_config_preflight"] {
+                let tool = tools
+                    .iter()
+                    .find(|tool| tool["name"] == name)
+                    .unwrap_or_else(|| panic!("{provider}: {name}"));
+                assert_eq!(
+                    tool["annotations"]["readOnlyHint"], true,
+                    "{provider}: {name}"
+                );
+                assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+                assert!(MODE_FREE_TOOLS.contains(&name), "{name}");
+            }
+            let diagnostics = tools
+                .iter()
+                .find(|tool| tool["name"] == "machine_diagnostics")
+                .unwrap();
+            assert_eq!(
+                diagnostics["inputSchema"]["properties"]["limit"]["maximum"],
+                50
+            );
+            assert_eq!(
+                diagnostics["inputSchema"]["properties"]["cursor"]["type"],
+                "string"
+            );
+            assert_eq!(
+                diagnostics["inputSchema"]["properties"]["machine"]["type"],
+                "string"
+            );
+        }
+        for (name, hub) in [
+            ("machine_diagnostics", "machines.diagnostics"),
+            ("machine_config_preflight", "machines.config_preflight"),
+        ] {
+            let action = handle_rpc_with_provider(
+                &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": {"name": name, "arguments": {}}}),
+                ToolSet::LimitsOnly,
+                "codex",
+            );
+            assert!(
+                matches!(action, McpAction::ToolCall {
+                    kind: ToolKind::Agent { tool },
+                    ..
+                } if tool == hub),
+                "{name}: {action:?}"
+            );
+            let side = tools_list(ToolSet::Side, "claude");
+            assert!(
+                side["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|tool| tool["name"] != name)
+            );
+        }
     }
 
     #[test]

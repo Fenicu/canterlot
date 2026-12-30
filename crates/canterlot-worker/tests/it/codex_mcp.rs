@@ -52,6 +52,32 @@ fn assert_release_tools(tools: &[Value]) {
     }
 }
 
+fn assert_machine_diagnostics_tools(tools: &[Value], provider: &str) {
+    for name in ["machine_diagnostics", "machine_config_preflight"] {
+        let matching: Vec<&Value> = tools.iter().filter(|tool| tool["name"] == name).collect();
+        assert_eq!(matching.len(), 1, "{provider}: {name}");
+        assert_eq!(
+            matching[0]["annotations"],
+            json!({"readOnlyHint": true}),
+            "{provider}: {name}"
+        );
+    }
+    let side = canterlot_worker::adapter::canterlot_mcp::mcp::handle_rpc_with_provider(
+        &json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}),
+        ToolSet::Side,
+        provider,
+    );
+    let side_text = side.as_reply().expect("side tools/list")["result"]["tools"].to_string();
+    assert!(
+        !side_text.contains("machine_diagnostics"),
+        "{provider}: {side_text}"
+    );
+    assert!(
+        !side_text.contains("machine_config_preflight"),
+        "{provider}: {side_text}"
+    );
+}
+
 #[test]
 fn limits_only_tool_set_lists_only_canterlot_limits() {
     let list = canterlot_worker::adapter::canterlot_mcp::mcp::handle_rpc_with_provider(
@@ -62,8 +88,9 @@ fn limits_only_tool_set_lists_only_canterlot_limits() {
     let tools = list.as_reply().expect("tools/list")["result"]["tools"]
         .as_array()
         .expect("tools");
-    assert_eq!(tools.len(), 57);
+    assert_eq!(tools.len(), 59);
     assert_release_tools(tools);
+    assert_machine_diagnostics_tools(tools, "codex");
     assert_eq!(tools[0]["name"], "canterlot_limits");
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
     let names: Vec<&str> = tools
@@ -83,8 +110,9 @@ fn limits_only_tool_set_lists_only_canterlot_limits() {
     let tools = claude.as_reply().expect("claude tools/list")["result"]["tools"]
         .as_array()
         .expect("tools");
-    assert_eq!(tools.len(), 58);
+    assert_eq!(tools.len(), 60);
     assert_release_tools(tools);
+    assert_machine_diagnostics_tools(tools, "claude");
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("name"))

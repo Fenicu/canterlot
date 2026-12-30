@@ -102,23 +102,7 @@ impl Source {
     }
 
     pub async fn close(&self, pool: &PgPool, reason: &str) -> Result<(), sqlx::Error> {
-        let reason = match reason {
-            "resource_exhausted"
-            | "credential_revoked"
-            | "deadline_exceeded"
-            | "invalid_argument"
-            | "failed_precondition"
-            | "permission_denied"
-            | "internal"
-            | "cancelled"
-            | "unavailable"
-            | "transport_error"
-            | "session_cancelled"
-            | "stream_end"
-            | "command_stored_timeout"
-            | "connection_replaced" => reason,
-            _ => "unknown_reason",
-        };
+        let reason = super::reader::safe_close_reason(reason);
         let mut tx = crate::db::begin(pool).await?;
         lock(&mut tx, self.machine).await?;
         sqlx::query("update diagnostic_episodes set closed_at=clock_timestamp(),close_reason=$3

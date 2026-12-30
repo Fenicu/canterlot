@@ -6,6 +6,7 @@ import type { Counts, ListRow, ListSnapshot } from '../../src/lib/stores/list.sv
 import type { ProviderLimits } from '../../src/lib/stores/limits';
 import { BUILTIN_SUBSCRIPTIONS, DEFAULT_DISPLAY, NOTE_DAY_RANGE, type LimitDisplay, type Subscription } from '../../src/lib/limits/registry';
 import type { MachineRecord } from '../../src/lib/stores/machines.svelte';
+import type { MachineDiagnosticsView } from '../../src/lib/screens/machines/diagnostics.js';
 import type { RunInfo } from '../../src/lib/stores/run';
 import type { TodoList } from '../../src/lib/stores/todos.svelte';
 import type { PlanTask, PlanTaskDetail } from '../../src/lib/stores/plan.svelte';
@@ -268,6 +269,11 @@ export class FakeHubApi {
 	readonly runs = new Map<string, RunInfo>();
 	readonly usage = new Map<string, components['schemas']['SessionUsageView']>();
 	readonly machines = new Map<string, MachineRecord>();
+	/** Диагностика машин: явно засеянные ответы хаба; иначе собирается безопасная заглушка. */
+	readonly diagnostics = new Map<string, MachineDiagnosticsView>();
+	/** Если задано, GET диагностики отвечает отказом с этим кодом (сырой текст не проверяется UI). */
+	diagnosticsFailure: string | null = null;
+	readonly diagnosticsCalls: { machine: string; limit: number; cursor: string | null }[] = [];
 	/** Последнее состояние входа OpenCode на машину: как `LoginView` из хаба. */
 	readonly logins = new Map<string, components['schemas']['LoginView']>();
 	/** Запросы входа: метод и переключатель продолжения, как их прислал экран. */
@@ -3179,6 +3185,92 @@ export class FakeHubApi {
 			return !name.includes('/') && (prefix.startsWith('.') || !name.startsWith('.'));
 		});
 		return { workdirs: workdirs.sort().slice(0, 30) };
+	}
+
+	diagnosticsFor(machineId: string): MachineDiagnosticsView {
+		const existing = this.diagnostics.get(machineId);
+		if (existing) return existing;
+		const now = new Date().toISOString();
+		const role = this.machines.get(machineId)?.role ?? 'worker';
+		const checks = ['diagnostics', 'mcp_servers', 'jobs_inplace', 'resource_lease', 'remote_work'].map((check) => ({
+			check,
+			status: 'unknown',
+			reason: 'capabilities_unknown',
+			required: [],
+			missing: [],
+			source: 'none',
+			explanation: 'no data'
+		}));
+		return {
+			generated_at: now,
+			machine: { id: machineId, role },
+			versions: {
+				hub: '1.83.0',
+				worker: { value: null, source: 'none', reported_at: null, explanation: 'no report' },
+				components: [],
+				components_source: 'none'
+			},
+			capabilities: {
+				source: 'none',
+				reported_at: null,
+				items: [],
+				explicit_empty: false,
+				filtered: false,
+				explanation: 'no data'
+			},
+			connection: {
+				role,
+				availability: 'unknown',
+				availability_source: 'hub_database',
+				availability_at: null,
+				live_presence: 'unknown',
+				live_source: 'none',
+				observed_opens: 0,
+				observed_closes: 0,
+				coverage_lost: 0,
+				open_episodes: 0,
+				last_observed_disconnect_at: null,
+				explanation: 'no data'
+			},
+			journals: {
+				cj: { state: 'unknown', committed_seq: null, updated_at: null, source: 'hub_database', explanation: 'no data' },
+				sessions: { open: 0, closed: 0, discarded: 0 },
+				stops: [],
+				stops_truncated: false
+			},
+			metrics: {
+				state: 'missing',
+				source: 'hub_database',
+				stale_after_ms: 90_000,
+				observed_at: null,
+				received_at: null,
+				observed_age_ms: null,
+				received_age_ms: null,
+				stale: true,
+				invalidated: false,
+				explanation: 'no data'
+			},
+			heartbeat: { age_ms: null, source: 'none', certainty: 'unknown', explanation: 'no data' },
+			sync: {
+				source: 'hub_database',
+				window_days: 7,
+				sources: [],
+				sources_truncated: false,
+				lost_total: 0,
+				lost_current: 0,
+				explanation: 'no data'
+			},
+			excerpts: [],
+			chronology: { items: [], next_cursor: null, source: 'hub_database' },
+			configuration: {
+				source: 'hub_metadata',
+				generated_at: now,
+				report: 'not_reported',
+				read_only: true,
+				checks,
+				harnesses: []
+			}
+		};
 	}
 
 	async machinesSnapshot(): Promise<{ cursor: string; data: { items: MachineRecord[] } }> {

@@ -224,6 +224,8 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(deps: AppDeps) -> Self {
+        deps.registry
+            .set_metrics_stale_after(deps.machines.metrics_stale_after);
         let user_header = deps.http.leak_header();
         Self {
             pool: deps.pool,

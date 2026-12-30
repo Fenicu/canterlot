@@ -667,6 +667,7 @@ pub async fn spawn_test_hub_with(pool: PgPool, options: TestHubOptions) -> TestH
             crate::pricing::PriceBook::with_overrides(&pricing),
         ));
     let mut registry = Registry::new(timers.clone()).with_named_authority(named_authority.clone());
+    registry.set_metrics_stale_after(machines.metrics_stale_after);
     if test_go_native_execution {
         registry.schedule_release =
             canterlot_proto::release::ReleaseGates::tests_with_go_native_execution();

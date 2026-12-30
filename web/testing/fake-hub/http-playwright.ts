@@ -1536,6 +1536,31 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     await route.fulfill({ headers: headers(), json: [...api.machines.values()] });
   });
 
+  await page.route(/\/api\/v1\/machines\/[^/]+\/diagnostics(?:\?.*)?$/, async (route) => {
+    if (route.request().method() !== 'GET') return route.fallback();
+    const url = new URL(route.request().url());
+    const machineId = url.pathname.split('/')[4] ?? '';
+    const rawLimit = Number(url.searchParams.get('limit') ?? 20);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.trunc(rawLimit))) : 20;
+    const cursor = url.searchParams.get('cursor');
+    api.diagnosticsCalls.push({ machine: machineId, limit, cursor });
+    if (api.diagnosticsFailure) {
+      return route.fulfill({
+        status: 500,
+        headers: headers(),
+        json: errorBody(api.diagnosticsFailure, api.diagnosticsFailure)
+      });
+    }
+    const offset = cursor && /^fake-(\d+)$/.test(cursor) ? Number(cursor.slice(5)) : 0;
+    const view = api.diagnosticsFor(machineId);
+    const items = view.chronology.items.slice(offset, offset + limit);
+    const next = offset + limit < view.chronology.items.length ? `fake-${offset + limit}` : null;
+    await route.fulfill({
+      headers: headers(),
+      json: { ...view, chronology: { ...view.chronology, items, next_cursor: next } }
+    });
+  });
+
   // Экран машин запрашивает ожидающие коды; в фейке их нет, пока сценарий не вызвал выдачу.
   await page.route('**/api/v1/machines/pending', async (route) => {
     if (route.request().method() !== 'GET') return route.fallback();

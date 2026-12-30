@@ -19,7 +19,7 @@ const PROVIDERS: [(ToolSet, &str); 3] = [
     (ToolSet::LimitsOnly, "opencode"),
 ];
 
-const SESSION_TOOLS: [(&str, &str); 31] = [
+const SESSION_TOOLS: [(&str, &str); 33] = [
     ("sessions_list", "sessions.list"),
     ("session_inspect", "sessions.inspect"),
     ("session_send", "sessions.send"),
@@ -51,6 +51,8 @@ const SESSION_TOOLS: [(&str, &str); 31] = [
     ("release_readiness", "release.readiness"),
     ("history_search", "history.search"),
     ("secret_request", "secrets.request"),
+    ("machine_diagnostics", "machines.diagnostics"),
+    ("machine_config_preflight", "machines.config_preflight"),
 ];
 
 fn tools_of(tool_set: ToolSet, provider: &str) -> Vec<Value> {
@@ -273,6 +275,8 @@ fn read_tools_are_read_only() {
                         | "release_readiness"
                         | "history_search"
                         | "runners_list"
+                        | "machine_diagnostics"
+                        | "machine_config_preflight"
                 )
             };
             assert_eq!(
@@ -703,11 +707,12 @@ fn no_agent_tool_applies_a_setting_itself() {
                 || hub_name.starts_with("settings.")
                 || hub_name.starts_with("job.")
                 || hub_name.starts_with("jobs.")
-                || hub_name.starts_with("runners."),
+                || hub_name.starts_with("runners.")
+                || hub_name.starts_with("machines."),
             "{hub_name}"
         );
     }
-    assert_eq!(mcp::AGENT_TOOLS.len(), 55);
+    assert_eq!(mcp::AGENT_TOOLS.len(), 57);
     assert!(!mcp::MODE_FREE_TOOLS.contains(&"release_create"));
     assert!(!mcp::MODE_FREE_TOOLS.contains(&"release_update"));
     assert!(!mcp::MODE_FREE_TOOLS.contains(&"release_stage"));
