@@ -1284,17 +1284,17 @@ async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
         assert_eq!(read["value"]["owner_chats"], true);
         assert_eq!(
             read["value"]["delegates_allowed"],
-            matches!(index, 1 | 5 | 6 | 7),
+            matches!(index, 1 | 5..=7),
             "before state for {action}"
         );
         assert_eq!(
             read["value"]["owner_auto_allowed"],
-            matches!(index, 3 | 4 | 5),
+            matches!(index, 3..=5),
             "before owner auto for {action}"
         );
         assert_eq!(
             read["value"]["delegate_auto_allowed"],
-            matches!(index, 4 | 5 | 6),
+            matches!(index, 4..=6),
             "before delegate auto for {action}"
         );
         assert_eq!(read["saved"], read["value"]);
@@ -1894,4 +1894,202 @@ async fn go_native_pair_revoke_action_works_offline_and_blocks_grant() {
     let noop = go_action_read_response(&f, execution, generation, "revoke").await;
     assert_eq!(noop.error_code, "invalid_arguments");
     assert!(noop.error_message.contains("go_native_pair_action_noop"));
+}
+
+#[tokio::test]
+async fn go_native_pair_actions_deadline_during_write_rolls_back() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    approve_main_pair(&f, conversation, execution, generation).await;
+    let initial = approval_facts(&f, MAIN.0).await;
+    let approval_id = initial.request_id;
+    assert_eq!(initial.state, "active");
+    assert_eq!(initial.delegation, None);
+    assert_eq!(initial.owner_auto, None);
+    assert_eq!(initial.delegate_auto, None);
+    assert_eq!(initial.delegation_revision, 0);
+    assert_eq!(initial.auto_revision, 0);
+    let owner = f.scope().owner;
+    let before_scope = scope_snapshot(&f).await;
+    let read = go_action_read_ok(&f, execution, generation, "grant").await;
+    let args = go_action_args(&f, "grant", &read, "deadline-action-grant");
+    let response = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+
+    sqlx::query("create sequence go_native_pair_action_deadline_hits")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let before_sequence: (i64, bool) =
+        sqlx::query_as("select last_value, is_called from go_native_pair_action_deadline_hits")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(before_sequence, (1, false));
+    let function = format!(
+        "create or replace function go_native_pair_action_deadline_probe() returns trigger
+          language plpgsql as $probe$
+         begin
+           perform nextval('go_native_pair_action_deadline_hits');
+           update requests
+              set expires_at = clock_timestamp() - interval '1 second'
+            where id = '{request}'::uuid;
+           return NEW;
+         end
+         $probe$",
+    );
+    sqlx::query(sqlx::AssertSqlSafe(function))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let trigger = format!(
+        "create trigger go_native_pair_action_deadline_trigger
+           before update of delegation_grant_id on go_native_owner_approvals
+           for each row
+           when (old.request_id = '{approval_id}'::uuid
+             and old.owner_id = '{owner}'::uuid
+             and old.state = 'active'
+             and old.delegation_grant_id is distinct from new.delegation_grant_id)
+           execute function go_native_pair_action_deadline_probe()",
+    );
+    sqlx::query(sqlx::AssertSqlSafe(trigger))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    run_settings_change_job(&f, conversation).await;
+    let after_sequence: (i64, bool) =
+        sqlx::query_as("select last_value, is_called from go_native_pair_action_deadline_hits")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        after_sequence,
+        (1, true),
+        "permission writer must reach the real grant column update"
+    );
+    assert_eq!(request_state(&f, request).await, "expired");
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(facts.request_id, approval_id);
+    assert_eq!(facts.state, "active");
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.owner_auto, None);
+    assert_eq!(facts.delegate_auto, None);
+    assert_eq!(facts.delegation_revision, 0);
+    assert_eq!(facts.auto_revision, 0);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+    let total_approvals: i64 = sqlx::query_scalar(
+        "select count(*) from go_native_owner_approvals where owner_id=$1 and profile_name=$2",
+    )
+    .bind(owner)
+    .bind(MAIN.0)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(total_approvals, 1);
+    assert_eq!(scope_snapshot(&f).await, before_scope);
+
+    let replay = go_action_propose(&f, execution, generation, &args).await;
+    assert_eq!(replay.error_code, "", "{}", replay.error_message);
+    let replay: Value = serde_json::from_str(&replay.result_json).unwrap();
+    assert_eq!(replay["request_id"], request.to_string());
+    assert_eq!(replay["state"], "expired");
+    assert_eq!(replay["replayed"], true);
+    let sequence_after_replay: (i64, bool) =
+        sqlx::query_as("select last_value, is_called from go_native_pair_action_deadline_hits")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(sequence_after_replay, after_sequence);
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(facts.request_id, approval_id);
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.delegation_revision, 0);
+    assert_eq!(facts.auto_revision, 0);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+    assert_eq!(scope_snapshot(&f).await, before_scope);
+
+    let denied_read = go_action_read_ok(&f, execution, generation, "grant").await;
+    let denied_args = go_action_args(&f, "grant", &denied_read, "owner-denied-grant");
+    let denied_response = go_action_propose(&f, execution, generation, &denied_args).await;
+    assert_eq!(
+        denied_response.error_code, "",
+        "{}",
+        denied_response.error_message
+    );
+    let denied_pending: Value = serde_json::from_str(&denied_response.result_json).unwrap();
+    let denied_request = Uuid::parse_str(denied_pending["request_id"].as_str().unwrap()).unwrap();
+    let deny_key = format!("go-pair-{denied_request}-deny");
+    assert_eq!(
+        decide_with_key(&f, conversation, denied_request, "deny", &deny_key).await,
+        200
+    );
+    assert_eq!(request_state(&f, denied_request).await, "decision_saved");
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, denied_request).await, "declined");
+    let denied_facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(denied_facts.request_id, approval_id);
+    assert_eq!(denied_facts.state, "active");
+    assert_eq!(denied_facts.delegation, None);
+    assert_eq!(denied_facts.owner_auto, None);
+    assert_eq!(denied_facts.delegate_auto, None);
+    assert_eq!(denied_facts.delegation_revision, 0);
+    assert_eq!(denied_facts.auto_revision, 0);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+    let requests_after_denial: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(scope_snapshot(&f).await, before_scope);
+
+    assert_eq!(
+        decide_with_key(&f, conversation, denied_request, "deny", &deny_key).await,
+        200
+    );
+    assert_eq!(request_state(&f, denied_request).await, "declined");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from requests")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        requests_after_denial
+    );
+    let denied_replay = go_action_propose(&f, execution, generation, &denied_args).await;
+    assert_eq!(
+        denied_replay.error_code, "",
+        "{}",
+        denied_replay.error_message
+    );
+    let denied_replay: Value = serde_json::from_str(&denied_replay.result_json).unwrap();
+    assert_eq!(denied_replay["request_id"], denied_request.to_string());
+    assert_eq!(denied_replay["state"], "declined");
+    assert_eq!(denied_replay["replayed"], true);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from requests")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap(),
+        requests_after_denial
+    );
+    let final_facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(final_facts.request_id, approval_id);
+    assert_eq!(final_facts.state, "active");
+    assert_eq!(final_facts.delegation, None);
+    assert_eq!(final_facts.owner_auto, None);
+    assert_eq!(final_facts.delegate_auto, None);
+    assert_eq!(final_facts.delegation_revision, 0);
+    assert_eq!(final_facts.auto_revision, 0);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+    let sequence_after_deny: (i64, bool) =
+        sqlx::query_as("select last_value, is_called from go_native_pair_action_deadline_hits")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(sequence_after_deny, after_sequence);
+    assert_eq!(scope_snapshot(&f).await, before_scope);
 }
