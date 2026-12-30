@@ -310,6 +310,20 @@ async fn active_approvals(f: &Fixture, profile: &str) -> i64 {
     .unwrap()
 }
 
+type ApprovalRow = (
+    String,
+    String,
+    String,
+    String,
+    i64,
+    Option<Uuid>,
+    Option<Uuid>,
+    Option<Uuid>,
+    i64,
+    i64,
+    Uuid,
+);
+
 struct ApprovalFacts {
     state: String,
     harness: String,
@@ -325,19 +339,7 @@ struct ApprovalFacts {
 }
 
 async fn approval_facts(f: &Fixture, profile: &str) -> ApprovalFacts {
-    let row: (
-        String,
-        String,
-        String,
-        String,
-        i64,
-        Option<Uuid>,
-        Option<Uuid>,
-        Option<Uuid>,
-        i64,
-        i64,
-        Uuid,
-    ) = sqlx::query_as(
+    let row: ApprovalRow = sqlx::query_as(
         "select state,harness,profile_name,usage_source,attempt_floor,
                     owner_auto_grant_id,delegate_auto_grant_id,delegation_grant_id,
                     auto_revision,delegation_revision,request_id
