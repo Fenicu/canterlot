@@ -394,6 +394,287 @@ async fn native_auto_revocation_and_regrant_fence_pending_start() {
     assert_eq!(counts(f).await, (1, 1, 1, 1, 1, 0, 0));
 }
 
+#[cfg(feature = "fault-injection")]
+async fn wait_owner_lock_chain(pool: &PgPool, holder: i32, second: i32) -> i32 {
+    timeout(WAIT, async {
+        loop {
+            let rows: Vec<(i32, Vec<i32>, String)> = sqlx::query_as(
+                "with recursive chain(pid) as (
+                   select $1::integer
+                   union
+                   select a.pid from pg_stat_activity a join chain b
+                     on b.pid=any(pg_blocking_pids(a.pid))
+                    where a.datname=current_database() and a.wait_event_type='Lock'
+                 )
+                 select a.pid, pg_blocking_pids(a.pid), a.query
+                   from chain join pg_stat_activity a using(pid)
+                  where a.pid<>$1",
+            )
+            .bind(holder)
+            .fetch_all(pool)
+            .await
+            .expect("owner lock chain query");
+            let second_kept = rows.iter().any(|(pid, blockers, _)| {
+                *pid == second && blockers.len() == 1 && blockers[0] == holder
+            });
+            let waiting_owner = rows.iter().find_map(|(pid, blockers, query)| {
+                (*pid != second
+                    && blockers.len() == 1
+                    && blockers[0] == second
+                    && query.contains("canterlot:attributes:"))
+                .then_some(*pid)
+            });
+            if second_kept && let Some(pid) = waiting_owner {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("first Control dequeue did not wait on the second create owner lock")
+}
+
+#[cfg(feature = "fault-injection")]
+#[tokio::test]
+async fn native_auto_second_create_holding_owner_lock_suppresses_first_dequeue() {
+    use canterlot_hub::fault_injection::Point;
+
+    let pool = testkit::db().await;
+    let (mut g, owner, _, pi) = paired_with(pool, &[CAPABILITY_INSTRUCTIONS_V1]).await;
+    let f = &mut g.f;
+    for label in [PI.1, MAIN.1] {
+        allow(&owner, label).await;
+    }
+    sample(f, PI.1, [1, 1, 94], false).await;
+    sample(f, MAIN.1, [1, 1, 98], false).await;
+    let body = request_auto(f, None);
+
+    let paused = f.hub.faults.pause_next(Point::BeforeNativeStartSend);
+    let first = auto(&owner, "dequeue-held-first", &body).await;
+    assert_eq!(
+        first.status.as_u16(),
+        201,
+        "first native Auto create: {}",
+        String::from_utf8_lossy(&first.body)
+    );
+    let release = timeout(WAIT, paused)
+        .await
+        .expect("first Start did not reach the dequeue pause")
+        .expect("dequeue pause sender dropped");
+    let first_receipt = first.json::<Value>();
+
+    // Отложенный триггер держит второй commit и его замок владельца,
+    // пока тестовая транзакция удерживает advisory-замок.
+    sqlx::raw_sql(
+        "create function test_second_auto_commit() returns trigger language plpgsql as $$
+           begin perform pg_advisory_xact_lock(741790); return new; end $$;
+         create constraint trigger test_second_auto_commit after insert on idempotency_keys
+           deferrable initially deferred for each row
+           when (new.key = 'dequeue-held-second')
+           execute function test_second_auto_commit();",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("select pg_advisory_xact_lock(741790)")
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    let second = auto(&owner, "dequeue-held-second", &body);
+    tokio::pin!(second);
+    let second_pid = tokio::select! {
+        pid = wait_blocking_query(&f.pool, holder_pid, "COMMIT") => pid,
+        response = &mut second => panic!(
+            "second native Auto create escaped the COMMIT boundary with status {}",
+            response.status.as_u16()
+        ),
+    };
+    assert_ne!(
+        second_pid, holder_pid,
+        "a different backend must hold the deferred commit"
+    );
+
+    release.send(()).unwrap();
+    let first_waiter = wait_owner_lock_chain(&f.pool, holder_pid, second_pid).await;
+    assert_ne!(
+        first_waiter, second_pid,
+        "the dequeue waiter must be distinct from the second create"
+    );
+
+    let end = marker(f, Uuid::now_v7());
+    let frames = drain_until_marker(&mut f.peer, end).await;
+    assert!(
+        starts(frames).is_empty(),
+        "first Start must not be delivered while the second create holds the owner lock past dequeue timeout"
+    );
+
+    holder.commit().await.unwrap();
+    let second = timeout(WAIT, second)
+        .await
+        .expect("second native Auto create did not finish after holder release");
+    assert_eq!(
+        second.status.as_u16(),
+        201,
+        "second native Auto create: {}",
+        String::from_utf8_lossy(&second.body)
+    );
+    let second_receipt = second.json::<Value>();
+    for (label, receipt) in [("first", &first_receipt), ("second", &second_receipt)] {
+        assert_eq!(
+            receipt["started"], false,
+            "{label} receipt must not claim worker start"
+        );
+        assert_eq!(receipt["label"], PI.1, "{label} receipt label");
+        assert_eq!(receipt["harness"], "pi", "{label} receipt harness");
+        assert_eq!(receipt["model"], MODEL, "{label} receipt model");
+        assert_eq!(receipt["effort"], "low", "{label} receipt effort");
+        assert!(
+            receipt["reason"]
+                .as_str()
+                .is_some_and(|reason| !reason.is_empty()),
+            "{label} receipt reason"
+        );
+    }
+    let first_conversation: Uuid =
+        serde_json::from_value(first_receipt["conversation_id"].clone()).unwrap();
+    let second_conversation: Uuid =
+        serde_json::from_value(second_receipt["conversation_id"].clone()).unwrap();
+    assert_ne!(
+        first_conversation, second_conversation,
+        "both receipts need distinct conversations"
+    );
+
+    let rows: Vec<(Uuid, Uuid, Uuid, Uuid, i64, i32, i32)> = sqlx::query_as(
+        "select r.conversation_id,r.execution_id,r.command_id,r.operation_id,
+                r.execution_generation,c.dispatch_attempt,i.dispatch_attempt
+           from go_native_reservations r
+           join commands c on c.id=r.command_id
+           join go_native_transfer_intents i on i.command_id=r.command_id
+          where r.owner_id=$1 and r.start_anchor
+          order by r.conversation_id",
+    )
+    .bind(f.scope().owner)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        2,
+        "both creates must persist exactly one start reservation"
+    );
+    let mut identities = std::collections::HashMap::new();
+    for &(
+        conversation,
+        execution,
+        command,
+        operation,
+        generation,
+        command_attempt,
+        intent_attempt,
+    ) in &rows
+    {
+        assert!(
+            generation == 1 && command_attempt == 1 && intent_attempt == 1,
+            "start for {conversation} must stay at generation 1 and dispatch attempt 1"
+        );
+        identities.insert(conversation, (execution, command, operation));
+    }
+    let first_identity = identities
+        .remove(&first_conversation)
+        .expect("first receipt needs a persisted start reservation");
+    let second_identity = identities
+        .remove(&second_conversation)
+        .expect("second receipt needs a persisted start reservation");
+    assert!(
+        identities.is_empty(),
+        "no extra auto start reservation may exist"
+    );
+    assert_ne!(
+        first_identity, second_identity,
+        "both starts need distinct execution, command and operation identities"
+    );
+    assert_ne!(first_identity.0, second_identity.0, "execution identities");
+    assert_ne!(first_identity.1, second_identity.1, "command identities");
+    assert_ne!(first_identity.2, second_identity.2, "operation identities");
+    for (label, conversation) in [
+        ("first", first_conversation),
+        ("second", second_conversation),
+    ] {
+        let pinned: bool = sqlx::query_scalar(
+            "select exists(select 1 from go_native_reservations r
+              join go_native_owner_approvals a on a.owner_id=r.owner_id and a.request_id=$2
+              where r.conversation_id=$1 and r.start_anchor and r.authority_actor='owner'
+                and r.authority_selection='auto' and r.authority_grant_id is null
+                and (r.provenance #>> '{auto_selection,grant}')::uuid=a.owner_auto_grant_id)",
+        )
+        .bind(conversation)
+        .bind(pi.request_id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert!(
+            pinned,
+            "{label} start must keep the original owner Auto grant"
+        );
+    }
+    assert_eq!(
+        counts(f).await,
+        (2, 2, 2, 2, 2, 0, 0),
+        "both starts must persist without any turn assignment before owner Input"
+    );
+
+    let (_, second_execution, _) = second_identity;
+    let end = marker(f, second_execution);
+    let frames = starts(drain_until_marker(&mut f.peer, end).await);
+    let [start] = frames.as_slice() else {
+        panic!(
+            "exactly one authorized Start expected after holder release, got {}: {:?}",
+            frames.len(),
+            frames
+                .iter()
+                .map(|frame| frame.command_id.as_str())
+                .collect::<Vec<_>>()
+        );
+    };
+    assert_eq!(
+        start.command_id,
+        second_identity.1.to_string(),
+        "second Start command identity"
+    );
+    assert_eq!(
+        start.execution_id,
+        second_identity.0.to_string(),
+        "second Start execution identity"
+    );
+    assert_eq!(start.execution_generation, 1, "second Start generation");
+    assert_eq!(start.dispatch_attempt, 1, "second Start dispatch attempt");
+    let Some(pb::command::Kind::GoNativeStart(launch)) = &start.kind else {
+        panic!("expected GoNativeStart on Control");
+    };
+    let binding = launch.binding.as_ref().expect("Start binding");
+    assert_eq!(binding.usage_source, PI.1, "second Start usage source");
+    assert_eq!(binding.harness, "pi", "second Start harness");
+    assert_eq!(binding.model, MODEL, "second Start model");
+    assert_eq!(
+        binding.approval_request_id,
+        pi.request_id.to_string(),
+        "second Start approval"
+    );
+    let launch = launch.start.as_ref().expect("Start execution");
+    assert_eq!(
+        launch.conversation_id,
+        second_conversation.to_string(),
+        "second Start conversation"
+    );
+    assert_eq!(launch.effort, "low", "second Start effort");
+}
+
 #[tokio::test]
 async fn native_auto_empty_starts_compete_only_at_first_input() {
     let pool = testkit::db().await;
