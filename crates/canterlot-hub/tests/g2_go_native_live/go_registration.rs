@@ -817,6 +817,10 @@ async fn go_registration_fresh_settings_matches_direct_pwa_and_applies_only_afte
         json!(machine.to_string())
     );
     assert_eq!(outcome["pins"]["machine_id"], json!(machine.to_string()));
+    assert_eq!(
+        outcome["pins"]["restore_generation"],
+        json!(f.scope().restore.to_string())
+    );
     let other_machine = f2.scope().machine;
     assert_eq!(
         direct_outcome["lifecycle"]["polling_machine_id"],
@@ -826,12 +830,18 @@ async fn go_registration_fresh_settings_matches_direct_pwa_and_applies_only_afte
         direct_outcome["pins"]["machine_id"],
         json!(other_machine.to_string())
     );
+    assert_eq!(
+        direct_outcome["pins"]["restore_generation"],
+        json!(f2.scope().restore.to_string())
+    );
     let mut normalized_outcome = outcome;
     let mut normalized_direct = direct_outcome;
     normalized_outcome["lifecycle"]["polling_machine_id"] = json!("<owner-machine>");
     normalized_outcome["pins"]["machine_id"] = json!("<owner-machine>");
+    normalized_outcome["pins"]["restore_generation"] = json!("<installation-restore>");
     normalized_direct["lifecycle"]["polling_machine_id"] = json!("<owner-machine>");
     normalized_direct["pins"]["machine_id"] = json!("<owner-machine>");
+    normalized_direct["pins"]["restore_generation"] = json!("<installation-restore>");
     assert_eq!(normalized_direct, normalized_outcome);
     assert!(scheduler.still_held().await);
     assert!(scheduler2.still_held().await);
