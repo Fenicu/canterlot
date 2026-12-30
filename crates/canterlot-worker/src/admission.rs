@@ -663,6 +663,11 @@ impl AdmissionFence {
             }
             return Err(FenceError::Stale);
         }
+        // Непривязанный локальный путь не заменяет уже привязанный запрет:
+        // иначе активный bound-запрет можно было бы перекрыть и снять старым API.
+        if binding.is_none() && file.binding.is_some() {
+            return Err(FenceError::BindingMismatch);
+        }
         let (mut issued, mut unknown_jobs) = capture_jobs(&self.inner.data_dir)?;
         let previous_active = file.active;
         if previous_active {
@@ -872,6 +877,9 @@ impl AdmissionFence {
         let _guard = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _file_lock = FileLock::acquire(&self.inner.path, true)?;
         let mut file = self.read_scoped_locked()?.ok_or(FenceError::Corrupt)?;
+        if file.binding.is_some() {
+            return Err(FenceError::BindingMismatch);
+        }
         if !file.active {
             return Err(FenceError::Stale);
         }
