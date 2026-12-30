@@ -13,6 +13,7 @@ use std::{
 
 use canterlot_hub::{
     grpc::PROTOCOL_VERSION,
+    inplace_jobs::facts,
     machines::{self, NewMachine},
     maintenance::{self, AttemptKind, MaintenanceOwner},
     maintenance_quiet::{self, QuietBlocker},
@@ -80,6 +81,7 @@ struct ReplyState {
     seen: AtomicUsize,
     replied: AtomicUsize,
     requests: Mutex<Vec<JobQuietRequest>>,
+    start_commands: Mutex<Vec<pb::StartInPlaceJob>>,
     held: Mutex<Option<JobQuietRequest>>,
     release_held: Notify,
     last_ack: Mutex<Option<u64>>,
@@ -185,6 +187,7 @@ impl QuietPeer {
             seen: AtomicUsize::new(0),
             replied: AtomicUsize::new(0),
             requests: Mutex::new(Vec::new()),
+            start_commands: Mutex::new(Vec::new()),
             held: Mutex::new(None),
             release_held: Notify::new(),
             last_ack: Mutex::new(None),
@@ -231,6 +234,11 @@ impl QuietPeer {
                         }
                         task_state.replied.fetch_add(1, Ordering::SeqCst);
                     }
+                    Some(Down::Command(command)) => {
+                        if let Some(pb::command::Kind::StartInPlaceJob(start)) = command.kind {
+                            task_state.start_commands.lock().unwrap().push(start);
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -253,6 +261,10 @@ impl QuietPeer {
 
     fn requests(&self) -> Vec<JobQuietRequest> {
         self.state.requests.lock().unwrap().clone()
+    }
+
+    fn start_commands(&self) -> Vec<pb::StartInPlaceJob> {
+        self.state.start_commands.lock().unwrap().clone()
     }
 
     async fn wait_seen(&self, expected: usize) {
@@ -934,6 +946,41 @@ async fn dropped_probe_clears_waiter_and_does_not_stick_busy() {
     finish_hub(hub).await;
 }
 
+type CommandSnapshot = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    String,
+    i32,
+    i32,
+    Option<DateTime<Utc>>,
+    Option<DateTime<Utc>>,
+);
+
+async fn command_snapshots(pool: &PgPool) -> Vec<CommandSnapshot> {
+    sqlx::query_as(
+        "select id, machine_id, kind, delivery_state, payload::text, dispatch_attempt,
+                proven_unsent_through, dispatch_claimed_at, completed_at
+           from commands order by id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+async fn command_snapshot(pool: &PgPool, id: Uuid) -> CommandSnapshot {
+    sqlx::query_as(
+        "select id, machine_id, kind, delivery_state, payload::text, dispatch_attempt,
+                proven_unsent_through, dispatch_claimed_at, completed_at
+           from commands where id=$1",
+    )
+    .bind(id)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
 async fn insert_unresolved_job(
     pool: &PgPool,
     owner_id: Uuid,
@@ -956,10 +1003,12 @@ async fn insert_unresolved_job(
     sqlx::query(
         "insert into commands
            (id, machine_id, kind, payload, delivery_state, dispatch_attempt,
-            dispatch_claimed_at)
+            proven_unsent_through, dispatch_claimed_at)
          values ($1, $2, 'start_inplace_job',
                  jsonb_build_object('job_id', $3::text, 'attempt', 1),
-                 'pending', 1,
+                 'pending',
+                 case when $4::bool then 1 else 0 end,
+                 0,
                  case when $4::bool then clock_timestamp() else null end)",
     )
     .bind(command)
@@ -970,6 +1019,34 @@ async fn insert_unresolved_job(
     .await
     .unwrap();
     (job, command)
+}
+
+async fn finish_claimed_job(pool: &PgPool, machine: Uuid, job: Uuid) {
+    let fact = pb::JobFinished {
+        job_id: job.to_string(),
+        attempt: 1,
+        outcome: pb::JobOutcome::Succeeded as i32,
+        exit_code: Some(0),
+        duration_ms: 25,
+        log_bytes: 5,
+        tail: b"done\n".to_vec(),
+        truncated: false,
+    };
+    canterlot_hub::db::in_tx(pool, move |conn| {
+        Box::pin(async move { facts::apply_finished(conn, machine, &fact, Uuid::now_v7()).await })
+    })
+    .await
+    .unwrap();
+}
+
+async fn sync_heartbeat_without_start(peer: &QuietPeer, seq: u64) {
+    // Heartbeat-барьер: после ack все отправленные до него кадры уже обработаны.
+    peer.sync_heartbeat(seq).await;
+    assert!(
+        peer.start_commands().is_empty(),
+        "unexpected StartInPlaceJob: {:?}",
+        peer.start_commands()
+    );
 }
 
 fn assert_bound_begin(
@@ -1019,6 +1096,37 @@ fn assert_bound_begin(
 async fn begin_with_unfinished_work_contacts_all_members_and_waits_for_drain() {
     let pool = testkit::db().await;
     let (hub, carrier, runner, carrier_journal, runner_journal) = setup_two_members(&pool).await;
+    let owner = owner_for(&hub, carrier.machine_id, 1).await;
+    let (pending_job, pending_command) =
+        insert_unresolved_job(&pool, hub.installation.owner_id, carrier.machine_id, false).await;
+    let (claimed_job, claimed_command) =
+        insert_unresolved_job(&pool, hub.installation.owner_id, runner.machine_id, true).await;
+    // Фикстура и реальный begin создаются до подключения участников: без живого
+    // сеанса фоновая выдача не захватит старт, а поднятый запрет удержит его позже.
+    let view = maintenance::begin(&pool, &owner, "upgrade with work")
+        .await
+        .unwrap();
+    assert_eq!(view.unresolved_attempts, 2, "{view:?}");
+    assert_eq!(view.pending_undelivered_starts, 1, "{view:?}");
+    let pending_attempt = view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == pending_job)
+        .expect("pending job captured");
+    assert_eq!(pending_attempt.issue, AttemptKind::PendingUndeliveredStart);
+    assert_eq!(pending_attempt.command_id, Some(pending_command));
+    assert_eq!(pending_attempt.command_dispatch_attempt, Some(0));
+    assert!(!pending_attempt.resolved);
+    let claimed_attempt = view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == claimed_job)
+        .expect("claimed job captured");
+    assert_eq!(claimed_attempt.issue, AttemptKind::ClaimedStart);
+    assert_eq!(claimed_attempt.command_id, Some(claimed_command));
+    assert_eq!(claimed_attempt.command_dispatch_attempt, Some(1));
+    assert!(!claimed_attempt.resolved);
+
     let process_a = Uuid::now_v7();
     let lease_a = Uuid::now_v7();
     let process_b = Uuid::now_v7();
@@ -1035,52 +1143,20 @@ async fn begin_with_unfinished_work_contacts_all_members_and_waits_for_drain() {
         peer_spec(runner_journal, process_b, lease_b, 4),
     )
     .await;
-    let (pending_job, pending_command) =
-        insert_unresolved_job(&pool, hub.installation.owner_id, carrier.machine_id, false).await;
-    let (claimed_job, claimed_command) =
-        insert_unresolved_job(&pool, hub.installation.owner_id, runner.machine_id, true).await;
-    let owner = owner_for(&hub, carrier.machine_id, 1).await;
-    let view = maintenance::begin(&pool, &owner, "upgrade with work")
-        .await
-        .unwrap();
-    assert_eq!(view.unresolved_attempts, 2, "{view:?}");
-    assert_eq!(view.pending_undelivered_starts, 1, "{view:?}");
-    let pending_attempt = view
-        .attempts
-        .iter()
-        .find(|attempt| attempt.job_id == pending_job)
-        .expect("pending job captured");
-    assert_eq!(pending_attempt.issue, AttemptKind::PendingUndeliveredStart);
-    assert!(!pending_attempt.resolved);
-    let claimed_attempt = view
-        .attempts
-        .iter()
-        .find(|attempt| attempt.job_id == claimed_job)
-        .expect("claimed job captured");
-    assert_eq!(claimed_attempt.issue, AttemptKind::ClaimedStart);
-    assert!(!claimed_attempt.resolved);
 
     let jobs_before: Vec<(Uuid, String, i32)> =
         sqlx::query_as("select id, state, attempt from jobs order by id")
             .fetch_all(&pool)
             .await
             .unwrap();
-    let commands_before: Vec<(
-        Uuid,
-        Uuid,
-        String,
-        String,
-        String,
-        i32,
-        Option<DateTime<Utc>>,
-    )> = sqlx::query_as(
-        "select id, machine_id, kind, delivery_state, payload::text, dispatch_attempt,
-                dispatch_claimed_at
-           from commands order by id",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
+    let commands_before = command_snapshots(&pool).await;
+    let pending_job_before: (String, i32, Option<DateTime<Utc>>) =
+        sqlx::query_as("select state, attempt, finished_at from jobs where id=$1")
+            .bind(pending_job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let pending_command_before = command_snapshot(&pool, pending_command).await;
     let attempts_before = view.attempts.clone();
 
     let blocked = maintenance_quiet::begin_worker_quiet(&pool, &hub.registry, &owner)
@@ -1096,73 +1172,79 @@ async fn begin_with_unfinished_work_contacts_all_members_and_waits_for_drain() {
         ],
         "both drained replies must not hide initial work blockers"
     );
-    peer_a.sync_heartbeat(1).await;
-    peer_b.sync_heartbeat(1).await;
+    sync_heartbeat_without_start(&peer_a, 1).await;
+    sync_heartbeat_without_start(&peer_b, 1).await;
     assert_bound_begin(&peer_a, carrier.machine_id, &view, process_a, lease_a);
     assert_bound_begin(&peer_b, runner.machine_id, &view, process_b, lease_b);
 
-    let jobs_after: Vec<(Uuid, String, i32)> =
+    let jobs_after_probe: Vec<(Uuid, String, i32)> =
         sqlx::query_as("select id, state, attempt from jobs order by id")
             .fetch_all(&pool)
             .await
             .unwrap();
-    let commands_after: Vec<(
-        Uuid,
-        Uuid,
-        String,
-        String,
-        String,
-        i32,
-        Option<DateTime<Utc>>,
-    )> = sqlx::query_as(
-        "select id, machine_id, kind, delivery_state, payload::text, dispatch_attempt,
-                dispatch_claimed_at
-           from commands order by id",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    let attempts_after = maintenance::inspect(&pool).await.unwrap().unwrap().attempts;
-    assert_eq!(jobs_after, jobs_before);
-    assert_eq!(commands_after, commands_before);
-    assert_eq!(attempts_after, attempts_before);
+    let commands_after_probe = command_snapshots(&pool).await;
+    let attempts_after_probe = maintenance::inspect(&pool).await.unwrap().unwrap().attempts;
+    assert_eq!(jobs_after_probe, jobs_before);
+    assert_eq!(commands_after_probe, commands_before);
+    assert_eq!(attempts_after_probe, attempts_before);
 
-    sqlx::query(
-        "update jobs
-            set state='succeeded', exit_code=0, finished_at=clock_timestamp(),
-                updated_at=clock_timestamp()
-          where id = any($1)",
-    )
-    .bind(vec![pending_job, claimed_job])
-    .execute(&pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "update commands
-            set delivery_state='completed', completed_at=clock_timestamp()
-          where id = any($1)",
-    )
-    .bind(vec![pending_command, claimed_command])
-    .execute(&pool)
-    .await
-    .unwrap();
-    let completed = maintenance::inspect(&pool).await.unwrap().unwrap();
-    assert_eq!(completed.unresolved_attempts, 0, "{completed:?}");
-    assert_eq!(completed.pending_undelivered_starts, 0, "{completed:?}");
-    let fresh = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
+    // Завершается только уже выданная (claimed) попытка; ожидающий старт не трогаем.
+    finish_claimed_job(&pool, runner.machine_id, claimed_job).await;
+    let after = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(after.unresolved_attempts, 1, "{after:?}");
+    assert_eq!(after.pending_undelivered_starts, 1, "{after:?}");
+    let pending_after = after
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == pending_job)
+        .expect("pending job captured");
+    assert!(!pending_after.resolved);
+    let claimed_after = after
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == claimed_job)
+        .expect("claimed job captured");
+    assert!(claimed_after.resolved);
+    let pending_job_after: (String, i32, Option<DateTime<Utc>>) =
+        sqlx::query_as("select state, attempt, finished_at from jobs where id=$1")
+            .bind(pending_job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending_job_after, pending_job_before);
+    assert_eq!(
+        command_snapshot(&pool, pending_command).await,
+        pending_command_before
+    );
+    assert_eq!(command_snapshots(&pool).await.len(), commands_before.len());
+    let claimed_command_after = command_snapshot(&pool, claimed_command).await;
+    assert_eq!(claimed_command_after.3, "completed");
+    assert_eq!(claimed_command_after.5, 1);
+    assert!(claimed_command_after.8.is_some());
+    let claimed_job_row: (String, Option<i32>) =
+        sqlx::query_as("select state, exit_code from jobs where id=$1")
+            .bind(claimed_job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(claimed_job_row, ("succeeded".into(), Some(0)));
+
+    let stuck = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
         .await
         .unwrap();
-    assert!(
-        fresh.ready,
-        "blockers after committed completion: {:?}",
-        fresh.blockers
+    assert!(!stuck.ready);
+    assert!(stuck.token.is_none());
+    assert_eq!(
+        stuck.blockers,
+        vec![
+            QuietBlocker::UnresolvedAttempts { count: 1 },
+            QuietBlocker::PendingStarts { count: 1 },
+        ]
     );
-    let token = fresh.token.as_ref().expect("fresh verified token");
-    assert!(
-        maintenance_quiet::verify_quiet_token(&pool, &hub.registry, token)
-            .await
-            .unwrap()
-    );
+    sync_heartbeat_without_start(&peer_a, 2).await;
+    sync_heartbeat_without_start(&peer_b, 2).await;
+    assert_eq!(peer_a.requests().len(), 1);
+    assert_eq!(peer_b.requests().len(), 1);
     peer_a.close(&hub, carrier.machine_id).await;
     peer_b.close(&hub, runner.machine_id).await;
     finish_hub(hub).await;
@@ -1172,6 +1254,14 @@ async fn begin_with_unfinished_work_contacts_all_members_and_waits_for_drain() {
 async fn begin_with_work_and_missing_peer_contacts_reachable_sibling() {
     let pool = testkit::db().await;
     let (hub, carrier, runner, carrier_journal, _runner_journal) = setup_two_members(&pool).await;
+    let owner = owner_for(&hub, carrier.machine_id, 1).await;
+    let _unresolved =
+        insert_unresolved_job(&pool, hub.installation.owner_id, carrier.machine_id, false).await;
+    let view = maintenance::begin(&pool, &owner, "upgrade with missing peer")
+        .await
+        .unwrap();
+    assert_eq!(view.unresolved_attempts, 1, "{view:?}");
+    assert_eq!(view.pending_undelivered_starts, 1, "{view:?}");
     let process = Uuid::now_v7();
     let lease = Uuid::now_v7();
     let peer = QuietPeer::connect(
@@ -1180,24 +1270,12 @@ async fn begin_with_work_and_missing_peer_contacts_reachable_sibling() {
         peer_spec(carrier_journal, process, lease, 4),
     )
     .await;
-    let _unresolved =
-        insert_unresolved_job(&pool, hub.installation.owner_id, carrier.machine_id, false).await;
-    let owner = owner_for(&hub, carrier.machine_id, 1).await;
-    let view = maintenance::begin(&pool, &owner, "upgrade with missing peer")
-        .await
-        .unwrap();
-    assert_eq!(view.unresolved_attempts, 1, "{view:?}");
-    assert_eq!(view.pending_undelivered_starts, 1, "{view:?}");
 
     let outcome = maintenance_quiet::begin_worker_quiet(&pool, &hub.registry, &owner)
         .await
         .unwrap();
     assert!(!outcome.ready);
     assert!(outcome.token.is_none());
-    assert!(outcome.blockers.iter().any(|blocker| matches!(
-        blocker,
-        QuietBlocker::UnresolvedAttempts { count: 1 } | QuietBlocker::PendingStarts { count: 1 }
-    )));
     assert!(
         outcome
             .blockers
@@ -1215,20 +1293,134 @@ async fn begin_with_work_and_missing_peer_contacts_reachable_sibling() {
         "{:?}",
         outcome.blockers
     );
-    peer.sync_heartbeat(1).await;
+    sync_heartbeat_without_start(&peer, 1).await;
     assert_bound_begin(&peer, carrier.machine_id, &view, process, lease);
     peer.close(&hub, carrier.machine_id).await;
     finish_hub(hub).await;
 }
 
-async fn assert_work_with_hard_blocker_sends_no_begin(pool: &PgPool, hard_blocker: &str) {
-    let (hub, machine, journal) = setup(pool).await;
+#[tokio::test]
+async fn begin_with_claimed_start_contacts_peer_then_fresh_status_after_fact() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let (claimed_job, claimed_command) =
+        insert_unresolved_job(&pool, hub.installation.owner_id, machine.machine_id, true).await;
+    // Реальный begin до подключения пира не даёт фоновой выдаче перехватить старт.
+    let view = maintenance::begin(&pool, &owner, "upgrade with claimed start")
+        .await
+        .unwrap();
+    assert_eq!(view.unresolved_attempts, 1, "{view:?}");
+    assert_eq!(view.pending_undelivered_starts, 0, "{view:?}");
+    let attempt = view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == claimed_job)
+        .expect("claimed job captured");
+    assert_eq!(attempt.issue, AttemptKind::ClaimedStart);
+    assert_eq!(attempt.command_id, Some(claimed_command));
+    assert_eq!(attempt.command_dispatch_attempt, Some(1));
+    assert!(!attempt.resolved);
     let process = Uuid::now_v7();
     let lease = Uuid::now_v7();
     let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    peer.set_mode(Mode::Hold);
+
+    let mut begin = tokio::spawn({
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        async move { maintenance_quiet::begin_worker_quiet(&pool, &registry, &owner).await }
+    });
+    let early = tokio::select! {
+        result = &mut begin => Some(result.unwrap().unwrap()),
+        _ = peer.wait_seen(1) => None,
+    };
+    if let Some(outcome) = early {
+        sync_heartbeat_without_start(&peer, 1).await;
+        assert!(!outcome.ready);
+        assert!(outcome.token.is_none());
+        assert!(
+            peer.requests().iter().any(|request| {
+                JobQuietAction::try_from(request.action).ok() == Some(JobQuietAction::Begin)
+            }),
+            "Begin returned without reaching the live peer: {:?}",
+            outcome.blockers
+        );
+        panic!(
+            "Begin returned before the held peer reply: {:?}",
+            outcome.blockers
+        );
+    }
+    assert_bound_begin(&peer, machine.machine_id, &view, process, lease);
+    assert!(
+        !begin.is_finished(),
+        "checked Begin must wait for the held peer reply"
+    );
+
+    finish_claimed_job(&pool, machine.machine_id, claimed_job).await;
+    let after = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(after.unresolved_attempts, 0, "{after:?}");
+    assert_eq!(after.pending_undelivered_starts, 0, "{after:?}");
+    assert!(after.attempts.iter().all(|attempt| attempt.resolved));
+    let job_row: (String, Option<i32>) =
+        sqlx::query_as("select state, exit_code from jobs where id=$1")
+            .bind(claimed_job)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(job_row, ("succeeded".into(), Some(0)));
+    let command_after = command_snapshot(&pool, claimed_command).await;
+    assert_eq!(command_after.3, "completed");
+    assert_eq!(command_after.5, 1);
+    assert!(command_after.8.is_some());
+    assert!(
+        !begin.is_finished(),
+        "Begin must still await the held reply after the fact commits"
+    );
+
+    peer.release_held();
+    let outcome = within("held begin reply", begin).await.unwrap().unwrap();
+    assert!(!outcome.ready);
+    assert!(outcome.token.is_none());
+    assert_eq!(
+        outcome.blockers,
+        vec![QuietBlocker::UnresolvedAttempts { count: 1 }],
+        "initial work blocker must survive completion during Begin"
+    );
+
+    peer.set_mode(Mode::Drained);
+    let fresh = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(
+        fresh.ready,
+        "blockers after committed completion: {:?}",
+        fresh.blockers
+    );
+    let token = fresh.token.as_ref().expect("fresh verified token");
+    assert!(
+        maintenance_quiet::verify_quiet_token(&pool, &hub.registry, token)
+            .await
+            .unwrap()
+    );
+    sync_heartbeat_without_start(&peer, 2).await;
+    let requests = peer.requests();
+    assert_eq!(requests.len(), 2, "{requests:?}");
+    assert_eq!(
+        JobQuietAction::try_from(requests[1].action).ok(),
+        Some(JobQuietAction::Status)
+    );
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+async fn assert_work_with_hard_blocker_sends_no_begin(pool: &PgPool, hard_blocker: &str) {
+    let (hub, machine, journal) = setup(pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
     let _unresolved =
         insert_unresolved_job(pool, hub.installation.owner_id, machine.machine_id, false).await;
-    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    // Реальный begin до подключения пира исключает фоновый захват старта.
     let view = maintenance::begin(pool, &owner, "upgrade with work")
         .await
         .unwrap();
@@ -1254,6 +1446,9 @@ async fn assert_work_with_hard_blocker_sends_no_begin(pool: &PgPool, hard_blocke
             .await
             .unwrap();
     }
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
     let outcome = maintenance_quiet::begin_worker_quiet(pool, &hub.registry, &probe_owner)
         .await
         .unwrap();
@@ -1293,9 +1488,9 @@ async fn assert_work_with_hard_blocker_sends_no_begin(pool: &PgPool, hard_blocke
         other => panic!("unknown case {other}"),
     };
     assert!(hard_present, "{hard_blocker}: {:?}", outcome.blockers);
-    // The heartbeat makes absence deterministic: any Begin sent before the probe
-    // returned would already sit ahead of this ack on the same peer stream.
-    peer.sync_heartbeat(1).await;
+    // Heartbeat-барьер: отсутствие Begin проверяется после обработки всех
+    // отправленных до ack кадров того же потока пира.
+    sync_heartbeat_without_start(&peer, 1).await;
     assert!(
         peer.requests().is_empty(),
         "{hard_blocker} must not send Begin: {:?}",
