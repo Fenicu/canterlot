@@ -36,24 +36,75 @@ update jobs j
 set result_closed_at = clock_timestamp(),
     result_close_reason = case
       when i.state = 'cancelled' then 'delivery_cancelled'
-      else 'delivery_rejected:' || coalesce(nullif(i.reject_reason, ''), 'rejected')
+      else left('delivery_rejected:' || coalesce(nullif(i.reject_reason, ''), 'rejected'), 200)
     end
 from inputs i
 where i.id = j.result_input_id
   and j.result_closed_at is null and j.result_handled_at is null
   and i.state in ('rejected', 'cancelled');
 
--- Старые уже обработанные итоги не должны удерживать простой после обновления.
-update jobs set result_handled_at = clock_timestamp()
-where result_input_id is not null
-  and result_closed_at is null and result_handled_at is null
-  and state in ('succeeded', 'failed', 'timed_out', 'canceled', 'lost')
+-- Обработанным считается только принятый вход с независимым доказательством
+-- обработки (блок, законченный ход, квитанция конца или терминальное исполнение
+-- именно его команды). Сам приём со слотом и незаконченным runs не считается.
+update jobs j
+set result_handled_at = clock_timestamp()
+where j.result_input_id is not null
+  and j.result_closed_at is null and j.result_handled_at is null
+  and j.state in ('succeeded', 'failed', 'timed_out', 'canceled', 'lost')
+  and j.delivery = 'message'
   and exists (
     select 1 from inputs i
-    where i.id = jobs.result_input_id and i.state = 'accepted'
+    where i.id = j.result_input_id and i.state = 'accepted'
+      and (
+        exists (select 1 from blocks b where b.input_command_id = i.command_id)
+        or exists (select 1 from runs r
+                   where r.input_command_id = i.command_id and r.finished_at is not null)
+        or exists (select 1 from events e
+                   where e.conversation_id = i.conversation_id
+                     and e.kind = 'run_finished'
+                     and e.payload->>'input_command_id' = i.command_id::text)
+        or exists (select 1 from commands c
+                   join executions x on x.id = c.execution_id
+                   where c.id = i.command_id
+                     and x.conversation_id = i.conversation_id
+                     and x.state in ('stopped', 'failed', 'owner_lost'))
+      )
   );
 
--- Старые терминальные задачи без входа и без ожидающего задания итога тоже завершены.
+-- Старые задачи без входа, чья доставка итога уже окончательно сорвалась, закрываются
+-- с ограниченной причиной из задания.
+update jobs j
+set result_closed_at = clock_timestamp(),
+    result_close_reason = left(coalesce(
+      (select nullif(coalesce(nullif(s.result->>'error', ''), nullif(s.result->>'reason', '')), '')
+       from scheduled_jobs s
+       where s.kind = 'session_task' and s.conversation_id = j.conversation_id
+         and s.payload->>'action' = 'job_result' and s.payload->>'job_id' = j.id::text
+         and s.state in ('failed', 'cancelled')
+       order by s.created_at desc, s.id desc limit 1),
+      (select case when s.state = 'cancelled' then 'delivery_cancelled'
+                   else 'delivery_failed' end
+       from scheduled_jobs s
+       where s.kind = 'session_task' and s.conversation_id = j.conversation_id
+         and s.payload->>'action' = 'job_result' and s.payload->>'job_id' = j.id::text
+         and s.state in ('failed', 'cancelled')
+       order by s.created_at desc, s.id desc limit 1),
+      'delivery_failed'
+    ), 200)
+where j.result_handled_at is null and j.result_closed_at is null
+  and j.conversation_id is not null and not j.owner_job
+  and j.delivery = 'message'
+  and j.state in ('succeeded', 'failed', 'timed_out', 'canceled', 'lost')
+  and j.result_input_id is null
+  and exists (
+    select 1 from scheduled_jobs s
+    where s.kind = 'session_task' and s.conversation_id = j.conversation_id
+      and s.payload->>'action' = 'job_result' and s.payload->>'job_id' = j.id::text
+      and s.state in ('failed', 'cancelled')
+  );
+
+-- Старые терминальные задачи без входа и без живого/окончательно сорвавшегося задания
+-- доставки (уже сработавшего или утраченного до 0253) завершены.
 update jobs j set result_handled_at = clock_timestamp()
 where j.result_handled_at is null and j.result_closed_at is null
   and j.conversation_id is not null and not j.owner_job
@@ -63,7 +114,6 @@ where j.result_handled_at is null and j.result_closed_at is null
   and not exists (
     select 1 from scheduled_jobs s
     where s.kind = 'session_task' and s.conversation_id = j.conversation_id
-      and s.state = 'pending'
-      and s.payload->>'action' = 'job_result'
-      and s.payload->>'job_id' = j.id::text
+      and s.payload->>'action' = 'job_result' and s.payload->>'job_id' = j.id::text
+      and s.state in ('pending', 'failed', 'cancelled')
   );

@@ -1284,10 +1284,11 @@ async fn set_state_in_tx_inner(
         ExecutionState::Stopped | ExecutionState::Failed | ExecutionState::OwnerLost
     ) {
         if let RunSlot::Running { input_id } = &slot {
-            crate::inplace_jobs::wait::mark_handled_for_input_in_tx(
+            crate::inplace_jobs::wait::mark_handled_for_input_execution_in_tx(
                 conn,
                 queue.conversation_id,
                 *input_id,
+                execution_id,
                 chrono::Utc::now(),
             )
             .await?;
@@ -1295,6 +1296,7 @@ async fn set_state_in_tx_inner(
         crate::inplace_jobs::wait::mark_accepted_results_handled_in_tx(
             conn,
             queue.conversation_id,
+            execution_id,
             chrono::Utc::now(),
         )
         .await?;

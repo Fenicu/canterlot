@@ -36,8 +36,6 @@ struct WaitInput {
     state: String,
     command_id: Uuid,
     reject_reason: Option<String>,
-    agent_confirmed_at: Option<DateTime<Utc>>,
-    committed_at: DateTime<Utc>,
 }
 
 /// Оценка ожиданий разговора. При `mutate` отмечает обработанные и закрытые ожидания
@@ -199,7 +197,7 @@ async fn result_input_in_tx(
 ) -> Result<Option<WaitInput>, sqlx::Error> {
     if let Some(id) = job.result_input_id {
         return sqlx::query_as(
-            "select id, state, command_id, reject_reason, agent_confirmed_at, committed_at
+            "select id, state, command_id, reject_reason
              from inputs where id=$1 and conversation_id=$2",
         )
         .bind(id)
@@ -209,7 +207,7 @@ async fn result_input_in_tx(
     }
     let key = format!("{RESULT_KEY_PREFIX}{}", job.id);
     sqlx::query_as(
-        "select id, state, command_id, reject_reason, agent_confirmed_at, committed_at
+        "select id, state, command_id, reject_reason
          from inputs
          where owner_id=$1 and conversation_id=$2 and idempotency_key=$3
          order by input_seq limit 1",
@@ -226,40 +224,24 @@ async fn processed_evidence_in_tx(
     conversation_id: Uuid,
     input: &WaitInput,
 ) -> Result<bool, sqlx::Error> {
-    let slot: bool = sqlx::query_scalar(
-        "select exists(select 1 from queue_state
-         where conversation_id=$1 and run_slot_input_id=$2)",
-    )
-    .bind(conversation_id)
-    .bind(input.id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if slot {
-        return Ok(true);
-    }
-    let evidence: bool = sqlx::query_scalar(
-        "select exists(select 1 from runs where input_command_id=$1)
-            or exists(select 1 from blocks where input_command_id=$1)
+    // Приём создаёт слот и незаконченную строку runs: это ещё не обработка.
+    // Доказательства — выданный блок, законченный ход или квитанция конца хода,
+    // либо терминальное исполнение именно команды этого входа (ошибка хода).
+    sqlx::query_scalar(
+        "select exists(select 1 from blocks where input_command_id=$1)
+            or exists(select 1 from runs
+                      where input_command_id=$1 and finished_at is not null)
             or exists(select 1 from events
                        where conversation_id=$2 and kind='run_finished'
-                         and payload->>'input_command_id'=$1::text)",
+                         and payload->>'input_command_id'=$1::text)
+            or exists(select 1 from commands c
+                       join executions e on e.id=c.execution_id
+                      where c.id=$1 and c.conversation_id=$2
+                        and e.conversation_id=$2
+                        and e.state in ('stopped','failed','owner_lost'))",
     )
     .bind(input.command_id)
     .bind(conversation_id)
-    .fetch_one(&mut *conn)
-    .await?;
-    if evidence {
-        return Ok(true);
-    }
-    // Ход сорвался после приёма: ожидание не должно держать простой вечно.
-    let accepted_at = input.agent_confirmed_at.unwrap_or(input.committed_at);
-    sqlx::query_scalar(
-        "select exists(select 1 from executions
-         where conversation_id=$1 and state in ('stopped','failed','owner_lost')
-           and updated_at >= $2)",
-    )
-    .bind(conversation_id)
-    .bind(accepted_at)
     .fetch_one(&mut *conn)
     .await
 }
@@ -380,24 +362,54 @@ pub async fn mark_handled_for_input_in_tx(
     mark_result_handled_in_tx(conn, job_id, now).await
 }
 
-/// Конец исполнения: принятые, но не начатые результаты больше не будут обработаны.
+/// Конец исполнения закрывает вход результата, только если он принадлежит этой команде.
+pub async fn mark_handled_for_input_execution_in_tx(
+    conn: &mut PgConnection,
+    conversation_id: Uuid,
+    input_id: Uuid,
+    execution_id: Uuid,
+    now: DateTime<Utc>,
+) -> Result<(), sqlx::Error> {
+    let belongs: bool = sqlx::query_scalar(
+        "select exists(
+           select 1 from inputs i join commands c on c.id=i.command_id
+           where i.id=$1 and i.conversation_id=$2 and c.execution_id=$3
+         )",
+    )
+    .bind(input_id)
+    .bind(conversation_id)
+    .bind(execution_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    if belongs {
+        mark_handled_for_input_in_tx(conn, conversation_id, input_id, now).await?;
+    }
+    Ok(())
+}
+
+/// Конец исполнения: принятые, но не обработанные результаты именно этого
+/// исполнения больше не будут обработаны.
 pub async fn mark_accepted_results_handled_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
+    execution_id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
     sqlx::query(
         "update jobs j
-         set result_handled_at=coalesce(j.result_handled_at, $2),
+         set result_handled_at=coalesce(j.result_handled_at, $3),
              updated_at=clock_timestamp()
          where j.conversation_id=$1
            and j.result_closed_at is null and j.result_handled_at is null
            and exists (
              select 1 from inputs i
+               join commands c on c.id=i.command_id
              where i.id=j.result_input_id and i.state='accepted'
+               and i.conversation_id=$1 and c.execution_id=$2
            )",
     )
     .bind(conversation_id)
+    .bind(execution_id)
     .bind(now)
     .execute(conn)
     .await?;
