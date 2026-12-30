@@ -3851,19 +3851,19 @@ async fn apply_go_native_pair(
     {
         Ok(outcome) => outcome,
         Err(crate::go_native_approval::ApprovalError::Db(error)) => {
-            let _ = savepoint.rollback().await;
+            savepoint.rollback().await?;
             return Err(error.into());
         }
     };
     let expired_after_write = match request_expired_in_tx(&mut savepoint, request).await {
         Ok(expired) => expired,
         Err(error) => {
-            let _ = savepoint.rollback().await;
+            savepoint.rollback().await?;
             return Err(error.into());
         }
     };
     if expired_after_write {
-        let _ = savepoint.rollback().await;
+        savepoint.rollback().await?;
         return Ok(Resolution {
             state: RequestState::Expired,
             reason: "expired",
