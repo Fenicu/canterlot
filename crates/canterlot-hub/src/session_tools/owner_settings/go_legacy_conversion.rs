@@ -1279,9 +1279,25 @@ pub(crate) async fn verify_applied_in_tx(
             harness: harness.clone(),
         })
         .collect();
-    let chats =
-        quota_lifecycle::legacy_go_affected_chats_in_tx(&mut *conn, owner, &pair, &free_scopes)
-            .await?;
+    let mut snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner).await?;
+    if !snapshot.named_pairs.remove(&pair) {
+        return Ok(false);
+    }
+    for (machine_id, harness) in &expected_scopes {
+        let key = (*machine_id, harness.clone());
+        if snapshot.converted_legacy.get(&key) != Some(&pair) {
+            return Ok(false);
+        }
+        snapshot.converted_legacy.remove(&key);
+    }
+    let chats = quota_lifecycle::legacy_go_affected_chats_with_snapshot_in_tx(
+        &mut *conn,
+        owner,
+        &pair,
+        &free_scopes,
+        &snapshot,
+    )
+    .await?;
     let mut current_chats: Vec<LegacyChatTuple> = chats;
     current_chats.sort_by_key(|chat| chat.0);
     let mut pinned_chats: Vec<LegacyChatTuple> = pin
@@ -1303,12 +1319,13 @@ pub(crate) async fn verify_applied_in_tx(
         return Ok(false);
     }
     let chat_ids: Vec<Uuid> = pinned_chats.iter().map(|chat| chat.0).collect();
-    let schedules = quota_lifecycle::legacy_go_affected_schedules_in_tx(
+    let schedules = quota_lifecycle::legacy_go_affected_schedules_with_snapshot_in_tx(
         &mut *conn,
         owner,
         &pair,
         &free_scopes,
         &chat_ids,
+        &snapshot,
     )
     .await?;
     let mut current_schedule_ids: Vec<Uuid> =
@@ -1332,10 +1349,7 @@ pub(crate) async fn verify_applied_in_tx(
     }
     let current_free =
         free_blocks_in_tx(&mut *conn, &pin.expected.legacy_scopes, Utc::now()).await?;
-    if current_free != pin.free_blocks {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(current_free == pin.free_blocks)
 }
 
 fn answer_for(
