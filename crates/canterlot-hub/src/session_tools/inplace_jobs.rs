@@ -229,13 +229,15 @@ enum Settled {
     /// Итог отправлен или будет отправлен сообщением.
     Message(Job),
     Pending(Job),
+    /// Срок ожидания вышел: итог пойдёт сообщением.
+    Expired(Job),
 }
 
 async fn settle(
     pool: &PgPool,
     caller: &Caller,
     id: Uuid,
-    at_deadline: bool,
+    deadline: Instant,
 ) -> Result<Settled, ToolError> {
     let mut tx = crate::db::begin(pool).await?;
     let Some(job) = jobs::lock_row(&mut tx, id).await? else {
@@ -257,15 +259,23 @@ async fn settle(
         tx.commit().await?;
         return Err(ToolError::new(ToolErrorCode::JobNotFound));
     }
+    // Срок проверяется под замком строки после всех ожиданий: включительно, чтобы
+    // итог на самой границе уже не забирался внутрь вызова.
+    let expired = Instant::now() >= deadline;
     let settled = if job.is_terminal() {
-        if job.delivery.is_none() && jobs::claim_inline_in_tx(&mut tx, id).await? {
+        if job.delivery.is_some() {
+            Settled::Message(job)
+        } else if expired {
+            jobs::fallback_to_message_in_tx(&mut tx, id).await?;
+            Settled::Message(job)
+        } else if jobs::claim_inline_in_tx(&mut tx, id).await? {
             Settled::Inline(job)
         } else {
             Settled::Message(job)
         }
-    } else if at_deadline {
+    } else if expired {
         jobs::fallback_to_message_in_tx(&mut tx, id).await?;
-        Settled::Pending(job)
+        Settled::Expired(job)
     } else {
         Settled::Pending(job)
     };
@@ -497,7 +507,9 @@ pub async fn run(
     jobs::emit_changed(&mut tx, &created, caller.call_id).await?;
     jobs::dispatch_machine_in_tx(&mut tx, machine_id, caller.call_id).await?;
     tx.commit().await?;
-    await_result(context, caller, id, wait, guard).await
+    let deadline =
+        (wait > 0).then(|| Instant::now() + Duration::from_secs(u64::try_from(wait).unwrap_or(20)));
+    await_result(context, caller, id, wait, deadline, guard).await
 }
 
 /// После фиксации заявки: срок ожидания, ответ и ожидание итога. Страж снимается, когда вызов
@@ -507,12 +519,14 @@ async fn await_result(
     caller: &Caller,
     id: Uuid,
     wait: i64,
+    deadline: Option<Instant>,
     mut guard: DeliveryGuard,
 ) -> Result<Value, ToolError> {
     let mut conn = context.pool.acquire().await?;
     if wait > 0 {
-        // Срок ожидания считается от фиксации заявки, а не от вставки строки: долгая заявка
-        // не сокращает ожидание, а подбор не видит просроченный срок у живого вызова.
+        // Срок подбора (со запасом) пересчитывается от фиксации заявки, а не от вставки строки:
+        // долгая заявка не сокращает ожидание. Решение о доставке живого вызова идёт по
+        // отдельному монотонному сроку ниже без запаса.
         sqlx::query(
             "update jobs set waiter_deadline=clock_timestamp() + make_interval(secs => $2)
              where id=$1 and delivery is null and waiter_instance=$3",
@@ -529,21 +543,15 @@ async fn await_result(
         return Ok(jobs::state_json(&job, &machine));
     }
     drop(conn);
-    let deadline = Instant::now() + Duration::from_secs(u64::try_from(wait).unwrap_or(20));
+    let deadline = deadline.expect("a waiter with a positive wait has a deadline");
     loop {
-        let at_deadline = Instant::now() >= deadline;
-        match settle(&context.pool, caller, id, at_deadline).await? {
+        match settle(&context.pool, caller, id, deadline).await? {
             Settled::Inline(job) => {
                 guard.armed = false;
                 let machine = named(context, &job).await?;
                 return Ok(jobs::result_json(&job, &machine));
             }
-            Settled::Message(job) => {
-                guard.armed = false;
-                let machine = named(context, &job).await?;
-                return Ok(jobs::state_json(&job, &machine));
-            }
-            Settled::Pending(job) if at_deadline => {
+            Settled::Message(job) | Settled::Expired(job) => {
                 guard.armed = false;
                 let machine = named(context, &job).await?;
                 return Ok(jobs::state_json(&job, &machine));
@@ -773,7 +781,9 @@ async fn run_source(
         }
     }
     tx.commit().await?;
-    await_result(context, caller, id, wait, guard).await
+    let deadline =
+        (wait > 0).then(|| Instant::now() + Duration::from_secs(u64::try_from(wait).unwrap_or(20)));
+    await_result(context, caller, id, wait, deadline, guard).await
 }
 
 pub async fn status(
@@ -839,10 +849,7 @@ pub async fn cancel(
     let job = jobs::cancel_in_tx(&mut tx, args.job_id, "canceled_by_caller", caller.call_id)
         .await?
         .ok_or_else(|| ToolError::new(ToolErrorCode::JobNotFound))?;
-    let mut value = answer(context, &mut tx, &job).await?;
-    if !job.is_terminal() {
-        value["cancel_requested"] = json!(true);
-    }
+    let value = answer(context, &mut tx, &job).await?;
     tx.commit().await?;
     Ok(value)
 }

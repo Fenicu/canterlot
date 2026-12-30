@@ -39,7 +39,7 @@ async fn sweep_undelivered(
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "select id from jobs
          where delivery is null
-           and (waiter_deadline is null or waiter_deadline < $1
+           and (waiter_deadline is null or waiter_deadline <= $1
                 or ($2::uuid is not null and waiter_instance is distinct from $2))
          order by id",
     )
@@ -47,12 +47,27 @@ async fn sweep_undelivered(
     .bind(own_instance)
     .fetch_all(pool)
     .await?;
-    let count = ids.len();
+    let mut count = 0;
     for id in ids {
-        crate::db::in_tx(pool, move |conn| {
-            Box::pin(async move { fallback_to_message_in_tx(conn, id).await })
+        let switched = crate::db::in_tx(pool, move |conn| {
+            Box::pin(async move {
+                let Some(job) = lock_row(conn, id).await? else {
+                    return Ok::<_, sqlx::Error>(false);
+                };
+                if job.delivery.is_some() {
+                    return Ok(false);
+                }
+                let expired = job.waiter_deadline.is_none_or(|at| at <= now);
+                let foreign = own_instance.is_some_and(|own| job.waiter_instance != Some(own));
+                if !expired && !foreign {
+                    return Ok(false);
+                }
+                fallback_to_message_in_tx(conn, id).await?;
+                Ok(true)
+            })
         })
         .await?;
+        count += usize::from(switched);
     }
     Ok(count)
 }
