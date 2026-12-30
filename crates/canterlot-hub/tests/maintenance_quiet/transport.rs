@@ -66,6 +66,7 @@ struct RunningTransport {
     shutdown: CancellationToken,
     handle: tokio::task::JoinHandle<Result<(), TransportError>>,
     layout: TransportLayout,
+    finished: tokio::sync::mpsc::UnboundedReceiver<()>,
 }
 
 impl RunningTransport {
@@ -96,10 +97,11 @@ async fn start_transport(
     )
     .await
     .unwrap();
-    let server =
+    let mut server =
         MaintenanceTransportServer::bind(coordinator.clone(), hub.registry.clone(), layout.clone())
             .await
             .unwrap();
+    let finished = server.testkit_report_connection_finished();
     let shutdown = CancellationToken::new();
     let handle = tokio::spawn(server.serve(shutdown.clone()));
     RunningTransport {
@@ -107,6 +109,7 @@ async fn start_transport(
         shutdown,
         handle,
         layout,
+        finished,
     }
 }
 
@@ -244,7 +247,7 @@ async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_on
     let pool = testkit::db().await;
     let (hub, machine, journal) = setup(&pool).await;
     let dir = tempfile::tempdir().unwrap();
-    let running = start_transport(&pool, &hub, &dir).await;
+    let mut running = start_transport(&pool, &hub, &dir).await;
     let socket = running.layout.socket();
     let owner = owner_for(&hub, machine.machine_id, 1).await;
     let target = external_target(EXTERNAL_BUILD_A);
@@ -414,16 +417,15 @@ async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_on
         .unwrap();
     stream.shutdown().await.unwrap();
     drop(stream);
-    within("dispatch consumed", async {
-        loop {
-            let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
-            if fence.handoff == maintenance::HandoffState::Unknown {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
+    // Семь предыдущих запросов и потерянный dispatch: сигнал сервера после
+    // обработки соединения даёт детерминированное завершение без опроса.
+    for _ in 0..8 {
+        within("connection finished", running.finished.recv())
+            .await
+            .expect("server connection report");
+    }
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
     let store = ExternalStore::open(dir.path()).await.unwrap();
     let record = store.inspect().await.unwrap().unwrap();
     assert_eq!(record.phase, Some(ExternalPhase::HandoffIntent));
@@ -832,6 +834,29 @@ async fn transport_busy_listener_stale_restart_and_inode_safe_teardown() {
     );
     std::fs::remove_file(&socket).unwrap();
 
+    let coordinator = coordinator_for_dir(&pool, &hub, &dir).await.1;
+    let server =
+        MaintenanceTransportServer::bind(coordinator, hub.registry.clone(), layout.clone())
+            .await
+            .unwrap();
+    let shutdown = CancellationToken::new();
+    let handle = tokio::spawn(server.serve(shutdown.clone()));
+    let status = rpc_call(&socket, &request_with("status", Uuid::now_v7(), None)).await;
+    assert_eq!(status["ok"], json!(true));
+    std::fs::remove_file(&socket).unwrap();
+    let replacement = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    shutdown.cancel();
+    within("transport shutdown", handle).await.unwrap().unwrap();
+    assert!(socket.exists());
+    assert_eq!(
+        std::fs::metadata(&socket).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
+    drop(replacement);
+    std::fs::remove_file(&socket).unwrap();
+
     let live = std::os::unix::net::UnixListener::bind(&socket).unwrap();
     std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
     let coordinator = coordinator_for_dir(&pool, &hub, &dir).await.1;
@@ -841,5 +866,213 @@ async fn transport_busy_listener_stale_restart_and_inode_safe_teardown() {
     assert!(socket.exists());
     assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
     drop(live);
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn transport_rejects_positional_structs_and_mismatched_pins_before_coordinator() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let running = start_transport(&pool, &hub, &dir).await;
+    let socket = running.layout.socket();
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let target = external_target(EXTERNAL_BUILD_A);
+    let request = request_for(&hub, &owner, &target);
+    let operation = operation_json(&request);
+
+    let top_array = json!([1, Uuid::now_v7().to_string(), "status"]);
+    assert!(
+        raw_exchange(&socket, top_array.to_string().as_bytes())
+            .await
+            .is_empty()
+    );
+    let operation_array = json!([
+        request.installation_id.to_string(),
+        request.restore_generation.to_string(),
+        request.operation_id.to_string(),
+        request.round,
+        request.coordinator_id.to_string(),
+        request.coordinator_generation.to_string(),
+        request.carrier_id.to_string(),
+        {"version": target.version, "build_identity": target.build_identity}
+    ]);
+    let array_request = json!({
+        "version": 1,
+        "request_id": Uuid::now_v7().to_string(),
+        "command": "open",
+        "operation": operation_array,
+    });
+    assert!(
+        raw_exchange(&socket, array_request.to_string().as_bytes())
+            .await
+            .is_empty()
+    );
+    let mut target_array = operation.clone();
+    target_array["target"] = json!([target.version, target.build_identity]);
+    let nested_array_request = json!({
+        "version": 1,
+        "request_id": Uuid::now_v7().to_string(),
+        "command": "open",
+        "operation": target_array,
+    });
+    assert!(
+        raw_exchange(&socket, nested_array_request.to_string().as_bytes())
+            .await
+            .is_empty()
+    );
+    assert!(maintenance::inspect(&pool).await.unwrap().is_none());
+
+    let opened = rpc_call(
+        &socket,
+        &request_with("open", Uuid::now_v7(), Some(&operation)),
+    )
+    .await;
+    assert_eq!(opened["ok"], json!(true), "{opened}");
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let prepared = rpc_call(
+        &socket,
+        &request_with("prepare_pbs_snapshot", Uuid::now_v7(), Some(&operation)),
+    )
+    .await;
+    assert_eq!(
+        prepared["result"]["outcome"],
+        json!("prepared"),
+        "{prepared}"
+    );
+    let attempt = prepared["result"]["payload"]["attempt"].clone();
+    let attempt_id = attempt["attempt_id"].as_str().unwrap().to_owned();
+    let issued_unix = attempt["issued_unix"].as_i64().unwrap();
+    let binding = attempt["binding"].clone();
+    let receipt = json!({
+        "attempt_id": attempt_id,
+        "snapshot_record_sha256": "a".repeat(64),
+        "identity": {
+            "volid": "backup/ct/101/2026-12-30T12:00:00Z",
+            "notes": format!("pre-{}-{}", &EXTERNAL_BUILD_A[..12], attempt_id),
+            "started_unix": issued_unix,
+            "verified_unix": issued_unix + 5,
+        }
+    });
+    let rc = rpc_call(
+        &socket,
+        &json!({
+            "version": 1,
+            "request_id": Uuid::now_v7().to_string(),
+            "command": "record_pbs_receipt",
+            "operation": operation,
+            "expected_attempt": {
+                "attempt_id": attempt_id,
+                "binding": binding,
+                "issued_unix": issued_unix,
+            },
+            "receipt": receipt,
+        }),
+    )
+    .await;
+    assert_eq!(rc["ok"], json!(true), "{rc}");
+    let pin = rc["result"]["payload"]["pin"].clone();
+    let record_before = std::fs::read(external_record_path(&dir)).unwrap();
+
+    let mut wrong_operation = operation.clone();
+    wrong_operation["operation_id"] = json!(Uuid::now_v7().to_string());
+    let refused = rpc_call(
+        &socket,
+        &json!({
+            "version": 1,
+            "request_id": Uuid::now_v7().to_string(),
+            "command": "record_pbs_receipt",
+            "operation": wrong_operation,
+            "expected_attempt": {
+                "attempt_id": attempt_id,
+                "binding": binding,
+                "issued_unix": issued_unix,
+            },
+            "receipt": receipt,
+        }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&refused),
+        "protocol_invalid_request",
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        record_before
+    );
+
+    let refused = rpc_call(
+        &socket,
+        &json!({
+            "version": 1,
+            "request_id": Uuid::now_v7().to_string(),
+            "command": "verify_pbs_continuity",
+            "operation": wrong_operation,
+            "expected_pin": pin,
+        }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&refused),
+        "protocol_invalid_request",
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        record_before
+    );
+
+    let refused = rpc_call(
+        &socket,
+        &json!({
+            "version": 1,
+            "request_id": Uuid::now_v7().to_string(),
+            "command": "dispatch_handoff",
+            "operation": wrong_operation,
+            "expected_pin": pin,
+        }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&refused),
+        "protocol_invalid_request",
+        "{refused}"
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        record_before
+    );
+
+    let mut wrong_pin = pin.clone();
+    wrong_pin["binding"]["operation_id"] = json!(Uuid::now_v7().to_string());
+    let refused = rpc_call(
+        &socket,
+        &json!({
+            "version": 1,
+            "request_id": Uuid::now_v7().to_string(),
+            "command": "verify_pbs_continuity",
+            "operation": operation,
+            "expected_pin": wrong_pin,
+        }),
+    )
+    .await;
+    assert_eq!(
+        error_code(&refused),
+        "protocol_invalid_request",
+        "{refused}"
+    );
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        record_before
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    peer.close(&hub, machine.machine_id).await;
+    running.stop().await;
     finish_hub(hub).await;
 }

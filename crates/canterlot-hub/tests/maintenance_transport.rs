@@ -1,6 +1,7 @@
 //! Локальный транспорт обслуживания установщика: доверие uid, клиент и запуск в serve.
 
 use std::{
+    fmt::Write as _,
     fs,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
@@ -18,6 +19,7 @@ use canterlot_hub::{
     testkit::{self, tls::test_pki},
 };
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use sqlx::ConnectOptions as _;
 use tokio::{
     io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _},
@@ -125,6 +127,111 @@ async fn client(config: &Path, input: &[u8]) -> (i32, Vec<u8>, String) {
         output.stdout,
         String::from_utf8(output.stderr).unwrap(),
     )
+}
+
+const BUILD_A: &str = "0123456789ab1111111111111111111111111111";
+
+fn hex(bytes: &[u8]) -> String {
+    let mut out = String::new();
+    for byte in bytes {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+fn sample_operation() -> Value {
+    json!({
+        "installation_id": Uuid::from_u128(0x1111).to_string(),
+        "restore_generation": Uuid::from_u128(0x2222).to_string(),
+        "operation_id": Uuid::from_u128(0x3333).to_string(),
+        "round": 1,
+        "coordinator_id": Uuid::from_u128(0x4444).to_string(),
+        "coordinator_generation": Uuid::from_u128(0x5555).to_string(),
+        "carrier_id": Uuid::from_u128(0x6666).to_string(),
+        "target": {"version": "1.2.3", "build_identity": BUILD_A}
+    })
+}
+
+fn binding_for(operation: &Value) -> Value {
+    let carrier = Uuid::parse_str(operation["carrier_id"].as_str().unwrap()).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(b"canterlot-maintenance-scope-v1\n");
+    hasher.update(b"carrier");
+    hasher.update([0]);
+    hasher.update(carrier.as_bytes());
+    hasher.update(1_i64.to_be_bytes());
+    hasher.update([0]);
+    json!({
+        "installation_id": operation["installation_id"],
+        "operation_id": operation["operation_id"],
+        "round": operation["round"],
+        "coordinator_id": operation["coordinator_id"],
+        "coordinator_generation": operation["coordinator_generation"],
+        "carrier_id": operation["carrier_id"],
+        "restore_generation": operation["restore_generation"],
+        "members": [{"machine_id": operation["carrier_id"], "role": "carrier", "admission_generation": 1}],
+        "scope_digest": hex(&hasher.finalize()),
+        "target": operation["target"]
+    })
+}
+
+fn pin_for(operation: &Value) -> Value {
+    let attempt = Uuid::from_u128(0x7777);
+    let issued = 1_700_000_000_i64;
+    let notes = format!("pre-{}-{attempt}", &BUILD_A[..12]);
+    json!({
+        "binding": binding_for(operation),
+        "attempt_id": attempt.to_string(),
+        "issued_unix": issued,
+        "receipt": {
+            "attempt_id": attempt.to_string(),
+            "snapshot_record_sha256": "a".repeat(64),
+            "identity": {
+                "volid": "backup/ct/101/2026-12-30T12:00:00Z",
+                "notes": notes,
+                "started_unix": issued,
+                "verified_unix": issued + 5
+            }
+        }
+    })
+}
+
+fn request_json(
+    command: &str,
+    id: Uuid,
+    operation: Option<&Value>,
+    expected_pin: Option<&Value>,
+) -> Value {
+    let mut request = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "command": command
+    });
+    if let Some(operation) = operation {
+        request["operation"] = operation.clone();
+    }
+    if let Some(pin) = expected_pin {
+        request["expected_pin"] = pin.clone();
+    }
+    request
+}
+
+async fn assert_rejected_reply(request: &Value, reply: &Value) {
+    let root = tempfile::tempdir().unwrap();
+    let (config, _store) = installer_config(root.path());
+    let socket = create_socket(root.path());
+    let (task, count) = bind_fake(&socket, serde_json::to_vec(reply).unwrap()).await;
+    let (code, stdout, stderr) = client(&config, request.to_string().as_bytes()).await;
+    assert_eq!(code, 4, "stderr: {stderr}");
+    assert!(
+        stdout.is_empty(),
+        "rejected reply must not be echoed: {}",
+        String::from_utf8_lossy(&stdout)
+    );
+    assert!(stderr.contains("uncertain_delivery"), "{stderr}");
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    task.abort();
+    let _ = task.await;
 }
 
 #[tokio::test]
@@ -283,6 +390,41 @@ async fn client_rejects_local_input_and_non_installer_before_connecting() {
             "expected {expected}, got {stderr}"
         );
     }
+    let operation = sample_operation();
+    let operation_array = json!([
+        operation["installation_id"],
+        operation["restore_generation"],
+        operation["operation_id"],
+        operation["round"],
+        operation["coordinator_id"],
+        operation["coordinator_generation"],
+        operation["carrier_id"],
+        operation["target"]
+    ]);
+    let array_request = json!({
+        "version": 1,
+        "request_id": Uuid::now_v7().to_string(),
+        "command": "open",
+        "operation": operation_array
+    });
+    let bytes = array_request.to_string();
+    let (code, stdout, stderr) = client(&config, bytes.as_bytes()).await;
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("request_invalid"), "{stderr}");
+    let mut target_array = operation;
+    target_array["target"] = json!(["1.2.3", BUILD_A]);
+    let array_request = json!({
+        "version": 1,
+        "request_id": Uuid::now_v7().to_string(),
+        "command": "open",
+        "operation": target_array
+    });
+    let bytes = array_request.to_string();
+    let (code, stdout, stderr) = client(&config, bytes.as_bytes()).await;
+    assert_eq!(code, 2);
+    assert!(stdout.is_empty());
+    assert!(stderr.contains("request_invalid"), "{stderr}");
 }
 
 #[tokio::test]
@@ -499,4 +641,263 @@ async fn serve_installer_fails_when_transport_socket_cannot_bind() {
         fs::metadata(&child).unwrap().permissions().mode() & 0o777,
         0o755
     );
+}
+
+#[tokio::test]
+async fn client_bounds_stdin_without_eof_before_any_server_request() {
+    let root = tempfile::tempdir().unwrap();
+    let (config, _store) = installer_config(root.path());
+    let socket = create_socket(root.path());
+    let (task, count) = bind_fake(&socket, Vec::new()).await;
+    let request_id = Uuid::now_v7();
+    let request = json!({
+        "version": 1,
+        "request_id": request_id.to_string(),
+        "command": "status"
+    });
+    let mut child = Command::new(env!("CARGO_BIN_EXE_canterlot-hub"))
+        .args(["maintenance-rpc", "--config"])
+        .arg(&config)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    stdin
+        .write_all(request.to_string().as_bytes())
+        .await
+        .unwrap();
+    let output = tokio::time::timeout(WAIT, child.wait_with_output())
+        .await
+        .expect("client must bound an open stdin")
+        .unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("request_timeout"), "{stderr}");
+    assert_eq!(count.load(Ordering::SeqCst), 0);
+    drop(stdin);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn client_rejects_internally_inconsistent_replies_without_echo() {
+    let operation = sample_operation();
+    let binding = binding_for(&operation);
+    let pin = pin_for(&operation);
+    let nil_uuid = "00000000-0000-0000-0000-000000000000";
+
+    let id = Uuid::now_v7();
+    let status_request = json!({"version": 1, "request_id": id.to_string(), "command": "status"});
+    let mut wrong_installation = json!({
+        "installation_id": Uuid::from_u128(0x9001).to_string(),
+        "restore_generation": operation["restore_generation"],
+        "maximum_round": 5,
+        "active": {"binding": binding, "phase": "bound", "attempt_id": null},
+        "last_aborted": null
+    });
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {"outcome": "status", "payload": wrong_installation}
+    });
+    assert_rejected_reply(&status_request, &reply).await;
+
+    wrong_installation["installation_id"] = operation["installation_id"].clone();
+    wrong_installation["restore_generation"] = json!(Uuid::from_u128(0x9002).to_string());
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {"outcome": "status", "payload": wrong_installation}
+    });
+    assert_rejected_reply(&status_request, &reply).await;
+
+    let mut round_operation = operation.clone();
+    round_operation["round"] = json!(2);
+    let round_binding = binding_for(&round_operation);
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "status",
+            "payload": {
+                "installation_id": operation["installation_id"],
+                "restore_generation": operation["restore_generation"],
+                "maximum_round": 1,
+                "active": {"binding": round_binding, "phase": "bound", "attempt_id": null},
+                "last_aborted": null
+            }
+        }
+    });
+    assert_rejected_reply(&status_request, &reply).await;
+
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "status",
+            "payload": {
+                "installation_id": operation["installation_id"],
+                "restore_generation": operation["restore_generation"],
+                "maximum_round": 1,
+                "active": {"binding": binding, "phase": "pbs_verified", "attempt_id": nil_uuid},
+                "last_aborted": null
+            }
+        }
+    });
+    assert_rejected_reply(&status_request, &reply).await;
+
+    let open_id = Uuid::now_v7();
+    let open_request = request_json("open", open_id, Some(&operation), None);
+    let mut wrong_open_binding = binding.clone();
+    wrong_open_binding["installation_id"] = json!(Uuid::from_u128(0x9003).to_string());
+    let reply = json!({
+        "version": 1,
+        "request_id": open_id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "opened",
+            "payload": {
+                "binding": wrong_open_binding,
+                "phase": "bound",
+                "attempt_id": null,
+                "replayed": false
+            }
+        }
+    });
+    assert_rejected_reply(&open_request, &reply).await;
+
+    let mut wrong_open_generation = binding.clone();
+    wrong_open_generation["restore_generation"] = json!(Uuid::from_u128(0x9004).to_string());
+    let reply = json!({
+        "version": 1,
+        "request_id": open_id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "opened",
+            "payload": {
+                "binding": wrong_open_generation,
+                "phase": "bound",
+                "attempt_id": null,
+                "replayed": false
+            }
+        }
+    });
+    assert_rejected_reply(&open_request, &reply).await;
+
+    let prepare_id = Uuid::now_v7();
+    let prepare_request = request_json("prepare_pbs_snapshot", prepare_id, Some(&operation), None);
+    let reply = json!({
+        "version": 1,
+        "request_id": prepare_id.to_string(),
+        "ok": true,
+        "result": {"outcome": "pending", "payload": {"attempt_id": nil_uuid}}
+    });
+    assert_rejected_reply(&prepare_request, &reply).await;
+    let reply = json!({
+        "version": 1,
+        "request_id": prepare_id.to_string(),
+        "ok": true,
+        "result": {"outcome": "pending", "payload": {}}
+    });
+    assert_rejected_reply(&prepare_request, &reply).await;
+
+    let verify_id = Uuid::now_v7();
+    let verify_request = request_json(
+        "verify_pbs_continuity",
+        verify_id,
+        Some(&operation),
+        Some(&pin),
+    );
+    let reply = json!({
+        "version": 1,
+        "request_id": verify_id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "verified",
+            "payload": {"binding": binding, "attempt_id": nil_uuid}
+        }
+    });
+    assert_rejected_reply(&verify_request, &reply).await;
+    let reply = json!({
+        "version": 1,
+        "request_id": verify_id.to_string(),
+        "ok": true,
+        "result": {"outcome": "verified", "payload": {"binding": binding}}
+    });
+    assert_rejected_reply(&verify_request, &reply).await;
+
+    let abort_id = Uuid::now_v7();
+    let abort_request = request_json("abort", abort_id, Some(&operation), None);
+    let reply = json!({
+        "version": 1,
+        "request_id": abort_id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "aborted",
+            "payload": {
+                "binding": binding,
+                "released": true,
+                "blockers": ["coordinator_missing_session"]
+            }
+        }
+    });
+    assert_rejected_reply(&abort_request, &reply).await;
+    let reply = json!({
+        "version": 1,
+        "request_id": abort_id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "aborted",
+            "payload": {"binding": binding, "released": false, "blockers": []}
+        }
+    });
+    assert_rejected_reply(&abort_request, &reply).await;
+
+    let release_id = Uuid::now_v7();
+    let release_request = request_json("release_after_abort", release_id, Some(&operation), None);
+    let reply = json!({
+        "version": 1,
+        "request_id": release_id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "release_result",
+            "payload": {
+                "released": true,
+                "blockers": ["coordinator_missing_session"]
+            }
+        }
+    });
+    assert_rejected_reply(&release_request, &reply).await;
+    let reply = json!({
+        "version": 1,
+        "request_id": release_id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "release_result",
+            "payload": {"released": false, "blockers": []}
+        }
+    });
+    assert_rejected_reply(&release_request, &reply).await;
+
+    let unrecognized_id = Uuid::now_v7();
+    let unrecognized_request = json!({
+        "version": 1,
+        "request_id": unrecognized_id.to_string(),
+        "command": "status"
+    });
+    let reply = json!({
+        "version": 1,
+        "request_id": unrecognized_id.to_string(),
+        "ok": false,
+        "error": {"kind": "refused", "code": "coordinator_not_a_real_code"}
+    });
+    assert_rejected_reply(&unrecognized_request, &reply).await;
 }

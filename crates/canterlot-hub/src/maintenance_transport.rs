@@ -537,6 +537,8 @@ pub struct MaintenanceTransportServer {
     registry: Registry,
     listener: UnixListener,
     guard: TransportSocketGuard,
+    #[cfg(feature = "testkit")]
+    connection_finished: Option<tokio::sync::mpsc::UnboundedSender<()>>,
 }
 
 impl MaintenanceTransportServer {
@@ -554,7 +556,18 @@ impl MaintenanceTransportServer {
             registry,
             listener,
             guard,
+            #[cfg(feature = "testkit")]
+            connection_finished: None,
         })
+    }
+
+    #[cfg(feature = "testkit")]
+    pub fn testkit_report_connection_finished(
+        &mut self,
+    ) -> tokio::sync::mpsc::UnboundedReceiver<()> {
+        let (sender, receiver) = tokio::sync::mpsc::unbounded_channel();
+        self.connection_finished = Some(sender);
+        receiver
     }
 
     pub async fn serve(self, shutdown: CancellationToken) -> Result<(), TransportError> {
@@ -563,6 +576,8 @@ impl MaintenanceTransportServer {
             registry,
             listener,
             guard,
+            #[cfg(feature = "testkit")]
+            connection_finished,
         } = self;
         let semaphore = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         let mut tasks: JoinSet<()> = JoinSet::new();
@@ -608,6 +623,8 @@ impl MaintenanceTransportServer {
                     let coordinator = coordinator.clone();
                     let registry = registry.clone();
                     let shutdown = shutdown.clone();
+                    #[cfg(feature = "testkit")]
+                    let connection_finished = connection_finished.clone();
                     tasks.spawn(async move {
                         let _permit = permit;
                         if let Err(error) =
@@ -632,6 +649,10 @@ impl MaintenanceTransportServer {
                                     "maintenance transport connection ended"
                                 );
                             }
+                        }
+                        #[cfg(feature = "testkit")]
+                        if let Some(connection_finished) = connection_finished {
+                            let _ = connection_finished.send(());
                         }
                     });
                 }
