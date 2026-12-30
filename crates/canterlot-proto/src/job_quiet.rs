@@ -5,8 +5,7 @@
 //! для обеих сторон: ни одна сторона не доверяет чужим идентификаторам вместо
 //! привязки канала и точного раунда обслуживания.
 
-use uuid::Uuid;
-
+use crate::go_declarations::canonical_uuid;
 use crate::worker::v1::{
     JobQuietAction, JobQuietAnnouncement, JobQuietDrainState, JobQuietFenceState,
     JobQuietOutstandingAttempt, JobQuietReply, JobQuietRequest,
@@ -44,7 +43,7 @@ pub fn negotiated(offered: &[String], accepted: &[String]) -> bool {
 }
 
 fn valid_uuid(raw: &str) -> bool {
-    raw.len() <= MAX_ID_BYTES && Uuid::parse_str(raw).is_ok_and(|value| !value.is_nil())
+    raw.len() <= MAX_ID_BYTES && canonical_uuid(raw)
 }
 
 pub fn valid_announcement(announcement: &JobQuietAnnouncement) -> bool {
