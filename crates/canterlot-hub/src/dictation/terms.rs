@@ -28,6 +28,7 @@ pub async fn replace(
     owner_id: Uuid,
     terms: &[Term],
 ) -> Result<(), sqlx::Error> {
+    crate::conversations::lock_owner(conn, owner_id).await?;
     // Замена списка одного владельца идёт под блокировкой его строки: иначе два
     // PUT с разными ключами переплетут DELETE/INSERT и разойдутся с ответом.
     sqlx::query("select id from owners where id=$1 for update")

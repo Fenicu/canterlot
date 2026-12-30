@@ -102,14 +102,24 @@ fn both_tool_sets_list_the_preset_tools() {
             .find(|tool| tool["name"] == "canterlot_presets_list")
             .unwrap();
         assert_eq!(list_tool["annotations"]["readOnlyHint"], true);
+        let description = list_tool["description"].as_str().unwrap();
         assert!(
-            list_tool["description"]
-                .as_str()
-                .unwrap()
-                .contains("pass `id`"),
+            description.contains("pass `id`"),
             "подсказка про чтение текста: {}",
             list_tool["description"]
         );
+        for field in [
+            "preset.text",
+            "text_read.content",
+            "next_cursor",
+            "value_complete",
+            "read_proof",
+        ] {
+            assert!(
+                description.contains(field),
+                "подсказка про поле {field}: {description}"
+            );
+        }
         let save = tools
             .as_array()
             .unwrap()
@@ -468,7 +478,7 @@ fn invalid_arguments_are_rejected_before_the_hub() {
     );
     assert_eq!(
         message(&reply),
-        "canterlot_presets_list: unknown argument 'unknown'; its arguments are: id. Fix the argument and call again; tools/list shows the schema."
+        "canterlot_presets_list: unknown argument 'unknown'; its arguments are: cursor, id, limit. Fix the argument and call again; tools/list shows the schema."
     );
     // Неверный тип.
     let reply = mcp::handle_rpc_with_provider(

@@ -2915,16 +2915,33 @@ async fn mcp_auto_approval_and_legacy_proposal_fire_on_real_rows() -> TestResult
     let f = fixture(&[ACC_A], &[(ACC_A, 20)]).await?;
     prepare_agent_schedule_target(&f).await?;
     f.save_permissions(ACC_A, true, true).await?;
-    let h = f.mcp_harness().await;
-    let (auto_request, auto_payload) = h
-        .open_card(
-            agent_schedule_after(&f, Some(json!({"kind": "auto"}))),
-            None,
-            0,
-        )
-        .await;
+    let mut h = f.mcp_harness().await;
+    let auto_after = agent_schedule_after(&f, Some(json!({"kind": "auto"})));
+    let (auto_request, auto_payload) = h.open_card(auto_after.clone(), None, 0).await;
     assert_eq!(auto_payload["after"]["go_intent"], json!({"kind": "auto"}));
     assert_eq!(auto_payload["after"]["go_account"], Value::Null);
+    let replay = h.propose(auto_after, None, 0).await.unwrap();
+    assert_eq!(replay["status"], "pending_approval");
+    assert_eq!(replay["request_id"], json!(auto_request));
+    let conflict = h
+        .propose(agent_schedule_after(&f, None), None, 0)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict.code.as_str(), "invalid_arguments");
+    assert!(
+        conflict.message.contains("operation_key_conflict"),
+        "{}",
+        conflict.message
+    );
+    let requests: Vec<(Uuid, String)> = sqlx::query_as(
+        "select id,state from requests
+          where conversation_id=$1 and kind='settings_change'",
+    )
+    .bind(h.caller.conversation_id)
+    .fetch_all(&f.pool)
+    .await?;
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0], (auto_request, "open".to_owned()));
     h.allow_card(auto_request).await;
     assert_eq!(h.request_state(auto_request).await, "decision_applied");
     let auto_id: Uuid = sqlx::query_scalar(
@@ -2973,8 +2990,11 @@ async fn mcp_auto_approval_and_legacy_proposal_fire_on_real_rows() -> TestResult
     );
 
     // Старое предложение без go_intent создаёт прежнее расписание и идёт прежним путём.
+    // Отдельная карточка без operation_key получает новый call_id, как у нового вызова MCP.
+    h.caller.call_id = Uuid::now_v7();
     let (legacy_request, legacy_payload) =
         h.open_card(agent_schedule_after(&f, None), None, 0).await;
+    assert_ne!(legacy_request, auto_request);
     assert_eq!(legacy_payload["after"]["go_intent"], Value::Null);
     assert_eq!(legacy_payload["after"]["go_account"], Value::Null);
     h.allow_card(legacy_request).await;

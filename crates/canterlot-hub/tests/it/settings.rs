@@ -791,13 +791,35 @@ async fn settings_survive_worker_restart_between_dispatch_and_accept() {
             .unwrap()
     };
     let mut worker = spawn();
-    timeout(Duration::from_secs(45), async {
-        while !hub.registry.is_reconciled(machine.machine_id) {
+    let mut control_registered_seen = false;
+    if timeout(Duration::from_secs(45), async {
+        loop {
+            match worker.try_wait() {
+                Ok(Some(status)) => {
+                    panic!("worker exited before initial reconciliation: {status}")
+                }
+                Ok(None) => {}
+                Err(_) => panic!("worker process status unavailable before initial reconciliation"),
+            }
+            if hub.registry.session_info(machine.machine_id).is_some() {
+                control_registered_seen = true;
+            }
+            if hub.registry.is_reconciled(machine.machine_id) {
+                break;
+            }
             sleep(Duration::from_millis(25)).await;
         }
     })
     .await
-    .unwrap();
+    .is_err()
+    {
+        let info = hub.registry.session_info(machine.machine_id);
+        panic!(
+            "worker reconciliation timeout after initial launch: control_registered_seen={control_registered_seen}, control_registered_now={}, data_attached_now={}",
+            info.is_some(),
+            info.as_ref().is_some_and(|session| session.data_attached),
+        );
+    }
     let id = testkit::seed_conversation(&pool, hub.installation.owner_id, machine.machine_id).await;
     sqlx::query("update conversations set workdir=$2,model='synthetic-large',effort='medium',permission_mode='owner' where id=$1").bind(id).bind(work.to_str().unwrap()).execute(&pool).await.unwrap();
     let execution = executions::start(&pool, hub.installation.owner_id, id, Uuid::now_v7())
@@ -881,12 +903,27 @@ async fn settings_survive_worker_restart_between_dispatch_and_accept() {
     .unwrap();
     worker.wait().await.unwrap();
     worker = spawn();
-    timeout(Duration::from_secs(45), async {
+    let mut control_registered_seen = false;
+    let mut distinct_connection_seen = false;
+    if timeout(Duration::from_secs(45), async {
         loop {
-            if hub
-                .registry
-                .session_info(machine.machine_id)
-                .is_some_and(|s| s.connection_id != connection)
+            match worker.try_wait() {
+                Ok(Some(status)) => {
+                    panic!("worker exited before restart reconciliation: {status}")
+                }
+                Ok(None) => {}
+                Err(_) => panic!("worker process status unavailable before restart reconciliation"),
+            }
+            let info = hub.registry.session_info(machine.machine_id);
+            if let Some(session) = info.as_ref() {
+                control_registered_seen = true;
+                if session.connection_id != connection {
+                    distinct_connection_seen = true;
+                }
+            }
+            if info
+                .as_ref()
+                .is_some_and(|session| session.connection_id != connection)
                 && hub.registry.is_reconciled(machine.machine_id)
             {
                 break;
@@ -895,7 +932,15 @@ async fn settings_survive_worker_restart_between_dispatch_and_accept() {
         }
     })
     .await
-    .unwrap();
+    .is_err()
+    {
+        let info = hub.registry.session_info(machine.machine_id);
+        panic!(
+            "worker reconciliation timeout after restart: control_registered_seen={control_registered_seen}, distinct_connection_seen={distinct_connection_seen}, control_registered_now={}, data_attached_now={}",
+            info.is_some(),
+            info.as_ref().is_some_and(|session| session.data_attached),
+        );
+    }
     // Состояние «queued» живёт один проход диспетчера: опрос строки ввода под нагрузкой
     // его пропускает. Переход долговечен в событиях, поэтому ждём событие, а не строку.
     let queued_before: i64 = sqlx::query_scalar(

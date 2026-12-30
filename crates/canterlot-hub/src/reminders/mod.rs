@@ -61,6 +61,7 @@ pub async fn replace_settings_in_tx(
     owner_id: Uuid,
     next: AgentReminderSettings,
 ) -> Result<AgentReminderSettings, sqlx::Error> {
+    crate::conversations::lock_owner(conn, owner_id).await?;
     sqlx::query(
         "insert into agent_reminder_settings (owner_id, plan_enabled, todo_enabled)
          values ($1, $2, $3)

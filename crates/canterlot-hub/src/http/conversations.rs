@@ -899,12 +899,24 @@ async fn decision(
 ) -> Result<Json<DecisionOutcomeView>, ApiError> {
     use crate::{
         idempotency,
-        requests::{self, DecisionResult, RequestDomainError, RequestRow, RequestState},
+        requests::{
+            self, DecisionResult, RequestDomainError, RequestKind, RequestRow, RequestState,
+        },
     };
     use sha2::{Digest, Sha256};
 
     let operation = "request_decision";
     let hash = idempotency::request_hash(operation, &(id, request_id, &body));
+    let consent_limits = s.limits.clone();
+    let consent_cloud = s.cloud.is_some();
+    let consent_config = s.session_tools.clone();
+    let settings_allow = matches!(
+        &body,
+        DecisionBody::Permission {
+            behavior: DecisionBehavior::Allow,
+            ..
+        }
+    );
     // Пустой повтор тоже фиксируется: записей нет, блокировка снята в конце.
     let (view, trigger) = crate::db::in_tx(&s.pool, move |conn| {
         Box::pin(async move {
@@ -917,6 +929,29 @@ async fn decision(
                 .bind(lock_id)
                 .execute(&mut *conn)
                 .await?;
+            let mut prelocked_schedule = None;
+            if settings_allow
+                && let Some((kind, schedule_id)) =
+                    crate::session_tools::settings_change::settings_request_lock_target(
+                        &mut *conn,
+                        o.owner_id,
+                        id,
+                        request_id,
+                    )
+                    .await?
+                && kind == "settings_change"
+            {
+                if let Some(schedule_id) = schedule_id {
+                    crate::session_tools::settings_change::lock_schedule_row_in_tx(
+                        &mut *conn,
+                        o.owner_id,
+                        schedule_id,
+                    )
+                    .await?;
+                    prelocked_schedule = Some(schedule_id);
+                }
+                crate::conversations::lock_owner(&mut *conn, o.owner_id).await?;
+            }
             // Пакет SJ держит очередь с первой записи: без неё решение встретило бы его
             // на строке запроса и счётчике событий в обратном порядке.
             sqlx::query(
@@ -957,10 +992,75 @@ async fn decision(
             .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
+            if settings_allow
+                && row.kind == RequestKind::SettingsChange
+                && crate::session_tools::settings_change::schedule_lock_target_from_payload(
+                    &row.request_payload,
+                ) != prelocked_schedule
+            {
+                return Err(ApiError::new(ErrorCode::DecisionConflict));
+            }
             if row.state == RequestState::Open {
                 validate_decision(&row, &body)?;
             }
             let decision = body.into();
+            if row.state == RequestState::Open
+                && row.kind == RequestKind::SettingsChange
+                && matches!(
+                    &decision,
+                    canterlot_proto::requests::DecisionPayload::Permission {
+                        behavior: canterlot_proto::requests::PermissionBehavior::Allow,
+                        ..
+                    }
+                )
+            {
+                match crate::session_tools::settings_change::consent_check_in_tx(
+                    conn,
+                    o.owner_id,
+                    id,
+                    request_id,
+                    &consent_limits,
+                    consent_cloud,
+                    &consent_config,
+                )
+                .await?
+                {
+                    crate::session_tools::settings_change::ConsentVerdict::Stale => {
+                        crate::session_tools::settings_evidence::record_consent_rejection(
+                            &mut *conn,
+                            request_id,
+                            "setting_changed",
+                        )
+                        .await?;
+                    }
+                    crate::session_tools::settings_change::ConsentVerdict::TargetBlocked => {
+                        crate::session_tools::settings_evidence::record_consent_rejection(
+                            &mut *conn,
+                            request_id,
+                            "target_blocked",
+                        )
+                        .await?;
+                    }
+                    crate::session_tools::settings_change::ConsentVerdict::GoPermissionRevoked => {
+                        crate::session_tools::settings_evidence::record_consent_rejection(
+                            &mut *conn,
+                            request_id,
+                            "go_permission_revoked",
+                        )
+                        .await?;
+                    }
+                    crate::session_tools::settings_change::ConsentVerdict::Expired => {
+                        return Err(ApiError::new(ErrorCode::RequestNotOpen).with_details(
+                            super::error::ErrorDetails {
+                                current_state: Some(RequestState::Open.as_str().into()),
+                                reason: Some("expired".into()),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    crate::session_tools::settings_change::ConsentVerdict::Allow => {}
+                }
+            }
             let outcome = requests::save_decision_in_tx(
                 &mut *conn,
                 id,

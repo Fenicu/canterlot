@@ -15,7 +15,10 @@ use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
-use super::{Caller, ToolContext, ToolError, ToolErrorCode, access, parse_arguments};
+use super::{
+    Caller, ToolContext, ToolError, ToolErrorCode, access, parse_arguments, settings_evidence,
+    settings_evidence::EvidenceBinding,
+};
 
 use crate::{
     billing,
@@ -160,6 +163,7 @@ pub enum Applied {
     SettingChanged {
         current: i64,
     },
+    Expired,
     Invalid(String),
 }
 
@@ -691,6 +695,19 @@ fn snippet_invalid(error: MessageSnippetError) -> Applied {
     }
 }
 
+async fn request_expired_in_tx(
+    conn: &mut PgConnection,
+    request: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let expired: bool = sqlx::query_scalar(
+        "select coalesce((select expires_at <= clock_timestamp() from requests where id=$1), false)",
+    )
+    .bind(request)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(expired)
+}
+
 /// Применение карточки: под замком перечитывает значение, сверяет ревизию и пишет
 /// тем же кодом, что экран PWA.
 #[allow(clippy::too_many_arguments)]
@@ -707,6 +724,32 @@ pub async fn apply(
     session_tools: &SessionToolsConfig,
     registry: Option<&crate::session::Registry>,
 ) -> Result<Applied, sqlx::Error> {
+    let Some(stored_basis) = settings_evidence::load_proposal_basis(&mut *conn, request).await?
+    else {
+        return Ok(Applied::Invalid(
+            "the proposal basis is unavailable; read the setting again".to_owned(),
+        ));
+    };
+    if stored_basis.basis_hash != settings_evidence::hash_json(&stored_basis.basis.0) {
+        return Ok(Applied::Invalid(
+            "the proposal basis is invalid; read the setting again".to_owned(),
+        ));
+    }
+    let expected_kind = match id {
+        SettingId::Snippet => "snippet".to_owned(),
+        SettingId::Schedule => "schedule".to_owned(),
+        _ => format!("setting:{}", id.as_str()),
+    };
+    let expected_resource = match id {
+        SettingId::Snippet => change.snippet_id,
+        SettingId::Schedule => change.schedule_id,
+        _ => None,
+    };
+    if stored_basis.setting_kind != expected_kind || stored_basis.resource_id != expected_resource {
+        return Ok(Applied::Invalid(
+            "the proposal basis does not match this setting".to_owned(),
+        ));
+    }
     if id == SettingId::Schedule {
         return apply_schedule(
             &mut *conn,
@@ -717,14 +760,18 @@ pub async fn apply(
             correlation,
             session_tools,
             registry,
+            &stored_basis,
         )
         .await;
     }
     if id == SettingId::CloudBudget {
+        if request_expired_in_tx(&mut *conn, request).await? {
+            return Ok(Applied::Expired);
+        }
         return apply_cloud_budget(&mut *conn, cloud_configured, change).await;
     }
     if id == SettingId::CloudBlock {
-        return apply_cloud_block(&mut *conn, cloud_configured, change).await;
+        return apply_cloud_block(&mut *conn, cloud_configured, request, change).await;
     }
     let after = match canonical(id, &change.after) {
         Ok(after) => after,
@@ -739,6 +786,22 @@ pub async fn apply(
                     return Ok(Applied::Invalid(
                         "snippet: base_revision must be 0 for a new snippet".to_owned(),
                     ));
+                }
+                sqlx::query("select id from owners where id=$1 for update")
+                    .bind(owner)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                let mut live = json!({"new_object": "snippet"});
+                let keys = vec![role_dependency_key(conversation_id)];
+                settings_evidence::attach_dependencies(&mut *conn, &mut live, &keys).await?;
+                if stored_basis.basis.0 != live
+                    || stored_basis.visible_revision != 0
+                    || change.base_revision != 0
+                {
+                    return Ok(Applied::SettingChanged { current: 0 });
+                }
+                if request_expired_in_tx(&mut *conn, request).await? {
+                    return Ok(Applied::Expired);
                 }
                 match message_snippets::create_in_tx(
                     &mut *conn,
@@ -758,27 +821,89 @@ pub async fn apply(
                     Err(error) => snippet_invalid(error),
                 }
             }
-            Some(snippet_id) => match message_snippets::update_in_tx(
-                &mut *conn,
-                owner,
-                snippet_id,
-                SnippetPatch {
-                    title: Some(value.title),
-                    body: Some(value.body),
-                    position: None,
-                    base_revision: change.base_revision,
-                },
-                correlation,
-            )
-            .await
-            {
-                Ok(_) => Applied::Done,
-                Err(MessageSnippetError::RevisionConflict { current }) => {
-                    Applied::SettingChanged { current }
+            Some(snippet_id) => {
+                let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
+                    "select scope,project_key,title,body,revision from message_snippets
+                      where owner_id=$1 and id=$2 and deleted_at is null for update",
+                )
+                .bind(owner)
+                .bind(snippet_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                let Some((scope, project_key, title, body, revision)) = row else {
+                    return Ok(Applied::Invalid("snippet_not_found".to_owned()));
+                };
+                let mut live = json!({
+                    "scope": scope,
+                    "project_key": project_key,
+                    "title": title,
+                    "body": body,
+                    "revision": revision,
+                    "safe": true,
+                });
+                let keys = vec![
+                    role_dependency_key(conversation_id),
+                    format!("value:snippet:{snippet_id}"),
+                ];
+                settings_evidence::attach_dependencies(&mut *conn, &mut live, &keys).await?;
+                if stored_basis.basis.0 != live
+                    || stored_basis.visible_revision != change.base_revision
+                    || revision != change.base_revision
+                {
+                    return Ok(Applied::SettingChanged { current: revision });
                 }
-                Err(error) => snippet_invalid(error),
-            },
+                if request_expired_in_tx(&mut *conn, request).await? {
+                    return Ok(Applied::Expired);
+                }
+                match message_snippets::update_in_tx(
+                    &mut *conn,
+                    owner,
+                    snippet_id,
+                    SnippetPatch {
+                        title: Some(value.title),
+                        body: Some(value.body),
+                        position: None,
+                        base_revision: change.base_revision,
+                    },
+                    correlation,
+                )
+                .await
+                {
+                    Ok(_) => Applied::Done,
+                    Err(MessageSnippetError::RevisionConflict { current }) => {
+                        Applied::SettingChanged { current }
+                    }
+                    Err(error) => snippet_invalid(error),
+                }
+            }
         });
+    }
+    if id == SettingId::DictationTerms {
+        let raw = current(&mut *conn, owner, config, id, None, None, None).await?;
+        let projected = project_dictation(raw.clone());
+        let mut live = json!({
+            "raw_value": raw.value,
+            "raw_revision": raw.revision,
+            "hidden": projected.hidden,
+        });
+        let keys = vec![
+            role_dependency_key(conversation_id),
+            simple_setting_dependency_key(SettingId::DictationTerms, owner),
+        ];
+        settings_evidence::attach_dependencies(&mut *conn, &mut live, &keys).await?;
+        if stored_basis.basis.0 != live
+            || stored_basis.visible_revision != projected.current.revision
+            || change.base_revision != projected.current.revision
+        {
+            return Ok(Applied::SettingChanged {
+                current: projected.current.revision,
+            });
+        }
+        if projected.hidden {
+            return Ok(Applied::Invalid(
+                "this setting can only be changed in the app right now".to_owned(),
+            ));
+        }
     }
     lock_setting(&mut *conn, owner, id).await?;
     let current = current(&mut *conn, owner, config, id, None, None, None).await?;
@@ -786,6 +911,51 @@ pub async fn apply(
         return Ok(Applied::SettingChanged {
             current: current.revision,
         });
+    }
+    if id == SettingId::DictationTerms {
+        let projected = project_dictation(current.clone());
+        let mut live = json!({
+            "raw_value": &current.value,
+            "raw_revision": current.revision,
+            "hidden": projected.hidden,
+        });
+        let keys = vec![
+            role_dependency_key(conversation_id),
+            simple_setting_dependency_key(SettingId::DictationTerms, owner),
+        ];
+        settings_evidence::attach_dependencies(&mut *conn, &mut live, &keys).await?;
+        if stored_basis.basis.0 != live
+            || stored_basis.visible_revision != projected.current.revision
+            || change.base_revision != projected.current.revision
+        {
+            return Ok(Applied::SettingChanged {
+                current: projected.current.revision,
+            });
+        }
+        if projected.hidden {
+            return Ok(Applied::Invalid(
+                "this setting can only be changed in the app right now".to_owned(),
+            ));
+        }
+    } else {
+        let (source, saved) =
+            source_and_saved(&mut *conn, owner, id, None, None, cloud_configured).await?;
+        let mut live = json!({
+            "value": &current.value,
+            "revision": current.revision,
+            "source": &source,
+            "saved": saved,
+        });
+        let keys = vec![
+            role_dependency_key(conversation_id),
+            simple_setting_dependency_key(id, owner),
+        ];
+        settings_evidence::attach_dependencies(&mut *conn, &mut live, &keys).await?;
+        if stored_basis.basis.0 != live {
+            return Ok(Applied::SettingChanged {
+                current: current.revision,
+            });
+        }
     }
     if id == SettingId::OwnerReserve {
         let before = percents(&current.value["reserve_remaining_pct"]);
@@ -795,6 +965,9 @@ pub async fn apply(
         {
             return Ok(Applied::Invalid(message));
         }
+    }
+    if request_expired_in_tx(&mut *conn, request).await? {
+        return Ok(Applied::Expired);
     }
     write(&mut *conn, owner, config, id, &after, correlation).await?;
     Ok(Applied::Done)
@@ -912,6 +1085,7 @@ async fn apply_cloud_budget(
 async fn apply_cloud_block(
     conn: &mut PgConnection,
     cloud_configured: bool,
+    request: Uuid,
     change: &SettingChange,
 ) -> Result<Applied, sqlx::Error> {
     if !cloud_configured {
@@ -939,6 +1113,9 @@ async fn apply_cloud_block(
             "cloud_block: there is no provider block to clear".to_owned(),
         ));
     }
+    if request_expired_in_tx(&mut *conn, request).await? {
+        return Ok(Applied::Expired);
+    }
     windows::clear_provider_block(&mut *conn).await?;
     Ok(Applied::Done)
 }
@@ -953,6 +1130,61 @@ fn schedule_refusal(error: schedules::ScheduleError) -> String {
     }
 }
 
+/// Отказ живой проверки цели расписания важнее устаревшего поколения доступа:
+/// владелец, отозвавший доступ без возврата, получает прежний `invalid_value`.
+pub(crate) async fn schedule_target_currently_blocked(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    conversation_id: Uuid,
+    target: &crate::schedules::ScheduleTarget,
+) -> Result<bool, sqlx::Error> {
+    let Some(caller) = agent_caller(&mut *conn, owner, conversation_id).await? else {
+        return Ok(true);
+    };
+    match target {
+        crate::schedules::ScheduleTarget::ExistingSession { .. } => Ok(true),
+        crate::schedules::ScheduleTarget::NewSession {
+            machine_id,
+            workdir,
+            ..
+        } => {
+            if *machine_id != caller.machine_id
+                && !crate::machines::accepts_remote_work_for_share(&mut *conn, *machine_id).await?
+            {
+                return Ok(true);
+            }
+            let row: Option<(String, Value)> = sqlx::query_as(
+                "select role,allowed_roots from machines where id=$1 and owner_id=$2",
+            )
+            .bind(machine_id)
+            .bind(owner)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((role, roots)) = row else {
+                return Ok(true);
+            };
+            if role == "runner" || !crate::conversations::workdir_allowed(workdir, &roots) {
+                return Ok(true);
+            }
+            let domain = crate::memory::path_domain(&mut *conn, *machine_id, workdir).await?;
+            Ok(domain.map(crate::memory::MemoryDomain::as_str) != caller.domain.as_deref())
+        }
+        crate::schedules::ScheduleTarget::SessionReport { conversation_id } => {
+            let row: Option<(Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
+                "select trashed_at,memory_domain from conversations where id=$1 and owner_id=$2",
+            )
+            .bind(conversation_id)
+            .bind(owner)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((trashed, domain)) = row else {
+                return Ok(true);
+            };
+            Ok(trashed.is_some() || domain != caller.domain)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_schedule(
     conn: &mut PgConnection,
@@ -963,6 +1195,7 @@ async fn apply_schedule(
     correlation: Uuid,
     session_tools: &SessionToolsConfig,
     registry: Option<&crate::session::Registry>,
+    stored_basis: &settings_evidence::StoredProposalBasis,
 ) -> Result<Applied, sqlx::Error> {
     let Some(caller) = agent_caller(&mut *conn, owner, conversation_id).await? else {
         return Ok(Applied::Invalid("conversation_closed".to_owned()));
@@ -998,12 +1231,23 @@ async fn apply_schedule(
         ));
     }
     let now = Utc::now();
+    let proposed_target_keys = schedule_target_dependency_keys(&value.target);
     match change.schedule_id {
         None => {
             if change.base_revision != 0 {
                 return Ok(Applied::Invalid(
                     "schedule: base_revision must be 0 for a new schedule".to_owned(),
                 ));
+            }
+            let mut live_basis = json!({
+                "new_object": "schedule",
+                "memory_domain": &caller.domain,
+            });
+            let mut keys = vec![role_dependency_key(conversation_id)];
+            keys.extend(proposed_target_keys.clone());
+            settings_evidence::attach_dependencies(&mut *conn, &mut live_basis, &keys).await?;
+            if stored_basis.basis.0 != live_basis || stored_basis.visible_revision != 0 {
+                return Ok(Applied::SettingChanged { current: 0 });
             }
             match schedules::create_in_tx_with_go_intent(
                 &mut *conn,
@@ -1022,11 +1266,54 @@ async fn apply_schedule(
             .await
             {
                 Ok(_) => Ok(Applied::Done),
+                Err(schedules::ScheduleError::Expired) => Ok(Applied::Expired),
+                Err(schedules::ScheduleError::StaleDependencies) => {
+                    Ok(Applied::SettingChanged { current: 0 })
+                }
+                Err(schedules::ScheduleError::Invalid("go_permission_revoked")) => {
+                    Ok(Applied::Invalid("go_permission_revoked".to_owned()))
+                }
+                Err(schedules::ScheduleError::Invalid("target_blocked")) => {
+                    Ok(Applied::Invalid("target_blocked".to_owned()))
+                }
                 Err(error) => Ok(Applied::Invalid(schedule_refusal(error))),
             }
         }
         Some(schedule_id) => {
-            let patch = value.to_patch(change.base_revision, timezone);
+            let Some(live) =
+                schedules::get_scoped(&mut *conn, owner, schedule_id, caller.domain.as_deref())
+                    .await?
+            else {
+                return Ok(Applied::Invalid(
+                    "schedule_not_found or the schedule is in another memory domain".to_owned(),
+                ));
+            };
+            let visible_live: Option<i64> = sqlx::query_scalar(
+                "select visible_revision from schedules where id=$1 and owner_id=$2",
+            )
+            .bind(schedule_id)
+            .bind(owner)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some(visible_live) = visible_live else {
+                return Ok(Applied::Invalid("schedule_not_found".to_owned()));
+            };
+            let mut live_basis =
+                schedule_basis(&mut *conn, &live, visible_live, caller.domain.as_deref()).await?;
+            let mut keys = schedule_dependency_keys(conversation_id, schedule_id, &live.target);
+            keys.extend(proposed_target_keys.clone());
+            settings_evidence::attach_dependencies(&mut *conn, &mut live_basis, &keys).await?;
+            let raw_revision = stored_basis.basis.0["raw_revision"].as_i64();
+            if stored_basis.basis.0 != live_basis
+                || stored_basis.visible_revision != visible_live
+                || raw_revision.is_none()
+            {
+                return Ok(Applied::SettingChanged {
+                    current: visible_live,
+                });
+            }
+            let raw_revision = raw_revision.unwrap_or_default();
+            let patch = value.to_patch(raw_revision, timezone);
             match schedules::update_in_tx_with_go_intent(
                 &mut *conn,
                 owner,
@@ -1044,9 +1331,19 @@ async fn apply_schedule(
             .await
             {
                 Ok(_) => Ok(Applied::Done),
+                Err(schedules::ScheduleError::Expired) => Ok(Applied::Expired),
+                Err(schedules::ScheduleError::StaleDependencies) => Ok(Applied::SettingChanged {
+                    current: visible_live,
+                }),
+                Err(schedules::ScheduleError::Invalid("go_permission_revoked")) => {
+                    Ok(Applied::Invalid("go_permission_revoked".to_owned()))
+                }
+                Err(schedules::ScheduleError::Invalid("target_blocked")) => {
+                    Ok(Applied::Invalid("target_blocked".to_owned()))
+                }
                 Err(schedules::ScheduleError::StaleRevision) => {
                     let revision: Option<i64> = sqlx::query_scalar(
-                        "select revision from schedules where id=$1 and owner_id=$2",
+                        "select visible_revision from schedules where id=$1 and owner_id=$2",
                     )
                     .bind(schedule_id)
                     .bind(owner)
@@ -1749,10 +2046,46 @@ struct TextState {
 }
 
 #[derive(Clone)]
+pub(crate) struct PresetCatalogState {
+    pub(crate) owner_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) execution_id: Uuid,
+    pub(crate) machine_id: Uuid,
+    pub(crate) rights_fingerprint: String,
+    pub(crate) fingerprint: String,
+    pub(crate) restore_generation: Uuid,
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
+    pub(crate) expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PresetTextState {
+    pub(crate) owner_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) execution_id: Uuid,
+    pub(crate) machine_id: Uuid,
+    pub(crate) preset_id: Uuid,
+    pub(crate) rights_fingerprint: String,
+    pub(crate) binding_hash: String,
+    pub(crate) revision: i64,
+    pub(crate) content_hash: String,
+    pub(crate) restore_generation: Uuid,
+    pub(crate) part: usize,
+    pub(crate) total_parts: usize,
+    pub(crate) offset: usize,
+    pub(crate) total_bytes: usize,
+    pub(crate) budget: usize,
+    pub(crate) expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
 enum Continuation {
     List(ListState),
     NamedList(NamedListState),
     Text(TextState),
+    PresetCatalog(PresetCatalogState),
+    PresetText(PresetTextState),
 }
 
 impl Continuation {
@@ -1761,6 +2094,8 @@ impl Continuation {
             Self::List(state) => state.expires_at,
             Self::NamedList(state) => state.expires_at,
             Self::Text(state) => state.expires_at,
+            Self::PresetCatalog(state) => state.expires_at,
+            Self::PresetText(state) => state.expires_at,
         }
     }
 }
@@ -1810,6 +2145,18 @@ fn load_continuation(token: &str) -> Option<Continuation> {
         .cloned()
 }
 
+#[cfg(feature = "testkit")]
+pub fn testkit_forget_settings_continuation(token: &str) {
+    let mut map = CONTINUATIONS.lock().expect("settings continuation lock");
+    map.remove(token);
+}
+
+#[cfg(feature = "testkit")]
+pub fn testkit_clear_settings_continuations() {
+    let mut map = CONTINUATIONS.lock().expect("settings continuation lock");
+    map.clear();
+}
+
 pub(crate) fn make_named_list_cursor(state: NamedListState) -> String {
     store_continuation(Continuation::NamedList(state))
 }
@@ -1817,6 +2164,30 @@ pub(crate) fn make_named_list_cursor(state: NamedListState) -> String {
 pub(crate) fn load_named_list_cursor(token: &str) -> Option<NamedListState> {
     match load_continuation(token)? {
         Continuation::NamedList(state) => Some(state),
+        _ => None,
+    }
+}
+
+pub(crate) fn store_preset_catalog_cursor(mut state: PresetCatalogState) -> String {
+    state.expires_at = expiry();
+    store_continuation(Continuation::PresetCatalog(state))
+}
+
+pub(crate) fn load_preset_catalog_cursor(token: &str) -> Option<PresetCatalogState> {
+    match load_continuation(token)? {
+        Continuation::PresetCatalog(state) => Some(state),
+        _ => None,
+    }
+}
+
+pub(crate) fn store_preset_text_cursor(mut state: PresetTextState) -> String {
+    state.expires_at = expiry();
+    store_continuation(Continuation::PresetText(state))
+}
+
+pub(crate) fn load_preset_text_cursor(token: &str) -> Option<PresetTextState> {
+    match load_continuation(token)? {
+        Continuation::PresetText(state) => Some(state),
         _ => None,
     }
 }
@@ -2071,6 +2442,7 @@ fn too_large_response(
     apply_observation(&mut answer, obs, meta.scope, false);
     answer["selected"] = selected;
     answer["next_cursor"] = Value::Null;
+    answer["read_proof"] = Value::Null;
     answer["manual_path"] = json!(path);
     answer["manual_edit"] = json!({
         "path": path,
@@ -2220,12 +2592,20 @@ fn snippet_safe(title: &str, body: &str) -> bool {
     crate::memory::secrets::scan(title).is_none() && crate::memory::secrets::scan(body).is_none()
 }
 
+struct VisibleSnippet {
+    scope: String,
+    project_key: String,
+    title: String,
+    body: String,
+    revision: i64,
+}
+
 async fn visible_snippet(
     conn: &mut PgConnection,
     owner: Uuid,
     id: Uuid,
     role: &RoleProjection,
-) -> Result<Option<(String, String, i64)>, sqlx::Error> {
+) -> Result<Option<VisibleSnippet>, sqlx::Error> {
     let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
         "select scope, project_key, title, body, revision from message_snippets
           where owner_id=$1 and id=$2 and deleted_at is null",
@@ -2235,8 +2615,15 @@ async fn visible_snippet(
     .fetch_optional(&mut *conn)
     .await?;
     Ok(row.and_then(|(scope, project_key, title, body, revision)| {
-        (snippet_authorized(&scope, &project_key, role) && snippet_safe(&title, &body))
-            .then_some((title, body, revision))
+        (snippet_authorized(&scope, &project_key, role) && snippet_safe(&title, &body)).then_some(
+            VisibleSnippet {
+                scope,
+                project_key,
+                title,
+                body,
+                revision,
+            },
+        )
     }))
 }
 
@@ -2425,15 +2812,27 @@ async fn schedule_items(
     Ok(out)
 }
 
+/// Проверенный вид настройки и выбранный объект: общая группа для чтения и доказательств.
+#[derive(Clone, Copy)]
+pub(crate) struct SettingTarget {
+    pub(crate) id: SettingId,
+    pub(crate) snippet: Option<Uuid>,
+    pub(crate) schedule: Option<Uuid>,
+}
+
 async fn fetch_current_for_reader(
-    context: &ToolContext,
+    limits: &LimitsConfig,
+    config: &SessionToolsConfig,
     caller: &Caller,
     role: &RoleProjection,
-    id: SettingId,
-    snippet: Option<Uuid>,
-    schedule: Option<Uuid>,
+    target: SettingTarget,
     conn: &mut PgConnection,
 ) -> Result<Current, ToolError> {
+    let SettingTarget {
+        id,
+        snippet,
+        schedule,
+    } = target;
     match id {
         SettingId::Snippet => {
             let Some(snippet_id) = snippet else {
@@ -2442,14 +2841,13 @@ async fn fetch_current_for_reader(
                     revision: 0,
                 });
             };
-            let Some((title, body, revision)) =
-                visible_snippet(conn, caller.owner_id, snippet_id, role).await?
+            let Some(snippet) = visible_snippet(conn, caller.owner_id, snippet_id, role).await?
             else {
                 return Err(not_found());
             };
             Ok(Current {
-                value: json!({"title": title, "body": body}),
-                revision,
+                value: json!({"title": snippet.title, "body": snippet.body}),
+                revision: snippet.revision,
             })
         }
         SettingId::Schedule => {
@@ -2458,20 +2856,12 @@ async fn fetch_current_for_reader(
             } else {
                 None
             };
-            let mut current = current(
-                conn,
-                caller.owner_id,
-                &context.limits,
-                id,
-                snippet,
-                schedule,
-                domain,
-            )
-            .await
-            .map_err(|error| match error {
-                sqlx::Error::RowNotFound => not_found(),
-                error => error.into(),
-            })?;
+            let mut current = current(conn, caller.owner_id, limits, id, snippet, schedule, domain)
+                .await
+                .map_err(|error| match error {
+                    sqlx::Error::RowNotFound => not_found(),
+                    error => error.into(),
+                })?;
             if let Some(schedule_id) = schedule {
                 if !schedule_value_safe(&current.value) {
                     return Err(not_found());
@@ -2480,9 +2870,7 @@ async fn fetch_current_for_reader(
                 let target: crate::schedules::ScheduleTarget =
                     serde_json::from_value(current.value["target"].clone())
                         .map_err(|_| not_found())?;
-                if !schedule_target_visible(conn, &context.config, caller, caller.owner_id, &target)
-                    .await?
-                {
+                if !schedule_target_visible(conn, config, caller, caller.owner_id, &target).await? {
                     return Err(not_found());
                 }
                 let visible_revision: Option<i64> = sqlx::query_scalar(
@@ -2502,22 +2890,467 @@ async fn fetch_current_for_reader(
             } else {
                 None
             };
-            current(
+            current(conn, caller.owner_id, limits, id, snippet, schedule, domain)
+                .await
+                .map_err(|error| match error {
+                    sqlx::Error::RowNotFound => not_found(),
+                    error => error.into(),
+                })
+        }
+    }
+}
+
+/// Видимое значение и приватное полное основание одного предмета настройки.
+#[derive(Clone, Debug)]
+pub(crate) struct SettingEvidence {
+    pub(crate) current: Current,
+    pub(crate) basis: Value,
+    pub(crate) projection_hash: String,
+    pub(crate) access_fingerprint: String,
+    pub(crate) hidden: bool,
+    pub(crate) source: String,
+    pub(crate) saved: bool,
+}
+
+pub(crate) fn setting_evidence_identity(
+    id: SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+) -> (String, Option<Uuid>) {
+    match id {
+        SettingId::Snippet => ("snippet".to_owned(), snippet),
+        SettingId::Schedule => ("schedule".to_owned(), schedule),
+        _ => (format!("setting:{}", id.as_str()), None),
+    }
+}
+
+pub(crate) fn setting_evidence_binding(
+    id: SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+    evidence: &SettingEvidence,
+) -> EvidenceBinding {
+    let (kind, resource_id) = setting_evidence_identity(id, snippet, schedule);
+    EvidenceBinding {
+        kind,
+        resource_id,
+        projection_hash: evidence.projection_hash.clone(),
+        visible_revision: evidence.current.revision,
+        basis: evidence.basis.clone(),
+        access_fingerprint: evidence.access_fingerprint.clone(),
+    }
+}
+
+pub(crate) fn role_dependency_key(conversation: Uuid) -> String {
+    format!("role:{conversation}")
+}
+
+pub(crate) fn machine_dependency_key(machine: Uuid) -> String {
+    format!("machine:{machine}")
+}
+
+pub(crate) fn schedule_target_dependency_keys(
+    target: &crate::schedules::ScheduleTarget,
+) -> Vec<String> {
+    match target {
+        crate::schedules::ScheduleTarget::ExistingSession { conversation_id }
+        | crate::schedules::ScheduleTarget::SessionReport { conversation_id } => {
+            vec![role_dependency_key(*conversation_id)]
+        }
+        crate::schedules::ScheduleTarget::NewSession { machine_id, .. } => {
+            vec![machine_dependency_key(*machine_id)]
+        }
+    }
+}
+
+pub(crate) fn schedule_dependency_keys(
+    conversation: Uuid,
+    schedule_id: Uuid,
+    target: &crate::schedules::ScheduleTarget,
+) -> Vec<String> {
+    let mut keys = vec![
+        role_dependency_key(conversation),
+        format!("value:schedule:{schedule_id}"),
+    ];
+    keys.extend(schedule_target_dependency_keys(target));
+    keys
+}
+
+fn simple_setting_dependency_key(id: SettingId, owner: Uuid) -> String {
+    match id {
+        SettingId::ProviderBilling => format!("value:provider_billing:{owner}"),
+        SettingId::LimitDisplay => format!("value:limit_display:{owner}"),
+        SettingId::LimitThresholds => format!("setting:limit_thresholds:{owner}"),
+        SettingId::OwnerReserve => format!("setting:owner_reserve:{owner}"),
+        SettingId::Hibernate => format!("value:hibernate_settings:{owner}"),
+        SettingId::PromptSuggestions => format!("value:prompt_suggestion_settings:{owner}"),
+        SettingId::AgentReminders => format!("value:agent_reminder_settings:{owner}"),
+        SettingId::ClaudeAutoMemory => format!("value:claude_auto_memory_settings:{owner}"),
+        SettingId::CloudBudget => "value:cloud_budget".to_owned(),
+        SettingId::CloudBlock => "value:cloud_block".to_owned(),
+        SettingId::DictationTerms => format!("setting:dictation_terms:{owner}"),
+        SettingId::Snippet | SettingId::Schedule => String::new(),
+    }
+}
+
+async fn schedule_basis(
+    conn: &mut PgConnection,
+    schedule: &crate::schedules::Schedule,
+    visible_revision: i64,
+    domain: Option<&str>,
+) -> Result<Value, sqlx::Error> {
+    let go_native_choice: Option<Value> =
+        sqlx::query_scalar("select go_native_choice from schedules where id=$1 and owner_id=$2")
+            .bind(schedule.id)
+            .bind(schedule.owner_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(json!({
+        "id": schedule.id,
+        "name": &schedule.name,
+        "enabled": schedule.enabled,
+        "cron": &schedule.cron,
+        "timezone": &schedule.timezone,
+        "target": serde_json::to_value(&schedule.target).unwrap_or(Value::Null),
+        "prompt": &schedule.prompt,
+        "precheck": &schedule.precheck,
+        "precheck_timeout_seconds": schedule.precheck_timeout_seconds,
+        "catch_up_minutes": schedule.catch_up_minutes,
+        "overlap": serde_json::to_value(schedule.overlap).unwrap_or(Value::Null),
+        "title_template": &schedule.title_template,
+        "go_intent": serde_json::to_value(&schedule.go_intent).unwrap_or(Value::Null),
+        "go_account": &schedule.go_account,
+        "go_native_choice": &go_native_choice,
+        "raw_revision": schedule.revision,
+        "visible_revision": visible_revision,
+        "memory_domain": domain,
+    }))
+}
+
+pub(crate) async fn setting_evidence(
+    context: &ToolContext,
+    caller: &Caller,
+    role: &RoleProjection,
+    id: SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+    conn: &mut PgConnection,
+) -> Result<SettingEvidence, ToolError> {
+    setting_evidence_live(
+        conn,
+        caller,
+        role,
+        SettingTarget {
+            id,
+            snippet,
+            schedule,
+        },
+        &context.limits,
+        context.cloud.is_some(),
+        &context.config,
+    )
+    .await
+}
+
+pub(crate) async fn setting_evidence_live(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    role: &RoleProjection,
+    target: SettingTarget,
+    limits: &LimitsConfig,
+    cloud_configured: bool,
+    config: &SessionToolsConfig,
+) -> Result<SettingEvidence, ToolError> {
+    let SettingTarget {
+        id,
+        snippet,
+        schedule,
+    } = target;
+    match id {
+        SettingId::DictationTerms => {
+            let raw = current(conn, caller.owner_id, limits, id, None, None, None)
+                .await
+                .map_err(|error| match error {
+                    sqlx::Error::RowNotFound => not_found(),
+                    error => error.into(),
+                })?;
+            let projected = project_dictation(raw.clone());
+            let visible = projected.current;
+            let (source, saved) = if projected.hidden {
+                let nonempty = visible
+                    .value
+                    .get("terms")
+                    .and_then(Value::as_array)
+                    .is_some_and(|terms| !terms.is_empty());
+                if nonempty {
+                    ("stored".to_owned(), true)
+                } else {
+                    ("default".to_owned(), false)
+                }
+            } else {
+                source_and_saved(conn, caller.owner_id, id, None, None, cloud_configured).await?
+            };
+            let mut basis = json!({
+                "raw_value": &raw.value,
+                "raw_revision": raw.revision,
+                "hidden": projected.hidden,
+            });
+            let keys = vec![
+                role_dependency_key(caller.conversation_id),
+                simple_setting_dependency_key(id, caller.owner_id),
+            ];
+            settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
+            let access_fingerprint = settings_evidence::access_hash(
+                json!({"owner": caller.owner_id, "kind": "dictation_terms"}),
+            );
+            let projection_hash =
+                settings_evidence::projection_hash(&visible.value, visible.revision);
+            Ok(SettingEvidence {
+                current: visible,
+                basis,
+                projection_hash,
+                access_fingerprint,
+                hidden: projected.hidden,
+                source,
+                saved,
+            })
+        }
+        SettingId::Snippet => match snippet {
+            None => {
+                let visible = Current {
+                    value: Value::Null,
+                    revision: 0,
+                };
+                let mut basis = json!({"new_object": "snippet"});
+                let keys = vec![role_dependency_key(caller.conversation_id)];
+                settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
+                let access_fingerprint = settings_evidence::access_hash(
+                    json!({"owner": caller.owner_id, "kind": "snippet", "new_object": true}),
+                );
+                let projection_hash =
+                    settings_evidence::projection_hash(&visible.value, visible.revision);
+                Ok(SettingEvidence {
+                    current: visible,
+                    basis,
+                    projection_hash,
+                    access_fingerprint,
+                    hidden: false,
+                    source: "new_object".to_owned(),
+                    saved: false,
+                })
+            }
+            Some(snippet_id) => {
+                let Some(raw) = visible_snippet(conn, caller.owner_id, snippet_id, role).await?
+                else {
+                    return Err(not_found());
+                };
+                let visible = Current {
+                    value: json!({"title": &raw.title, "body": &raw.body}),
+                    revision: raw.revision,
+                };
+                let mut basis = json!({
+                    "scope": &raw.scope,
+                    "project_key": &raw.project_key,
+                    "title": &raw.title,
+                    "body": &raw.body,
+                    "revision": raw.revision,
+                    "safe": true,
+                });
+                let keys = vec![
+                    role_dependency_key(caller.conversation_id),
+                    format!("value:snippet:{snippet_id}"),
+                ];
+                settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
+                let access_fingerprint = settings_evidence::access_hash(json!({
+                    "owner": caller.owner_id,
+                    "snippet": snippet_id,
+                    "scope": &raw.scope,
+                    "project_key": &raw.project_key,
+                    "workdir": &role.workdir,
+                    "domain": &role.domain,
+                }));
+                let projection_hash =
+                    settings_evidence::projection_hash(&visible.value, visible.revision);
+                Ok(SettingEvidence {
+                    current: visible,
+                    basis,
+                    projection_hash,
+                    access_fingerprint,
+                    hidden: false,
+                    source: "stored".to_owned(),
+                    saved: true,
+                })
+            }
+        },
+        SettingId::Schedule => match schedule {
+            None => {
+                let visible = Current {
+                    value: Value::Null,
+                    revision: 0,
+                };
+                let mut basis = json!({
+                    "new_object": "schedule",
+                    "memory_domain": &role.domain,
+                });
+                let keys = vec![role_dependency_key(caller.conversation_id)];
+                settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
+                let access_fingerprint = settings_evidence::access_hash(json!({
+                    "owner": caller.owner_id,
+                    "kind": "schedule",
+                    "new_object": true,
+                    "domain": &role.domain,
+                }));
+                let projection_hash =
+                    settings_evidence::projection_hash(&visible.value, visible.revision);
+                Ok(SettingEvidence {
+                    current: visible,
+                    basis,
+                    projection_hash,
+                    access_fingerprint,
+                    hidden: false,
+                    source: "new_object".to_owned(),
+                    saved: false,
+                })
+            }
+            Some(schedule_id) => {
+                let visible = fetch_current_for_reader(
+                    limits,
+                    config,
+                    caller,
+                    role,
+                    SettingTarget {
+                        id,
+                        snippet: None,
+                        schedule: Some(schedule_id),
+                    },
+                    conn,
+                )
+                .await?;
+                let raw = schedules::get_scoped(
+                    conn,
+                    caller.owner_id,
+                    schedule_id,
+                    role.domain.as_deref(),
+                )
+                .await?
+                .ok_or_else(not_found)?;
+                let hidden = raw
+                    .precheck
+                    .as_deref()
+                    .is_some_and(|text| !text.trim().is_empty());
+                let mut basis =
+                    schedule_basis(conn, &raw, visible.revision, role.domain.as_deref()).await?;
+                let keys =
+                    schedule_dependency_keys(caller.conversation_id, schedule_id, &raw.target);
+                settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
+                let access_fingerprint = settings_evidence::access_hash(json!({
+                    "owner": caller.owner_id,
+                    "schedule": schedule_id,
+                    "domain": &role.domain,
+                    "target_visible": true,
+                }));
+                let projection_hash =
+                    settings_evidence::projection_hash(&visible.value, visible.revision);
+                Ok(SettingEvidence {
+                    current: visible,
+                    basis,
+                    projection_hash,
+                    access_fingerprint,
+                    hidden,
+                    source: "stored".to_owned(),
+                    saved: true,
+                })
+            }
+        },
+        _ => {
+            let visible = fetch_current_for_reader(
+                limits,
+                config,
+                caller,
+                role,
+                SettingTarget {
+                    id,
+                    snippet,
+                    schedule,
+                },
+                conn,
+            )
+            .await?;
+            let (source, saved) = source_and_saved(
                 conn,
                 caller.owner_id,
-                &context.limits,
                 id,
                 snippet,
                 schedule,
-                domain,
+                cloud_configured,
             )
-            .await
-            .map_err(|error| match error {
-                sqlx::Error::RowNotFound => not_found(),
-                error => error.into(),
+            .await?;
+            let mut basis = json!({
+                "value": &visible.value,
+                "revision": visible.revision,
+                "source": &source,
+                "saved": saved,
+            });
+            let keys = vec![
+                role_dependency_key(caller.conversation_id),
+                simple_setting_dependency_key(id, caller.owner_id),
+            ];
+            settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
+            let access_fingerprint = settings_evidence::access_hash(json!({
+                "owner": caller.owner_id,
+                "setting": id.as_str(),
+                "cloud_configured": cloud_configured,
+            }));
+            let projection_hash =
+                settings_evidence::projection_hash(&visible.value, visible.revision);
+            Ok(SettingEvidence {
+                current: visible,
+                basis,
+                projection_hash,
+                access_fingerprint,
+                hidden: false,
+                source,
+                saved,
             })
         }
     }
+}
+
+pub(crate) async fn mark_setting_read_incomplete(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    id: SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+) -> Result<(), sqlx::Error> {
+    let (kind, resource_id) = setting_evidence_identity(id, snippet, schedule);
+    settings_evidence::mark_read_incomplete(conn, caller, &kind, resource_id).await
+}
+
+async fn attach_setting_proof(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    role: &RoleProjection,
+    target: SettingTarget,
+    evidence: &SettingEvidence,
+    answer: &mut Value,
+) -> Result<(), ToolError> {
+    let SettingTarget {
+        id,
+        snippet,
+        schedule,
+    } = target;
+    if wire_len(answer)? + 96 > MAX_SETTINGS_PAGE_BYTES {
+        mark_setting_read_incomplete(conn, caller, id, snippet, schedule).await?;
+        answer["read_proof"] = Value::Null;
+        return Ok(());
+    }
+    let binding = setting_evidence_binding(id, snippet, schedule, evidence);
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let token =
+        settings_evidence::issue_read_proof(conn, caller, &role_fingerprint, &binding).await?;
+    answer["read_proof"] = json!(token);
+    Ok(())
 }
 
 struct DictationProjection {
@@ -2909,6 +3742,44 @@ async fn render_terms(
     }
 }
 
+async fn finish_dictation_answer(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    role: &RoleProjection,
+    evidence: &SettingEvidence,
+    mut answer: Value,
+) -> Result<Value, ToolError> {
+    let complete = answer["value_complete"].as_bool() == Some(true)
+        && answer["terms_read"]["complete"].as_bool() == Some(true)
+        && answer.get("too_large").is_none();
+    let empty_tail = answer["terms_read"]["total_items"]
+        .as_u64()
+        .is_some_and(|total| total > 0)
+        && answer["terms_read"]["offset"] == answer["terms_read"]["end"];
+    if complete && !empty_tail {
+        attach_setting_proof(
+            conn,
+            caller,
+            role,
+            SettingTarget {
+                id: SettingId::DictationTerms,
+                snippet: None,
+                schedule: None,
+            },
+            evidence,
+            &mut answer,
+        )
+        .await?;
+    } else {
+        if !complete && !empty_tail {
+            mark_setting_read_incomplete(conn, caller, SettingId::DictationTerms, None, None)
+                .await?;
+        }
+        answer["read_proof"] = Value::Null;
+    }
+    Ok(answer)
+}
+
 async fn read_one(
     context: &ToolContext,
     caller: &Caller,
@@ -2935,38 +3806,13 @@ async fn read_one(
         answer["hint"] = json!("the cloud is not configured on this hub");
         answer["selected"] = Value::Null;
         answer["next_cursor"] = Value::Null;
+        answer["read_proof"] = Value::Null;
         return Ok(answer);
     }
-    let mut current =
-        fetch_current_for_reader(context, caller, role, id, snippet, schedule, conn).await?;
-    let mut dictation_hidden = false;
-    if id == SettingId::DictationTerms {
-        let projected = project_dictation(current);
-        current = projected.current;
-        dictation_hidden = projected.hidden;
-    }
-    let (source, saved) = if dictation_hidden {
-        let visible = current
-            .value
-            .get("terms")
-            .and_then(Value::as_array)
-            .is_some_and(|terms| !terms.is_empty());
-        if visible {
-            ("stored".to_owned(), true)
-        } else {
-            ("default".to_owned(), false)
-        }
-    } else {
-        source_and_saved(
-            conn,
-            caller.owner_id,
-            id,
-            snippet,
-            schedule,
-            cloud_configured,
-        )
-        .await?
-    };
+    let evidence = setting_evidence(context, caller, role, id, snippet, schedule, conn).await?;
+    let current = evidence.current.clone();
+    let source = evidence.source.clone();
+    let saved = evidence.saved;
     let observation = observe(conn, caller, role, id, &current.value, &source, saved).await?;
     let selected = match (id, snippet, schedule) {
         (SettingId::Snippet, Some(object_id), _) => Some(json!({
@@ -2984,7 +3830,7 @@ async fn read_one(
         _ => None,
     };
     if id == SettingId::DictationTerms {
-        return render_terms(
+        let answer = render_terms(
             context,
             caller,
             role,
@@ -2993,7 +3839,8 @@ async fn read_one(
             requested_limit,
             None,
         )
-        .await;
+        .await?;
+        return finish_dictation_answer(conn, caller, role, &evidence, answer).await;
     }
     let (text_field, text) = match (id, snippet, schedule) {
         (SettingId::Snippet, Some(_), _) => (
@@ -3072,6 +3919,7 @@ async fn read_one(
         apply_manual_edit_flag(&mut answer, id, &current.value);
         let bytes = wire_len(&answer)?;
         if bytes > MAX_SETTINGS_PAGE_BYTES {
+            mark_setting_read_incomplete(conn, caller, id, snippet, schedule).await?;
             return Ok(too_large_response(
                 id,
                 role,
@@ -3080,6 +3928,24 @@ async fn read_one(
                 selected.unwrap_or(Value::Null),
                 bytes,
             ));
+        }
+        if complete {
+            attach_setting_proof(
+                conn,
+                caller,
+                role,
+                SettingTarget {
+                    id,
+                    snippet,
+                    schedule,
+                },
+                &evidence,
+                &mut answer,
+            )
+            .await?;
+        } else {
+            mark_setting_read_incomplete(conn, caller, id, snippet, schedule).await?;
+            answer["read_proof"] = Value::Null;
         }
         return Ok(answer);
     }
@@ -3094,6 +3960,7 @@ async fn read_one(
     apply_manual_edit_flag(&mut answer, id, &current.value);
     let bytes = wire_len(&answer)?;
     if bytes > MAX_SETTINGS_PAGE_BYTES {
+        mark_setting_read_incomplete(conn, caller, id, snippet, schedule).await?;
         return Ok(too_large_response(
             id,
             role,
@@ -3103,9 +3970,21 @@ async fn read_one(
             bytes,
         ));
     }
+    attach_setting_proof(
+        conn,
+        caller,
+        role,
+        SettingTarget {
+            id,
+            snippet,
+            schedule,
+        },
+        &evidence,
+        &mut answer,
+    )
+    .await?;
     Ok(answer)
 }
-
 fn validate_text_owner_args(
     id: SettingId,
     snippet: Option<Uuid>,
@@ -3148,8 +4027,8 @@ async fn resume_text(
     {
         return Err(refresh());
     }
-    let current =
-        fetch_current_for_reader(context, caller, &role, id, snippet, schedule, conn).await?;
+    let evidence = setting_evidence(context, caller, &role, id, snippet, schedule, conn).await?;
+    let current = evidence.current.clone();
     let restore = restore_generation(conn)
         .await
         .map_err(|error| match error {
@@ -3249,6 +4128,7 @@ async fn resume_text(
     apply_manual_edit_flag(&mut answer, id, &current.value);
     let bytes = wire_len(&answer)?;
     if bytes > MAX_SETTINGS_PAGE_BYTES {
+        mark_setting_read_incomplete(conn, caller, id, snippet, schedule).await?;
         return Ok(too_large_response(
             id,
             &role,
@@ -3257,6 +4137,24 @@ async fn resume_text(
             selected.unwrap_or(Value::Null),
             bytes,
         ));
+    }
+    if complete {
+        attach_setting_proof(
+            conn,
+            caller,
+            &role,
+            SettingTarget {
+                id,
+                snippet,
+                schedule,
+            },
+            &evidence,
+            &mut answer,
+        )
+        .await?;
+    } else {
+        mark_setting_read_incomplete(conn, caller, id, snippet, schedule).await?;
+        answer["read_proof"] = Value::Null;
     }
     Ok(answer)
 }
@@ -3303,35 +4201,19 @@ async fn resume_cursor(
                 return Err(refresh());
             }
             let role = current_role(conn, caller).await?;
-            let mut current =
-                fetch_current_for_reader(context, caller, &role, id, None, None, conn).await?;
-            let projected = project_dictation(current);
-            current = projected.current;
-            let (source, saved) = if projected.hidden {
-                let visible = current
-                    .value
-                    .get("terms")
-                    .and_then(Value::as_array)
-                    .is_some_and(|terms| !terms.is_empty());
-                if visible {
-                    ("stored".to_owned(), true)
-                } else {
-                    ("default".to_owned(), false)
-                }
-            } else {
-                source_and_saved(
-                    conn,
-                    caller.owner_id,
-                    id,
-                    None,
-                    None,
-                    context.cloud.is_some(),
-                )
-                .await?
-            };
-            let observation =
-                observe(conn, caller, &role, id, &current.value, &source, saved).await?;
-            render_terms(
+            let evidence = setting_evidence(context, caller, &role, id, None, None, conn).await?;
+            let current = evidence.current.clone();
+            let observation = observe(
+                conn,
+                caller,
+                &role,
+                id,
+                &current.value,
+                &evidence.source,
+                evidence.saved,
+            )
+            .await?;
+            let answer = render_terms(
                 context,
                 caller,
                 &role,
@@ -3340,9 +4222,11 @@ async fn resume_cursor(
                 limit,
                 Some(&state),
             )
-            .await
+            .await?;
+            finish_dictation_answer(conn, caller, &role, &evidence, answer).await
         }
         Continuation::Text(state) => resume_text(context, caller, selection, state, conn).await,
+        Continuation::PresetCatalog(_) | Continuation::PresetText(_) => Err(refresh()),
     }
 }
 

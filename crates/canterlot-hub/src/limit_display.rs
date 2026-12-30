@@ -246,6 +246,7 @@ pub async fn replace(
     owner_id: Uuid,
     update: LimitDisplayUpdate,
 ) -> Result<(), sqlx::Error> {
+    crate::conversations::lock_owner(conn, owner_id).await?;
     let keep_names = update.names.is_none();
     let display = LimitDisplay {
         view: update.view,

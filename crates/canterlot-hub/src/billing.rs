@@ -196,6 +196,7 @@ pub async fn replace_in_tx(
     provider: &str,
     pay_day: Option<i32>,
 ) -> Result<(), sqlx::Error> {
+    crate::conversations::lock_owner(conn, owner_id).await?;
     if !valid(provider, pay_day) {
         return Err(sqlx::Error::InvalidArgument(
             "invalid provider billing".into(),

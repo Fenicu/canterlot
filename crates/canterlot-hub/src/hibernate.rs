@@ -125,6 +125,7 @@ pub async fn replace_settings_in_tx(
     owner_id: Uuid,
     value: &HibernateSettings,
 ) -> Result<(), sqlx::Error> {
+    crate::conversations::lock_owner(conn, owner_id).await?;
     if let Some(minutes) = value.idle_minutes
         && !(1..=1440).contains(&minutes)
     {

@@ -539,6 +539,8 @@ pub enum ScheduleError {
     Conflict(&'static str),
     /// Отказ агентской карточке: сообщение для модели, экраны владельца его не видят.
     AgentRefused(String),
+    Expired,
+    StaleDependencies,
     Db(sqlx::Error),
 }
 impl fmt::Display for ScheduleError {
@@ -548,6 +550,8 @@ impl fmt::Display for ScheduleError {
             Self::StaleRevision => "stale_revision",
             Self::Invalid(reason) | Self::Conflict(reason) => reason,
             Self::AgentRefused(message) => message,
+            Self::Expired => "expired",
+            Self::StaleDependencies => "stale_dependencies",
             Self::Db(e) => return fmt::Debug::fmt(&crate::dberr::describe(e), f),
         })
     }
@@ -1049,6 +1053,68 @@ pub(crate) async fn validate_agent_go_intent_proposal(
     Ok(())
 }
 
+/// Перепроверка срока и Go-pin прямо перед мутацией агентской карточки,
+/// после всех ожиданий блокировок в записи расписания.
+async fn check_agent_request_for_write(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    request: Uuid,
+) -> Result<(), ScheduleError> {
+    if !crate::go_policy::request_permission_pin_valid_in_tx(&mut *conn, owner_id, request).await? {
+        return Err(ScheduleError::Invalid("go_permission_revoked"));
+    }
+    let basis: Option<sqlx::types::Json<Value>> = sqlx::query_scalar(
+        "select basis from settings_proposal_bases where request_id=$1 and owner_id=$2",
+    )
+    .bind(request)
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(sqlx::types::Json(basis)) = basis else {
+        return Err(ScheduleError::StaleDependencies);
+    };
+    if !crate::session_tools::settings_evidence::dependencies_live_match(&mut *conn, &basis).await?
+    {
+        let row: Option<(Uuid, Value)> = sqlx::query_as(
+            "select r.conversation_id,r.request_payload from requests r
+               join conversations c on c.id=r.conversation_id
+              where r.id=$1 and c.owner_id=$2",
+        )
+        .bind(request)
+        .bind(owner_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+        let mut blocked = false;
+        if let Some((conversation, payload)) = row
+            && let Some(target_value) = payload.get("after").and_then(|after| after.get("target"))
+            && let Ok(target) = serde_json::from_value::<ScheduleTarget>(target_value.clone())
+        {
+            blocked = crate::session_tools::owner_settings::schedule_target_currently_blocked(
+                &mut *conn,
+                owner_id,
+                conversation,
+                &target,
+            )
+            .await?;
+        }
+        return Err(if blocked {
+            ScheduleError::Invalid("target_blocked")
+        } else {
+            ScheduleError::StaleDependencies
+        });
+    }
+    let expired: bool = sqlx::query_scalar(
+        "select coalesce((select expires_at <= clock_timestamp() from requests where id=$1), false)",
+    )
+    .bind(request)
+    .fetch_one(&mut *conn)
+    .await?;
+    if expired {
+        return Err(ScheduleError::Expired);
+    }
+    Ok(())
+}
+
 pub(crate) struct NewScheduleWrite {
     pub request: NewSchedule,
     pub timezone: String,
@@ -1133,6 +1199,9 @@ pub(crate) async fn create_in_tx_with_go_intent(
         }
     }
     let memory_domain = domain_of_target(&mut *conn, owner_id, &req.target).await?;
+    if let Some((_, request)) = agent {
+        check_agent_request_for_write(&mut *conn, owner_id, request).await?;
+    }
     let (agent_origin, agent_harness, agent_mode, agent_machine) =
         match agent.map(|(context, _)| context) {
             Some(context) => (
@@ -1580,6 +1649,7 @@ pub(crate) async fn update_in_tx_with_go_intent(
         if choice.is_none() {
             validate_agent_go_intent(conn, owner_id, &schedule.target, &effective_intent).await?;
         }
+        check_agent_request_for_write(&mut *conn, owner_id, request).await?;
     }
     let (intent_col, account_col) = effective_intent.columns();
     let go_intent_col = intent_col.map(str::to_owned);
