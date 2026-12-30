@@ -23,6 +23,7 @@ use uuid::Uuid;
 const MAX_MISSING_HARNESSES: usize = 8;
 const MAX_MISSING_NAME_CHARS: usize = 64;
 const MAX_MISSING_ERROR_CHARS: usize = 1000;
+const DUPLICATE_HARNESS_ERROR: &str = "duplicate_harness";
 
 /// CLI, обещанный образом контейнера и не установленный на машине.
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
@@ -376,6 +377,14 @@ pub async fn apply_report_with_origin(
         && !registry.report_link_is_current(machine_id, *link)
     {
         return Ok((Vec::new(), false, Vec::new(), None, Vec::new()));
+    }
+    let mut seen_harnesses = HashSet::with_capacity(report.harnesses.len());
+    if !report
+        .harnesses
+        .iter()
+        .all(|harness| seen_harnesses.insert(harness.harness.as_str()))
+    {
+        return Err(sqlx::Error::Protocol(DUPLICATE_HARNESS_ERROR.to_owned()));
     }
     let now = Utc::now();
     let mut previous_declared_accounts: Vec<String> = Vec::new();
