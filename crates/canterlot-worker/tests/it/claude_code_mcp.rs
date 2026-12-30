@@ -138,6 +138,32 @@ async fn quiet(broker: &mut Broker) -> bool {
         .is_err()
 }
 
+fn assert_machine_diagnostics_tools(tools: &[Value], provider: &str) {
+    for name in ["machine_diagnostics", "machine_config_preflight"] {
+        let matching: Vec<&Value> = tools.iter().filter(|tool| tool["name"] == name).collect();
+        assert_eq!(matching.len(), 1, "{provider}: {name}");
+        assert_eq!(
+            matching[0]["annotations"],
+            json!({"readOnlyHint": true}),
+            "{provider}: {name}"
+        );
+    }
+    let side = canterlot_worker::adapter::canterlot_mcp::mcp::handle_rpc_with_provider(
+        &json!({"jsonrpc":"2.0","id":9,"method":"tools/list"}),
+        canterlot_worker::adapter::canterlot_mcp::ToolSet::Side,
+        provider,
+    );
+    let side_text = side.as_reply().expect("side tools/list")["result"]["tools"].to_string();
+    assert!(
+        !side_text.contains("machine_diagnostics"),
+        "{provider}: {side_text}"
+    );
+    assert!(
+        !side_text.contains("machine_config_preflight"),
+        "{provider}: {side_text}"
+    );
+}
+
 #[test]
 fn initialize_echoes_protocol_and_lists_approve_and_limits_tools() {
     let msg = json!({"jsonrpc":"2.0","id":0,"method":"initialize","params":{"protocolVersion":"2025-11-25"}});
@@ -158,11 +184,12 @@ fn initialize_echoes_protocol_and_lists_approve_and_limits_tools() {
         .as_array()
         .expect("tools array")
         .clone();
-    assert_eq!(tools.len(), 51);
+    assert_eq!(tools.len(), 53);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
+    assert_machine_diagnostics_tools(&tools, "claude");
     assert!(names.contains(&"approve"), "{names:?}");
     assert!(names.contains(&"canterlot_limits"), "{names:?}");
     assert!(names.contains(&"plan_archive"), "{names:?}");
@@ -307,6 +334,8 @@ fn approve_is_only_a_prompt_handler_not_invited_for_direct_use() {
     );
     let list = mcp::handle_rpc(&json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}));
     let tools = list.as_reply().unwrap()["result"]["tools"].clone();
+    assert_eq!(tools.as_array().unwrap().len(), 53);
+    assert_machine_diagnostics_tools(tools.as_array().unwrap(), "claude");
     let approve = tools
         .as_array()
         .unwrap()
