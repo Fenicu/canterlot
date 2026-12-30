@@ -5,14 +5,17 @@
 //! в карточке и в ответе `settings.read` — JSON-объект ровно той формы, которую принимает
 //! `settings.propose` в `after`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{LazyLock, Mutex};
 
-use chrono::Utc;
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
+
+use super::{Caller, ToolContext, ToolError, ToolErrorCode, access, parse_arguments};
 
 use crate::{
     billing,
@@ -1056,6 +1059,2432 @@ async fn apply_schedule(
                 }
                 Err(error) => Ok(Applied::Invalid(schedule_refusal(error))),
             }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Ограниченное чтение настроек: опись по роли, происхождение значений, страницы списков
+// и непрерывных текстов. Курсоры живут в памяти процесса и привязаны к живому читателю,
+// предмету, видимому срезу и правам; после смены прав или видимых данных курсор
+// отклоняется с refresh_selection.
+
+pub(crate) const DEFAULT_SETTINGS_PAGE: usize = 20;
+pub(crate) const MAX_SETTINGS_PAGE: usize = 50;
+pub(crate) const MAX_SETTINGS_PAGE_BYTES: usize = 32 * 1024;
+const CONTINUATION_TTL: TimeDelta = TimeDelta::hours(24);
+const MAX_CONTINUATIONS: usize = 4096;
+const TEXT_CONTENT_JSON_BUDGET: usize = 4_000;
+const MAX_AGENT_CALL_BYTES: usize = canterlot_proto::limits::MAX_AGENT_CALL_BYTES;
+
+/// Права и область читателя, выведенные из живой строки разговора, а не из аргументов.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RoleProjection {
+    pub(crate) can_propose: bool,
+    pub(crate) delegated: bool,
+    pub(crate) mode: String,
+    pub(crate) domain: Option<String>,
+    pub(crate) workdir: String,
+    pub(crate) harness: String,
+}
+
+impl RoleProjection {
+    pub(crate) fn actions(&self) -> Value {
+        if self.can_propose {
+            json!(["read", "propose"])
+        } else {
+            json!(["read"])
+        }
+    }
+
+    pub(crate) fn rights_fingerprint(&self, owner: Uuid, conversation: Uuid) -> String {
+        format!(
+            "{owner}:{conversation}:{}:{}:{}:{}:{}:{}",
+            self.can_propose,
+            self.delegated,
+            self.mode,
+            self.harness,
+            self.workdir,
+            self.domain.as_deref().unwrap_or("")
+        )
+    }
+}
+
+type RoleRow = (String, String, Option<String>, Option<String>, bool, String);
+
+pub(crate) async fn current_role(
+    conn: &mut PgConnection,
+    caller: &Caller,
+) -> Result<RoleProjection, ToolError> {
+    let row: Option<RoleRow> = sqlx::query_as(
+        "select harness,permission_mode,pending_settings->>'permission_mode',
+                memory_domain,parent_conversation_id is not null or spawn_depth > 0,
+                workdir
+           from conversations where id=$1 and owner_id=$2 and trashed_at is null",
+    )
+    .bind(caller.conversation_id)
+    .bind(caller.owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((harness, permission_mode, pending, domain, delegated, workdir)) = row else {
+        return Err(ToolError::new(ToolErrorCode::SessionNotFound));
+    };
+    let mode =
+        crate::session_tools::spawn::parent_mode(&permission_mode, pending.as_deref()).to_owned();
+    let can_propose = !delegated && matches!(mode.as_str(), "ask" | "bypass" | "owner");
+    Ok(RoleProjection {
+        can_propose,
+        delegated,
+        mode,
+        domain,
+        workdir,
+        harness,
+    })
+}
+
+struct SettingMeta {
+    id: &'static str,
+    title: &'static str,
+    description: &'static str,
+    family: &'static str,
+    family_title: &'static str,
+    scope: &'static str,
+    effect: &'static str,
+}
+
+fn meta(id: SettingId) -> SettingMeta {
+    let (description, family, family_title, scope, effect) = match id {
+        SettingId::ProviderBilling => (
+            "Дни оплаты подписок по провайдерам",
+            "billing",
+            "Оплата подписок",
+            "owner",
+            "saved_on_hub",
+        ),
+        SettingId::LimitDisplay => (
+            "Вид, порядок, скрытые подписки и подписи главного экрана",
+            "limits",
+            "Лимиты",
+            "owner",
+            "saved_on_hub",
+        ),
+        SettingId::LimitThresholds => (
+            "Пороги окраски остатка лимитов",
+            "limits",
+            "Лимиты",
+            "owner",
+            "saved_on_hub",
+        ),
+        SettingId::OwnerReserve => (
+            "Недельный резерв остатка владельца",
+            "limits",
+            "Лимиты",
+            "owner",
+            "saved_on_hub",
+        ),
+        SettingId::Hibernate => (
+            "Усыпление простаивающих сессий",
+            "automation",
+            "Автоматизация",
+            "owner",
+            "next_use",
+        ),
+        SettingId::PromptSuggestions => (
+            "Подсказки следующего сообщения Claude",
+            "automation",
+            "Автоматизация",
+            "owner",
+            "next_use",
+        ),
+        SettingId::AgentReminders => (
+            "Напоминания агенту о плане и списке дел",
+            "automation",
+            "Автоматизация",
+            "owner",
+            "next_use",
+        ),
+        SettingId::ClaudeAutoMemory => (
+            "Встроенная память Claude Code",
+            "automation",
+            "Автоматизация",
+            "owner",
+            "next_start",
+        ),
+        SettingId::DictationTerms => (
+            "Словарь замен терминов диктовки",
+            "text",
+            "Тексты",
+            "owner",
+            "saved_on_hub",
+        ),
+        SettingId::Snippet => (
+            "Заготовка сообщения",
+            "text",
+            "Тексты",
+            "owner_scope",
+            "saved_on_hub",
+        ),
+        SettingId::Schedule => (
+            "Расписание",
+            "schedule",
+            "Расписания",
+            "owner_memory_domain",
+            "saved_on_hub",
+        ),
+        SettingId::CloudBudget => (
+            "Месячный бюджет облака и автоматический режим",
+            "cloud",
+            "Облако",
+            "installation",
+            "saved_on_hub",
+        ),
+        SettingId::CloudBlock => (
+            "Снятие блокировки облака у провайдера",
+            "cloud",
+            "Облако",
+            "installation",
+            "provider_state",
+        ),
+    };
+    SettingMeta {
+        id: id.as_str(),
+        title: id.title(),
+        description,
+        family,
+        family_title,
+        scope,
+        effect,
+    }
+}
+
+fn catalog_entries(role: &RoleProjection) -> Vec<Value> {
+    let actions = role.actions();
+    SettingId::ALL
+        .iter()
+        .map(|&id| {
+            let meta = meta(id);
+            json!({
+                "id": meta.id,
+                "title": meta.title,
+                "description": meta.description,
+                "family": meta.family,
+                "family_title": meta.family_title,
+                "scope": meta.scope,
+                "effect": meta.effect,
+                "actions": actions.clone(),
+            })
+        })
+        .collect()
+}
+
+fn catalog_families() -> Value {
+    json!({
+        "billing": "Оплата подписок",
+        "limits": "Лимиты",
+        "automation": "Автоматизация",
+        "text": "Тексты",
+        "schedule": "Расписания",
+        "cloud": "Облако",
+    })
+}
+
+fn catalog_references(role: &RoleProjection) -> Value {
+    let actions = role.actions();
+    let can_propose = role.can_propose;
+    let item = |id: &str,
+                title: &str,
+                read_tool: &str,
+                read_rpc: &str,
+                propose: Option<(&str, &str)>,
+                note: &str| {
+        let mut entry = json!({
+            "id": id,
+            "title": title,
+            "read_tool": read_tool,
+            "read_rpc": read_rpc,
+            "actions": actions.clone(),
+            "note": note,
+        });
+        if can_propose && let Some((propose_rpc, propose_tool)) = propose {
+            entry["propose_rpc"] = json!(propose_rpc);
+            entry["propose_tool"] = json!(propose_tool);
+        }
+        if !can_propose {
+            entry["actions"] = json!(["read"]);
+        }
+        entry
+    };
+    json!([
+        item(
+            "routing_policy",
+            "Политика маршрутизации",
+            "canterlot_routing_policy",
+            "settings.routing",
+            Some(("settings.propose_routing", "settings_propose_routing")),
+            "Весь аккаунт; недоступные пути скрыты."
+        ),
+        item(
+            "spawn_whitelist",
+            "Список делегирования",
+            "canterlot_spawn_whitelist",
+            "settings.whitelist",
+            Some(("settings.propose_whitelist", "settings_propose_whitelist")),
+            "Весь аккаунт; страницы записей."
+        ),
+        item(
+            "instruction_presets",
+            "Пользовательские пресеты инструкций",
+            "canterlot_presets_list",
+            "presets.list",
+            Some(("settings.propose_preset", "settings_propose_preset")),
+            "Пользовательский пресет; встроенные только для чтения."
+        ),
+        item(
+            "opencode_catalog",
+            "Модели OpenCode",
+            "canterlot_opencode_catalog",
+            "settings.opencode",
+            Some(("settings.propose_opencode", "settings_propose_opencode")),
+            "Каталог машины; счётчики только по видимым строкам, без входа и операций Go."
+        ),
+    ])
+}
+
+fn catalog_exclusions() -> Value {
+    json!([
+        {"id": "prompt_suggestion_consent", "title": "Личное согласие на подсказки Pi, Codex и OpenCode", "reason": "Личное согласие CLI; только владелец в PWA."},
+        {"id": "continuation_settings", "title": "Продолжение после временной ошибки API", "reason": "Только владелец в PWA."},
+        {"id": "limit_sources", "title": "Источники лимитов", "reason": "Правила источников и пар — только владелец в PWA."},
+        {"id": "go_profiles", "title": "Профили и выбор Go", "reason": "Отдельные поверхности; новых операций чтения и записи нет."},
+        {"id": "device_login", "title": "Устройство, вход и ключи", "reason": "Только владелец в PWA; секреты и вход не читаются."},
+        {"id": "local_preferences", "title": "Внешний вид, Enter и рассуждения", "reason": "Хранятся в браузере на устройстве, не на хабе."},
+        {"id": "machine_app", "title": "Машины, установка, обновления и история лимитов", "reason": "Собственные разделы вне каталога."}
+    ])
+}
+
+fn schedule_form_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Форма предложения расписания агентом: новая сессия по маршруту или отчёт из видимой сессии.",
+        "properties": {
+            "name": {"type": "string", "minLength": 1, "maxLength": 200},
+            "enabled": {"type": "boolean", "default": true},
+            "cron": {"type": "string", "minLength": 1},
+            "timezone": {"type": ["string", "null"]},
+            "target": {
+                "oneOf": [
+                    {
+                        "type": "object",
+                        "description": "Новая сессия: машина, каталог, маршрут и явный режим ask или read_only.",
+                        "properties": {
+                            "kind": {"type": "string", "const": "new_session"},
+                            "machine_id": {"type": "string", "format": "uuid"},
+                            "workdir": {"type": "string", "description": "Каталог внутри разрешённых корней машины."},
+                            "route": {
+                                "type": "object",
+                                "properties": {
+                                    "task_type": {"type": "string"},
+                                    "level": {"type": "string", "enum": ["low", "medium", "high", "xhigh"]}
+                                },
+                                "required": ["task_type"],
+                                "additionalProperties": false
+                            },
+                            "permission_mode": {"type": "string", "enum": ["ask", "read_only"]},
+                            "preset": {"type": "string"},
+                            "group_id": {"type": "string"}
+                        },
+                        "required": ["kind", "machine_id", "workdir", "route", "permission_mode"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "description": "Отчёт из сессии: видимый разговор своего домена памяти.",
+                        "properties": {
+                            "kind": {"type": "string", "const": "session_report"},
+                            "conversation_id": {"type": "string", "format": "uuid"}
+                        },
+                        "required": ["kind", "conversation_id"],
+                        "additionalProperties": false
+                    }
+                ]
+            },
+            "prompt": {"type": "string", "minLength": 1, "maxLength": 262144},
+            "precheck": {"type": "null", "description": "Личная предпроверка владельца: форма агента оставляет поле пустым."},
+            "precheck_timeout_seconds": {"type": "integer", "minimum": 1, "maximum": 300, "default": 60},
+            "catch_up_minutes": {"type": "integer", "minimum": 0, "maximum": 1440, "default": 30},
+            "overlap": {"type": "string", "enum": ["skip", "allow"], "default": "skip"},
+            "title_template": {"type": "string", "minLength": 1, "maxLength": 800, "default": "{name} · {date}"},
+            "go_intent": {
+                "anyOf": [
+                    {
+                        "type": "object",
+                        "properties": {
+                            "kind": {"type": "string", "const": "explicit"},
+                            "account": {"type": "string"}
+                        },
+                        "required": ["kind", "account"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "properties": {"kind": {"type": "string", "const": "auto"}},
+                        "required": ["kind"],
+                        "additionalProperties": false
+                    },
+                    {
+                        "type": "object",
+                        "properties": {"kind": {"type": "string", "const": "native_auto"}},
+                        "required": ["kind"],
+                        "additionalProperties": false
+                    },
+                    {"type": "null"}
+                ]
+            }
+        },
+        "required": ["name", "enabled", "cron", "target", "prompt"],
+        "additionalProperties": false
+    })
+}
+
+fn schedule_display_schema() -> Value {
+    json!({
+        "type": "object",
+        "description": "Значение расписания при чтении; поля machine_name, workdir, next_fires, parent_title, group_name и go_account заполняет хаб.",
+        "properties": {
+            "name": {"type": "string"},
+            "enabled": {"type": "boolean"},
+            "cron": {"type": "string"},
+            "timezone": {"type": ["string", "null"]},
+            "target": {
+                "type": "object",
+                "properties": {
+                    "kind": {"type": "string", "enum": ["new_session", "existing_session", "session_report"]},
+                    "machine_id": {"type": "string"},
+                    "workdir": {"type": "string"},
+                    "route": {"type": "object"},
+                    "executor": {"type": "object"},
+                    "preset": {"type": "string"},
+                    "permission_mode": {"type": "string"},
+                    "group_id": {"type": "string"},
+                    "conversation_id": {"type": "string"}
+                },
+                "required": ["kind"],
+                "additionalProperties": false
+            },
+            "prompt": {"type": "string"},
+            "precheck_timeout_seconds": {"type": "integer"},
+            "catch_up_minutes": {"type": "integer"},
+            "overlap": {"type": "string", "enum": ["skip", "allow"]},
+            "title_template": {"type": "string"},
+            "go_intent": {"type": ["object", "null"]},
+            "go_account": {"type": ["string", "null"]},
+            "machine_name": {"type": ["string", "null"]},
+            "workdir": {"type": ["string", "null"]},
+            "next_fires": {"type": "array", "items": {"type": "string"}},
+            "parent_title": {"type": ["string", "null"]},
+            "group_name": {"type": ["string", "null"]}
+        },
+        "required": ["name", "cron", "target", "prompt"],
+        "additionalProperties": false
+    })
+}
+
+fn display_schema(id: SettingId) -> Value {
+    match id {
+        SettingId::Schedule => schedule_display_schema(),
+        _ => schema(id),
+    }
+}
+
+fn schema(id: SettingId) -> Value {
+    match id {
+        SettingId::ProviderBilling => {
+            let mut properties = Map::new();
+            let mut required = Vec::new();
+            for (provider, _) in crate::billing::PROVIDERS {
+                properties.insert(
+                    provider.to_owned(),
+                    json!({
+                        "type": ["integer", "null"],
+                        "minimum": 1,
+                        "maximum": 31,
+                        "description": "День месяца 1..31 или null — очистить",
+                    }),
+                );
+                required.push(json!(provider));
+            }
+            json!({
+                "type": "object",
+                "description": "Дни оплаты всех провайдеров; отсутствующее поле не стирает день.",
+                "properties": properties,
+                "required": required,
+                "additionalProperties": false,
+            })
+        }
+        SettingId::LimitDisplay => json!({
+            "type": "object",
+            "description": "Полное представление главного экрана.",
+            "properties": {
+                "view": {"type": "string", "enum": ["icons", "line", "cards", "hidden"]},
+                "order": {"type": "array", "items": {"type": "string"}},
+                "hidden": {"type": "array", "items": {"type": "string"}},
+                "notes": {
+                    "type": "object",
+                    "properties": {
+                        "payment": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "days": {"type": "integer", "minimum": 1, "maximum": 31}}, "required": ["enabled", "days"], "additionalProperties": false},
+                        "login": {"type": "object", "properties": {"enabled": {"type": "boolean"}, "days": {"type": "integer", "minimum": 1, "maximum": 30}}, "required": ["enabled", "days"], "additionalProperties": false},
+                        "credits": {"type": "object", "properties": {"enabled": {"type": "boolean"}}, "required": ["enabled"], "additionalProperties": false}
+                    },
+                    "required": ["payment", "login", "credits"],
+                    "additionalProperties": false
+                },
+                "names": {"type": "object", "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 40}, "description": "Свои названия подписок; {} убирает все."}
+            },
+            "required": ["view", "order", "hidden", "notes", "names"],
+            "additionalProperties": false,
+        }),
+        SettingId::LimitThresholds => json!({
+            "type": "object",
+            "description": "Пороги остатка в процентах; красный не выше жёлтого.",
+            "properties": {
+                "warn_remaining_pct": {"type": "integer", "minimum": 0, "maximum": 99},
+                "danger_remaining_pct": {"type": "integer", "minimum": 0, "maximum": 99},
+            },
+            "required": ["warn_remaining_pct", "danger_remaining_pct"],
+            "additionalProperties": false,
+        }),
+        SettingId::OwnerReserve => json!({
+            "type": "object",
+            "description": "Недельный резерв остатка в процентах.",
+            "properties": {"reserve_remaining_pct": {"type": "integer", "minimum": 0, "maximum": 99}},
+            "required": ["reserve_remaining_pct"],
+            "additionalProperties": false,
+        }),
+        SettingId::Hibernate => json!({
+            "type": "object",
+            "description": "Минуты простоя до усыпления или null — выключено.",
+            "properties": {"idle_minutes": {"anyOf": [{"type": "integer", "enum": [15, 30, 60, 120, 240]}, {"type": "null"}]}},
+            "required": ["idle_minutes"],
+            "additionalProperties": false,
+        }),
+        SettingId::PromptSuggestions => json!({
+            "type": "object",
+            "properties": {"enabled": {"type": "boolean"}},
+            "required": ["enabled"],
+            "additionalProperties": false,
+        }),
+        SettingId::AgentReminders => json!({
+            "type": "object",
+            "properties": {
+                "plan_enabled": {"type": "boolean"},
+                "todo_enabled": {"type": "boolean"},
+            },
+            "required": ["plan_enabled", "todo_enabled"],
+            "additionalProperties": false,
+        }),
+        SettingId::ClaudeAutoMemory => json!({
+            "type": "object",
+            "properties": {"claude_auto_memory": {"type": "string", "enum": ["on", "off"]}},
+            "required": ["claude_auto_memory"],
+            "additionalProperties": false,
+        }),
+        SettingId::DictationTerms => json!({
+            "type": "object",
+            "description": "Полный список замен; до 200 пар, каждая до 100 знаков.",
+            "properties": {
+                "terms": {
+                    "type": "array",
+                    "maxItems": 200,
+                    "items": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": {"type": "string", "minLength": 1, "maxLength": 100},
+                            "replacement": {"type": "string", "minLength": 1, "maxLength": 100},
+                        },
+                        "required": ["pattern", "replacement"],
+                        "additionalProperties": false,
+                    },
+                },
+            },
+            "required": ["terms"],
+            "additionalProperties": false,
+        }),
+        SettingId::Snippet => json!({
+            "type": "object",
+            "description": "Заготовка сообщения; тело — одна целая замена.",
+            "properties": {
+                "title": {"type": "string", "minLength": 1, "maxLength": 80},
+                "body": {"type": "string", "minLength": 1, "maxLength": 262144},
+            },
+            "required": ["title", "body"],
+            "additionalProperties": false,
+        }),
+        SettingId::Schedule => schedule_form_schema(),
+        SettingId::CloudBudget => json!({
+            "type": "object",
+            "description": "Месячный бюджет в копейках и автоматический режим.",
+            "properties": {
+                "monthly_budget_kopecks": {"type": "integer", "minimum": 0, "maximum": MAX_BUDGET_KOPECKS},
+                "auto_mode": {"type": "boolean"},
+                "spent_kopecks": {"type": "integer", "minimum": 0},
+            },
+            "required": ["monthly_budget_kopecks", "auto_mode"],
+            "additionalProperties": false,
+        }),
+        SettingId::CloudBlock => json!({
+            "type": "null",
+            "description": "Единственное значение null снимает существующий блок провайдера.",
+        }),
+    }
+}
+
+fn options(id: SettingId) -> Value {
+    match id {
+        SettingId::ProviderBilling => {
+            json!({"variants": {"pay_day": {"minimum": 1, "maximum": 31, "clear": "null"}}, "units": {"pay_day": "day_of_month"}, "resets": ["null clears the selected provider's day"], "examples": [{"claude": 5, "codex": null, "opencode": null, "kimi": null}]})
+        }
+        SettingId::LimitDisplay => {
+            json!({"variants": {"view": ["icons", "line", "cards", "hidden"]}, "units": {"notes.payment.days": "days", "notes.login.days": "days"}, "resets": ["names: {} clears own subscription names"], "examples": [{"view": "icons", "order": ["claude"], "hidden": [], "notes": {"payment": {"enabled": true, "days": 3}, "login": {"enabled": true, "days": 7}, "credits": {"enabled": false}}, "names": {}}]})
+        }
+        SettingId::LimitThresholds => {
+            json!({"variants": {"warn_remaining_pct": "0..99", "danger_remaining_pct": "0..99"}, "units": {"warn_remaining_pct": "percent_remaining", "danger_remaining_pct": "percent_remaining"}, "resets": ["direct owner reset clears the shared limit row"], "examples": [{"warn_remaining_pct": 20, "danger_remaining_pct": 5}]})
+        }
+        SettingId::OwnerReserve => {
+            json!({"variants": {"reserve_remaining_pct": "0..99"}, "units": {"reserve_remaining_pct": "percent_remaining"}, "resets": ["direct owner reset clears the shared limit row"], "examples": [{"reserve_remaining_pct": 30}]})
+        }
+        SettingId::Hibernate => {
+            json!({"variants": {"idle_minutes": [null, 15, 30, 60, 120, 240]}, "units": {"idle_minutes": "minutes"}, "resets": ["null turns hibernation off"], "examples": [{"idle_minutes": 60}]})
+        }
+        SettingId::PromptSuggestions => {
+            json!({"variants": {"enabled": [true, false]}, "units": {}, "resets": [], "examples": [{"enabled": true}]})
+        }
+        SettingId::AgentReminders => {
+            json!({"variants": {"plan_enabled": [true, false], "todo_enabled": [true, false]}, "units": {}, "resets": [], "examples": [{"plan_enabled": true, "todo_enabled": true}]})
+        }
+        SettingId::ClaudeAutoMemory => {
+            json!({"variants": {"claude_auto_memory": ["on", "off"]}, "units": {}, "resets": [], "examples": [{"claude_auto_memory": "off"}]})
+        }
+        SettingId::DictationTerms => {
+            json!({"variants": {}, "units": {"terms[].pattern": "characters", "terms[].replacement": "characters"}, "resets": ["terms: [] clears the dictionary"], "examples": [{"terms": [{"pattern": "термин", "replacement": "term"}]}]})
+        }
+        SettingId::Snippet => {
+            json!({"variants": {}, "units": {"title": "characters", "body": "bytes_utf8"}, "resets": [], "examples": [{"title": "Заметка", "body": "Текст заготовки"}]})
+        }
+        SettingId::Schedule => {
+            json!({"variants": {"enabled": [true, false], "overlap": ["skip", "allow"], "target.permission_mode": ["ask", "read_only"], "go_intent": ["explicit", "auto", "native_auto", null]}, "units": {"prompt": "bytes_utf8", "precheck_timeout_seconds": "seconds", "catch_up_minutes": "minutes"}, "resets": ["go_intent: null clears the named choice", "enabled: false pauses future runs"], "examples": [{"name": "Синтетическая проверка", "enabled": true, "cron": "0 3 * * *", "timezone": "UTC", "target": {"kind": "new_session", "machine_id": "00000000-0000-0000-0000-000000000001", "workdir": "/srv/project", "route": {"task_type": "bugfix"}, "permission_mode": "ask"}, "prompt": "Текст задания", "precheck": null, "precheck_timeout_seconds": 60, "catch_up_minutes": 30, "overlap": "skip", "title_template": "{name} · {date}"}]})
+        }
+        SettingId::CloudBudget => {
+            json!({"variants": {"auto_mode": [true, false]}, "units": {"monthly_budget_kopecks": "kopecks", "spent_kopecks": "kopecks"}, "resets": [], "examples": [{"monthly_budget_kopecks": 100000, "auto_mode": false}]})
+        }
+        SettingId::CloudBlock => {
+            json!({"variants": {}, "units": {}, "resets": ["null clears the provider block"], "examples": [null]})
+        }
+    }
+}
+
+fn detail_base(id: SettingId, role: &RoleProjection) -> Value {
+    let meta = meta(id);
+    let options = options(id);
+    json!({
+        "setting": meta.id,
+        "title": meta.title,
+        "description": meta.description,
+        "family": meta.family,
+        "family_title": meta.family_title,
+        "scope": meta.scope,
+        "effect": meta.effect,
+        "actions": role.actions(),
+        "form_version": 1,
+        "schema": schema(id),
+        "display_schema": display_schema(id),
+        "variants": options["variants"].clone(),
+        "units": options["units"].clone(),
+        "resets": options["resets"].clone(),
+        "examples": options["examples"].clone(),
+    })
+}
+
+#[derive(Clone)]
+pub(crate) struct NamedListState {
+    pub(crate) owner_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) key: String,
+    pub(crate) rights_fingerprint: String,
+    pub(crate) fingerprint: String,
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
+    pub(crate) expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct ListState {
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    setting: SettingId,
+    domain: Option<String>,
+    rights_fingerprint: String,
+    fingerprint: String,
+    offset: usize,
+    limit: usize,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+struct TextState {
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    setting: SettingId,
+    object_id: Uuid,
+    field: String,
+    part: usize,
+    offset: usize,
+    total_parts: usize,
+    total_bytes: usize,
+    revision: i64,
+    content_hash: String,
+    domain: Option<String>,
+    rights_fingerprint: String,
+    restore_generation: Uuid,
+    expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+enum Continuation {
+    List(ListState),
+    NamedList(NamedListState),
+    Text(TextState),
+}
+
+impl Continuation {
+    fn expires_at(&self) -> DateTime<Utc> {
+        match self {
+            Self::List(state) => state.expires_at,
+            Self::NamedList(state) => state.expires_at,
+            Self::Text(state) => state.expires_at,
+        }
+    }
+}
+
+static CONTINUATIONS: LazyLock<Mutex<HashMap<String, Continuation>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn random_token() -> String {
+    let mut bytes = [0_u8; 16];
+    getrandom::fill(&mut bytes).expect("OS random source");
+    let mut out = String::with_capacity(32);
+    for byte in bytes {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn expiry() -> DateTime<Utc> {
+    Utc::now() + CONTINUATION_TTL
+}
+
+fn store_continuation(state: Continuation) -> String {
+    let token = random_token();
+    let mut map = CONTINUATIONS.lock().expect("settings continuation lock");
+    let now = Utc::now();
+    map.retain(|_, item| item.expires_at() > now);
+    while map.len() >= MAX_CONTINUATIONS {
+        let Some(oldest) = map
+            .iter()
+            .min_by_key(|(_, item)| item.expires_at())
+            .map(|(token, _)| token.clone())
+        else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+    map.insert(token.clone(), state);
+    token
+}
+
+fn load_continuation(token: &str) -> Option<Continuation> {
+    let map = CONTINUATIONS.lock().expect("settings continuation lock");
+    let now = Utc::now();
+    map.get(token)
+        .filter(|item| item.expires_at() > now)
+        .cloned()
+}
+
+pub(crate) fn make_named_list_cursor(state: NamedListState) -> String {
+    store_continuation(Continuation::NamedList(state))
+}
+
+pub(crate) fn load_named_list_cursor(token: &str) -> Option<NamedListState> {
+    match load_continuation(token)? {
+        Continuation::NamedList(state) => Some(state),
+        _ => None,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+pub(crate) fn items_fingerprint(items: &[Value]) -> String {
+    let mut bytes = Vec::new();
+    for item in items {
+        bytes.extend_from_slice(item.to_string().as_bytes());
+        bytes.push(0);
+    }
+    sha256_hex(&bytes)
+}
+
+pub(crate) fn text_is_scanner_hidden(text: &str) -> bool {
+    // UUID — идентификатор, а не текст: сканер может принять его за токен.
+    Uuid::parse_str(text).is_err() && crate::memory::secrets::scan(text).is_some()
+}
+
+fn invalid(message: impl Into<String>) -> ToolError {
+    ToolError::with_message(ToolErrorCode::InvalidArguments, message)
+}
+
+fn not_found() -> ToolError {
+    invalid("not_found")
+}
+
+fn refresh() -> ToolError {
+    invalid("refresh_selection: read the setting again")
+}
+
+#[derive(Clone)]
+struct Observation {
+    saved: Value,
+    effective: Value,
+    source: String,
+    default_name: Option<&'static str>,
+    basis: String,
+    effective_basis: String,
+    observed_at: DateTime<Utc>,
+}
+
+impl Observation {
+    fn time_text(&self) -> String {
+        self.observed_at
+            .to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
+    }
+
+    fn provenance(&self, scope: &str) -> Value {
+        json!({
+            "source": self.source,
+            "saved": !self.saved.is_null(),
+            "defaulted": self.saved.is_null() && self.source == "default",
+            "scope": scope,
+            "observed_at": self.time_text(),
+            "basis": self.basis,
+            "default_name": self.default_name,
+            "effective_basis": self.effective_basis,
+        })
+    }
+}
+
+fn default_name(id: SettingId) -> Option<&'static str> {
+    match id {
+        SettingId::ProviderBilling => Some("all_days_unset"),
+        SettingId::LimitDisplay => Some("owner_display_defaults"),
+        SettingId::LimitThresholds => Some("hub_limit_thresholds_default"),
+        SettingId::OwnerReserve => Some("hub_weekly_reserve_default"),
+        SettingId::Hibernate => Some("default_idle_minutes_60"),
+        SettingId::PromptSuggestions => Some("default_enabled_true"),
+        SettingId::AgentReminders => Some("default_plan_and_todo_enabled"),
+        SettingId::ClaudeAutoMemory => Some("default_on"),
+        SettingId::DictationTerms => Some("empty_dictionary"),
+        SettingId::CloudBlock => Some("no_provider_block"),
+        SettingId::CloudBudget => Some("singleton_defaults"),
+        SettingId::Snippet | SettingId::Schedule => None,
+    }
+}
+
+async fn observed_at(conn: &mut PgConnection) -> Result<DateTime<Utc>, sqlx::Error> {
+    sqlx::query_scalar("select transaction_timestamp()")
+        .fetch_one(&mut *conn)
+        .await
+}
+
+fn observation(
+    observed_at: DateTime<Utc>,
+    source: &str,
+    saved: bool,
+    owner_value: &Value,
+    effective: Value,
+    id: SettingId,
+    effective_basis: String,
+) -> Observation {
+    let saved_value = if saved {
+        owner_value.clone()
+    } else {
+        Value::Null
+    };
+    let name = if !saved && source == "default" {
+        default_name(id)
+    } else {
+        None
+    };
+    let basis = match source {
+        "default" => format!("default:{}", name.unwrap_or("owner_defaults")),
+        "stored" => "stored_override".to_owned(),
+        "unconfigured" => "hub_cloud_not_configured".to_owned(),
+        "new_object" => "new_object".to_owned(),
+        other => other.to_owned(),
+    };
+    Observation {
+        saved: saved_value,
+        effective,
+        source: source.to_owned(),
+        default_name: name,
+        basis,
+        effective_basis,
+        observed_at,
+    }
+}
+
+async fn observe(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    role: &RoleProjection,
+    id: SettingId,
+    owner_value: &Value,
+    source: &str,
+    saved: bool,
+) -> Result<Observation, ToolError> {
+    let observed_at = observed_at(conn).await.map_err(ToolError::from)?;
+    let mut effective = owner_value.clone();
+    let mut effective_basis = "owner_setting_applies".to_owned();
+    if id == SettingId::PromptSuggestions {
+        let owner_enabled = owner_value["enabled"].as_bool().unwrap_or(true);
+        let applies = crate::prompt_suggestions::enabled_for_start(
+            conn,
+            caller.owner_id,
+            &role.harness,
+            role.delegated,
+        )
+        .await?;
+        effective = json!({"enabled": applies});
+        effective_basis = if applies {
+            "session_enabled".to_owned()
+        } else if !owner_enabled {
+            "stored_disabled".to_owned()
+        } else if role.delegated {
+            "delegate_sessions_do_not_receive_suggestions".to_owned()
+        } else {
+            "harness_does_not_receive_suggestions".to_owned()
+        };
+    }
+    Ok(observation(
+        observed_at,
+        source,
+        saved,
+        owner_value,
+        effective,
+        id,
+        effective_basis,
+    ))
+}
+
+fn apply_observation(answer: &mut Value, obs: &Observation, scope: &str, include_values: bool) {
+    answer["source"] = json!(obs.source);
+    answer["observed_at"] = json!(obs.time_text());
+    answer["saved"] = if include_values {
+        obs.saved.clone()
+    } else {
+        Value::Null
+    };
+    answer["effective"] = if include_values {
+        obs.effective.clone()
+    } else {
+        Value::Null
+    };
+    answer["provenance"] = obs.provenance(scope);
+}
+
+fn manual_path(id: SettingId) -> &'static str {
+    match id {
+        SettingId::ProviderBilling
+        | SettingId::LimitThresholds
+        | SettingId::OwnerReserve
+        | SettingId::Hibernate => "/settings?c=limits",
+        SettingId::LimitDisplay => "/settings?c=home",
+        SettingId::PromptSuggestions
+        | SettingId::AgentReminders
+        | SettingId::ClaudeAutoMemory
+        | SettingId::DictationTerms
+        | SettingId::Snippet => "/settings?c=input",
+        SettingId::Schedule => "/settings?c=schedules",
+        SettingId::CloudBudget | SettingId::CloudBlock => "/settings?c=cloud",
+    }
+}
+
+fn proposal_fits(id: SettingId, value: &Value) -> bool {
+    let wrapper = json!({
+        "setting": id.as_str(),
+        "after": value,
+        "reason": "",
+        "base_revision": 0,
+    });
+    serde_json::to_vec(&wrapper)
+        .is_ok_and(|bytes| bytes.len() <= MAX_AGENT_CALL_BYTES.saturating_sub(256))
+}
+
+fn apply_manual_edit_flag(answer: &mut Value, id: SettingId, full_value: &Value) {
+    if proposal_fits(id, full_value) {
+        return;
+    }
+    let path = manual_path(id);
+    answer["manual_path"] = json!(path);
+    answer["manual_edit"] = json!({
+        "path": path,
+        "reason": "value_too_large_for_mcp_arguments",
+        "mcp_arguments_limit_bytes": MAX_AGENT_CALL_BYTES,
+    });
+}
+
+fn wire_len(value: &Value) -> Result<usize, ToolError> {
+    serde_json::to_vec(value)
+        .map(|bytes| bytes.len())
+        .map_err(|_| ToolError::new(ToolErrorCode::Internal))
+}
+
+fn too_large_response(
+    id: SettingId,
+    role: &RoleProjection,
+    revision: i64,
+    obs: &Observation,
+    selected: Value,
+    serialized_bytes: usize,
+) -> Value {
+    let meta = meta(id);
+    let path = manual_path(id);
+    let mut answer = detail_base(id, role);
+    answer["value"] = Value::Null;
+    answer["value_complete"] = json!(false);
+    answer["revision"] = json!(revision);
+    apply_observation(&mut answer, obs, meta.scope, false);
+    answer["selected"] = selected;
+    answer["next_cursor"] = Value::Null;
+    answer["manual_path"] = json!(path);
+    answer["manual_edit"] = json!({
+        "path": path,
+        "reason": "value_too_large",
+        "limit_bytes": MAX_SETTINGS_PAGE_BYTES,
+    });
+    answer["too_large"] = json!({
+        "serialized_bytes": serialized_bytes,
+        "page_limit_bytes": MAX_SETTINGS_PAGE_BYTES,
+        "mcp_arguments_limit_bytes": MAX_AGENT_CALL_BYTES,
+    });
+    answer
+}
+
+async fn restore_generation(conn: &mut PgConnection) -> Result<Uuid, sqlx::Error> {
+    sqlx::query_scalar::<_, Uuid>("select restore_generation from installation")
+        .fetch_optional(&mut *conn)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+async fn source_and_saved(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    id: SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+    cloud_configured: bool,
+) -> Result<(String, bool), sqlx::Error> {
+    let (source, saved) = match id {
+        SettingId::ProviderBilling => (
+            "stored",
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from provider_billing where owner_id=$1)",
+            )
+            .bind(owner)
+            .fetch_one(&mut *conn)
+            .await?,
+        ),
+        SettingId::LimitDisplay => (
+            "stored",
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from limit_display where owner_id=$1)",
+            )
+            .bind(owner)
+            .fetch_one(&mut *conn)
+            .await?,
+        ),
+        SettingId::LimitThresholds | SettingId::OwnerReserve => (
+            "stored",
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from limit_settings where owner_id=$1)",
+            )
+            .bind(owner)
+            .fetch_one(&mut *conn)
+            .await?,
+        ),
+        SettingId::Hibernate => (
+            "stored",
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from hibernate_settings where owner_id=$1)",
+            )
+            .bind(owner)
+            .fetch_one(&mut *conn)
+            .await?,
+        ),
+        SettingId::PromptSuggestions => (
+            "stored",
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from prompt_suggestion_settings where owner_id=$1)",
+            )
+            .bind(owner)
+            .fetch_one(&mut *conn)
+            .await?,
+        ),
+        SettingId::AgentReminders => (
+            "stored",
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from agent_reminder_settings where owner_id=$1)",
+            )
+            .bind(owner)
+            .fetch_one(&mut *conn)
+            .await?,
+        ),
+        SettingId::ClaudeAutoMemory => (
+            "stored",
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from claude_auto_memory_settings where owner_id=$1)",
+            )
+            .bind(owner)
+            .fetch_one(&mut *conn)
+            .await?,
+        ),
+        SettingId::DictationTerms => (
+            "stored",
+            sqlx::query_scalar::<_, bool>(
+                "select exists(select 1 from dictation_terms where owner_id=$1)",
+            )
+            .bind(owner)
+            .fetch_one(&mut *conn)
+            .await?,
+        ),
+        SettingId::Snippet => match snippet {
+            Some(_) => ("stored", true),
+            None => ("new_object", false),
+        },
+        SettingId::Schedule => match schedule {
+            Some(_) => ("stored", true),
+            None => ("new_object", false),
+        },
+        SettingId::CloudBudget | SettingId::CloudBlock => {
+            if cloud_configured {
+                ("stored", true)
+            } else {
+                ("unconfigured", false)
+            }
+        }
+    };
+    if !saved
+        && matches!(
+            id,
+            SettingId::ProviderBilling
+                | SettingId::LimitDisplay
+                | SettingId::LimitThresholds
+                | SettingId::OwnerReserve
+                | SettingId::Hibernate
+                | SettingId::PromptSuggestions
+                | SettingId::AgentReminders
+                | SettingId::ClaudeAutoMemory
+                | SettingId::DictationTerms
+        )
+    {
+        return Ok(("default".to_owned(), false));
+    }
+    Ok((source.to_owned(), saved))
+}
+
+fn snippet_authorized(scope: &str, project_key: &str, role: &RoleProjection) -> bool {
+    match scope {
+        "global" => true,
+        "project" => project_key == role.workdir,
+        _ => false,
+    }
+}
+
+fn snippet_safe(title: &str, body: &str) -> bool {
+    crate::memory::secrets::scan(title).is_none() && crate::memory::secrets::scan(body).is_none()
+}
+
+async fn visible_snippet(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    id: Uuid,
+    role: &RoleProjection,
+) -> Result<Option<(String, String, i64)>, sqlx::Error> {
+    let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
+        "select scope, project_key, title, body, revision from message_snippets
+          where owner_id=$1 and id=$2 and deleted_at is null",
+    )
+    .bind(owner)
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.and_then(|(scope, project_key, title, body, revision)| {
+        (snippet_authorized(&scope, &project_key, role) && snippet_safe(&title, &body))
+            .then_some((title, body, revision))
+    }))
+}
+
+async fn snippet_items(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    role: &RoleProjection,
+) -> Result<Vec<Value>, sqlx::Error> {
+    let rows: Vec<(Uuid, String, String, String, String, i64)> = sqlx::query_as(
+        "select id, scope, project_key, title, body, revision from message_snippets
+          where owner_id=$1 and deleted_at is null
+          order by scope, project_key, position, created_at, id",
+    )
+    .bind(owner)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .filter(|(_, scope, project_key, title, body, _)| {
+            snippet_authorized(scope, project_key, role) && snippet_safe(title, body)
+        })
+        .map(|(id, scope, project_key, title, _, revision)| {
+            json!({
+                "id": id,
+                "scope": scope,
+                "project_key": project_key,
+                "title": title,
+                "revision": revision,
+            })
+        })
+        .collect())
+}
+
+fn json_has_scanner_hidden(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text_is_scanner_hidden(text),
+        Value::Array(items) => items.iter().any(json_has_scanner_hidden),
+        Value::Object(map) => map.values().any(json_has_scanner_hidden),
+        _ => false,
+    }
+}
+
+fn schedule_text_safe(name: &str, prompt: &str, title_template: &str, target: &Value) -> bool {
+    !text_is_scanner_hidden(name)
+        && !text_is_scanner_hidden(prompt)
+        && !text_is_scanner_hidden(title_template)
+        && !json_has_scanner_hidden(target)
+}
+
+fn schedule_value_safe(value: &Value) -> bool {
+    let string = |field: &str| value.get(field).and_then(Value::as_str).unwrap_or_default();
+    schedule_text_safe(
+        string("name"),
+        string("prompt"),
+        string("title_template"),
+        &value["target"],
+    )
+}
+
+fn sanitize_schedule_display(value: &mut Value) {
+    if value
+        .get("machine_name")
+        .and_then(Value::as_str)
+        .is_some_and(text_is_scanner_hidden)
+    {
+        let id = value["target"]["machine_id"]
+            .as_str()
+            .filter(|id| Uuid::parse_str(id).is_ok())
+            .unwrap_or_default()
+            .to_owned();
+        value["machine_name"] = json!(id);
+    }
+    for field in ["parent_title", "group_name"] {
+        if value
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(text_is_scanner_hidden)
+        {
+            value[field] = Value::Null;
+        }
+    }
+}
+
+async fn schedule_target_visible(
+    conn: &mut PgConnection,
+    config: &SessionToolsConfig,
+    caller: &Caller,
+    owner: Uuid,
+    target: &crate::schedules::ScheduleTarget,
+) -> Result<bool, ToolError> {
+    let conversation_id = match target {
+        crate::schedules::ScheduleTarget::ExistingSession { conversation_id }
+        | crate::schedules::ScheduleTarget::SessionReport { conversation_id } => *conversation_id,
+        crate::schedules::ScheduleTarget::NewSession { .. } => return Ok(true),
+    };
+    let Some(session) = access::session_any_in_tx(conn, owner, caller.conversation_id).await?
+    else {
+        return Ok(false);
+    };
+    match access::target_in_tx(conn, config, &session, owner, conversation_id).await {
+        Ok(_) => Ok(true),
+        Err(error) if error.code == ToolErrorCode::SessionNotFound => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+type ScheduleRow = (
+    Uuid,
+    String,
+    bool,
+    i64,
+    Option<String>,
+    Option<String>,
+    Value,
+    String,
+    String,
+    String,
+    String,
+);
+
+async fn schedule_items(
+    conn: &mut PgConnection,
+    context: &ToolContext,
+    caller: &Caller,
+    role: &RoleProjection,
+) -> Result<Vec<Value>, ToolError> {
+    let rows: Vec<ScheduleRow> = sqlx::query_as(
+        "select id,name,enabled,visible_revision,go_intent,go_account,target,prompt,
+                title_template,cron,timezone
+           from schedules
+          where owner_id=$1 and memory_domain=$2 order by created_at desc,id desc",
+    )
+    .bind(caller.owner_id)
+    .bind(role.domain.as_deref())
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut visible_rows = Vec::new();
+    for (
+        id,
+        name,
+        enabled,
+        revision,
+        go_intent,
+        go_account,
+        target,
+        prompt,
+        title_template,
+        cron,
+        timezone,
+    ) in rows
+    {
+        if !schedule_text_safe(&name, &prompt, &title_template, &target) {
+            continue;
+        }
+        let target: crate::schedules::ScheduleTarget =
+            serde_json::from_value(target).map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
+        if !schedule_target_visible(conn, &context.config, caller, caller.owner_id, &target).await?
+        {
+            continue;
+        }
+        visible_rows.push((
+            id, name, enabled, revision, go_intent, go_account, cron, timezone,
+        ));
+    }
+    let mut out = Vec::with_capacity(visible_rows.len());
+    for (id, name, enabled, revision, go_intent, go_account, cron, timezone) in visible_rows {
+        let intent = crate::schedules::ScheduleGoIntent::from_columns(go_intent, go_account)?;
+        let account = match &intent {
+            crate::schedules::ScheduleGoIntent::Explicit(account) => Some(account.clone()),
+            crate::schedules::ScheduleGoIntent::Absent
+            | crate::schedules::ScheduleGoIntent::Auto
+            | crate::schedules::ScheduleGoIntent::NativeAuto => None,
+        };
+        let go_intent = crate::schedules::ScheduleGoIntentValue::from_intent(&intent);
+        out.push(json!({
+            "id": id,
+            "name": name,
+            "enabled": enabled,
+            "cron": cron,
+            "timezone": timezone,
+            "revision": revision,
+            "go_intent": go_intent,
+            "go_account": account,
+        }));
+    }
+    Ok(out)
+}
+
+async fn fetch_current_for_reader(
+    context: &ToolContext,
+    caller: &Caller,
+    role: &RoleProjection,
+    id: SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+    conn: &mut PgConnection,
+) -> Result<Current, ToolError> {
+    match id {
+        SettingId::Snippet => {
+            let Some(snippet_id) = snippet else {
+                return Ok(Current {
+                    value: Value::Null,
+                    revision: 0,
+                });
+            };
+            let Some((title, body, revision)) =
+                visible_snippet(conn, caller.owner_id, snippet_id, role).await?
+            else {
+                return Err(not_found());
+            };
+            Ok(Current {
+                value: json!({"title": title, "body": body}),
+                revision,
+            })
+        }
+        SettingId::Schedule => {
+            let domain = if role.domain.is_some() {
+                role.domain.as_deref()
+            } else {
+                None
+            };
+            let mut current = current(
+                conn,
+                caller.owner_id,
+                &context.limits,
+                id,
+                snippet,
+                schedule,
+                domain,
+            )
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::RowNotFound => not_found(),
+                error => error.into(),
+            })?;
+            if let Some(schedule_id) = schedule {
+                if !schedule_value_safe(&current.value) {
+                    return Err(not_found());
+                }
+                sanitize_schedule_display(&mut current.value);
+                let target: crate::schedules::ScheduleTarget =
+                    serde_json::from_value(current.value["target"].clone())
+                        .map_err(|_| not_found())?;
+                if !schedule_target_visible(conn, &context.config, caller, caller.owner_id, &target)
+                    .await?
+                {
+                    return Err(not_found());
+                }
+                let visible_revision: Option<i64> = sqlx::query_scalar(
+                    "select visible_revision from schedules where id=$1 and owner_id=$2",
+                )
+                .bind(schedule_id)
+                .bind(caller.owner_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                current.revision = visible_revision.ok_or_else(not_found)?;
+            }
+            Ok(current)
+        }
+        _ => {
+            let domain = if id == SettingId::Schedule {
+                role.domain.as_deref()
+            } else {
+                None
+            };
+            current(
+                conn,
+                caller.owner_id,
+                &context.limits,
+                id,
+                snippet,
+                schedule,
+                domain,
+            )
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::RowNotFound => not_found(),
+                error => error.into(),
+            })
+        }
+    }
+}
+
+struct DictationProjection {
+    current: Current,
+    hidden: bool,
+}
+
+fn project_dictation(current: Current) -> DictationProjection {
+    let terms = current
+        .value
+        .get("terms")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let mut visible = Vec::with_capacity(terms.len());
+    let mut hidden = false;
+    for term in terms {
+        let safe = term
+            .get("pattern")
+            .and_then(Value::as_str)
+            .is_some_and(|text| crate::memory::secrets::scan(text).is_none())
+            && term
+                .get("replacement")
+                .and_then(Value::as_str)
+                .is_some_and(|text| crate::memory::secrets::scan(text).is_none());
+        if safe {
+            visible.push(term);
+        } else {
+            hidden = true;
+        }
+    }
+    let value = if hidden {
+        json!({"terms": visible})
+    } else {
+        current.value
+    };
+    let revision = if hidden {
+        revision_of(&value)
+    } else {
+        current.revision
+    };
+    DictationProjection {
+        current: Current { value, revision },
+        hidden,
+    }
+}
+
+async fn serve_list(
+    context: &ToolContext,
+    caller: &Caller,
+    id: SettingId,
+    role: &RoleProjection,
+    conn: &mut PgConnection,
+    requested_limit: Option<usize>,
+    cursor: Option<(&str, &ListState)>,
+) -> Result<Value, ToolError> {
+    let items = match id {
+        SettingId::Snippet => snippet_items(conn, caller.owner_id, role).await?,
+        SettingId::Schedule => schedule_items(conn, context, caller, role).await?,
+        _ => return Err(invalid("not a list setting")),
+    };
+    let fingerprint = items_fingerprint(&items);
+    let rights_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let domain = role.domain.clone();
+    let (offset, limit) = if let Some((token, state)) = cursor {
+        if token.is_empty()
+            || state.owner_id != caller.owner_id
+            || state.conversation_id != caller.conversation_id
+            || state.setting != id
+            || state.domain != domain
+            || state.rights_fingerprint != rights_fingerprint
+            || state.fingerprint != fingerprint
+        {
+            return Err(refresh());
+        }
+        if let Some(limit) = requested_limit
+            && limit != state.limit
+        {
+            return Err(invalid("limit does not match the continuation"));
+        }
+        (state.offset, state.limit)
+    } else {
+        (0, requested_limit.unwrap_or(DEFAULT_SETTINGS_PAGE))
+    };
+    let total = items.len();
+    let start = offset.min(total);
+    let remaining = total - start;
+    let mut take = remaining.min(limit);
+    if take == 0 {
+        return Ok(list_answer(id, role, &[], limit, total, false, Value::Null));
+    }
+    loop {
+        let has_more = start + take < total;
+        let placeholder = if has_more {
+            json!("x".repeat(32))
+        } else {
+            Value::Null
+        };
+        let mut answer = list_answer(
+            id,
+            role,
+            &items[start..start + take],
+            limit,
+            total,
+            has_more,
+            placeholder,
+        );
+        let bytes = wire_len(&answer)?;
+        if bytes <= MAX_SETTINGS_PAGE_BYTES {
+            if has_more {
+                let token = store_continuation(Continuation::List(ListState {
+                    owner_id: caller.owner_id,
+                    conversation_id: caller.conversation_id,
+                    setting: id,
+                    domain,
+                    rights_fingerprint: rights_fingerprint.clone(),
+                    fingerprint: fingerprint.clone(),
+                    offset: start + take,
+                    limit,
+                    expires_at: expiry(),
+                }));
+                answer["next_cursor"] = json!(token);
+                answer["page"]["next_cursor"] = json!(token);
+            }
+            return Ok(answer);
+        }
+        if take == 1 {
+            let observed_at = observed_at(conn).await?;
+            let obs = observation(
+                observed_at,
+                "list",
+                false,
+                &Value::Null,
+                Value::Null,
+                id,
+                "list_reference".to_owned(),
+            );
+            return Ok(too_large_response(
+                id,
+                role,
+                items[start]["revision"].as_i64().unwrap_or(0),
+                &obs,
+                Value::Null,
+                bytes,
+            ));
+        }
+        take -= 1;
+    }
+}
+
+fn list_answer(
+    id: SettingId,
+    role: &RoleProjection,
+    items: &[Value],
+    limit: usize,
+    total: usize,
+    has_more: bool,
+    next_cursor: Value,
+) -> Value {
+    let meta = meta(id);
+    let mut answer = detail_base(id, role);
+    answer["value"] = Value::Null;
+    answer["revision"] = json!(0);
+    answer["source"] = json!("list");
+    answer["saved"] = Value::Null;
+    answer["effective"] = Value::Null;
+    answer["provenance"] = json!({
+        "source": "list",
+        "saved": false,
+        "defaulted": false,
+        "scope": meta.scope,
+        "basis": "owner_list",
+        "default_name": null,
+        "effective_basis": "list_reference",
+    });
+    answer["selected"] = Value::Null;
+    answer["value_complete"] = json!(true);
+    answer["next_cursor"] = next_cursor.clone();
+    answer["page"] = json!({
+        "limit": limit,
+        "count": items.len(),
+        "total": total,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+    });
+    match id {
+        SettingId::Snippet => answer["snippets"] = json!(items),
+        SettingId::Schedule => answer["schedules"] = json!(items),
+        _ => {}
+    }
+    answer
+}
+
+fn json_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        ch if (ch as u32) < 0x20 => 6,
+        ch => ch.len_utf8(),
+    }
+}
+
+fn next_text_end(text: &str, start: usize, budget: usize) -> usize {
+    let mut escaped = 0_usize;
+    let mut end = start;
+    for (offset, ch) in text[start..].char_indices() {
+        let size = json_char_len(ch);
+        if end > start && escaped + size > budget {
+            break;
+        }
+        escaped += size;
+        end = start + offset + ch.len_utf8();
+    }
+    if end == start && start < text.len() {
+        end = start + text[start..].chars().next().map_or(0, char::len_utf8);
+    }
+    end
+}
+
+fn text_parts(text: &str, budget: usize) -> usize {
+    let mut parts = 0;
+    let mut offset = 0;
+    while offset < text.len() {
+        let end = next_text_end(text, offset, budget);
+        offset = end;
+        parts += 1;
+    }
+    parts.max(1)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn text_read_json(
+    field: &str,
+    part: usize,
+    parts: usize,
+    offset: usize,
+    end: usize,
+    total_bytes: usize,
+    content_hash: &str,
+    revision: i64,
+    complete: bool,
+    content: &str,
+    next_cursor: &Option<String>,
+) -> Value {
+    json!({
+        "field": field,
+        "part": part,
+        "parts": parts,
+        "offset": offset,
+        "end": end,
+        "total_bytes": total_bytes,
+        "sha256": content_hash,
+        "revision": revision,
+        "complete": complete,
+        "content": content,
+        "next_cursor": next_cursor,
+    })
+}
+
+async fn render_terms(
+    context: &ToolContext,
+    caller: &Caller,
+    role: &RoleProjection,
+    current: Current,
+    observation: &Observation,
+    requested_limit: Option<usize>,
+    cursor: Option<&NamedListState>,
+) -> Result<Value, ToolError> {
+    let _ = context;
+    let meta = meta(SettingId::DictationTerms);
+    if !proposal_fits(SettingId::DictationTerms, &current.value) {
+        let bytes = wire_len(&current.value)?;
+        return Ok(too_large_response(
+            SettingId::DictationTerms,
+            role,
+            current.revision,
+            observation,
+            Value::Null,
+            bytes,
+        ));
+    }
+    let terms = current.value["terms"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    // Отпечаток видимых терминов включает их порядок и значения, а ревизия словаря —
+    // дайджест того же значения: скрытые термины его не меняют, видимые меняют.
+    let fingerprint = items_fingerprint(&terms);
+    let rights_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let (offset, limit) = if let Some(state) = cursor {
+        if state.owner_id != caller.owner_id
+            || state.conversation_id != caller.conversation_id
+            || state.key != "dictation_terms"
+            || state.rights_fingerprint != rights_fingerprint
+            || state.fingerprint != fingerprint
+        {
+            return Err(refresh());
+        }
+        if let Some(limit) = requested_limit
+            && limit != state.limit
+        {
+            return Err(invalid("limit does not match the continuation"));
+        }
+        (state.offset, state.limit)
+    } else {
+        (0, requested_limit.unwrap_or(DEFAULT_SETTINGS_PAGE))
+    };
+    let total = terms.len();
+    let start = offset.min(total);
+    let remaining = total - start;
+    let paged_initially = total > limit || cursor.is_some() || start > 0;
+    let mut take = remaining.min(limit);
+    if total > 0 && take == 0 {
+        // Повтор уже пройденного последнего курсора возвращает пустой хвост, не новую страницу.
+        let mut answer = detail_base(SettingId::DictationTerms, role);
+        answer["value"] = json!({"terms": []});
+        answer["value_complete"] = json!(true);
+        answer["revision"] = json!(current.revision);
+        apply_observation(&mut answer, observation, meta.scope, false);
+        answer["selected"] = Value::Null;
+        answer["next_cursor"] = Value::Null;
+        answer["terms_read"] = json!({
+            "offset": start,
+            "end": start,
+            "total_items": total,
+            "complete": true,
+            "next_cursor": Value::Null,
+        });
+        return Ok(answer);
+    }
+    loop {
+        let has_more = start + take < total;
+        let placeholder = if has_more {
+            json!("x".repeat(32))
+        } else {
+            Value::Null
+        };
+        let page_terms = if start + take <= total {
+            terms[start..start + take].to_vec()
+        } else {
+            Vec::new()
+        };
+        let paged = paged_initially || take < total || start > 0;
+        let mut answer = detail_base(SettingId::DictationTerms, role);
+        answer["value"] = json!({"terms": page_terms});
+        answer["value_complete"] = json!(!has_more);
+        answer["revision"] = json!(current.revision);
+        apply_observation(&mut answer, observation, meta.scope, !paged);
+        answer["selected"] = Value::Null;
+        answer["next_cursor"] = placeholder.clone();
+        answer["terms_read"] = json!({
+            "offset": start,
+            "end": start + take,
+            "total_items": total,
+            "complete": !has_more,
+            "next_cursor": placeholder,
+        });
+        let bytes = wire_len(&answer)?;
+        if bytes <= MAX_SETTINGS_PAGE_BYTES {
+            if has_more {
+                let token = store_continuation(Continuation::NamedList(NamedListState {
+                    owner_id: caller.owner_id,
+                    conversation_id: caller.conversation_id,
+                    key: "dictation_terms".to_owned(),
+                    rights_fingerprint: rights_fingerprint.clone(),
+                    fingerprint: fingerprint.clone(),
+                    offset: start + take,
+                    limit,
+                    expires_at: expiry(),
+                }));
+                answer["next_cursor"] = json!(token);
+                answer["terms_read"]["next_cursor"] = json!(token);
+            } else {
+                answer["next_cursor"] = Value::Null;
+                answer["terms_read"]["next_cursor"] = Value::Null;
+            }
+            return Ok(answer);
+        }
+        if take <= 1 {
+            return Ok(too_large_response(
+                SettingId::DictationTerms,
+                role,
+                current.revision,
+                observation,
+                Value::Null,
+                bytes,
+            ));
+        }
+        take -= 1;
+    }
+}
+
+async fn read_one(
+    context: &ToolContext,
+    caller: &Caller,
+    selection: SettingSelection,
+    role: &RoleProjection,
+    conn: &mut PgConnection,
+) -> Result<Value, ToolError> {
+    let SettingSelection {
+        id,
+        snippet,
+        schedule,
+        limit: requested_limit,
+    } = selection;
+    let meta = meta(id);
+    let cloud_configured = context.cloud.is_some();
+    if matches!(id, SettingId::CloudBudget | SettingId::CloudBlock) && !cloud_configured {
+        let obs = observe(conn, caller, role, id, &Value::Null, "unconfigured", false).await?;
+        let mut answer = detail_base(id, role);
+        answer["value"] = Value::Null;
+        answer["value_complete"] = json!(true);
+        answer["revision"] = json!(0);
+        apply_observation(&mut answer, &obs, meta.scope, true);
+        answer["configured"] = json!(false);
+        answer["hint"] = json!("the cloud is not configured on this hub");
+        answer["selected"] = Value::Null;
+        answer["next_cursor"] = Value::Null;
+        return Ok(answer);
+    }
+    let mut current =
+        fetch_current_for_reader(context, caller, role, id, snippet, schedule, conn).await?;
+    let mut dictation_hidden = false;
+    if id == SettingId::DictationTerms {
+        let projected = project_dictation(current);
+        current = projected.current;
+        dictation_hidden = projected.hidden;
+    }
+    let (source, saved) = if dictation_hidden {
+        let visible = current
+            .value
+            .get("terms")
+            .and_then(Value::as_array)
+            .is_some_and(|terms| !terms.is_empty());
+        if visible {
+            ("stored".to_owned(), true)
+        } else {
+            ("default".to_owned(), false)
+        }
+    } else {
+        source_and_saved(
+            conn,
+            caller.owner_id,
+            id,
+            snippet,
+            schedule,
+            cloud_configured,
+        )
+        .await?
+    };
+    let observation = observe(conn, caller, role, id, &current.value, &source, saved).await?;
+    let selected = match (id, snippet, schedule) {
+        (SettingId::Snippet, Some(object_id), _) => Some(json!({
+            "kind": "snippet",
+            "id": object_id,
+            "label": current.value.get("title").and_then(Value::as_str).unwrap_or_default(),
+            "revision": current.revision,
+        })),
+        (SettingId::Schedule, _, Some(object_id)) => Some(json!({
+            "kind": "schedule",
+            "id": object_id,
+            "label": current.value.get("name").and_then(Value::as_str).unwrap_or_default(),
+            "revision": current.revision,
+        })),
+        _ => None,
+    };
+    if id == SettingId::DictationTerms {
+        return render_terms(
+            context,
+            caller,
+            role,
+            current,
+            &observation,
+            requested_limit,
+            None,
+        )
+        .await;
+    }
+    let (text_field, text) = match (id, snippet, schedule) {
+        (SettingId::Snippet, Some(_), _) => (
+            Some("body"),
+            current.value.get("body").and_then(Value::as_str),
+        ),
+        (SettingId::Schedule, _, Some(_)) => (
+            Some("prompt"),
+            current.value.get("prompt").and_then(Value::as_str),
+        ),
+        _ => (None, None),
+    };
+    if let (Some(field), Some(text)) = (text_field, text) {
+        let object_id = snippet.or(schedule).expect("selected text object");
+        let content_hash = sha256_hex(text.as_bytes());
+        let total_parts = text_parts(text, TEXT_CONTENT_JSON_BUDGET);
+        let end = next_text_end(text, 0, TEXT_CONTENT_JSON_BUDGET);
+        let complete = total_parts == 1;
+        let rights_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+        let restore = restore_generation(conn)
+            .await
+            .map_err(|error| match error {
+                sqlx::Error::RowNotFound => not_found(),
+                error => error.into(),
+            })?;
+        let domain = role.domain.clone();
+        let next_cursor = if complete {
+            None
+        } else {
+            Some(store_continuation(Continuation::Text(TextState {
+                owner_id: caller.owner_id,
+                conversation_id: caller.conversation_id,
+                setting: id,
+                object_id,
+                field: field.to_owned(),
+                part: 2,
+                offset: end,
+                total_parts,
+                total_bytes: text.len(),
+                revision: current.revision,
+                content_hash: content_hash.clone(),
+                domain,
+                rights_fingerprint,
+                restore_generation: restore,
+                expires_at: expiry(),
+            })))
+        };
+        let mut answer = detail_base(id, role);
+        let mut value = current.value.clone();
+        if complete {
+            answer["value_complete"] = json!(true);
+        } else {
+            if let Some(object) = value.as_object_mut() {
+                object.remove(field);
+            }
+            answer["value_complete"] = json!(false);
+        }
+        answer["value"] = value;
+        answer["revision"] = json!(current.revision);
+        apply_observation(&mut answer, &observation, meta.scope, complete);
+        answer["selected"] = selected.clone().unwrap_or(Value::Null);
+        answer["next_cursor"] = next_cursor.clone().map_or(Value::Null, Value::String);
+        answer["text_read"] = text_read_json(
+            field,
+            1,
+            total_parts,
+            0,
+            end,
+            text.len(),
+            &content_hash,
+            current.revision,
+            complete,
+            &text[..end],
+            &next_cursor,
+        );
+        apply_manual_edit_flag(&mut answer, id, &current.value);
+        let bytes = wire_len(&answer)?;
+        if bytes > MAX_SETTINGS_PAGE_BYTES {
+            return Ok(too_large_response(
+                id,
+                role,
+                current.revision,
+                &observation,
+                selected.unwrap_or(Value::Null),
+                bytes,
+            ));
+        }
+        return Ok(answer);
+    }
+
+    let mut answer = detail_base(id, role);
+    answer["value"] = current.value.clone();
+    answer["value_complete"] = json!(true);
+    answer["revision"] = json!(current.revision);
+    apply_observation(&mut answer, &observation, meta.scope, true);
+    answer["selected"] = selected.clone().unwrap_or(Value::Null);
+    answer["next_cursor"] = Value::Null;
+    apply_manual_edit_flag(&mut answer, id, &current.value);
+    let bytes = wire_len(&answer)?;
+    if bytes > MAX_SETTINGS_PAGE_BYTES {
+        return Ok(too_large_response(
+            id,
+            role,
+            current.revision,
+            &observation,
+            selected.unwrap_or(Value::Null),
+            bytes,
+        ));
+    }
+    Ok(answer)
+}
+
+fn validate_text_owner_args(
+    id: SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+    state: &TextState,
+) -> Result<(), ToolError> {
+    if state.setting != id {
+        return Err(refresh());
+    }
+    match id {
+        SettingId::Snippet if snippet == Some(state.object_id) => Ok(()),
+        SettingId::Schedule if schedule == Some(state.object_id) => Ok(()),
+        _ => Err(refresh()),
+    }
+}
+
+async fn resume_text(
+    context: &ToolContext,
+    caller: &Caller,
+    selection: SettingSelection,
+    state: TextState,
+    conn: &mut PgConnection,
+) -> Result<Value, ToolError> {
+    let SettingSelection {
+        id,
+        snippet,
+        schedule,
+        limit,
+    } = selection;
+    validate_text_owner_args(id, snippet, schedule, &state)?;
+    if limit.is_some() {
+        return Err(invalid("limit is only for list reads"));
+    }
+    let role = current_role(conn, caller).await?;
+    let rights_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    if state.owner_id != caller.owner_id
+        || state.conversation_id != caller.conversation_id
+        || state.rights_fingerprint != rights_fingerprint
+        || state.domain != role.domain
+    {
+        return Err(refresh());
+    }
+    let current =
+        fetch_current_for_reader(context, caller, &role, id, snippet, schedule, conn).await?;
+    let restore = restore_generation(conn)
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::RowNotFound => not_found(),
+            error => error.into(),
+        })?;
+    if restore != state.restore_generation {
+        return Err(refresh());
+    }
+    let (field, text) = match id {
+        SettingId::Snippet => ("body", current.value.get("body").and_then(Value::as_str)),
+        SettingId::Schedule => (
+            "prompt",
+            current.value.get("prompt").and_then(Value::as_str),
+        ),
+        _ => return Err(refresh()),
+    };
+    let Some(text) = text else {
+        return Err(refresh());
+    };
+    if state.field != field
+        || state.revision != current.revision
+        || state.content_hash != sha256_hex(text.as_bytes())
+        || state.offset >= text.len()
+        || state.part == 0
+        || state.part > state.total_parts
+    {
+        return Err(refresh());
+    }
+    let end = next_text_end(text, state.offset, TEXT_CONTENT_JSON_BUDGET);
+    let complete = end == text.len();
+    if complete != (state.part == state.total_parts) {
+        return Err(refresh());
+    }
+    let next_cursor = if complete {
+        None
+    } else {
+        Some(store_continuation(Continuation::Text(TextState {
+            owner_id: caller.owner_id,
+            conversation_id: caller.conversation_id,
+            setting: state.setting,
+            object_id: state.object_id,
+            field: state.field.clone(),
+            part: state.part + 1,
+            offset: end,
+            total_parts: state.total_parts,
+            total_bytes: state.total_bytes,
+            revision: state.revision,
+            content_hash: state.content_hash.clone(),
+            domain: state.domain,
+            rights_fingerprint,
+            restore_generation: state.restore_generation,
+            expires_at: expiry(),
+        })))
+    };
+    let meta = meta(id);
+    let observation = observe(conn, caller, &role, id, &current.value, "stored", true).await?;
+    let mut without = current.value.clone();
+    if let Some(object) = without.as_object_mut() {
+        object.remove(field);
+    }
+    let selected = match id {
+        SettingId::Snippet => Some(json!({
+            "kind": "snippet",
+            "id": state.object_id,
+            "label": current.value.get("title").and_then(Value::as_str).unwrap_or_default(),
+            "revision": current.revision,
+        })),
+        SettingId::Schedule => Some(json!({
+            "kind": "schedule",
+            "id": state.object_id,
+            "label": current.value.get("name").and_then(Value::as_str).unwrap_or_default(),
+            "revision": current.revision,
+        })),
+        _ => None,
+    };
+    let mut answer = detail_base(id, &role);
+    answer["value"] = without;
+    answer["value_complete"] = json!(complete);
+    answer["revision"] = json!(current.revision);
+    apply_observation(&mut answer, &observation, meta.scope, false);
+    answer["selected"] = selected.clone().unwrap_or(Value::Null);
+    answer["next_cursor"] = next_cursor.clone().map_or(Value::Null, Value::String);
+    answer["text_read"] = text_read_json(
+        field,
+        state.part,
+        state.total_parts,
+        state.offset,
+        end,
+        state.total_bytes,
+        &state.content_hash,
+        current.revision,
+        complete,
+        &text[state.offset..end],
+        &next_cursor,
+    );
+    apply_manual_edit_flag(&mut answer, id, &current.value);
+    let bytes = wire_len(&answer)?;
+    if bytes > MAX_SETTINGS_PAGE_BYTES {
+        return Ok(too_large_response(
+            id,
+            &role,
+            current.revision,
+            &observation,
+            selected.unwrap_or(Value::Null),
+            bytes,
+        ));
+    }
+    Ok(answer)
+}
+
+async fn resume_cursor(
+    context: &ToolContext,
+    caller: &Caller,
+    selection: SettingSelection,
+    token: &str,
+    conn: &mut PgConnection,
+) -> Result<Value, ToolError> {
+    let SettingSelection {
+        id,
+        snippet,
+        schedule,
+        limit,
+    } = selection;
+    let Some(state) = load_continuation(token) else {
+        return Err(refresh());
+    };
+    match state {
+        Continuation::List(state) => {
+            if snippet.is_some() || schedule.is_some() || id != state.setting {
+                return Err(refresh());
+            }
+            let role = current_role(conn, caller).await?;
+            serve_list(
+                context,
+                caller,
+                id,
+                &role,
+                conn,
+                limit,
+                Some((token, &state)),
+            )
+            .await
+        }
+        Continuation::NamedList(state) => {
+            if state.key != "dictation_terms"
+                || id != SettingId::DictationTerms
+                || snippet.is_some()
+                || schedule.is_some()
+            {
+                return Err(refresh());
+            }
+            let role = current_role(conn, caller).await?;
+            let mut current =
+                fetch_current_for_reader(context, caller, &role, id, None, None, conn).await?;
+            let projected = project_dictation(current);
+            current = projected.current;
+            let (source, saved) = if projected.hidden {
+                let visible = current
+                    .value
+                    .get("terms")
+                    .and_then(Value::as_array)
+                    .is_some_and(|terms| !terms.is_empty());
+                if visible {
+                    ("stored".to_owned(), true)
+                } else {
+                    ("default".to_owned(), false)
+                }
+            } else {
+                source_and_saved(
+                    conn,
+                    caller.owner_id,
+                    id,
+                    None,
+                    None,
+                    context.cloud.is_some(),
+                )
+                .await?
+            };
+            let observation =
+                observe(conn, caller, &role, id, &current.value, &source, saved).await?;
+            render_terms(
+                context,
+                caller,
+                &role,
+                current,
+                &observation,
+                limit,
+                Some(&state),
+            )
+            .await
+        }
+        Continuation::Text(state) => resume_text(context, caller, selection, state, conn).await,
+    }
+}
+
+fn parse_setting(raw: &str) -> Result<SettingId, ToolError> {
+    SettingId::parse(raw).ok_or_else(|| {
+        invalid(format!(
+            "unknown setting '{raw}'; call settings.read without `setting` to list the ids"
+        ))
+    })
+}
+
+fn parse_snippet_id(id: SettingId, raw: Option<&str>) -> Result<Option<Uuid>, ToolError> {
+    if id != SettingId::Snippet {
+        return match raw {
+            Some(_) => Err(invalid("snippet_id is only for the snippet setting")),
+            None => Ok(None),
+        };
+    }
+    raw.map(|raw| {
+        Uuid::parse_str(raw).map_err(|_| invalid("snippet_id must be a UUID from settings.read"))
+    })
+    .transpose()
+}
+
+fn parse_schedule_id(id: SettingId, raw: Option<&str>) -> Result<Option<Uuid>, ToolError> {
+    if id != SettingId::Schedule {
+        return match raw {
+            Some(_) => Err(invalid("schedule_id is only for the schedule setting")),
+            None => Ok(None),
+        };
+    }
+    raw.map(|raw| {
+        Uuid::parse_str(raw).map_err(|_| invalid("schedule_id must be a UUID from settings.read"))
+    })
+    .transpose()
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SettingReadArgs {
+    setting: Option<String>,
+    snippet_id: Option<String>,
+    schedule_id: Option<String>,
+    limit: Option<i64>,
+    cursor: Option<String>,
+}
+
+/// Проверенный выбор настройки: вид, выбранный объект и допустимый предел страницы.
+#[derive(Clone, Copy)]
+struct SettingSelection {
+    id: SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+    limit: Option<usize>,
+}
+
+async fn read_catalog(caller: &Caller, conn: &mut PgConnection) -> Result<Value, ToolError> {
+    let role = current_role(conn, caller).await?;
+    Ok(json!({
+        "catalog_version": 1,
+        "families": catalog_families(),
+        "settings": catalog_entries(&role),
+        "references": catalog_references(&role),
+        "exclusions": catalog_exclusions(),
+    }))
+}
+
+async fn read_setting_in_tx(
+    context: &ToolContext,
+    caller: &Caller,
+    args: SettingReadArgs,
+    conn: &mut PgConnection,
+) -> Result<Value, ToolError> {
+    let Some(raw) = args.setting.as_deref() else {
+        if args.snippet_id.is_some() {
+            return Err(invalid("snippet_id needs setting 'snippet'"));
+        }
+        if args.schedule_id.is_some() {
+            return Err(invalid("schedule_id needs setting 'schedule'"));
+        }
+        if args.limit.is_some() || args.cursor.is_some() {
+            return Err(invalid("limit and cursor need a setting"));
+        }
+        return read_catalog(caller, conn).await;
+    };
+    let id = parse_setting(raw)?;
+    let snippet = parse_snippet_id(id, args.snippet_id.as_deref())?;
+    let schedule = parse_schedule_id(id, args.schedule_id.as_deref())?;
+    let requested_limit = match args.limit {
+        Some(value) if (1..=MAX_SETTINGS_PAGE as i64).contains(&value) => Some(value as usize),
+        Some(_) => return Err(invalid("limit must be between 1 and 50")),
+        None => None,
+    };
+    let selection = SettingSelection {
+        id,
+        snippet,
+        schedule,
+        limit: requested_limit,
+    };
+    if let Some(token) = args.cursor.as_deref() {
+        return resume_cursor(context, caller, selection, token, conn).await;
+    }
+    let role = current_role(conn, caller).await?;
+    if (selection.id == SettingId::Snippet && selection.snippet.is_none())
+        || (selection.id == SettingId::Schedule && selection.schedule.is_none())
+    {
+        return serve_list(
+            context,
+            caller,
+            selection.id,
+            &role,
+            conn,
+            selection.limit,
+            None,
+        )
+        .await;
+    }
+    if selection.limit.is_some() && selection.id != SettingId::DictationTerms {
+        return Err(invalid("limit is only for list reads"));
+    }
+    read_one(context, caller, selection, &role, conn).await
+}
+
+/// Чтение настроек владельца для `canterlot_settings` (`settings.read`): опись видов,
+/// выбранное значение с происхождением, списки и непрерывные тексты после фильтрации.
+pub async fn read_settings_tool(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+) -> Result<Value, ToolError> {
+    let args: SettingReadArgs = parse_arguments("settings.read", arguments)?;
+    let mut tx =
+        crate::db::begin_with(&context.pool, "begin isolation level repeatable read").await?;
+    let result = read_setting_in_tx(context, caller, args, &mut tx).await;
+    match result {
+        Ok(value) => {
+            tx.commit().await?;
+            Ok(value)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
         }
     }
 }

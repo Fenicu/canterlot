@@ -481,7 +481,7 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
             "Full-text search over the history of the sessions you may see: agent answers and feed messages (the owner's, other sessions', spawn briefs and session results), newest first. Whole words match in any Russian or English form; quotes search a phrase, -word excludes, or matches either. Substrings, partial identifiers, tool output and thinking are not searched. Narrow with session_id, since/until (RFC 3339), harness or kind; page with cursor. Each hit names session_id and block_id (read the whole block with session_inspect) or input_id. Read-only. Do not use it to wait for a session or to poll; do not repeat the same query."
         }
         "canterlot_settings" => {
-            "Read the owner's setting and its revision: pass `setting` (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget or cloud_block); for `snippet` an optional `snippet_id` reads one snippet, for `schedule` an optional `schedule_id` reads one schedule, and without it you get the list plus the empty value for a new one. Without `setting` it lists the ids with a short title. The value has exactly the shape settings_propose takes as `after`; pass the revision as base_revision. For `schedule`, `go_intent` is `{\"kind\":\"explicit\",\"account\":\"…\"}`, `{\"kind\":\"auto\"}` (managed) or `{\"kind\":\"native_auto\"}` (prepared profiles on a new routed session, chosen at fire time) (null is the legacy path, never automatic Auto), and `go_account` is the owner's explicit choice, not worker confirmation. Read-only."
+            "Read the owner's setting and its revision: pass `setting` (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget or cloud_block); for `snippet` an optional `snippet_id` reads one snippet, for `schedule` an optional `schedule_id` reads one schedule, and without it you get the list plus the empty value for a new one. Without `setting` it lists the permitted kinds with scope, effect and actions. The value has exactly the shape settings_propose takes as `after`; pass the revision as base_revision. Reads carry `source`, `saved` and `effective`; long texts and lists are bounded to 32 KiB and paginate with `limit` (default 20, max 50) and opaque `cursor`, which is bound to the visible revision, role and object. A stale or mixed cursor answers `refresh_selection`: read the setting again. For `schedule`, `go_intent` is `{\"kind\":\"explicit\",\"account\":\"…\"}`, `{\"kind\":\"auto\"} ` (managed) or `{\"kind\":\"native_auto\"} ` (prepared profiles on a new routed session, chosen at fire time) (null is the legacy path, never automatic Auto), and `go_account` is the owner's explicit choice, not worker confirmation. Read-only."
         }
         "settings_propose" => {
             "Propose a change to an owner setting: pass `setting`, `after` (the full new value in the shape canterlot_settings returns), a `reason` and the base_revision from canterlot_settings; for `snippet` an optional `snippet_id` edits that snippet, for `schedule` an optional `schedule_id` edits that schedule, and without it a new one is created with base_revision 0. The hub validates the value like the settings screen and refuses an identical or stale value. For `schedule`, `after.go_intent` omitted keeps the existing choice when editing and means the legacy path when creating; explicit `null` clears the choice; a new schedule never becomes Auto by omission. With {kind: native_auto}, the approved route and exact delegated profiles are saved and the subscription is chosen at each occurrence. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
@@ -502,7 +502,7 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
             "Propose new text for one shared instruction preset to the owner: pass its id and text from canterlot_presets_list, a reason and that preset's base_revision. The hub validates the text like the settings screen and refuses an identical or stale value. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
         }
         "canterlot_opencode_catalog" => {
-            "Read which OpenCode models a machine offers: the setting from the app (null while worker.toml rules) with its revision, the providers OpenCode can use there with model and free-model counts, the worker.toml values and how many models are shown now. `machine_id` defaults to this session's machine. Pass the revision as base_revision to settings_propose_opencode. Read-only."
+            "Read which OpenCode models a machine offers: the setting from the app (null while worker.toml rules) with its revision, the providers OpenCode can use there with model and free-model counts, the worker.toml values and how many models are shown now. Older workers without full-catalog evidence report provider counts as null (unknown), not zero. The visible setting and catalog are projected before counting; pages are bounded to 32 KiB with `limit` (default 20, max 50) and opaque `cursor` bound to the visible revision, role and machine. `machine_id` defaults to this session's machine. Pass the revision as base_revision to settings_propose_opencode. Read-only."
         }
         "settings_propose_opencode" => {
             "Propose to the owner which OpenCode models a machine offers, for example only the free ones: `setting` is the full new value {providers, provider_models, only_free, default_model} or null to return to worker.toml, plus a `reason` and the base_revision from canterlot_opencode_catalog; `machine_id` defaults to this session's machine. `providers` lists providers besides opencode-go, which is always included; `provider_models` maps a provider to id patterns with `*` only at the ends. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
@@ -996,9 +996,11 @@ fn session_input_schema(mcp_name: &str) -> Value {
         "canterlot_settings" => json!({
             "type": "object",
             "properties": {
-                "setting": {"type": "string", "description": "Setting id from canterlot_settings without arguments; omit it to list the ids."},
+                "setting": {"type": "string", "description": "Setting id from canterlot_settings without arguments; omit it to list the permitted kinds."},
                 "snippet_id": {"type": "string", "description": "Only for `snippet`: read this snippet (UUID)."},
                 "schedule_id": {"type": "string", "description": "Only for `schedule`: read this schedule (UUID)."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Page size; default 20."},
+                "cursor": {"type": "string", "description": "Opaque continuation from the previous page."},
             },
             "additionalProperties": false,
         }),
@@ -1045,6 +1047,8 @@ fn session_input_schema(mcp_name: &str) -> Value {
             "type": "object",
             "properties": {
                 "machine_id": {"type": "string", "description": "Machine UUID; omit for this session's machine."},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "Page size; default 20."},
+                "cursor": {"type": "string", "description": "Opaque continuation from the previous page."},
             },
             "additionalProperties": false,
         }),
@@ -2301,6 +2305,48 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn settings_reads_forward_bounded_pages_without_gaining_mutation_fields() {
+        for (set, provider) in [
+            (ToolSet::ApproveAndLimits, "claude"),
+            (ToolSet::LimitsOnly, "codex"),
+            (ToolSet::LimitsOnly, "opencode"),
+        ] {
+            let listing = tools_list(set, provider);
+            let tools = listing["tools"].as_array().expect("tools");
+            for name in ["canterlot_settings", "canterlot_opencode_catalog"] {
+                let tool = tools.iter().find(|tool| tool["name"] == *name).unwrap();
+                assert_eq!(tool["inputSchema"]["properties"]["limit"]["minimum"], 1);
+                assert_eq!(tool["inputSchema"]["properties"]["limit"]["maximum"], 50);
+                assert_eq!(
+                    tool["inputSchema"]["properties"]["cursor"]["type"],
+                    "string"
+                );
+                assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            }
+            let settings = tools
+                .iter()
+                .find(|tool| tool["name"] == "canterlot_settings")
+                .unwrap();
+            assert!(settings["inputSchema"]["properties"].get("after").is_none());
+            let args = json!({"setting": "snippet", "limit": 20, "cursor": "opaque-cursor"});
+            let action = handle_rpc_with_provider(
+                &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": {"name": "canterlot_settings", "arguments": args}}),
+                set,
+                provider,
+            );
+            assert!(
+                matches!(action, McpAction::ToolCall {
+                    kind: ToolKind::Agent { tool: "settings.read" },
+                    arguments,
+                    ..
+                } if arguments == args),
+                "{provider}: bounded page must be forwarded unchanged"
+            );
+        }
     }
 
     #[test]

@@ -535,6 +535,8 @@ const OPENCODE_WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 #[serde(deny_unknown_fields)]
 struct OpenCodeReadArgs {
     machine_id: Option<String>,
+    limit: Option<i64>,
+    cursor: Option<String>,
 }
 
 /// `null` — сброс к worker.toml; пропущенное поле не сбрасывает молча.
@@ -599,26 +601,531 @@ async fn opencode_preview(
         .await
 }
 
+fn opencode_json_char_len(ch: char) -> usize {
+    match ch {
+        '"' | '\\' | '\u{8}' | '\u{c}' | '\n' | '\r' | '\t' => 2,
+        ch if (ch as u32) < 0x20 => 6,
+        ch => ch.len_utf8(),
+    }
+}
+
+fn opencode_partial(
+    original: &OpenCodeSetting,
+    provider_ids: &[String],
+    patterns: &[(String, String)],
+) -> Value {
+    let mut provider_models: std::collections::BTreeMap<String, Vec<String>> =
+        std::collections::BTreeMap::new();
+    for (provider, pattern) in patterns {
+        provider_models
+            .entry(provider.clone())
+            .or_default()
+            .push(pattern.clone());
+    }
+    json!({
+        "providers": provider_ids,
+        "provider_models": provider_models,
+        "only_free": original.only_free,
+        "default_model": original.default_model.clone(),
+    })
+}
+
+fn project_opencode_setting(raw: Option<&OpenCodeSetting>) -> (Option<OpenCodeSetting>, bool) {
+    let Some(raw) = raw else {
+        return (None, false);
+    };
+    let mut incomplete = false;
+    let mut providers = Vec::new();
+    for id in &raw.providers {
+        if owner_settings::text_is_scanner_hidden(id) {
+            incomplete = true;
+        } else {
+            providers.push(id.clone());
+        }
+    }
+    let mut provider_models = std::collections::BTreeMap::new();
+    for (provider, patterns) in &raw.provider_models {
+        if owner_settings::text_is_scanner_hidden(provider) {
+            incomplete = true;
+            continue;
+        }
+        let mut kept = Vec::new();
+        for pattern in patterns {
+            if owner_settings::text_is_scanner_hidden(pattern) {
+                incomplete = true;
+            } else {
+                kept.push(pattern.clone());
+            }
+        }
+        if kept.is_empty() {
+            incomplete = true;
+        } else {
+            provider_models.insert(provider.clone(), kept);
+        }
+    }
+    let mut default_model = raw.default_model.clone();
+    if let Some(model) = default_model.as_deref() {
+        let provider = model.split_once('/').map(|(provider, _)| provider);
+        if owner_settings::text_is_scanner_hidden(model)
+            || provider.is_some_and(owner_settings::text_is_scanner_hidden)
+        {
+            incomplete = true;
+            default_model = None;
+        }
+    }
+    (
+        Some(OpenCodeSetting {
+            providers,
+            provider_models,
+            only_free: raw.only_free,
+            default_model,
+        }),
+        incomplete,
+    )
+}
+
+fn project_machine_display(machine_id: Uuid, name: &str) -> String {
+    if owner_settings::text_is_scanner_hidden(name) {
+        machine_id.to_string()
+    } else {
+        name.to_owned()
+    }
+}
+
+struct OpenCodeProjection {
+    machine_name: String,
+    setting: Option<OpenCodeSetting>,
+    revision: i64,
+    providers: Vec<Value>,
+    local: Option<OpenCodeSetting>,
+    selected_models: Option<u32>,
+    unavailable_reason: Option<String>,
+}
+
+fn opencode_visible_models_count(
+    overview: &canterlot_proto::worker::v1::OpenCodeCatalogOverview,
+) -> u32 {
+    u32::try_from(
+        overview
+            .models
+            .iter()
+            .filter(|model| !owner_settings::text_is_scanner_hidden(model))
+            .count(),
+    )
+    .unwrap_or(u32::MAX)
+}
+
+fn opencode_agent_providers(
+    overview: &canterlot_proto::worker::v1::OpenCodeCatalogOverview,
+) -> Vec<Value> {
+    let raw = opencode_catalog::providers(overview);
+    if let Some(evidence) = overview.agent_catalog.as_ref() {
+        let mut counts: std::collections::BTreeMap<String, (u32, u32)> =
+            std::collections::BTreeMap::new();
+        for row in &evidence.models {
+            if owner_settings::text_is_scanner_hidden(&row.id) {
+                continue;
+            }
+            let Some((provider, _)) = row.id.split_once('/') else {
+                continue;
+            };
+            if !opencode_catalog::provider_id(provider)
+                || owner_settings::text_is_scanner_hidden(provider)
+            {
+                continue;
+            }
+            let entry = counts.entry(provider.to_owned()).or_default();
+            entry.0 = entry.0.saturating_add(1);
+            if row.free == Some(true) {
+                entry.1 = entry.1.saturating_add(1);
+            }
+        }
+        return counts
+            .into_iter()
+            .map(|(id, (models, free))| json!({"id": id, "models": models, "free": free}))
+            .collect();
+    }
+    raw.into_iter()
+        .filter(|provider| !owner_settings::text_is_scanner_hidden(&provider.id))
+        .map(|provider| json!({"id": provider.id, "models": null, "free": null}))
+        .collect()
+}
+
+fn project_opencode_observation(
+    machine_id: Uuid,
+    machine_name: &str,
+    raw_setting: Option<&OpenCodeSetting>,
+    reply: &Result<
+        canterlot_proto::worker::v1::OpenCodeCatalogOverview,
+        crate::session::OwnerReadError,
+    >,
+) -> OpenCodeProjection {
+    let unavailable_reason = crate::http::opencode_catalog::unavailable_reason(reply);
+    let (providers, local, selected_models) = match reply.as_ref() {
+        Ok(overview) => {
+            let local_raw = overview.local.as_ref().map(OpenCodeSetting::from_message);
+            let (local, _) = project_opencode_setting(local_raw.as_ref());
+            (
+                opencode_agent_providers(overview),
+                local,
+                if overview.error.is_empty() {
+                    Some(opencode_visible_models_count(overview))
+                } else {
+                    None
+                },
+            )
+        }
+        Err(_) => (Vec::new(), None, None),
+    };
+    let (setting, _) = project_opencode_setting(raw_setting);
+    let revision = opencode_catalog::revision(setting.as_ref());
+    OpenCodeProjection {
+        machine_name: project_machine_display(machine_id, machine_name),
+        setting,
+        revision,
+        providers,
+        local,
+        selected_models,
+        unavailable_reason,
+    }
+}
+
+fn opencode_proposal_bytes(
+    setting: &Option<OpenCodeSetting>,
+    revision: i64,
+    include_machine_id: bool,
+    machine_id: Uuid,
+) -> usize {
+    let mut args = json!({
+        "setting": setting,
+        "base_revision": revision,
+        "reason": "",
+    });
+    if include_machine_id {
+        args["machine_id"] = json!(machine_id.to_string());
+    }
+    serde_json::to_vec(&args).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+fn attach_opencode_call_guidance(answer: &mut Value, editor: &str, wrapper_bytes: usize) {
+    answer["manual_path"] = json!(editor);
+    answer["manual_edit"] = json!({
+        "path": editor,
+        "reason": "agent_call_too_large",
+        "call_limit_bytes": canterlot_proto::limits::MAX_AGENT_CALL_BYTES,
+        "page_limit_bytes": owner_settings::MAX_SETTINGS_PAGE_BYTES,
+    });
+    answer["too_large"] = json!({
+        "serialized_bytes": wrapper_bytes,
+        "call_limit_bytes": canterlot_proto::limits::MAX_AGENT_CALL_BYTES,
+        "page_limit_bytes": owner_settings::MAX_SETTINGS_PAGE_BYTES,
+    });
+}
+
+fn bound_opencode_machine_name(mut answer: Value) -> Value {
+    let Some(name) = answer["machine_name"].as_str().map(str::to_owned) else {
+        return answer;
+    };
+    let mut probe = answer.clone();
+    probe["machine_name"] = json!("");
+    let Ok(bytes) = serde_json::to_vec(&probe) else {
+        return answer;
+    };
+    if bytes.len() >= owner_settings::MAX_SETTINGS_PAGE_BYTES {
+        answer["machine_name"] = json!("");
+        return answer;
+    }
+    let budget = owner_settings::MAX_SETTINGS_PAGE_BYTES - bytes.len();
+    let full_len: usize = name.chars().map(opencode_json_char_len).sum();
+    if full_len <= budget {
+        answer["machine_name"] = json!(name);
+        return answer;
+    }
+    if budget <= 3 {
+        answer["machine_name"] = json!("");
+        return answer;
+    }
+    let avail = budget - 3;
+    let mut out = String::new();
+    let mut used = 0_usize;
+    for ch in name.chars() {
+        let size = opencode_json_char_len(ch);
+        if used + size > avail {
+            break;
+        }
+        used += size;
+        out.push(ch);
+    }
+    out.push('…');
+    answer["machine_name"] = json!(out);
+    answer
+}
+
+fn opencode_manual(
+    base: &Value,
+    providers: &[Value],
+    serialized_bytes: usize,
+    machine_id: Uuid,
+) -> Value {
+    let mut answer = base.clone();
+    answer["setting"] = Value::Null;
+    answer["local"] = Value::Null;
+    answer["providers"] = json!(providers);
+    answer["value_complete"] = json!(false);
+    answer["next_cursor"] = Value::Null;
+    let editor = format!("/machines?machine={machine_id}");
+    answer["manual_path"] = json!(editor);
+    answer["manual_edit"] = json!({
+        "path": editor,
+        "reason": "value_too_large",
+        "limit_bytes": owner_settings::MAX_SETTINGS_PAGE_BYTES,
+        "call_limit_bytes": canterlot_proto::limits::MAX_AGENT_CALL_BYTES,
+    });
+    answer["too_large"] = json!({
+        "serialized_bytes": serialized_bytes,
+        "page_limit_bytes": owner_settings::MAX_SETTINGS_PAGE_BYTES,
+        "call_limit_bytes": canterlot_proto::limits::MAX_AGENT_CALL_BYTES,
+    });
+    bound_opencode_machine_name(answer)
+}
+
+#[derive(Clone)]
+enum OpenCodeUnit {
+    ConfiguredProvider {
+        local: bool,
+        id: String,
+    },
+    Pattern {
+        local: bool,
+        provider: String,
+        pattern: String,
+    },
+    LiveProvider(Value),
+}
+
 pub async fn read_opencode(
     context: &ToolContext,
     caller: &Caller,
     arguments: Value,
 ) -> Result<Value, ToolError> {
     let args: OpenCodeReadArgs = super::parse_arguments("settings.opencode", arguments)?;
+    let requested_limit = match args.limit {
+        Some(value) if (1..=owner_settings::MAX_SETTINGS_PAGE as i64).contains(&value) => {
+            Some(value as usize)
+        }
+        Some(_) => return Err(invalid("limit must be between 1 and 50")),
+        None => None,
+    };
+    let mut conn = context.pool.acquire().await?;
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    drop(conn);
     let machine = opencode_machine(context, caller, args.machine_id.as_deref()).await?;
     let reply = opencode_preview(context, machine.id, machine.setting.as_ref()).await;
-    let reason = crate::http::opencode_catalog::unavailable_reason(&reply);
-    let overview = reply.unwrap_or_default();
-    Ok(json!({
+    let projected =
+        project_opencode_observation(machine.id, &machine.name, machine.setting.as_ref(), &reply);
+    let OpenCodeProjection {
+        machine_name,
+        setting,
+        revision,
+        providers,
+        local,
+        selected_models,
+        unavailable_reason,
+    } = projected;
+    let base = json!({
         "machine_id": machine.id,
-        "machine_name": machine.name,
-        "setting": machine.setting,
-        "revision": opencode_catalog::revision(machine.setting.as_ref()),
-        "unavailable_reason": reason,
-        "providers": opencode_catalog::providers(&overview),
-        "local": overview.local.as_ref().map(OpenCodeSetting::from_message),
-        "models": reason.is_none().then_some(overview.models.len()),
-    }))
+        "machine_name": machine_name,
+        "setting": setting.clone(),
+        "revision": revision,
+        "unavailable_reason": unavailable_reason.clone(),
+        "providers": providers.clone(),
+        "local": local.clone(),
+        "models": selected_models,
+    });
+    let fingerprint = owner_settings::items_fingerprint(std::slice::from_ref(&base));
+    let rights_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let (offset, limit) = if let Some(token) = args.cursor.as_deref() {
+        let Some(state) = owner_settings::load_named_list_cursor(token) else {
+            return Err(invalid("refresh_selection: read the setting again"));
+        };
+        if state.owner_id != caller.owner_id
+            || state.conversation_id != caller.conversation_id
+            || state.key != "opencode_patterns"
+            || state.rights_fingerprint != rights_fingerprint
+            || state.fingerprint != fingerprint
+        {
+            return Err(invalid("refresh_selection: read the setting again"));
+        }
+        if let Some(limit) = requested_limit
+            && limit != state.limit
+        {
+            return Err(invalid("limit does not match the continuation"));
+        }
+        (state.offset, state.limit)
+    } else {
+        (
+            0,
+            requested_limit.unwrap_or(owner_settings::DEFAULT_SETTINGS_PAGE),
+        )
+    };
+    let mut units: Vec<OpenCodeUnit> = Vec::new();
+    for (field_local, value) in [(false, setting.as_ref()), (true, local.as_ref())] {
+        if let Some(value) = value {
+            for id in &value.providers {
+                units.push(OpenCodeUnit::ConfiguredProvider {
+                    local: field_local,
+                    id: id.clone(),
+                });
+            }
+            for (provider, patterns) in &value.provider_models {
+                for pattern in patterns {
+                    units.push(OpenCodeUnit::Pattern {
+                        local: field_local,
+                        provider: provider.clone(),
+                        pattern: pattern.clone(),
+                    });
+                }
+            }
+        }
+    }
+    for provider in providers {
+        units.push(OpenCodeUnit::LiveProvider(provider));
+    }
+    let total = units.len();
+    if args.cursor.is_none()
+        && total <= limit
+        && serde_json::to_vec(&base).map_or(usize::MAX, |bytes| bytes.len())
+            <= owner_settings::MAX_SETTINGS_PAGE_BYTES
+    {
+        return Ok(base);
+    }
+    let editor = format!("/machines?machine={}", machine.id);
+    let replacement_bytes = opencode_proposal_bytes(
+        &setting,
+        revision,
+        machine.id != caller.machine_id,
+        machine.id,
+    );
+    let call_guidance = (replacement_bytes > canterlot_proto::limits::MAX_AGENT_CALL_BYTES)
+        .then_some(replacement_bytes);
+    let start = offset.min(total);
+    let base_bytes = serde_json::to_vec(&base).map_or(usize::MAX, |bytes| bytes.len());
+    if total == 0 || start >= total {
+        return Ok(opencode_manual(&base, &[], base_bytes, machine.id));
+    }
+    let remaining = total - start;
+    let mut take = remaining.min(limit).max(1);
+    loop {
+        let has_more = start + take < total;
+        let placeholder = if has_more {
+            json!("x".repeat(32))
+        } else {
+            Value::Null
+        };
+        let slice = &units[start..start + take];
+        let live_providers: Vec<Value> = slice
+            .iter()
+            .filter_map(|unit| match unit {
+                OpenCodeUnit::LiveProvider(provider) => Some(provider.clone()),
+                _ => None,
+            })
+            .collect();
+        let setting_provider_ids: Vec<String> = slice
+            .iter()
+            .filter_map(|unit| match unit {
+                OpenCodeUnit::ConfiguredProvider { local: false, id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let local_provider_ids: Vec<String> = slice
+            .iter()
+            .filter_map(|unit| match unit {
+                OpenCodeUnit::ConfiguredProvider { local: true, id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        let setting_patterns: Vec<(String, String)> = slice
+            .iter()
+            .filter_map(|unit| match unit {
+                OpenCodeUnit::Pattern {
+                    local: false,
+                    provider,
+                    pattern,
+                } => Some((provider.clone(), pattern.clone())),
+                _ => None,
+            })
+            .collect();
+        let local_patterns: Vec<(String, String)> = slice
+            .iter()
+            .filter_map(|unit| match unit {
+                OpenCodeUnit::Pattern {
+                    local: true,
+                    provider,
+                    pattern,
+                } => Some((provider.clone(), pattern.clone())),
+                _ => None,
+            })
+            .collect();
+        let partial_setting = setting
+            .as_ref()
+            .map(|original| opencode_partial(original, &setting_provider_ids, &setting_patterns))
+            .unwrap_or(Value::Null);
+        let partial_local = local
+            .as_ref()
+            .map(|original| opencode_partial(original, &local_provider_ids, &local_patterns))
+            .unwrap_or(Value::Null);
+        let mut answer = json!({
+            "machine_id": machine.id,
+            "machine_name": machine_name.clone(),
+            "setting": partial_setting,
+            "revision": revision,
+            "unavailable_reason": unavailable_reason.clone(),
+            "providers": live_providers.clone(),
+            "local": partial_local,
+            "models": selected_models,
+            "value_complete": !has_more,
+            "next_cursor": placeholder,
+            "page": {"limit": limit, "count": take, "total": total,
+                     "has_more": has_more, "next_cursor": placeholder},
+        });
+        if let Some(wrapper_bytes) = call_guidance {
+            attach_opencode_call_guidance(&mut answer, &editor, wrapper_bytes);
+        }
+        let bytes = serde_json::to_vec(&answer).map_or(usize::MAX, |bytes| bytes.len());
+        if bytes <= owner_settings::MAX_SETTINGS_PAGE_BYTES {
+            if has_more {
+                let token =
+                    owner_settings::make_named_list_cursor(owner_settings::NamedListState {
+                        owner_id: caller.owner_id,
+                        conversation_id: caller.conversation_id,
+                        key: "opencode_patterns".to_owned(),
+                        rights_fingerprint: rights_fingerprint.clone(),
+                        fingerprint: fingerprint.clone(),
+                        offset: start + take,
+                        limit,
+                        expires_at: chrono::Utc::now() + chrono::TimeDelta::hours(24),
+                    });
+                answer["next_cursor"] = json!(token);
+                answer["page"]["next_cursor"] = json!(token);
+            }
+            return Ok(answer);
+        }
+        if take == 1 {
+            let mut manual = opencode_manual(&base, &live_providers, bytes, machine.id);
+            if serde_json::to_vec(&manual).map_or(usize::MAX, |bytes| bytes.len())
+                > owner_settings::MAX_SETTINGS_PAGE_BYTES
+            {
+                manual["providers"] = json!([]);
+            }
+            if serde_json::to_vec(&manual).map_or(usize::MAX, |bytes| bytes.len())
+                > owner_settings::MAX_SETTINGS_PAGE_BYTES
+            {
+                manual["machine_name"] = json!("");
+            }
+            return Ok(manual);
+        }
+        take -= 1;
+    }
 }
 
 pub async fn propose_opencode(
@@ -694,14 +1201,6 @@ pub async fn propose_opencode(
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SettingReadArgs {
-    setting: Option<String>,
-    snippet_id: Option<String>,
-    schedule_id: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SettingProposeArgs {
     setting: String,
     after: Value,
@@ -764,81 +1263,13 @@ fn schedule_tool_error(error: crate::schedules::ScheduleError) -> ToolError {
     }
 }
 
-/// Текущее значение настройки и его ревизия; без `setting` — список видов с названиями.
+/// Текущее значение настройки и его ревизия; без `setting` — опись видов по роли.
 pub async fn read_setting(
     context: &ToolContext,
     caller: &Caller,
     arguments: Value,
 ) -> Result<Value, ToolError> {
-    let args: SettingReadArgs = super::parse_arguments("settings.read", arguments)?;
-    let Some(raw) = args.setting.as_deref() else {
-        if args.snippet_id.is_some() {
-            return Err(invalid("snippet_id needs setting 'snippet'"));
-        }
-        if args.schedule_id.is_some() {
-            return Err(invalid("schedule_id needs setting 'schedule'"));
-        }
-        let settings: Vec<Value> = owner_settings::SettingId::ALL
-            .iter()
-            .map(|id| json!({"id": id.as_str(), "title": id.title()}))
-            .collect();
-        return Ok(json!({"settings": settings}));
-    };
-    let id = setting_id(raw)?;
-    let snippet = snippet_id(id, args.snippet_id.as_deref())?;
-    let schedule = schedule_id(id, args.schedule_id.as_deref())?;
-    if matches!(
-        id,
-        owner_settings::SettingId::CloudBudget | owner_settings::SettingId::CloudBlock
-    ) && context.cloud.is_none()
-    {
-        return Ok(json!({
-            "setting": id.as_str(),
-            "configured": false,
-            "value": null,
-            "revision": 0,
-            "hint": "the cloud is not configured on this hub",
-        }));
-    }
-    let mut conn = context.pool.acquire().await?;
-    let agent_session =
-        owner_settings::agent_caller(&mut conn, caller.owner_id, caller.conversation_id).await?;
-    let domain = if id == owner_settings::SettingId::Schedule {
-        agent_session
-            .as_ref()
-            .and_then(|caller| caller.domain.as_deref())
-    } else {
-        None
-    };
-    let current = owner_settings::current(
-        &mut conn,
-        caller.owner_id,
-        &context.limits,
-        id,
-        snippet,
-        schedule,
-        domain,
-    )
-    .await
-    .map_err(unknown_setting)?;
-    let mut answer = json!({
-        "setting": id.as_str(),
-        "value": current.value,
-        "revision": current.revision,
-    });
-    if id == owner_settings::SettingId::Snippet && snippet.is_none() {
-        answer["snippets"] = serde_json::to_value(
-            crate::message_snippets::summaries(&mut conn, caller.owner_id).await?,
-        )
-        .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
-    }
-    if id == owner_settings::SettingId::Schedule && schedule.is_none() {
-        answer["schedules"] = serde_json::to_value(
-            crate::schedules::summaries(&mut conn, caller.owner_id, domain).await?,
-        )
-        .map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
-    }
-    Ok(answer)
+    owner_settings::read_settings_tool(context, caller, arguments).await
 }
 
 pub async fn propose_setting(

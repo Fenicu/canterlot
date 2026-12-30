@@ -147,6 +147,8 @@ mod service_notes;
 mod settings;
 #[path = "it/settings_change.rs"]
 mod settings_change;
+#[path = "it/settings_read.rs"]
+mod settings_read;
 #[path = "it/suggestion_consent_http.rs"]
 mod suggestion_consent_http;
 #[path = "it/updates_e2e.rs"]

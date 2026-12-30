@@ -45,6 +45,15 @@ use crate::{
 
 /// Настройка каталога из приложения в каталоге данных: с ней стартовая проба после
 /// перезапуска не показывает список из worker.toml, пока хаб не прислал её снова.
+fn proto_varint_len(mut value: usize) -> usize {
+    let mut len = 1;
+    while value >= 0x80 {
+        value >>= 7;
+        len += 1;
+    }
+    len
+}
+
 const FILTER_FILE: &str = ".opencode-filter.json";
 
 pub(super) fn filter_from_message(message: OpenCodeModelFilter) -> Filter {
@@ -952,6 +961,24 @@ impl Catalogs {
         true
     }
 
+    /// Длина поля 6 (OpenCodeAgentCatalog) без копирования строк: полный кадр
+    /// ControlUp с обёрткой и request_id проверяется до выделения доказательства.
+    fn opencode_evidence_field_len(available: &[ModelEntry]) -> usize {
+        let mut catalog_len = 0usize;
+        for entry in available {
+            let id_len = entry.id.len();
+            // OpenCodeCatalogModel: string id = 1, optional bool free = 2.
+            let mut model_len = 1 + proto_varint_len(id_len) + id_len;
+            if entry.free.is_some() {
+                model_len += 2;
+            }
+            // OpenCodeAgentCatalog: repeated OpenCodeCatalogModel models = 1.
+            catalog_len += 1 + proto_varint_len(model_len) + model_len;
+        }
+        // OpenCodeCatalogOverview: OpenCodeAgentCatalog agent_catalog = 6.
+        1 + proto_varint_len(catalog_len) + catalog_len
+    }
+
     /// Провайдеры, значения worker.toml и каталог при фильтре предпросмотра. Считается по
     /// последней пробе, CLI не запускается.
     pub(super) fn opencode_overview(
@@ -1003,6 +1030,22 @@ impl Catalogs {
             .into_iter()
             .map(|entry| entry.id)
             .collect();
+        let evidence_len = Self::opencode_evidence_field_len(&catalog.available);
+        let overview_len = prost::Message::encoded_len(&reply) + evidence_len;
+        // ControlUp.opencode_catalog = 25: ключ поля 25 — два байта varint.
+        let control_up_len = 2 + proto_varint_len(overview_len) + overview_len;
+        if control_up_len <= canterlot_proto::limits::MAX_MESSAGE_BYTES {
+            reply.agent_catalog = Some(canterlot_proto::worker::v1::OpenCodeAgentCatalog {
+                models: catalog
+                    .available
+                    .iter()
+                    .map(|entry| canterlot_proto::worker::v1::OpenCodeCatalogModel {
+                        id: entry.id.clone(),
+                        free: entry.free,
+                    })
+                    .collect(),
+            });
+        }
         reply
     }
 
@@ -2891,6 +2934,14 @@ executable = "/opt/codex"
             ]
         );
         assert_eq!(current.local.unwrap().providers, ["opencode"]);
+        let evidence = current
+            .agent_catalog
+            .as_ref()
+            .expect("full catalog evidence");
+        let evidence_ids: Vec<&str> = evidence.models.iter().map(|row| row.id.as_str()).collect();
+        assert_eq!(evidence_ids, INVENTORY);
+        assert_eq!(evidence.models[2].free, Some(true));
+        assert_eq!(evidence.models[0].free, None);
 
         let mut wider = openrouter_free();
         wider.only_free = false;
@@ -2912,6 +2963,79 @@ executable = "/opt/codex"
         without.opencode = None;
         let absent = catalogs.opencode_overview(&without, &ask(None, false));
         assert_eq!(absent.error, "not_configured");
+    }
+
+    #[test]
+    fn overview_omits_evidence_that_would_not_fit_the_control_frame() {
+        let root = tempfile::TempDir::new().unwrap();
+        let config = test_config(root.path());
+        std::fs::create_dir_all(&config.data_dir).unwrap();
+        let catalogs = Catalogs::new();
+        let available: Vec<ModelEntry> = (0..1200)
+            .map(|index| ModelEntry {
+                id: format!("excluded/{index:04}-{}", "x".repeat(880)),
+                title: String::new(),
+                efforts: Vec::new(),
+                images: None,
+                context_window: None,
+                free: Some(index % 2 == 0),
+            })
+            .collect();
+        catalogs.insert(
+            &config,
+            Slot::OpenCode {
+                catalog: OpenCodeCatalog {
+                    version: CliVersion::Verified("2.4.1".into()),
+                    models: Vec::new(),
+                    available: available.clone(),
+                    auth_required: Vec::new(),
+                },
+                latest: "2.4.1".into(),
+            },
+        );
+        let reply = catalogs.opencode_overview(
+            &config,
+            &RequestOpenCodeCatalog {
+                request_id: "r".to_owned(),
+                preview: Some(filter_message(&openrouter_free())),
+                preview_local: false,
+            },
+        );
+        assert_eq!(reply.error, "");
+        assert!(reply.models.is_empty());
+        assert_eq!(reply.providers.len(), 1);
+        assert_eq!(reply.providers[0].id, "excluded");
+        assert_eq!(reply.providers[0].models, 1200);
+        assert_eq!(reply.providers[0].free, 600);
+        assert!(
+            reply.agent_catalog.is_none(),
+            "oversized evidence must be left unknown instead of truncating the catalog"
+        );
+
+        let message = ControlUp {
+            msg: Some(control_up::Msg::OpencodeCatalog(reply.clone())),
+        };
+        assert!(
+            prost::Message::encoded_len(&message) <= MAX_MESSAGE_BYTES,
+            "the reply without evidence must still fit one ControlUp frame"
+        );
+        let mut full = reply;
+        full.agent_catalog = Some(canterlot_proto::worker::v1::OpenCodeAgentCatalog {
+            models: available
+                .iter()
+                .map(|entry| canterlot_proto::worker::v1::OpenCodeCatalogModel {
+                    id: entry.id.clone(),
+                    free: entry.free,
+                })
+                .collect(),
+        });
+        let message = ControlUp {
+            msg: Some(control_up::Msg::OpencodeCatalog(full)),
+        };
+        assert!(
+            prost::Message::encoded_len(&message) > MAX_MESSAGE_BYTES,
+            "full evidence should not fit the ControlUp frame"
+        );
     }
 
     #[tokio::test(start_paused = true)]
