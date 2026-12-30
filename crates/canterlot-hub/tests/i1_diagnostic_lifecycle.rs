@@ -1,5 +1,7 @@
 //! Устойчивость диагностической истории на границах области, срока и соединения.
 
+#[path = "i1_diagnostic_lifecycle/history.rs"]
+mod history;
 #[path = "i1_diagnostic_lifecycle/hub_process.rs"]
 mod hub_process;
 #[path = "i1_diagnostic_lifecycle/projection.rs"]

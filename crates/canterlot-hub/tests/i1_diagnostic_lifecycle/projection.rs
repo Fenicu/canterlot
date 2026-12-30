@@ -14,6 +14,49 @@ use uuid::Uuid;
 
 use super::{disconnect, hub_process::HubProfile, installation, wire};
 
+#[tokio::test]
+async fn idle_scope_expires_on_hub_start_without_new_traffic_in_that_scope() {
+    let pool = canterlot_hub::testkit::db().await;
+    let sentinel = testkit::seed(&pool).await;
+    let idle = testkit::seed(&pool).await;
+    installation(&pool, &sentinel).await;
+    super::history::fill(&pool, &idle, 1, 192).await;
+    let expired: Uuid = sqlx::query_scalar("select id from diagnostic_facts")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    super::history::fill(&pool, &idle, 1, 1).await;
+    let recent: Uuid = sqlx::query_scalar("select id from diagnostic_facts where id<>$1")
+        .bind(expired)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update machines set availability='available' where id=$1")
+        .bind(sentinel.machine_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mut notices = listen(&pool).await;
+    let hub = testkit::spawn_test_hub(pool.clone(), Default::default()).await;
+    projected(&mut notices, &pool, sentinel.machine_id, "unavailable").await;
+    let present: Vec<Uuid> =
+        sqlx::query_scalar("select id from diagnostic_facts where machine_id=$1")
+            .bind(idle.machine_id)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    hub.shutdown.send(()).unwrap();
+    hub.join.await.unwrap().unwrap();
+    assert!(
+        present.contains(&recent),
+        "the recent idle-scope control must survive"
+    );
+    assert!(
+        !present.contains(&expired),
+        "startup retention must sweep expired history in idle scopes"
+    );
+}
+
 async fn view(client: &TestClient, machine: Uuid) -> Value {
     let resp = client
         .send(
@@ -134,7 +177,7 @@ async fn startup_uncertainty_invalidates_old_sample_without_a_live_disconnect() 
     projected(&mut notices, &pool, seed.machine_id, "unavailable").await;
     let offline = view(&client, seed.machine_id).await;
     let inferred_close: bool = sqlx::query_scalar(
-        "select exists(select 1 from events where payload->>\x27machine_id\x27=$1::uuid::text and kind=\x27connection_closed\x27)",
+        "select exists(select 1 from diagnostic_facts where machine_id=$1 and code='connection_closed')",
     )
     .bind(seed.machine_id)
     .fetch_one(&pool)
