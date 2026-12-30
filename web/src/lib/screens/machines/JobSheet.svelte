@@ -114,6 +114,7 @@
   const took = $derived(job ? durationWord(job.duration_ms) : '');
   const note = $derived(facts ? offlineNote(facts) : '');
   const why = $derived(job ? reasonText(job.end_reason) : '');
+  const delivery = $derived(job?.result_error ? `Итог не доставлен: ${job.result_error}` : '');
   const runner = $derived(facts ? runnerLine(facts) : '');
   const source = $derived(facts ? sourceLine(facts.source) : '');
   const results = $derived(facts ? outputsLine(facts) : null);
@@ -153,6 +154,7 @@
         {#if terminal && job.exit_code !== null && job.exit_code !== undefined}<div><dt>Код выхода</dt><dd data-role="job-exit">{job.exit_code}</dd></div>{/if}
         {#if took || elapsed}<div><dt>Длительность</dt><dd data-role="job-duration">{took || elapsed}</dd></div>{/if}
         {#if why}<div><dt>Причина</dt><dd data-role="job-reason">{why}</dd></div>{/if}
+        {#if delivery}<div><dt>Доставка итога</dt><dd data-role="job-result-error">{delivery}</dd></div>{/if}
         {#if job.conversation_id}<div><dt>Заказчик</dt><dd><a href={resolve('/c/[id]', { id: job.conversation_id })}>{job.conversation_title || job.conversation_id.slice(0, 8)}</a></dd></div>{/if}
       </dl>
       {#if late}<p class="note" data-role="job-late">{late}</p>{/if}

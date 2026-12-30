@@ -129,10 +129,18 @@ describe('nudge feed line', () => {
     ).toBe('Автопинок: толчок');
   });
 
-  test('states exhaustion with the number of nudges', () => {
+  test('states exhaustion with the number of nudges and its reason', () => {
     expect(nudgeExhaustedLine({ kind: 'session_result', nudges: 3, nudge_exhausted: true } as never)).toBe(
       'Автопинок сдался после 3 толчков без прогресса',
     );
+    expect(
+      nudgeExhaustedLine({
+        kind: 'session_result',
+        nudges: 3,
+        nudge_exhausted: true,
+        reason: 'owner_request_open',
+      } as never),
+    ).toBe('Автопинок сдался после 3 толчков без прогресса: ожидает ответа владельца');
     expect(nudgeExhaustedLine({ kind: 'session_result' } as never)).toBeNull();
   });
 });

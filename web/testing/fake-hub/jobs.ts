@@ -65,6 +65,7 @@ export function seedJob(api: FakeHubApi, machine: { id: string; name: string } |
     source: null,
     outputs_dir: null,
     outputs_note: null,
+    result_error: null,
     created_at: new Date().toISOString(),
     started_at: null,
     finished_at: null,

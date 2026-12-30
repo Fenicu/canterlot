@@ -37,6 +37,8 @@ export interface JobFacts {
   /** Каталог на несущей, куда собраны результаты; только после конца. */
   outputsDir: string | null;
   outputsNote: string | null;
+  /** Причина окончательной недоставки итога сообщением. */
+  resultError: string | null;
 }
 
 /** Строка хаба (`JobView`) в виде, который читают слова и списки. */
@@ -60,7 +62,8 @@ export function jobFacts(view: JobView): JobFacts {
     expectedMinutes: view.expected_minutes,
     source: view.source ? { repo: view.source.repo, rev: view.source.rev } : null,
     outputsDir: view.outputs_dir ?? null,
-    outputsNote: view.outputs_note ?? null
+    outputsNote: view.outputs_note ?? null,
+    resultError: view.result_error ?? null
   };
 }
 
