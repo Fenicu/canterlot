@@ -948,13 +948,14 @@ async fn adopt_once(context: &ToolContext, caller: &Caller, from: Uuid) -> Resul
     };
     let mut tx = crate::db::begin(&context.pool).await?;
     send::lock_sender(&mut tx, caller.conversation_id).await?;
-    // Строки обоих разговоров по возрастанию ID, как у остальных инструментов.
+    // Стабилизируем и домен обеих сторон до конца передачи. KEY SHARE
+    // не препятствует отзыву домена при старте исполнения.
     let mut pair = [caller.conversation_id, args.from_session_id];
     pair.sort();
     let found: Vec<(Uuid, i32, Option<String>)> = sqlx::query_as(
         "select id,spawn_depth,memory_domain from conversations where id=any($1) and owner_id=$2
            and (side_of is null or id=$3)
-         order by id for key share",
+         order by id for share",
     )
     .bind(&pair[..])
     .bind(caller.owner_id)
@@ -1007,6 +1008,8 @@ async fn adopt_once(context: &ToolContext, caller: &Caller, from: Uuid) -> Resul
     .bind(args.from_session_id)
     .fetch_all(&mut *tx)
     .await?;
+    let ids: Vec<_> = moving.iter().map(|row| row.id).collect();
+    crate::releases::check_adoption(&mut tx, caller, &ids).await?;
     archive_old_in_tx(&mut tx, caller.conversation_id).await?;
     let existing = active_count(&mut tx, caller.conversation_id).await?;
     let deficit = existing + moving.len() as i64 - MAX_TASKS;

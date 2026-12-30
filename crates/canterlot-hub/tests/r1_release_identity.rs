@@ -3,6 +3,8 @@
 
 #[path = "r1_release_identity/drafts.rs"]
 mod drafts;
+#[path = "r1_release_identity/linked.rs"]
+mod linked;
 
 use std::time::Duration;
 

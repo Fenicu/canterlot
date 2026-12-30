@@ -1,11 +1,11 @@
 use super::*;
 
-fn manual(key: &str, version: &str) -> Value {
+pub(super) fn manual(key: &str, version: &str) -> Value {
     json!({"idempotency_key":key,"version":version,"goal":"Проверить импорт",
            "tasks":[{"title":"Импорт", "acceptance":"Есть пример"}]})
 }
 
-fn linked(project: Uuid, task: &Value, key: &str) -> Value {
+pub(super) fn linked(project: Uuid, task: &Value, key: &str) -> Value {
     let mut args = manual(key, key);
     args["project_id"] = json!(project);
     args["tasks"][0]["task_id"] = task["id"].clone();
@@ -14,7 +14,7 @@ fn linked(project: Uuid, task: &Value, key: &str) -> Value {
 }
 
 impl Board<'_> {
-    async fn writable(&self) {
+    pub(super) async fn writable(&self) {
         sqlx::query(
             "update conversations set permission_mode='ask', memory_project='/tmp/w' where id=$1",
         )
@@ -24,16 +24,16 @@ impl Board<'_> {
         .unwrap();
     }
 
-    async fn get(&self, release: &Value) -> Result<Value, ToolError> {
+    pub(super) async fn get(&self, release: &Value) -> Result<Value, ToolError> {
         self.call("release.get", json!({"release_id":release["id"]}))
             .await
     }
 
-    async fn releases(&self) -> Value {
+    pub(super) async fn releases(&self) -> Value {
         self.call("release.list", json!({})).await.unwrap()
     }
 
-    async fn delete(&self) {
+    pub(super) async fn delete(&self) {
         let dir = testkit::scratch_dir().unwrap();
         let (_, blobs) = testkit::test_blob_store(dir.path());
         deletion::delete(
@@ -41,7 +41,7 @@ impl Board<'_> {
             blobs.as_ref(),
             self.caller.owner_id,
             self.caller.conversation_id,
-            "delete-board",
+            &format!("delete-{}", self.caller.conversation_id),
             Uuid::now_v7(),
         )
         .await
