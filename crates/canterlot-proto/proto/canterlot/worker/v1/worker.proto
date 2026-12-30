@@ -99,7 +99,8 @@ message Rejected {
 }
 
 // diagnostic_batches_v1: один агрегат с отдельным от журналов номером.
-// Повтор после смены Control меняет только connection_id, но не origin и seq.
+// При повторе меняется connection_id, но не seq. У обычного факта сохраняется
+// origin; у отметки пробела origin указывает на текущее соединение.
 message DiagnosticBatch {
   string connection_id = 1;
   string origin = 2;

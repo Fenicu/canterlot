@@ -188,7 +188,14 @@ impl Source {
                 DiagnosticCode::Unspecified => "",
             };
             let accepted = known.is_some() && !code.is_empty() && batch.count > 0;
-            let lost = if accepted { i64::from(batch.lost) } else { 1 };
+            // Отказ окончательный: воркер уберёт из очереди весь агрегат.
+            // У специальной отметки пробела нет собственного наблюдения.
+            let lost = i64::from(batch.lost)
+                + if accepted || batch.code() == DiagnosticCode::Gap {
+                    0
+                } else {
+                    i64::from(batch.count.max(1))
+                };
             sqlx::query("insert into diagnostic_cursors(machine_id,restore_generation,journal_id,seq,accepted,lost)
                 values($1,$2,$3,$4,$5,$6) on conflict(machine_id,restore_generation,journal_id) do update
                 set seq=excluded.seq,accepted=excluded.accepted,lost=diagnostic_cursors.lost+excluded.lost")
