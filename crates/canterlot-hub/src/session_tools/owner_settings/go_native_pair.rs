@@ -529,3 +529,80 @@ pub(crate) async fn read_go_native_pair(
     answer["read_proof"] = json!(proof);
     Ok(answer)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixed_snapshot() -> OwnerNativePairSnapshot {
+        OwnerNativePairSnapshot {
+            machine_id: Uuid::parse_str("019a1b10-0000-7000-8000-000000000101").unwrap(),
+            machine_name: "synthetic".to_owned(),
+            harness: "opencode".to_owned(),
+            profile: "native-main".to_owned(),
+            usage_source: "usage-main".to_owned(),
+            generation: 7,
+            account_revision: 3,
+            source_profile_id: Uuid::from_u128(11),
+            source_binding_revision: Uuid::from_u128(12),
+            native_profile_id: Uuid::from_u128(13),
+            native_revision: Uuid::from_u128(14),
+            approved: false,
+            delegates_allowed: false,
+            owner_auto_allowed: false,
+            delegate_auto_allowed: false,
+            delegation_revision: 0,
+            auto_revision: 0,
+            live_revision: Some("opaque-live-revision".to_owned()),
+            live: LivePairStatus::Available,
+        }
+    }
+
+    #[test]
+    fn fixed_projection_revision_is_js_safe_and_binds_private_evidence() {
+        let snapshot = fixed_snapshot();
+        let value = projection(&snapshot);
+        let raw = revision_of(&value);
+        let safe = js_safe_revision(&value);
+        assert_eq!(raw, 8_600_246_676_570_510_956);
+        assert_eq!(safe, 7_378_587_547_604_588);
+        assert!(!(0..=9_007_199_254_740_991).contains(&raw));
+        assert!((0..=9_007_199_254_740_991).contains(&safe));
+        assert_eq!(safe as f64 as i64, safe);
+        assert_ne!(raw as f64 as i64, raw);
+
+        let owner = Uuid::from_u128(21);
+        let restore = Uuid::from_u128(22);
+        let basis = pin_basis(&snapshot, &value, safe, restore).expect("private pin basis");
+        let binding = EvidenceBinding {
+            kind: KIND.to_owned(),
+            resource_id: Some(snapshot.machine_id),
+            projection_hash: settings_evidence::projection_hash(&value, safe),
+            visible_revision: safe,
+            basis: basis.clone(),
+            access_fingerprint: access_fingerprint(owner),
+        };
+        assert!(verify_snapshot_binding(&snapshot, &binding, owner));
+        assert_eq!(
+            pin_from_basis(&basis)
+                .expect("private pin")
+                .live_revision
+                .as_str(),
+            "opaque-live-revision"
+        );
+
+        let mut raw_basis = basis.clone();
+        raw_basis["revision"] = json!(raw);
+        let raw_binding = EvidenceBinding {
+            visible_revision: raw,
+            projection_hash: settings_evidence::projection_hash(&value, raw),
+            basis: raw_basis,
+            ..binding.clone()
+        };
+        assert!(!verify_snapshot_binding(&snapshot, &raw_binding, owner));
+
+        let mut changed = snapshot.clone();
+        changed.live_revision = Some("opaque-live-revision-changed".to_owned());
+        assert!(!verify_snapshot_binding(&changed, &binding, owner));
+    }
+}

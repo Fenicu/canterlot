@@ -930,6 +930,90 @@ async fn go_native_pair_stale_target_and_role_drift_do_not_mutate() {
 }
 
 #[tokio::test]
+async fn go_native_pair_deadline_passing_during_write_expires_without_mutation() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let (request, args, _read) = proposal_request(&f, execution, generation).await;
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    let before_scope = scope_snapshot(&f).await;
+    sqlx::query("create sequence go_native_pair_deadline_hits")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let function = format!(
+        "create or replace function go_native_pair_deadline_probe() returns trigger
+          language plpgsql as $probe$
+         begin
+           perform nextval('go_native_pair_deadline_hits');
+           update requests
+              set expires_at = clock_timestamp() - interval '1 second'
+            where id = '{request}'::uuid;
+           return NEW;
+         end
+         $probe$",
+    );
+    sqlx::query(&function).execute(&f.pool).await.unwrap();
+    sqlx::query(
+        "create trigger go_native_pair_deadline_trigger
+           before insert on go_native_owner_approvals
+           for each row execute function go_native_pair_deadline_probe()",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    run_settings_change_job(&f, conversation).await;
+    let hits: i64 = sqlx::query_scalar("select last_value from go_native_pair_deadline_hits")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(hits, 1, "writer must reach the guarded approval insert");
+    assert_eq!(request_state(&f, request).await, "expired");
+    let total_approvals: i64 = sqlx::query_scalar(
+        "select count(*) from go_native_owner_approvals where owner_id=$1 and profile_name=$2",
+    )
+    .bind(f.scope().owner)
+    .bind(MAIN.0)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(total_approvals, 0);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 0);
+    assert_eq!(f.eligible(MAIN.0).await, Eligibility::Unapproved);
+    assert_eq!(scope_snapshot(&f).await, before_scope);
+
+    let replay = call_tool(&f, execution, generation, "settings.propose", &args).await;
+    assert_eq!(replay.error_code, "", "{}", replay.error_message);
+    let replay: Value = serde_json::from_str(&replay.result_json).unwrap();
+    assert_eq!(replay["state"], "expired");
+    assert_eq!(replay["replayed"], true);
+    let hits_after_replay: i64 =
+        sqlx::query_scalar("select last_value from go_native_pair_deadline_hits")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(hits_after_replay, hits);
+    let total_requests: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(total_requests, 1);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 0);
+    assert_eq!(f.eligible(MAIN.0).await, Eligibility::Unapproved);
+
+    let pool2 = testkit::db().await;
+    let (f2, _data_tx2, _data_down2) = active_fixture(pool2).await;
+    let (conversation2, execution2, generation2) = reader(&f2, f2.scope().owner, "ask", None).await;
+    let (request2, _args2, _read2) = proposal_request(&f2, execution2, generation2).await;
+    assert_eq!(decide(&f2, conversation2, request2, "allow").await, 200);
+    run_settings_change_job(&f2, conversation2).await;
+    assert_eq!(request_state(&f2, request2).await, "decision_applied");
+    assert_eq!(active_approvals(&f2, MAIN.0).await, 1);
+}
+
+#[tokio::test]
 async fn go_native_pair_delayed_expiry_and_restore_change_block_write() {
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down) = active_fixture(pool).await;
