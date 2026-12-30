@@ -5233,4 +5233,5 @@ async fn startup_reconcile_rejects_older_held_round_behind_terminal_abort() {
     finish_hub(hub).await;
 }
 
+#[path = "maintenance_quiet/coordinator.rs"]
 mod coordinator;

@@ -272,7 +272,7 @@ pub struct OpenOutcome {
 /// разрешения на второй снимок или на передачу.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PreparePbsOutcome {
-    Prepared(SnapshotAttempt),
+    Prepared(Box<SnapshotAttempt>),
     Pending { attempt_id: Uuid },
     Waiting { blockers: Vec<CoordinatorBlocker> },
 }
@@ -693,7 +693,7 @@ impl MaintenanceCoordinator {
             Ok(attempt) => {
                 check_binding_for_request(&attempt.binding, request)?;
                 self.reconcile().await?;
-                Ok(PreparePbsOutcome::Prepared(attempt))
+                Ok(PreparePbsOutcome::Prepared(Box::new(attempt)))
             }
             Err(ExternalError::PendingAttempt(attempt_id)) => {
                 Ok(PreparePbsOutcome::Pending { attempt_id })

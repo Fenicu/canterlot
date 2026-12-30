@@ -134,7 +134,7 @@ async fn coordinator_pending_and_claimed_round_parks_finishes_receives_and_dispa
     finish_claimed_job(&pool, runner.machine_id, claimed_job).await;
     let second = coordinator.prepare_pbs_snapshot(&request).await.unwrap();
     let attempt = match second {
-        PreparePbsOutcome::Prepared(attempt) => attempt,
+        PreparePbsOutcome::Prepared(attempt) => *attempt,
         other => panic!("expected prepared attempt: {other:?}"),
     };
     assert_eq!(attempt.binding, opened.binding);
@@ -471,7 +471,7 @@ async fn coordinator_waits_for_missing_and_unquiet_peer_and_requires_fresh_dispa
 
     let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
     let attempt = match coordinator.prepare_pbs_snapshot(&request).await.unwrap() {
-        PreparePbsOutcome::Prepared(attempt) => attempt,
+        PreparePbsOutcome::Prepared(attempt) => *attempt,
         other => panic!("expected prepared attempt: {other:?}"),
     };
     let receipt = external_receipt(&attempt, &target);
@@ -538,7 +538,7 @@ async fn coordinator_rejects_stale_pin_and_generation_drift_without_consuming() 
     let lease = Uuid::now_v7();
     let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
     let attempt = match coordinator.prepare_pbs_snapshot(&request).await.unwrap() {
-        PreparePbsOutcome::Prepared(attempt) => attempt,
+        PreparePbsOutcome::Prepared(attempt) => *attempt,
         other => panic!("expected prepared attempt: {other:?}"),
     };
     let receipt = external_receipt(&attempt, &target);
@@ -677,7 +677,7 @@ async fn coordinator_aborts_preintent_releases_exact_round_and_requires_new_back
     let lease = Uuid::now_v7();
     let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
     let attempt1 = match coordinator.prepare_pbs_snapshot(&request1).await.unwrap() {
-        PreparePbsOutcome::Prepared(attempt) => attempt,
+        PreparePbsOutcome::Prepared(attempt) => *attempt,
         other => panic!("expected prepared attempt: {other:?}"),
     };
     let receipt1 = external_receipt(&attempt1, &target);
@@ -746,7 +746,7 @@ async fn coordinator_aborts_preintent_releases_exact_round_and_requires_new_back
             .is_err()
     );
     let attempt2 = match coordinator.prepare_pbs_snapshot(&request2).await.unwrap() {
-        PreparePbsOutcome::Prepared(attempt) => attempt,
+        PreparePbsOutcome::Prepared(attempt) => *attempt,
         other => panic!("expected second round attempt: {other:?}"),
     };
     assert_eq!(attempt2.binding, opened2.binding);
