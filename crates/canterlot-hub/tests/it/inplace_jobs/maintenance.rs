@@ -249,7 +249,21 @@ async fn bind_runner(fx: &Fx) -> Uuid {
     fx.b
 }
 
+const HUB_INSTALLATION_ID: &str = "00000000-0000-7000-8000-000000000601";
+const HUB_RESTORE_GENERATION: &str = "00000000-0000-7000-8000-000000000602";
+
 async fn installation(fx: &Fx) -> (Uuid, Uuid) {
+    sqlx::query(
+        "insert into installation(singleton, installation_id, restore_generation, owner_id)
+         values(true, $1, $2, $3)
+         on conflict (singleton) do nothing",
+    )
+    .bind(Uuid::parse_str(HUB_INSTALLATION_ID).unwrap())
+    .bind(Uuid::parse_str(HUB_RESTORE_GENERATION).unwrap())
+    .bind(fx.owner)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
     sqlx::query_as("select installation_id, restore_generation from installation")
         .fetch_one(&fx.pool)
         .await
@@ -954,17 +968,37 @@ async fn stage_command(fx: &Fx, carrier: Uuid, job: Uuid) -> CommandRow {
     .unwrap()
 }
 
-async fn waiting_advisory_locks(fx: &Fx, at_least: i64) {
-    until("blocked advisory locks", || async {
-        let count: i64 = sqlx::query_scalar(
-            "select count(*) from pg_locks where locktype='advisory' and not granted",
-        )
-        .fetch_one(&fx.pool)
-        .await
-        .unwrap();
-        count >= at_least
+async fn backend_blocked_by(fx: &Fx, blocker: i32) -> i32 {
+    let look = fx.pool.clone();
+    tokio::time::timeout(Duration::from_secs(10), async move {
+        loop {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "select a.pid
+                   from pg_stat_activity a
+                  where a.datname = current_database()
+                    and $1 = any(pg_blocking_pids(a.pid))
+                  order by a.pid
+                  limit 1",
+            )
+            .bind(blocker)
+            .fetch_optional(&look)
+            .await
+            .unwrap();
+            if let Some(pid) = pid {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
     })
-    .await;
+    .await
+    .unwrap()
+}
+
+async fn blocker_pid(blocker: &mut sqlx::Transaction<'static, sqlx::Postgres>) -> i32 {
+    sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut **blocker)
+        .await
+        .unwrap()
 }
 
 #[tokio::test]
@@ -1133,6 +1167,71 @@ async fn remote_source_staged_attempt_resolves_only_with_exact_committed_stage_f
 }
 
 #[tokio::test]
+async fn staging_completed_command_alone_does_not_resolve_before_job_parks() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let job = source_auto_job(&fx, "echo completed-only").await;
+    canterlot_hub::inplace_jobs::place::place_carrier(&fx.pool, &fx.registry, fx.a)
+        .await
+        .unwrap();
+    assert_eq!(fx.state(job).await, "staging");
+    let stage = stage_command(&fx, fx.a, job).await;
+    sqlx::query(
+        "update commands set delivery_state='completed', completed_at=clock_timestamp()
+          where id=$1",
+    )
+    .bind(stage.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+    let still_staging = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    let attempt = still_staging
+        .attempts
+        .iter()
+        .find(|a| a.job_id == job)
+        .unwrap();
+    assert!(
+        !attempt.resolved,
+        "completed command with job still staging is not proof: {attempt:?}"
+    );
+    assert_eq!(still_staging.unresolved_attempts, 1);
+
+    let carrier = fx.a;
+    fx.apply(move |conn| {
+        Box::pin(async move {
+            canterlot_hub::inplace_jobs::carrier::apply_source_staged(
+                conn,
+                carrier,
+                &canterlot_proto::worker::v1::SourceStaged {
+                    job_id: job.to_string(),
+                    attempt: 1,
+                },
+                Uuid::now_v7(),
+            )
+            .await
+        })
+    })
+    .await;
+    assert_eq!(fx.state(job).await, "queued");
+    let parked = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert!(
+        parked
+            .attempts
+            .iter()
+            .find(|a| a.job_id == job)
+            .unwrap()
+            .resolved
+    );
+    assert_eq!(parked.unresolved_attempts, 0);
+}
+
+#[tokio::test]
 async fn begin_waits_for_inflight_dispatch_and_captures_its_command() {
     let pool = canterlot_hub::testkit::db().await;
     let fx = Fx::new(pool).await;
@@ -1166,13 +1265,15 @@ async fn begin_waits_for_inflight_dispatch_and_captures_its_command() {
         .await
         .unwrap();
 
+    let holder_pid = blocker_pid(&mut blocker).await;
     let dispatch_pool = fx.pool.clone();
     let dispatch_machine = fx.b;
     let dispatch =
         tokio::spawn(
             async move { sweep::dispatch_machine(&dispatch_pool, dispatch_machine).await },
         );
-    waiting_advisory_locks(&fx, 1).await;
+    let dispatch_pid = backend_blocked_by(&fx, holder_pid).await;
+    assert_ne!(dispatch_pid, holder_pid);
 
     let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
     let begin_pool = fx.pool.clone();
@@ -1181,7 +1282,17 @@ async fn begin_waits_for_inflight_dispatch_and_captures_its_command() {
         tokio::spawn(
             async move { maintenance::begin(&begin_pool, &begin_request, "upgrade").await },
         );
-    waiting_advisory_locks(&fx, 2).await;
+    let begin_pid = backend_blocked_by(&fx, dispatch_pid).await;
+    assert_ne!(begin_pid, dispatch_pid);
+    let blocked: Vec<i32> = sqlx::query_scalar("select unnest(pg_blocking_pids($1))")
+        .bind(begin_pid)
+        .fetch_all(&fx.pool)
+        .await
+        .unwrap();
+    assert!(
+        blocked.contains(&dispatch_pid),
+        "begin must wait behind dispatch: {blocked:?}"
+    );
     blocker.commit().await.unwrap();
     tokio::time::timeout(Duration::from_secs(10), dispatch)
         .await
@@ -1217,13 +1328,15 @@ async fn begin_fails_closed_when_membership_changes_while_waiting_for_locks() {
         .execute(&mut *blocker)
         .await
         .unwrap();
+    let holder_pid = blocker_pid(&mut blocker).await;
     let begin_pool = fx.pool.clone();
     let begin_request = request.clone();
     let begin =
         tokio::spawn(
             async move { maintenance::begin(&begin_pool, &begin_request, "upgrade").await },
         );
-    waiting_advisory_locks(&fx, 1).await;
+    let begin_pid = backend_blocked_by(&fx, holder_pid).await;
+    assert_ne!(begin_pid, holder_pid);
 
     let added = Uuid::parse_str("00000000-0000-7000-8000-000000000001").unwrap();
     sqlx::query(

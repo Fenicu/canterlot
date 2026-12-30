@@ -3293,10 +3293,26 @@ async fn fenced_carrier_demand_does_not_open_window_or_block_other_machine() -> 
     assert!(before.opens_window());
     drop(conn);
 
-    let (installation_id, _): (Uuid, Uuid) =
+    let installation_id = Uuid::parse_str("00000000-0000-7000-8000-000000000701").unwrap();
+    let restore_generation = Uuid::parse_str("00000000-0000-7000-8000-000000000702").unwrap();
+    sqlx::query(
+        "insert into installation(singleton, installation_id, restore_generation, owner_id)
+         values(true, $1, $2, $3)
+         on conflict (singleton) do nothing",
+    )
+    .bind(installation_id)
+    .bind(restore_generation)
+    .bind(rig.owner)
+    .execute(&rig.pool)
+    .await?;
+    let (installation_id, restore_generation): (Uuid, Uuid) =
         sqlx::query_as("select installation_id, restore_generation from installation")
             .fetch_one(&rig.pool)
             .await?;
+    assert_eq!(
+        restore_generation,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000702").unwrap()
+    );
     let owner = MaintenanceOwner {
         installation_id,
         operation_id: Uuid::now_v7(),
@@ -3345,6 +3361,41 @@ async fn fenced_carrier_demand_does_not_open_window_or_block_other_machine() -> 
         "stale earlier demand must not reserve a cloud window under the fence: {refused:?}"
     );
     assert!(no_windows(&rig.pool).await?);
+    let ended = rig.insert_window("ended", Some(0), 100).await;
+    let pricing = rig
+        .service
+        .pricing()
+        .await
+        .map_err(|error| error.to_string())?;
+    let (config, registry) = (rig.config.clone(), rig.registry.clone());
+    let replacement = canterlot_hub::db::in_tx(&rig.pool, move |tx| {
+        Box::pin(async move {
+            windows::create_detailed_in_tx(
+                tx,
+                &config,
+                pricing,
+                CreateRequest {
+                    trigger: Trigger::Owner,
+                    proposal_id: None,
+                    replaces_window_id: Some(ended),
+                    hard_cap_minutes: 90,
+                    consent_over_budget_kopecks: Some(1_000_000),
+                    prepare: None,
+                },
+                None,
+            )
+            .await
+        })
+    })
+    .await;
+    assert!(
+        matches!(replacement, Err(CreateRefusal::AutoConditionsChanged)),
+        "a fenced carrier must not reserve a replacement window: {replacement:?}"
+    );
+    let windows_after: i64 = sqlx::query_scalar("select count(*) from cloud_windows")
+        .fetch_one(&rig.pool)
+        .await?;
+    assert_eq!(windows_after, 1, "only the ended parent remains");
 
     // Независимая несущая не попадает под чужой состав и её спрос остаётся.
     let other = machines::add(&rig.pool, rig.owner, "carrier-2").await?;
@@ -3354,7 +3405,7 @@ async fn fenced_carrier_demand_does_not_open_window_or_block_other_machine() -> 
         "insert into jobs (id, owner_id, domain, remote, shell, timeout_seconds, state, labels,
                            placement, carrier_id, expected_minutes)
          values ($1, $2, 'personal', true, 'true', 600, 'waiting_runner',
-                 array['cloud','kernel-6.12'], array['cloud'], $3, 30)",
+                 array['cloud','kernel-6.12'], array['cloud'], $3, 73)",
     )
     .bind(other_job)
     .bind(rig.owner)
@@ -3363,7 +3414,103 @@ async fn fenced_carrier_demand_does_not_open_window_or_block_other_machine() -> 
     .await?;
     let independent =
         place::cloud_demand(&mut conn, &rig.registry, other.machine_id, &spec, now).await?;
-    assert_eq!(independent.minutes, 30, "{independent:?}");
+    assert_eq!(independent.minutes, 73, "{independent:?}");
     assert!(independent.opens_window());
+    Ok(())
+}
+
+async fn backend_blocked_by(pool: &PgPool, blocker: i32) -> i32 {
+    let pool = pool.clone();
+    tokio::time::timeout(Duration::from_secs(10), async move {
+        loop {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "select a.pid
+                   from pg_stat_activity a
+                  where a.datname = current_database()
+                    and $1 = any(pg_blocking_pids(a.pid))
+                  order by a.pid
+                  limit 1",
+            )
+            .bind(blocker)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            if let Some(pid) = pid {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn auto_creation_takes_machine_admission_before_budget_lock() -> TestResult {
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = Rig::new(pool).await;
+    rig.set_budget(1_000_000, true).await;
+    let pricing = rig
+        .service
+        .pricing()
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut blocker = rig.pool.begin().await?;
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await?;
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('canterlot:jobs:'||$1::text,0))")
+        .bind(rig.carrier)
+        .execute(&mut *blocker)
+        .await?;
+
+    let task_pool = rig.pool.clone();
+    let (config, registry) = (rig.config.clone(), rig.registry.clone());
+    let now = now_micros();
+    let create = tokio::spawn(async move {
+        canterlot_hub::db::in_tx(&task_pool, move |tx| {
+            Box::pin(async move {
+                windows::create_detailed_in_tx(
+                    tx,
+                    &config,
+                    pricing,
+                    CreateRequest {
+                        trigger: Trigger::Auto,
+                        proposal_id: None,
+                        replaces_window_id: None,
+                        hard_cap_minutes: 90,
+                        consent_over_budget_kopecks: None,
+                        prepare: None,
+                    },
+                    Some(windows::AutoGuard {
+                        registry: &registry,
+                        now,
+                    }),
+                )
+                .await
+            })
+        })
+        .await
+    });
+    let blocked_pid = backend_blocked_by(&rig.pool, holder_pid).await;
+    assert_ne!(blocked_pid, holder_pid);
+
+    // Пока создание ждёт машинный допуск, строка бюджета ещё не удерживается.
+    let mut probe = rig.pool.begin().await?;
+    let budget_free: Result<Option<i64>, sqlx::Error> = sqlx::query_scalar(
+        "select monthly_budget_kopecks from cloud_budget where singleton for update nowait",
+    )
+    .fetch_optional(&mut *probe)
+    .await;
+    assert!(
+        budget_free.is_ok(),
+        "auto creation waited on the machine under the budget lock: {budget_free:?}"
+    );
+    probe.rollback().await?;
+    blocker.commit().await?;
+    tokio::time::timeout(Duration::from_secs(10), create)
+        .await
+        .unwrap()
+        .unwrap();
     Ok(())
 }
