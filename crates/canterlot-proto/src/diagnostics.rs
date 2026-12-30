@@ -133,6 +133,140 @@ const CODES: &[&str] = &[
     "unparsed_line",
 ];
 
+// Причины отказа запуска задают сопровождение и адаптеры. Не принимаем их
+// за имена событий из внешних кадров, даже когда написание совпадает.
+const START_FAILURES: &[&str] = &[
+    "adapter_error",
+    "adapter_start_timeout",
+    "agent_dir_failed",
+    "agents_unavailable",
+    "cli_launch_failed",
+    "cli_launch_io",
+    "cli_not_contained",
+    "cli_not_found",
+    "cli_package_broken",
+    "cli_spawn_failed",
+    "cli_version_failed",
+    "cli_version_timeout",
+    "codex_home_failed",
+    "codex_home_unusable",
+    "data_root_failed",
+    "data_root_refused",
+    "exec_dir_failed",
+    "fork_failed",
+    "go_catalog_pi_missing",
+    "go_catalog_pi_stale",
+    "go_catalog_pi_uncertain",
+    "go_native_pi_agent_failed",
+    "go_native_pi_auto_compaction_unverified",
+    "go_native_pi_blocking_failed",
+    "go_native_pi_catalog_busy",
+    "go_native_pi_conflict",
+    "go_native_pi_dir_invalid",
+    "go_native_pi_extra_args_unsupported",
+    "go_native_pi_fork_unsupported",
+    "go_native_pi_harness_mismatch",
+    "go_native_pi_identity_mismatch",
+    "go_native_pi_login_changed",
+    "go_native_pi_login_invalid",
+    "go_native_pi_login_missing",
+    "go_native_pi_not_started",
+    "go_native_pi_probe_invalid",
+    "go_native_pi_root_invalid",
+    "go_native_pi_session_invalid",
+    "go_native_pi_session_mismatch",
+    "go_native_pi_unavailable",
+    "go_opencode_draining",
+    "go_opencode_harness_disabled",
+    "go_opencode_identity_invalid",
+    "go_opencode_lock_timeout",
+    "go_opencode_profile_mismatch",
+    "go_opencode_state_invalid",
+    "go_opencode_warmup_aborted",
+    "go_opencode_warmup_crashed",
+    "go_opencode_warmup_failed",
+    "go_opencode_warmup_identity_changed",
+    "go_profile_account_invalid",
+    "go_profile_allowed_models_invalid",
+    "go_profile_binding_invalid",
+    "go_profile_config_failed",
+    "go_profile_config_missing",
+    "go_profile_effort_unsupported",
+    "go_profile_fork_unsupported",
+    "go_profile_harness_disabled",
+    "go_profile_harness_disallowed",
+    "go_profile_key_invalid",
+    "go_profile_key_revision_invalid",
+    "go_profile_layout_failed",
+    "go_profile_model_disallowed",
+    "go_profile_model_not_in_catalog",
+    "go_profile_not_found",
+    "go_profile_private_tmpfs_required",
+    "go_profile_projection_failed",
+    "go_profile_required_mcp_unavailable",
+    "go_profile_root_invalid",
+    "go_profile_root_refused",
+    "go_profile_rotation_busy",
+    "go_profile_session_mismatch",
+    "go_profile_source_changed",
+    "go_profile_source_linked",
+    "go_profile_source_missing",
+    "go_profile_source_overpermissive",
+    "go_profile_state_invalid",
+    "go_profile_trusted_mcp_invalid",
+    "go_registry_adapter_conflict",
+    "instructions_failed",
+    "instructions_missing",
+    "invalid_instructions",
+    "local_native_binding_invalid",
+    "local_native_busy",
+    "local_native_config_mismatch",
+    "local_native_identity_mismatch",
+    "local_native_identity_unavailable",
+    "local_native_lock_unavailable",
+    "local_native_machine_mismatch",
+    "local_native_restore_mismatch",
+    "local_native_root_invalid",
+    "local_native_source_changed",
+    "local_native_source_rejected",
+    "local_native_source_unavailable",
+    "mcp_broker_failed",
+    "mcp_isolation_unsupported",
+    "missing_instructions",
+    "model_list_failed",
+    "native_go_connections_changed",
+    "native_go_connections_unavailable",
+    "native_go_layout_failed",
+    "native_go_login_changed",
+    "native_go_login_invalid",
+    "native_go_login_missing",
+    "native_go_resume_owner_mismatch",
+    "native_go_session_ownership_failed",
+    "native_go_unavailable",
+    "native_session_missing",
+    "node_not_found",
+    "opencode_database_busy",
+    "pi_gate_unavailable",
+    "pi_no_session_file",
+    "pi_not_ready",
+    "pi_relay_unavailable",
+    "pi_settled_extensions",
+    "pi_settled_named_unsupported",
+    "pi_settled_socket_dir",
+    "pi_settled_version",
+    "resume_failed",
+    "server_identity_mismatch",
+    "server_not_loopback",
+    "server_not_ready",
+    "server_unreachable",
+    "session_root_failed",
+    "settings_not_applied",
+    "thread_start_failed",
+    "unknown_permission_mode",
+    "unsupported_command",
+    "workdir_not_dir",
+];
+
 pub fn sanitize(fact: &mut AdapterDiagnostic) {
     if !matches!(
         fact.kind.as_str(),
@@ -148,7 +282,26 @@ pub fn sanitize(fact: &mut AdapterDiagnostic) {
         fact.field_names.clear();
         return;
     }
-    if !CODES.contains(&fact.event_type.as_str()) {
+    let code = fact.event_type.as_str();
+    let internal = match fact.kind.as_str() {
+        "start_failed" => START_FAILURES.contains(&code),
+        "unknown_optional_event" => matches!(
+            code,
+            "codex_state_backfill"
+                | "foreign_dialog_refused"
+                | "gate_reply_failed"
+                | "go_profile_project_config_disabled"
+                | "mcp_config_invalid"
+                | "multiple_choice_unavailable"
+                | "openapi_changed"
+                | "pi_launcher_failed"
+                | "request_too_large"
+                | "session_id_in_use"
+                | "untested_cli_version"
+        ),
+        _ => false,
+    };
+    if !internal && !CODES.contains(&code) {
         fact.event_type = "unknown_reason".into();
     }
     fact.field_names
@@ -187,6 +340,26 @@ mod tests {
         ] {
             check("unknown_optional_event", code, code);
         }
+    }
+
+    #[test]
+    fn fixed_adapter_start_and_refusal_notices_keep_their_kind() {
+        for code in [
+            "foreign_dialog_refused",
+            "mcp_config_invalid",
+            "pi_launcher_failed",
+            "session_id_in_use",
+            "untested_cli_version",
+        ] {
+            check("unknown_optional_event", code, code);
+            check("start_failed", code, "unknown_reason");
+        }
+        check(
+            "unknown_required_event",
+            "request_too_large",
+            "unknown_reason",
+        );
+        check("unknown_optional_event", "test_marker", "unknown_reason");
     }
 
     #[test]
