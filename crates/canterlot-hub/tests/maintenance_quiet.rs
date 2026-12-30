@@ -4217,7 +4217,6 @@ async fn external_handoff_writer_lock_survives_cancellation_and_blocks_busy_hand
     })
     .await
     .unwrap()
-    .unwrap()
     .unwrap();
     assert_eq!(view.phase, Some(ExternalPhase::HandoffIntent));
     let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
