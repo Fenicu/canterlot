@@ -189,7 +189,8 @@ pub(crate) async fn update(
         .bind(&after.version)
         .bind(&after.goal)
         .fetch_one(&mut *tx)
-        .await?;
+        .await
+        .map_err(store::db_tool)?;
         if tasks.is_some() {
             replace_members(&mut tx, release.id, release.project_id, &after).await?;
         }

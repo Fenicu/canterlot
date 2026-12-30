@@ -382,16 +382,19 @@ async fn view_detail_with(
         selected.push(value);
     }
     selected.reverse();
-    let publication = latest_publication(
-        &mut *conn,
-        release_id,
-        release.revision,
-        release.project_id,
-        release.published_build_id.as_deref(),
-    )
-    .await?
-    .map(|row| evidence_json(&row))
-    .unwrap_or(Value::Null);
+    let publication = match release.published_build_id.as_deref() {
+        Some(build_id) => latest_publication(
+            &mut *conn,
+            release_id,
+            release.revision,
+            release.project_id,
+            Some(build_id),
+        )
+        .await?
+        .map(|row| evidence_json(&row))
+        .unwrap_or(Value::Null),
+        None => Value::Null,
+    };
     let state = release_state(&release)?;
     Ok(json!({
         "id": release.id,

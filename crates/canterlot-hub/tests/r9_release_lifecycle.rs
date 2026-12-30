@@ -1532,7 +1532,7 @@ async fn change_after_freeze_requires_exact_diff_and_new_evidence() {
         .await;
     assert_eq!(readiness["ready"], false);
     assert_eq!(readiness["reasons"][0]["code"], "manual_evidence_missing");
-    assert_eq!(readiness["members"][0].get("evidence"), None);
+    assert!(readiness["members"][0]["evidence"].is_null());
     fx.ok(
         "release.stage",
         json!({
