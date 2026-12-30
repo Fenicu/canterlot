@@ -4977,6 +4977,14 @@ async fn decision_retry_after_expiry_no_duplicates_and_changed_intent_conflicts(
     assert_eq!(jobs(f.pool.clone()).await, 1);
     assert_eq!(events(f.pool.clone()).await, 1);
 
+    // После утраты кэша ключа решение всё равно сверяется с сохранённым исходом запроса.
+    let deleted = sqlx::query("delete from idempotency_keys where owner_id=$1 and key=$2")
+        .bind(f.owner)
+        .bind("decision-a")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(deleted.rows_affected(), 1);
     let changed = f
         .client
         .send(
@@ -4989,6 +4997,15 @@ async fn decision_retry_after_expiry_no_duplicates_and_changed_intent_conflicts(
     assert_eq!(u16::from(changed.status), 409);
     let changed_json: Value = serde_json::from_slice(&changed.body).unwrap();
     assert_eq!(changed_json["error"]["code"], "idempotency_conflict");
+    let durable = f
+        .client
+        .send(Method::POST, &path, Some("decision-a"), Some(body))
+        .await;
+    assert_eq!(u16::from(durable.status), 200);
+    let durable_json: Value = serde_json::from_slice(&durable.body).unwrap();
+    assert_eq!(durable_json, first_json);
+    assert_eq!(jobs(f.pool.clone()).await, 1);
+    assert_eq!(events(f.pool.clone()).await, 1);
     let other_tab = f
         .client
         .send(
