@@ -938,40 +938,52 @@ async fn a_late_receipt_with_started_unfinished_run_is_not_processing_either() {
     let job = fx.run_job().await;
     fx.finish_job(job, ProtoJobOutcome::Succeeded).await;
     assert!(matches!(fx.deliver_result(job).await, JobOutcome::Done(_)));
-    let (input, _, _) = fx.result_input(job).await.unwrap();
-    let (command, _) = input_command(&fx, input).await;
-    sqlx::query(
-        "update commands set execution_id=$2, execution_generation=$3, dispatch_attempt=1,
-                delivery_state='pending' where id=$1",
-    )
-    .bind(command)
-    .bind(fx.execution.execution_id)
-    .bind(fx.execution.generation)
-    .execute(&fx.pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "update queue_state set run_slot='dispatching', run_slot_input_id=$2,
-                run_slot_attempt=1, run_slot_since=$3 where conversation_id=$1",
-    )
-    .bind(fx.child)
-    .bind(input)
-    .bind(now)
-    .execute(&fx.pool)
-    .await
-    .unwrap();
-    apply_input_receipt(
+    let (input, command, _) = fx.result_input(job).await.unwrap();
+    let dispatched = dispatch_next(
         &fx.pool,
-        command,
-        1,
-        InputReceipt::AcceptanceUndetermined,
+        fx.child,
+        GateInputs {
+            machine_available: true,
+            machine_reconciled: true,
+            session_capabilities: vec!["pilot_v1".into()],
+        },
         Uuid::now_v7(),
     )
     .await
     .unwrap();
-    apply_input_receipt(&fx.pool, command, 1, InputReceipt::Accepted, Uuid::now_v7())
+    assert_eq!(
+        dispatched,
+        DispatchOutcome::Dispatched {
+            input_id: input,
+            command_id: command,
+            attempt: 1,
+            machine_id: fx.machine,
+            execution_id: fx.execution.execution_id,
+            generation: fx.execution.generation,
+        }
+    );
+    assert_eq!(
+        apply_input_receipt(
+            &fx.pool,
+            command,
+            1,
+            InputReceipt::AcceptanceUndetermined,
+            Uuid::now_v7(),
+        )
         .await
-        .unwrap();
+        .unwrap(),
+        ApplyOutcome::Applied {
+            input_state: InputState::AcceptanceUnconfirmed
+        }
+    );
+    assert_eq!(
+        apply_input_receipt(&fx.pool, command, 1, InputReceipt::Accepted, Uuid::now_v7())
+            .await
+            .unwrap(),
+        ApplyOutcome::Applied {
+            input_state: InputState::Accepted
+        }
+    );
     let state: String = sqlx::query_scalar("select state from inputs where id=$1")
         .bind(input)
         .fetch_one(&fx.pool)
