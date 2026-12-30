@@ -3266,6 +3266,10 @@ use canterlot_hub::maintenance_external::{
     SnapshotAttempt, SnapshotIdentity,
 };
 
+const EXTERNAL_BUILD_A: &str = "0123456789ab1111111111111111111111111111";
+const EXTERNAL_BUILD_B: &str = "abcdef0123452222222222222222222222222222";
+const EXTERNAL_BUILD_SAME_PREFIX: &str = "0123456789ab2222222222222222222222222222";
+
 fn external_target(build_identity: &str) -> DeploymentTarget {
     DeploymentTarget {
         version: "1.2.3".into(),
@@ -3274,16 +3278,33 @@ fn external_target(build_identity: &str) -> DeploymentTarget {
 }
 
 fn external_receipt(attempt: &SnapshotAttempt, target: &DeploymentTarget) -> PbsSnapshotReceipt {
+    let sha12 = &target.build_identity[..12];
     PbsSnapshotReceipt {
         attempt_id: attempt.attempt_id,
         snapshot_record_sha256: "a".repeat(64),
         identity: SnapshotIdentity {
             volid: "backup/ct/101/2026-12-30T12:00:00Z".into(),
-            notes: format!("pre-{}-20261230T120000Z", target.build_identity),
+            notes: format!("pre-{sha12}-{}", attempt.attempt_id),
             started_unix: attempt.issued_unix,
             verified_unix: attempt.issued_unix + 5,
         },
     }
+}
+
+fn external_record_path(dir: &tempfile::TempDir) -> std::path::PathBuf {
+    dir.path().join("maintenance-external-operation.json")
+}
+
+fn external_read_record(dir: &tempfile::TempDir) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(external_record_path(dir)).unwrap()).unwrap()
+}
+
+fn external_write_record(dir: &tempfile::TempDir, record: &serde_json::Value) {
+    std::fs::write(
+        external_record_path(dir),
+        serde_json::to_vec(record).unwrap(),
+    )
+    .unwrap();
 }
 
 #[tokio::test]
@@ -3299,7 +3320,7 @@ async fn external_handoff_success_binds_prepares_receipt_and_consumes() {
     let dir = tempfile::tempdir().unwrap();
     let store = ExternalStore::open(dir.path()).await.unwrap();
     let reopened = ExternalStore::open(dir.path()).await.unwrap();
-    let target = external_target("0123456789ab");
+    let target = external_target(EXTERNAL_BUILD_A);
 
     let binding = store.bind_operation(&pool, &owner, &target).await.unwrap();
     assert!(binding.matches_owner(&owner));
@@ -3318,7 +3339,7 @@ async fn external_handoff_success_binds_prepares_receipt_and_consumes() {
     assert!(view.last_aborted.is_none());
 
     let attempt = reopened
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
         .await
         .unwrap();
     assert!(!attempt.attempt_id.is_nil());
@@ -3330,7 +3351,7 @@ async fn external_handoff_success_binds_prepares_receipt_and_consumes() {
 
     let receipt = external_receipt(&attempt, &target);
     let pinned = reopened
-        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token)
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token)
         .await
         .unwrap();
     assert_eq!(pinned.binding, binding);
@@ -3341,7 +3362,7 @@ async fn external_handoff_success_binds_prepares_receipt_and_consumes() {
     assert_eq!(view.receipt.as_ref(), Some(&receipt));
 
     let decision = store
-        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
         .await
         .unwrap();
     assert_eq!(decision.owner(), &owner);
@@ -3367,7 +3388,7 @@ async fn external_handoff_competing_attempts_and_consumption_have_single_winner(
     let dir = tempfile::tempdir().unwrap();
     let store_a = ExternalStore::open(dir.path()).await.unwrap();
     let store_b = ExternalStore::open(dir.path()).await.unwrap();
-    let target = external_target("0123456789ab");
+    let target = external_target(EXTERNAL_BUILD_A);
     let binding = store_a
         .bind_operation(&pool, &owner, &target)
         .await
@@ -3378,10 +3399,11 @@ async fn external_handoff_competing_attempts_and_consumption_have_single_winner(
         let pool = pool.clone();
         let registry = hub.registry.clone();
         let owner = owner.clone();
+        let target = target.clone();
         let token = token.clone();
         async move {
             store
-                .prepare_pbs_snapshot(&pool, &registry, &owner, &token)
+                .prepare_pbs_snapshot(&pool, &registry, &owner, &target, &token)
                 .await
         }
     });
@@ -3390,39 +3412,43 @@ async fn external_handoff_competing_attempts_and_consumption_have_single_winner(
         let pool = pool.clone();
         let registry = hub.registry.clone();
         let owner = owner.clone();
+        let target = target.clone();
         let token = token.clone();
         async move {
             store
-                .prepare_pbs_snapshot(&pool, &registry, &owner, &token)
+                .prepare_pbs_snapshot(&pool, &registry, &owner, &target, &token)
                 .await
         }
     });
     let prepare_a = within("prepare a", prepare_a).await.unwrap();
     let prepare_b = within("prepare b", prepare_b).await.unwrap();
-    let attempt = match (prepare_a, prepare_b) {
+    let (attempt, _contender_busy) = match (prepare_a, prepare_b) {
         (Ok(attempt), Err(ExternalError::PendingAttempt(id)))
         | (Err(ExternalError::PendingAttempt(id)), Ok(attempt)) => {
             assert_eq!(attempt.attempt_id, id);
-            attempt
+            (attempt, false)
         }
-        other => panic!("expected one prepare winner and one pending reconciliation: {other:?}"),
+        (Ok(attempt), Err(ExternalError::Busy)) | (Err(ExternalError::Busy), Ok(attempt)) => {
+            (attempt, true)
+        }
+        other => panic!("expected one prepare winner and a pending or busy contender: {other:?}"),
     };
     assert_eq!(attempt.binding, binding);
     let again = store_a
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
         .await
         .expect_err("pending attempt must not authorize another backup");
     assert!(matches!(
-        again,
-        ExternalError::PendingAttempt(id) if id == attempt.attempt_id
+        &again,
+        ExternalError::PendingAttempt(id) if *id == attempt.attempt_id
     ));
     let view = store_b.inspect().await.unwrap().unwrap();
     assert_eq!(view.phase, Some(ExternalPhase::PbsPending));
     assert_eq!(view.attempt_id, Some(attempt.attempt_id));
 
     let receipt = external_receipt(&attempt, &target);
-    store_b
-        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token)
+    let pinned = store_b
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token)
         .await
         .unwrap();
     let consume_a = tokio::spawn({
@@ -3430,10 +3456,11 @@ async fn external_handoff_competing_attempts_and_consumption_have_single_winner(
         let pool = pool.clone();
         let registry = hub.registry.clone();
         let owner = owner.clone();
+        let pinned = pinned.clone();
         let token = token.clone();
         async move {
             store
-                .consume_handoff(&pool, &registry, &owner, &token)
+                .consume_handoff(&pool, &registry, &owner, &pinned, &token)
                 .await
         }
     });
@@ -3442,10 +3469,11 @@ async fn external_handoff_competing_attempts_and_consumption_have_single_winner(
         let pool = pool.clone();
         let registry = hub.registry.clone();
         let owner = owner.clone();
+        let pinned = pinned.clone();
         let token = token.clone();
         async move {
             store
-                .consume_handoff(&pool, &registry, &owner, &token)
+                .consume_handoff(&pool, &registry, &owner, &pinned, &token)
                 .await
         }
     });
@@ -3453,6 +3481,7 @@ async fn external_handoff_competing_attempts_and_consumption_have_single_winner(
     let consume_b = within("consume b", consume_b).await.unwrap();
     let mut winners = 0;
     let mut intents = 0;
+    let mut busy = 0;
     for outcome in [consume_a, consume_b] {
         match outcome {
             Ok(decision) => {
@@ -3460,13 +3489,19 @@ async fn external_handoff_competing_attempts_and_consumption_have_single_winner(
                 assert_eq!(decision.owner(), &owner);
             }
             Err(ExternalError::HandoffIntentRecorded) => intents += 1,
+            Err(ExternalError::Busy) => busy += 1,
             Err(other) => panic!("unexpected consumption refusal: {other:?}"),
         }
     }
     assert_eq!(winners, 1);
-    assert_eq!(intents, 1);
+    assert_eq!(intents + busy, 1);
     let view = store_a.inspect().await.unwrap().unwrap();
     assert_eq!(view.phase, Some(ExternalPhase::HandoffIntent));
+    let refused = store_a
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
+        .await
+        .expect_err("settled intent cannot be consumed again");
+    assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
     let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
     assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
     peer.close(&hub, machine.machine_id).await;
@@ -3485,11 +3520,11 @@ async fn external_handoff_rejects_old_forged_receipts_and_stale_proof() {
     let token = ready_zero_token(&pool, &hub.registry, &owner).await;
     let dir = tempfile::tempdir().unwrap();
     let store = ExternalStore::open(dir.path()).await.unwrap();
-    let target = external_target("0123456789ab");
-    let other_target = external_target("abcdef012345");
+    let target = external_target(EXTERNAL_BUILD_A);
+    let other_target = external_target(EXTERNAL_BUILD_B);
     store.bind_operation(&pool, &owner, &target).await.unwrap();
     let attempt = store
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
         .await
         .unwrap();
     let good = external_receipt(&attempt, &target);
@@ -3521,7 +3556,7 @@ async fn external_handoff_rejects_old_forged_receipts_and_stale_proof() {
         ),
     ] {
         let refused = store
-            .record_pbs_receipt(&pool, &hub.registry, &owner, &forged, &token)
+            .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &forged, &token)
             .await
             .expect_err(label);
         assert!(
@@ -3545,8 +3580,8 @@ async fn external_handoff_rejects_old_forged_receipts_and_stale_proof() {
     );
     assert_eq!(view.phase, Some(ExternalPhase::PbsPending));
 
-    store
-        .record_pbs_receipt(&pool, &hub.registry, &owner, &good, &token)
+    let pinned = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &good, &token)
         .await
         .unwrap();
     let conflicting = PbsSnapshotReceipt {
@@ -3554,7 +3589,7 @@ async fn external_handoff_rejects_old_forged_receipts_and_stale_proof() {
         ..good.clone()
     };
     let refused = store
-        .record_pbs_receipt(&pool, &hub.registry, &owner, &conflicting, &token)
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &conflicting, &token)
         .await
         .expect_err("conflicting receipt for same attempt must be rejected");
     assert!(matches!(refused, ExternalError::ReceiptRejected(_)));
@@ -3563,7 +3598,7 @@ async fn external_handoff_rejects_old_forged_receipts_and_stale_proof() {
     assert_eq!(view.receipt.as_ref(), Some(&good));
     let newer = ready_zero_token(&pool, &hub.registry, &owner).await;
     let stale = store
-        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
         .await
         .expect_err("older proof cannot consume after newer Status");
     assert!(matches!(stale, ExternalError::QuietBlocked(_)));
@@ -3573,7 +3608,7 @@ async fn external_handoff_rejects_old_forged_receipts_and_stale_proof() {
     assert_eq!(fence.handoff, maintenance::HandoffState::None);
 
     let decision = store
-        .consume_handoff(&pool, &hub.registry, &owner, &newer)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &newer)
         .await
         .unwrap();
     assert_eq!(decision.owner(), &owner);
@@ -3593,15 +3628,15 @@ async fn external_handoff_abort_after_pbs_then_new_round_needs_new_snapshot() {
     let token = ready_zero_token(&pool, &hub.registry, &owner).await;
     let dir = tempfile::tempdir().unwrap();
     let store = ExternalStore::open(dir.path()).await.unwrap();
-    let target = external_target("0123456789ab");
+    let target = external_target(EXTERNAL_BUILD_A);
     let binding = store.bind_operation(&pool, &owner, &target).await.unwrap();
     let attempt1 = store
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
         .await
         .unwrap();
     let receipt1 = external_receipt(&attempt1, &target);
-    store
-        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt1, &token)
+    let pinned1 = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt1, &receipt1, &token)
         .await
         .unwrap();
 
@@ -3637,18 +3672,18 @@ async fn external_handoff_abort_after_pbs_then_new_round_needs_new_snapshot() {
     assert_eq!(view.last_aborted.as_ref(), Some(&binding));
 
     let refused = store
-        .record_pbs_receipt(&pool, &hub.registry, &owner2, &receipt1, &token2)
+        .record_pbs_receipt(&pool, &hub.registry, &owner2, &attempt1, &receipt1, &token2)
         .await
         .expect_err("new round cannot inherit old receipt before its own attempt");
     assert!(matches!(refused, ExternalError::Contradiction(_)));
 
     let attempt2 = store
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner2, &token2)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner2, &target, &token2)
         .await
         .unwrap();
     assert_ne!(attempt2.attempt_id, attempt1.attempt_id);
     let refused = store
-        .record_pbs_receipt(&pool, &hub.registry, &owner2, &receipt1, &token2)
+        .record_pbs_receipt(&pool, &hub.registry, &owner2, &attempt2, &receipt1, &token2)
         .await
         .expect_err("new round cannot use old attempt receipt");
     assert!(matches!(refused, ExternalError::ReceiptRejected(_)));
@@ -3659,12 +3694,13 @@ async fn external_handoff_abort_after_pbs_then_new_round_needs_new_snapshot() {
     let mut receipt2 = external_receipt(&attempt2, &target);
     receipt2.snapshot_record_sha256 = "b".repeat(64);
     receipt2.identity.volid = "backup/ct/101/2026-12-30T12:05:00Z".into();
-    store
-        .record_pbs_receipt(&pool, &hub.registry, &owner2, &receipt2, &token2)
+    let pinned2 = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner2, &attempt2, &receipt2, &token2)
         .await
         .unwrap();
+    assert_eq!(pinned1.receipt, receipt1);
     let decision = store
-        .consume_handoff(&pool, &hub.registry, &owner2, &token2)
+        .consume_handoff(&pool, &hub.registry, &owner2, &pinned2, &token2)
         .await
         .unwrap();
     assert_eq!(decision.owner(), &owner2);
@@ -3685,13 +3721,20 @@ async fn external_handoff_rejects_corrupt_unsafe_and_missing_store_state() {
     let lease = Uuid::now_v7();
     let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
     let token = ready_zero_token(&pool, &hub.registry, &owner).await;
-    let target = external_target("0123456789ab");
+    let target = external_target(EXTERNAL_BUILD_A);
+
+    let absent_parent = tempfile::tempdir().unwrap();
+    let absent = absent_parent.path().join("absent-store");
+    let refused = ExternalStore::open(&absent)
+        .await
+        .expect_err("store directory must pre-exist");
+    assert!(matches!(refused, ExternalError::UnsafeStore(_)));
 
     let missing_dir = tempfile::tempdir().unwrap();
     let missing = ExternalStore::open(missing_dir.path()).await.unwrap();
     assert!(missing.inspect().await.unwrap().is_none());
     let refused = missing
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
         .await
         .expect_err("missing record");
     assert!(matches!(refused, ExternalError::MissingRecord));
@@ -3778,6 +3821,15 @@ async fn external_handoff_rejects_corrupt_unsafe_and_missing_store_state() {
         .await
         .expect_err("symlink store directory must be refused");
     assert!(matches!(refused, ExternalError::UnsafeStore(_)));
+
+    let oversized_dir = tempfile::tempdir().unwrap();
+    std::fs::write(external_record_path(&oversized_dir), vec![b'x'; 70 * 1024]).unwrap();
+    let oversized = ExternalStore::open(oversized_dir.path()).await.unwrap();
+    let refused = oversized
+        .inspect()
+        .await
+        .expect_err("oversized record must not be read");
+    assert!(matches!(refused, ExternalError::Corrupt(_)));
     peer.close(&hub, machine.machine_id).await;
     finish_hub(hub).await;
 }
@@ -3794,21 +3846,21 @@ async fn external_handoff_write_failure_does_not_consume_and_intent_closes_old_d
     let token = ready_zero_token(&pool, &hub.registry, &owner).await;
     let dir = tempfile::tempdir().unwrap();
     let store = ExternalStore::open(dir.path()).await.unwrap();
-    let target = external_target("0123456789ab");
+    let target = external_target(EXTERNAL_BUILD_A);
     store.bind_operation(&pool, &owner, &target).await.unwrap();
     let attempt = store
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
         .await
         .unwrap();
     let receipt = external_receipt(&attempt, &target);
-    store
-        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token)
+    let pinned = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token)
         .await
         .unwrap();
 
     store.fail_next_write();
     let refused = store
-        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
         .await
         .expect_err("failed intent write must not consume");
     assert!(matches!(&refused, ExternalError::Io(_)), "{refused:?}");
@@ -3819,7 +3871,7 @@ async fn external_handoff_write_failure_does_not_consume_and_intent_closes_old_d
     assert_eq!(fence.handoff, maintenance::HandoffState::None);
 
     let decision = store
-        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
         .await
         .unwrap();
     assert_eq!(decision.owner(), &owner);
@@ -3843,7 +3895,7 @@ async fn external_handoff_write_failure_does_not_consume_and_intent_closes_old_d
     let view = store.inspect().await.unwrap().unwrap();
     assert_eq!(view.phase, Some(ExternalPhase::HandoffIntent));
     let refused = store
-        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
         .await
         .expect_err("recorded intent stays closed even with held/none database");
     assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
@@ -3856,7 +3908,7 @@ async fn external_handoff_write_failure_does_not_consume_and_intent_closes_old_d
     assert_eq!(fence.state, maintenance::MaintenanceState::Held);
     assert_eq!(fence.handoff, maintenance::HandoffState::None);
     let refused = store
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
         .await
         .expect_err("recorded intent forbids another PBS attempt");
     assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
@@ -3881,28 +3933,29 @@ async fn external_handoff_cancelled_after_intent_keeps_uncertainty_closed() {
     let token = ready_zero_token(&pool, &hub.registry, &owner).await;
     let dir = tempfile::tempdir().unwrap();
     let store = ExternalStore::open(dir.path()).await.unwrap();
-    let target = external_target("0123456789ab");
+    let target = external_target(EXTERNAL_BUILD_A);
     store.bind_operation(&pool, &owner, &target).await.unwrap();
     let attempt = store
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
         .await
         .unwrap();
     let receipt = external_receipt(&attempt, &target);
-    store
-        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token)
+    let pinned = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token)
         .await
         .unwrap();
 
-    let (mut barrier, pid) = barrier_lock(&pool, "canterlot:job-maintenance:fence").await;
+    let (barrier, pid) = barrier_lock(&pool, "canterlot:job-maintenance:fence").await;
     let task = tokio::spawn({
         let store = store.clone();
         let pool = pool.clone();
         let registry = hub.registry.clone();
         let owner = owner.clone();
+        let pinned = pinned.clone();
         let token = token.clone();
         async move {
             store
-                .consume_handoff(&pool, &registry, &owner, &token)
+                .consume_handoff(&pool, &registry, &owner, &pinned, &token)
                 .await
         }
     });
@@ -3917,7 +3970,7 @@ async fn external_handoff_cancelled_after_intent_keeps_uncertainty_closed() {
     assert_eq!(fence.state, maintenance::MaintenanceState::Held);
     assert_eq!(fence.handoff, maintenance::HandoffState::None);
     let refused = store
-        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
         .await
         .expect_err("cancelled intent cannot be replayed");
     assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
@@ -3945,11 +3998,11 @@ async fn external_handoff_requires_new_proof_after_disconnect() {
     let token1 = ready_zero_token(&pool, &hub.registry, &owner).await;
     let dir = tempfile::tempdir().unwrap();
     let store = ExternalStore::open(dir.path()).await.unwrap();
-    let target = external_target("0123456789ab");
+    let target = external_target(EXTERNAL_BUILD_A);
     store.bind_operation(&pool, &owner, &target).await.unwrap();
     peer1.close(&hub, machine.machine_id).await;
     let refused = store
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token1)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token1)
         .await
         .expect_err("disconnect invalidates proof before PBS preparation");
     assert!(matches!(refused, ExternalError::QuietBlocked(_)));
@@ -3960,17 +4013,17 @@ async fn external_handoff_requires_new_proof_after_disconnect() {
     let peer2 = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
     let token2 = ready_zero_token(&pool, &hub.registry, &owner).await;
     let attempt = store
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token2)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token2)
         .await
         .unwrap();
     let receipt = external_receipt(&attempt, &target);
-    store
-        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token2)
+    let pinned = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token2)
         .await
         .unwrap();
     peer2.close(&hub, machine.machine_id).await;
     let refused = store
-        .consume_handoff(&pool, &hub.registry, &owner, &token2)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token2)
         .await
         .expect_err("disconnect invalidates proof before consumption");
     assert!(matches!(refused, ExternalError::QuietBlocked(_)));
@@ -3982,7 +4035,7 @@ async fn external_handoff_requires_new_proof_after_disconnect() {
     let peer3 = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
     let token3 = ready_zero_token(&pool, &hub.registry, &owner).await;
     let decision = store
-        .consume_handoff(&pool, &hub.registry, &owner, &token3)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token3)
         .await
         .unwrap();
     assert_eq!(decision.owner(), &owner);
@@ -4004,8 +4057,8 @@ async fn external_handoff_detects_changed_owner_target_restore_and_membership() 
     let token = ready_zero_token(&pool, &hub.registry, &owner).await;
     let dir = tempfile::tempdir().unwrap();
     let store = ExternalStore::open(dir.path()).await.unwrap();
-    let target = external_target("0123456789ab");
-    let other_target = external_target("abcdef012345");
+    let target = external_target(EXTERNAL_BUILD_A);
+    let other_target = external_target(EXTERNAL_BUILD_B);
     let binding = store.bind_operation(&pool, &owner, &target).await.unwrap();
 
     let wrong_owner = MaintenanceOwner {
@@ -4026,16 +4079,16 @@ async fn external_handoff_detects_changed_owner_target_restore_and_membership() 
     assert_eq!(view.binding.as_ref(), Some(&binding));
 
     let attempt = store
-        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
         .await
         .unwrap();
     let receipt = external_receipt(&attempt, &target);
-    store
-        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token)
+    let pinned = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token)
         .await
         .unwrap();
     let refused = store
-        .consume_handoff(&pool, &hub.registry, &wrong_owner, &token)
+        .consume_handoff(&pool, &hub.registry, &wrong_owner, &pinned, &token)
         .await
         .expect_err("wrong owner cannot consume");
     assert!(matches!(refused, ExternalError::NotOwner));
@@ -4056,7 +4109,7 @@ async fn external_handoff_detects_changed_owner_target_restore_and_membership() 
     .await
     .unwrap();
     let refused = store
-        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
         .await
         .expect_err("membership change invalidates binding");
     assert!(matches!(refused, ExternalError::BindingMismatch));
@@ -4079,7 +4132,7 @@ async fn external_handoff_detects_changed_owner_target_restore_and_membership() 
         .await
         .unwrap();
     let refused = store
-        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
         .await
         .expect_err("restore generation change invalidates binding");
     assert!(matches!(refused, ExternalError::BindingMismatch));
@@ -4088,6 +4141,357 @@ async fn external_handoff_detects_changed_owner_target_restore_and_membership() 
     let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
     assert_eq!(fence.state, maintenance::MaintenanceState::Held);
     assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_writer_lock_survives_cancellation_and_blocks_busy_handle() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store_a = ExternalStore::open(dir.path()).await.unwrap();
+    let store_b = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target(EXTERNAL_BUILD_A);
+    store_a
+        .bind_operation(&pool, &owner, &target)
+        .await
+        .unwrap();
+    let attempt = store_a
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
+        .await
+        .unwrap();
+    let receipt = external_receipt(&attempt, &target);
+    let pinned = store_a
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token)
+        .await
+        .unwrap();
+
+    let (paused, release) = store_a.pause_next_write_before_publish();
+    let task = tokio::spawn({
+        let store = store_a.clone();
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let pinned = pinned.clone();
+        let token = token.clone();
+        async move {
+            store
+                .consume_handoff(&pool, &registry, &owner, &pinned, &token)
+                .await
+        }
+    });
+    within("writer paused before publication", paused)
+        .await
+        .unwrap();
+    task.abort();
+    let _ = task.await;
+
+    let busy = store_b
+        .inspect()
+        .await
+        .expect_err("independent handle must observe Busy while writer lock lives");
+    assert!(matches!(&busy, ExternalError::Busy), "{busy:?}");
+    let busy_consume = store_b
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
+        .await
+        .expect_err("independent consume must observe Busy while writer lock lives");
+    assert!(
+        matches!(&busy_consume, ExternalError::Busy),
+        "{busy_consume:?}"
+    );
+    release.send(()).unwrap();
+    let view = within("writer settles after publication", async {
+        loop {
+            match store_b.inspect().await {
+                Err(ExternalError::Busy) => tokio::task::yield_now().await,
+                other => break other,
+            }
+        }
+    })
+    .await
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::HandoffIntent));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    let refused = store_b
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
+        .await
+        .expect_err("settled intent cannot be reissued");
+    assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
+    let refused = store_b
+        .abort_operation(&pool, &owner, "cancelled writer")
+        .await
+        .expect_err("settled intent forbids coordinator abort");
+    assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_paused_publication_revalidates_proof_after_write() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer1 = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token1 = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target(EXTERNAL_BUILD_A);
+    store.bind_operation(&pool, &owner, &target).await.unwrap();
+
+    let (paused1, release1) = store.pause_next_write_before_publish();
+    let prepare_task = tokio::spawn({
+        let store = store.clone();
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let target = target.clone();
+        let token = token1.clone();
+        async move {
+            store
+                .prepare_pbs_snapshot(&pool, &registry, &owner, &target, &token)
+                .await
+        }
+    });
+    within("prepare writer paused", paused1).await.unwrap();
+    peer1.close(&hub, machine.machine_id).await;
+    release1.send(()).unwrap();
+    let refused = within("prepare publication settles", prepare_task)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&refused, Err(ExternalError::QuietBlocked(_))),
+        "{refused:?}"
+    );
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsPending));
+    let pending_id = view.attempt_id.expect("durable pending attempt");
+    assert!(view.attempt_issued_unix.is_some());
+
+    let peer2 = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token2 = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let refused = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token2)
+        .await
+        .expect_err("durable pending attempt requires reconciliation");
+    assert!(matches!(
+        refused,
+        ExternalError::PendingAttempt(id) if id == pending_id
+    ));
+    let attempt = SnapshotAttempt {
+        attempt_id: pending_id,
+        binding: view.binding.clone().unwrap(),
+        issued_unix: view.attempt_issued_unix.unwrap(),
+    };
+    let receipt = external_receipt(&attempt, &target);
+    let (paused2, release2) = store.pause_next_write_before_publish();
+    let receipt_task = tokio::spawn({
+        let store = store.clone();
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let attempt = attempt.clone();
+        let receipt = receipt.clone();
+        let token = token2.clone();
+        async move {
+            store
+                .record_pbs_receipt(&pool, &registry, &owner, &attempt, &receipt, &token)
+                .await
+        }
+    });
+    within("receipt writer paused", paused2).await.unwrap();
+    peer2.close(&hub, machine.machine_id).await;
+    release2.send(()).unwrap();
+    let refused = within("receipt publication settles", receipt_task)
+        .await
+        .unwrap();
+    assert!(
+        matches!(&refused, Err(ExternalError::QuietBlocked(_))),
+        "{refused:?}"
+    );
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsVerified));
+    assert_eq!(view.attempt_id, Some(pending_id));
+    assert_eq!(view.receipt.as_ref(), Some(&receipt));
+
+    let peer3 = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token3 = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let pinned = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token3)
+        .await
+        .unwrap();
+    assert_eq!(pinned.receipt, receipt);
+    peer3.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_rejects_changed_expected_pin_and_disk_evidence() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target(EXTERNAL_BUILD_A);
+    store.bind_operation(&pool, &owner, &target).await.unwrap();
+    let attempt = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
+        .await
+        .unwrap();
+    let receipt = external_receipt(&attempt, &target);
+    let pinned = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token)
+        .await
+        .unwrap();
+    let original = external_read_record(&dir);
+
+    let mut changed_pin = pinned.clone();
+    changed_pin.receipt.snapshot_record_sha256 = "d".repeat(64);
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &owner, &changed_pin, &token)
+        .await
+        .expect_err("changed expected receipt pin must be rejected");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+    let mut changed_binding = pinned.clone();
+    changed_binding.binding.target.version = "1.2.4".into();
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &owner, &changed_binding, &token)
+        .await
+        .expect_err("changed expected target version must be rejected");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+
+    let mut tampered = original.clone();
+    tampered["current"]["binding"]["target"]["version"] = serde_json::json!("1.2.4");
+    external_write_record(&dir, &tampered);
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
+        .await
+        .expect_err("changed well-formed target on disk must be rejected");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+    external_write_record(&dir, &original);
+
+    let mut tampered = original.clone();
+    tampered["current"]["receipt"]["snapshot_record_sha256"] = serde_json::json!("e".repeat(64));
+    external_write_record(&dir, &tampered);
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
+        .await
+        .expect_err("changed well-formed receipt digest on disk must be rejected");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    external_write_record(&dir, &original);
+
+    let decision = store
+        .consume_handoff(&pool, &hub.registry, &owner, &pinned, &token)
+        .await
+        .unwrap();
+    assert_eq!(decision.owner(), &owner);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_binds_original_attempt_and_full_build_identity() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target(EXTERNAL_BUILD_A);
+    let same_prefix = external_target(EXTERNAL_BUILD_SAME_PREFIX);
+
+    let short = external_target("0123456789ab");
+    let refused = store
+        .bind_operation(&pool, &owner, &short)
+        .await
+        .expect_err("12-char display prefix is not full build identity");
+    assert!(matches!(refused, ExternalError::InvalidInput(_)));
+    assert!(store.inspect().await.unwrap().is_none());
+
+    let binding = store.bind_operation(&pool, &owner, &target).await.unwrap();
+    let bound_record = external_read_record(&dir);
+    let mut tampered = bound_record.clone();
+    tampered["current"]["binding"]["target"] = serde_json::to_value(&same_prefix).unwrap();
+    external_write_record(&dir, &tampered);
+    let refused = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
+        .await
+        .expect_err("switched same-prefix build on disk must not prepare");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+    external_write_record(&dir, &bound_record);
+
+    let attempt = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &target, &token)
+        .await
+        .unwrap();
+    assert_eq!(attempt.binding, binding);
+    let pending_record = external_read_record(&dir);
+    let mut tampered = pending_record.clone();
+    tampered["current"]["binding"]["target"] = serde_json::to_value(&same_prefix).unwrap();
+    external_write_record(&dir, &tampered);
+    let receipt = external_receipt(&attempt, &target);
+    let refused = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token)
+        .await
+        .expect_err("switched pending target must not accept original attempt receipt");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+    external_write_record(&dir, &pending_record);
+
+    let mut tampered = pending_record.clone();
+    tampered["current"]["attempt_issued_unix"] =
+        serde_json::json!(attempt.issued_unix.saturating_sub(1).max(1));
+    external_write_record(&dir, &tampered);
+    let refused = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token)
+        .await
+        .expect_err("changed pending issued time must not bind original attempt");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+    external_write_record(&dir, &pending_record);
+
+    let old_attempt = Uuid::now_v7();
+    let mut relabelled = receipt.clone();
+    relabelled.identity.notes = format!("pre-{}-{}", &target.build_identity[..12], old_attempt);
+    let refused = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &relabelled, &token)
+        .await
+        .expect_err("old snapshot identity relabelled with new attempt must be rejected");
+    assert!(matches!(refused, ExternalError::ReceiptRejected(_)));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsPending));
+    assert_eq!(view.attempt_id, Some(attempt.attempt_id));
+
+    let pinned = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &attempt, &receipt, &token)
+        .await
+        .unwrap();
+    assert_eq!(pinned.issued_unix, attempt.issued_unix);
+    assert_eq!(pinned.binding, binding);
     peer.close(&hub, machine.machine_id).await;
     finish_hub(hub).await;
 }

@@ -119,6 +119,7 @@ pub struct SnapshotAttempt {
 pub struct PinnedSnapshot {
     pub binding: OperationBinding,
     pub attempt_id: Uuid,
+    pub issued_unix: i64,
     pub receipt: PbsSnapshotReceipt,
 }
 
@@ -161,6 +162,8 @@ pub enum ExternalError {
     QuietBlocked(Vec<QuietBlocker>),
     #[error("pending snapshot attempt {0} requires reconciliation")]
     PendingAttempt(Uuid),
+    #[error("external maintenance store is busy")]
+    Busy,
     #[error("PBS receipt rejected: {0}")]
     ReceiptRejected(&'static str),
     #[error("handoff intent already recorded; no retry or pre-handoff abort is allowed")]
@@ -277,11 +280,34 @@ mod wire {
     }
 }
 
+#[cfg(feature = "testkit")]
+struct TestPause {
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: std::sync::mpsc::Receiver<()>,
+}
+
+struct WriterPause {
+    #[cfg(feature = "testkit")]
+    point: Option<TestPause>,
+}
+
+impl WriterPause {
+    fn wait_before_publish(self) {
+        #[cfg(feature = "testkit")]
+        if let Some(point) = self.point {
+            let _ = point.reached.send(());
+            let _ = point.release.recv();
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct ExternalStore {
     dir: PathBuf,
     #[cfg(feature = "testkit")]
     fail_next_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(feature = "testkit")]
+    write_pause: std::sync::Arc<std::sync::Mutex<Option<TestPause>>>,
 }
 
 struct StoreLock {
@@ -311,6 +337,8 @@ impl ExternalStore {
             dir: path,
             #[cfg(feature = "testkit")]
             fail_next_write: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(feature = "testkit")]
+            write_pause: std::sync::Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -318,6 +346,25 @@ impl ExternalStore {
     pub fn fail_next_write(&self) {
         self.fail_next_write
             .store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    #[cfg(feature = "testkit")]
+    pub fn pause_next_write_before_publish(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        *self
+            .write_pause
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(TestPause {
+            reached: reached_tx,
+            release: release_rx,
+        });
+        (reached_rx, release_tx)
     }
 
     async fn lock(&self) -> Result<StoreLock, ExternalError> {
@@ -353,7 +400,15 @@ impl ExternalStore {
         }
         let bytes = wire::encode(record).map_err(|_| ExternalError::Corrupt("encode"))?;
         let dir = self.dir.clone();
-        task::spawn_blocking(move || write_record_bytes(&dir, &bytes))
+        let pause = WriterPause {
+            #[cfg(feature = "testkit")]
+            point: self
+                .write_pause
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .take(),
+        };
+        task::spawn_blocking(move || write_record_bytes(&dir, &bytes, pause))
             .await
             .map_err(|_| ExternalError::TaskFailed)?
     }
@@ -434,6 +489,7 @@ impl ExternalStore {
         pool: &PgPool,
         registry: &Registry,
         owner: &MaintenanceOwner,
+        _expected_target: &DeploymentTarget,
         proof: &VerifiedQuiet,
     ) -> Result<SnapshotAttempt, ExternalError> {
         maintenance::validate_owner(owner)?;
@@ -495,6 +551,7 @@ impl ExternalStore {
         pool: &PgPool,
         registry: &Registry,
         owner: &MaintenanceOwner,
+        _expected_attempt: &SnapshotAttempt,
         receipt: &PbsSnapshotReceipt,
         proof: &VerifiedQuiet,
     ) -> Result<PinnedSnapshot, ExternalError> {
@@ -543,6 +600,7 @@ impl ExternalStore {
                 Ok(PinnedSnapshot {
                     binding: binding.clone(),
                     attempt_id,
+                    issued_unix: issued,
                     receipt: receipt.clone(),
                 })
             }
@@ -568,6 +626,7 @@ impl ExternalStore {
                 Ok(PinnedSnapshot {
                     binding: binding.clone(),
                     attempt_id,
+                    issued_unix: issued,
                     receipt: stored.clone(),
                 })
             }
@@ -579,6 +638,7 @@ impl ExternalStore {
         pool: &PgPool,
         registry: &Registry,
         owner: &MaintenanceOwner,
+        _expected: &PinnedSnapshot,
         proof: &VerifiedQuiet,
     ) -> Result<HandoffDecision, ExternalError> {
         maintenance::validate_owner(owner)?;
@@ -732,7 +792,7 @@ fn read_record_bytes(dir: &Path) -> Result<Option<Vec<u8>>, ExternalError> {
     Ok(Some(bytes))
 }
 
-fn write_record_bytes(dir: &Path, bytes: &[u8]) -> Result<(), ExternalError> {
+fn write_record_bytes(dir: &Path, bytes: &[u8], pause: WriterPause) -> Result<(), ExternalError> {
     validate_store_dir(dir)?;
     let path = dir.join(RECORD_FILE);
     let temp = dir.join(TEMP_FILE);
@@ -766,6 +826,7 @@ fn write_record_bytes(dir: &Path, bytes: &[u8]) -> Result<(), ExternalError> {
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
+    pause.wait_before_publish();
     fs::rename(&temp, &path)?;
     File::open(dir)?.sync_all()?;
     Ok(())
