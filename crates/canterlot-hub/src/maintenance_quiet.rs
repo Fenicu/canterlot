@@ -27,10 +27,10 @@ const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Приватное живое свидетельство соединения: объявление поколений из Hello и
 /// текущая граница журнала. Хранится только в памяти записи реестра.
-#[derive(Default)]
 pub(crate) type QuietReplyWaiter = oneshot::Sender<Result<JobQuietReply, &'static str>>;
 pub(crate) type QuietReplyReceiver = oneshot::Receiver<Result<JobQuietReply, &'static str>>;
 
+#[derive(Default)]
 pub(crate) struct QuietSessionState {
     announcement: Option<canterlot_proto::worker::v1::JobQuietAnnouncement>,
     journal_id: Option<Uuid>,

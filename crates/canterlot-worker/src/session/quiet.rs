@@ -215,11 +215,8 @@ pub(super) fn build_reply(
     evaluation: QuietEvaluation,
     journal: QuietJournal,
 ) -> JobQuietReply {
-    let QuietEvaluation {
-        status,
-        scan,
-        code: mut code,
-    } = evaluation;
+    let QuietEvaluation { status, scan, code } = evaluation;
+    let mut code = code;
     if !scan.scanned_ok && code == CODE_OK {
         code = CODE_IO;
     }
