@@ -851,7 +851,7 @@ pub(crate) async fn inspect_in_tx(
     .fetch_optional(&mut *conn)
     .await?;
     match fence {
-        Some(fence) => Ok(Some(build_view(&mut *conn, &fence).await?)),
+        Some(fence) => Ok(Some(build_view(conn, &fence).await?)),
         None => Ok(None),
     }
 }

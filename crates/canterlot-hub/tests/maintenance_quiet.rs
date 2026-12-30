@@ -1769,7 +1769,7 @@ async fn validation_uses_consistent_journal_snapshot_for_mixed_state() {
     maintenance::begin(&pool, &owner, "upgrade mixed snapshot")
         .await
         .unwrap();
-    let mut check = tokio::spawn({
+    let check = tokio::spawn({
         let pool = pool.clone();
         let registry = hub.registry.clone();
         let owner = owner.clone();

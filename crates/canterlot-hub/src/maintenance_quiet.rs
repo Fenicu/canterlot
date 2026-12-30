@@ -509,7 +509,7 @@ async fn load_view(
     let mut tx = crate::db::begin_with(pool, READ_SNAPSHOT)
         .await
         .map_err(MaintenanceError::Db)?;
-    let view = maintenance::inspect_in_tx(&mut *tx).await;
+    let view = maintenance::inspect_in_tx(&mut tx).await;
     match view {
         Ok(view) => {
             tx.commit().await.map_err(MaintenanceError::Db)?;
@@ -531,7 +531,7 @@ async fn validate_boundary_snapshot(
         .await
         .map_err(MaintenanceError::Db)?;
     let result: Result<Vec<QuietBlocker>, MaintenanceError> = async {
-        let Some(view) = maintenance::inspect_in_tx(&mut *tx)
+        let Some(view) = maintenance::inspect_in_tx(&mut tx)
             .await
             .map_err(MaintenanceError::Db)?
         else {
