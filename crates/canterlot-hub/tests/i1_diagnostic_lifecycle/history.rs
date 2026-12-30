@@ -183,6 +183,57 @@ async fn closed_replaced_unknown_and_revoked_origins() {
     assert_eq!(ids(&pool, &seed).await.len(), 2);
 }
 #[tokio::test]
+async fn lost_generation_and_uncommitted_fact_never_advance_the_cursor() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (seed, source) = fixture(&pool).await;
+    let batch = report(&source, 1, source.connection);
+    sqlx::raw_sql(
+        "create function fail_store() returns trigger language plpgsql as $$
+        begin raise exception 'fixture_store_error'; end $$;
+        create constraint trigger fail_diagnostic after insert on diagnostic_facts
+        deferrable initially deferred for each row execute function fail_store();",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let error = source.ingest(&pool, &batch).await.unwrap_err();
+    assert_eq!(
+        error.as_database_error().unwrap().message(),
+        "fixture_store_error"
+    );
+    assert_eq!(
+        wire::count(&pool, "select count(*) from diagnostic_cursors").await,
+        0
+    );
+    assert!(ids(&pool, &seed).await.is_empty());
+    sqlx::query("drop trigger fail_diagnostic on diagnostic_facts")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        source
+            .ingest(&pool, &report(&source, 2, source.connection))
+            .await
+            .is_err()
+    );
+    assert!(source.ingest(&pool, &batch).await.unwrap().accepted);
+    sqlx::query("update installation set restore_generation=gen_random_uuid()")
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert!(
+        source
+            .ingest(&pool, &report(&source, 2, source.connection))
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        wire::count(&pool, "select seq from diagnostic_cursors").await,
+        1
+    );
+}
+
+#[tokio::test]
 async fn first_typed_close_wins() {
     let pool = canterlot_hub::testkit::db().await;
     let (_, source) = fixture(&pool).await;

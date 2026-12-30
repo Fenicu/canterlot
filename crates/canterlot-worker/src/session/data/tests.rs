@@ -6,6 +6,25 @@ use crate::{
     session_store::StoreThread,
 };
 
+#[test]
+fn old_diagnostic_replay_drops_untrusted_labels_even_for_old_hub() {
+    let mut record = placeholder(9, "fixture_untrusted_event");
+    if let Some(record_body::Body::AdapterDiagnostic(f)) =
+        record.body.as_mut().and_then(|b| b.body.as_mut())
+    {
+        f.field_names = vec!["type".into(), "fixture_untrusted_key".into()];
+    }
+    for modern in [false, true] {
+        let replay = compatible_for_hub(record.clone(), hub_of(modern));
+        assert_eq!(replay.seq, 9);
+        let Some(record_body::Body::AdapterDiagnostic(f)) = replay.body.and_then(|b| b.body) else {
+            panic!("missing diagnostic");
+        };
+        assert_eq!(f.event_type, "unknown_reason");
+        assert_eq!(f.field_names, ["type"]);
+    }
+}
+
 fn limit_observed(seq: u64, window: LimitWindow) -> JournalRecord {
     JournalRecord {
         seq,
