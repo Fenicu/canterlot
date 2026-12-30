@@ -482,6 +482,7 @@ async fn serve_installer_fails_when_transport_socket_cannot_bind() {
             .env("TMPDIR", "/tmp")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
+            .kill_on_drop(true)
             .output(),
     )
     .await

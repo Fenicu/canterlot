@@ -665,10 +665,7 @@ async fn transport_excludes_manual_compose_and_rejects_unsafe_paths_without_chmo
     std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o755)).unwrap();
     let coordinator = coordinator_for_dir(&pool, &hub, &dir).await.1;
     let refused = MaintenanceTransportServer::bind(coordinator, hub.registry.clone(), layout).await;
-    assert!(
-        matches!(refused, Err(TransportError::DirUnsafe)),
-        "{refused:?}"
-    );
+    assert_eq!(refused.err(), Some(TransportError::DirUnsafe));
     assert_eq!(
         std::fs::metadata(&child).unwrap().permissions().mode() & 0o777,
         0o755
@@ -683,10 +680,7 @@ async fn transport_excludes_manual_compose_and_rejects_unsafe_paths_without_chmo
     let coordinator = coordinator_for_dir(&pool, &hub, &dir).await.1;
     let refused =
         MaintenanceTransportServer::bind(coordinator, hub.registry.clone(), layout.clone()).await;
-    assert!(
-        matches!(refused, Err(TransportError::DirUnsafe)),
-        "{refused:?}"
-    );
+    assert_eq!(refused.err(), Some(TransportError::DirUnsafe));
     assert_eq!(
         std::fs::read_to_string(outside.join("marker")).unwrap(),
         "keep"
@@ -708,10 +702,7 @@ async fn transport_excludes_manual_compose_and_rejects_unsafe_paths_without_chmo
     let coordinator = coordinator_for_dir(&pool, &hub, &dir).await.1;
     let refused =
         MaintenanceTransportServer::bind(coordinator, hub.registry.clone(), layout.clone()).await;
-    assert!(
-        matches!(refused, Err(TransportError::SocketUnsafe)),
-        "{refused:?}"
-    );
+    assert_eq!(refused.err(), Some(TransportError::SocketUnsafe));
     assert_eq!(std::fs::read_to_string(layout.socket()).unwrap(), "keep");
     assert_eq!(
         std::fs::metadata(layout.socket())
@@ -732,10 +723,7 @@ async fn transport_excludes_manual_compose_and_rejects_unsafe_paths_without_chmo
     let coordinator = coordinator_for_dir(&pool, &hub, &dir).await.1;
     let refused =
         MaintenanceTransportServer::bind(coordinator, hub.registry.clone(), layout.clone()).await;
-    assert!(
-        matches!(refused, Err(TransportError::SocketUnsafe)),
-        "{refused:?}"
-    );
+    assert_eq!(refused.err(), Some(TransportError::SocketUnsafe));
     assert_eq!(std::fs::read_to_string(&outside_file).unwrap(), "keep");
     assert!(
         std::fs::symlink_metadata(layout.socket())
@@ -753,10 +741,7 @@ async fn transport_excludes_manual_compose_and_rejects_unsafe_paths_without_chmo
     let coordinator = coordinator_for_dir(&pool, &hub, &dir).await.1;
     let refused =
         MaintenanceTransportServer::bind(coordinator, hub.registry.clone(), layout.clone()).await;
-    assert!(
-        matches!(refused, Err(TransportError::LockUnsafe)),
-        "{refused:?}"
-    );
+    assert_eq!(refused.err(), Some(TransportError::LockUnsafe));
     assert_eq!(std::fs::read_to_string(layout.lock()).unwrap(), "keep");
     assert_eq!(
         std::fs::metadata(layout.lock())
@@ -773,10 +758,7 @@ async fn transport_excludes_manual_compose_and_rejects_unsafe_paths_without_chmo
     std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o777)).unwrap();
     let refused =
         MaintenanceTransportServer::bind(coordinator, hub.registry.clone(), layout.clone()).await;
-    assert!(
-        matches!(refused, Err(TransportError::StoreUnsafe)),
-        "{refused:?}"
-    );
+    assert_eq!(refused.err(), Some(TransportError::StoreUnsafe));
     assert_eq!(
         std::fs::metadata(dir.path()).unwrap().permissions().mode() & 0o777,
         0o777
@@ -818,7 +800,7 @@ async fn transport_busy_listener_stale_restart_and_inode_safe_teardown() {
     let coordinator = coordinator_for_dir(&pool, &hub, &dir).await.1;
     let refused =
         MaintenanceTransportServer::bind(coordinator, hub.registry.clone(), layout.clone()).await;
-    assert!(matches!(refused, Err(TransportError::Busy)), "{refused:?}");
+    assert_eq!(refused.err(), Some(TransportError::Busy));
     let status = rpc_call(&socket, &request_with("status", Uuid::now_v7(), None)).await;
     assert_eq!(status["ok"], json!(true));
     running.stop().await;
@@ -855,7 +837,7 @@ async fn transport_busy_listener_stale_restart_and_inode_safe_teardown() {
     let coordinator = coordinator_for_dir(&pool, &hub, &dir).await.1;
     let refused =
         MaintenanceTransportServer::bind(coordinator, hub.registry.clone(), layout.clone()).await;
-    assert!(matches!(refused, Err(TransportError::Busy)), "{refused:?}");
+    assert_eq!(refused.err(), Some(TransportError::Busy));
     assert!(socket.exists());
     assert!(std::os::unix::net::UnixStream::connect(&socket).is_ok());
     drop(live);

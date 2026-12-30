@@ -948,7 +948,7 @@ async fn serve(
         let Some(server) = maintenance_transport else {
             return Ok(());
         };
-        let result = server.serve(transport_root.clone().cancelled_owned()).await;
+        let result = server.serve(transport_root.clone()).await;
         if result.is_err() {
             transport_registry.begin_shutdown();
             transport_root.cancel();
