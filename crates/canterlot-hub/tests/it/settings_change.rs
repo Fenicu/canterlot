@@ -7440,6 +7440,125 @@ async fn cloud_budget_row_wait_after_deadline_expires_without_write() {
     assert_eq!(closed, vec![Some("expired".to_owned())]);
 }
 
+/// Первое согласие на бюджет, истёкшее во время ожидания строки облака, закрывается
+/// как RequestNotOpen expired без решения, события решения и задания применения.
+#[tokio::test]
+async fn cloud_budget_first_consent_expired_while_waiting_returns_not_open() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new_cloud(pool).await;
+    let before: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let (request, _, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks":100_000,"auto_mode":false}),
+        )
+        .await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from cloud_budget where singleton for update")
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let client = f.client.clone();
+    let path = format!(
+        "/api/v1/conversations/{}/requests/{request}/decision",
+        f.conversation
+    );
+    let allow = tokio::spawn(async move {
+        client
+            .send(
+                Method::POST,
+                &path,
+                Some(&format!("decision-{request}")),
+                Some(json!({"kind":"permission","behavior":"allow","message":null})),
+            )
+            .await
+    });
+    let observed_wait = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if allow.is_finished() {
+                return false;
+            }
+            if any_waiting(&f.pool, holder_pid).await {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("decision must settle or wait behind the holder");
+    let still_live: bool = sqlx::query_scalar("select clock_timestamp() < $1")
+        .bind(deadline)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(
+        still_live,
+        "the request must wait while the deadline is live"
+    );
+    cross_deadline(&f.pool, deadline).await;
+    holder.commit().await.unwrap();
+    let response = allow.await.unwrap();
+    assert!(observed_wait, "first consent must wait for the cloud row");
+    assert_eq!(u16::from(response.status), 409);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["error"]["code"], "request_not_open");
+    assert_eq!(body["error"]["details"]["current_state"], "open");
+    assert_eq!(body["error"]["details"]["reason"], "expired");
+    let stored: (String, Option<Value>) =
+        sqlx::query_as("select state,decision_payload from requests where id=$1")
+            .bind(request)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, ("open".to_owned(), None));
+    let decided: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where kind='request_decided' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(decided, 0);
+    let jobs: i64 = sqlx::query_scalar(
+        "select count(*) from scheduled_jobs
+          where kind='session_task' and state='pending'
+            and payload->>'action'='settings_change'
+            and payload->>'request_id'=$1",
+    )
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(jobs, 0);
+    let after: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(after, before);
+}
+
 /// Ожидание строки облака не должно снимать блок после истечения срока.
 #[tokio::test]
 async fn cloud_block_row_wait_after_deadline_expires_without_write() {
@@ -7497,6 +7616,17 @@ async fn cloud_block_row_wait_after_deadline_expires_without_write() {
     let block = f.get("/api/v1/cloud/budget").await;
     assert_eq!(block["provider_block_code"], "quota");
     assert_eq!(block["provider_block_at"], "2026-12-07T00:00:00Z");
+    let closed: Vec<Option<String>> = sqlx::query_scalar(
+        "select payload->>'reason' from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, vec![Some("expired".to_owned())]);
 }
 
 /// Первое согласие на снятие блока ждёт строку облака; смена и возврат того же
@@ -7543,25 +7673,19 @@ async fn cloud_block_first_consent_waits_and_stays_refused_after_restore() {
             )
             .await
     });
-    let mut observed_wait = false;
-    for _ in 0..200_000 {
-        if allow.is_finished() {
-            break;
+    let observed_wait = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if allow.is_finished() {
+                return false;
+            }
+            if any_waiting(&f.pool, holder_pid).await {
+                return true;
+            }
+            tokio::task::yield_now().await;
         }
-        let waiting: bool = sqlx::query_scalar(
-            "select exists(select 1 from pg_stat_activity
-              where datname=current_database() and $1=any(pg_blocking_pids(pid)))",
-        )
-        .bind(holder_pid)
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-        if waiting {
-            observed_wait = true;
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
+    })
+    .await
+    .expect("decision must settle or wait behind the holder");
     sqlx::query(
         "update cloud_budget
             set provider_block_code='temporary',provider_block_at='2026-12-08T00:00:00Z'
