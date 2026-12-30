@@ -897,12 +897,17 @@ async fn decision(
 ) -> Result<Json<DecisionOutcomeView>, ApiError> {
     use crate::{
         idempotency,
-        requests::{self, DecisionResult, RequestDomainError, RequestRow, RequestState},
+        requests::{
+            self, DecisionResult, RequestDomainError, RequestKind, RequestRow, RequestState,
+        },
     };
     use sha2::{Digest, Sha256};
 
     let operation = "request_decision";
     let hash = idempotency::request_hash(operation, &(id, request_id, &body));
+    let consent_limits = s.limits.clone();
+    let consent_cloud = s.cloud.is_some();
+    let consent_config = s.session_tools.clone();
     // Пустой повтор тоже фиксируется: записей нет, блокировка снята в конце.
     let (view, trigger) = crate::db::in_tx(&s.pool, move |conn| {
         Box::pin(async move {
@@ -959,6 +964,39 @@ async fn decision(
                 validate_decision(&row, &body)?;
             }
             let decision = body.into();
+            if row.state == RequestState::Open
+                && row.kind == RequestKind::SettingsChange
+                && matches!(
+                    &decision,
+                    canterlot_proto::requests::DecisionPayload::Permission {
+                        behavior: canterlot_proto::requests::PermissionBehavior::Allow,
+                        ..
+                    }
+                )
+            {
+                match crate::session_tools::settings_change::consent_check_in_tx(
+                    &mut conn,
+                    o.owner_id,
+                    id,
+                    request_id,
+                    &consent_limits,
+                    consent_cloud,
+                    &consent_config,
+                )
+                .await?
+                {
+                    crate::session_tools::settings_change::ConsentVerdict::Stale => {
+                        crate::session_tools::settings_evidence::record_consent_rejection(
+                            &mut *conn,
+                            request_id,
+                            "setting_changed",
+                        )
+                        .await?;
+                    }
+                    crate::session_tools::settings_change::ConsentVerdict::Allow
+                    | crate::session_tools::settings_change::ConsentVerdict::Expired => {}
+                }
+            }
             let outcome = requests::save_decision_in_tx(
                 &mut *conn,
                 id,

@@ -414,7 +414,7 @@ async fn revalidate_live_binding(
         context.cloud.is_some(),
         &context.config,
     )
-    .await
+    .await?
 }
 
 async fn revalidate_live_binding_live(
@@ -425,7 +425,8 @@ async fn revalidate_live_binding_live(
     limits: &crate::config::LimitsConfig,
     cloud_configured: bool,
     config: &SessionToolsConfig,
-) -> Result<(), ToolError> {
+) -> Result<Result<(), ToolError>, sqlx::Error> {
+    let stale = || Ok(Err(settings_evidence::refresh_error()));
     let live = match expected.kind.as_str() {
         "snippet" | "schedule" => {
             let id = if expected.kind == "snippet" {
@@ -433,7 +434,7 @@ async fn revalidate_live_binding_live(
             } else {
                 owner_settings::SettingId::Schedule
             };
-            let evidence = owner_settings::setting_evidence_live(
+            let evidence = match owner_settings::setting_evidence_live(
                 conn,
                 caller,
                 role,
@@ -449,7 +450,13 @@ async fn revalidate_live_binding_live(
                 config,
             )
             .await
-            .map_err(|_| settings_evidence::refresh_error())?;
+            {
+                Ok(evidence) => evidence,
+                Err(error) if error.code == ToolErrorCode::Internal => {
+                    return Err(sqlx::Error::Protocol(error.message));
+                }
+                Err(_) => return stale(),
+            };
             owner_settings::setting_evidence_binding(
                 id,
                 (expected.kind == "snippet")
@@ -464,9 +471,9 @@ async fn revalidate_live_binding_live(
         kind if kind.starts_with("setting:") => {
             let raw = kind.trim_start_matches("setting:");
             let Some(id) = owner_settings::SettingId::parse(raw) else {
-                return Err(settings_evidence::refresh_error());
+                return stale();
             };
-            let evidence = owner_settings::setting_evidence_live(
+            let evidence = match owner_settings::setting_evidence_live(
                 conn,
                 caller,
                 role,
@@ -478,13 +485,17 @@ async fn revalidate_live_binding_live(
                 config,
             )
             .await
-            .map_err(|_| settings_evidence::refresh_error())?;
+            {
+                Ok(evidence) => evidence,
+                Err(error) if error.code == ToolErrorCode::Internal => {
+                    return Err(sqlx::Error::Protocol(error.message));
+                }
+                Err(_) => return stale(),
+            };
             owner_settings::setting_evidence_binding(id, None, None, &evidence)
         }
         "routing" => {
-            let snapshot = routing_snapshot(conn, caller.owner_id, caller.conversation_id)
-                .await
-                .map_err(|_| settings_evidence::refresh_error())?;
+            let snapshot = routing_snapshot(conn, caller.owner_id, caller.conversation_id).await?;
             EvidenceBinding {
                 kind: "routing".to_owned(),
                 resource_id: None,
@@ -495,9 +506,8 @@ async fn revalidate_live_binding_live(
             }
         }
         "whitelist" => {
-            let snapshot = whitelist_snapshot(conn, caller.owner_id, caller.conversation_id)
-                .await
-                .map_err(|_| settings_evidence::refresh_error())?;
+            let snapshot =
+                whitelist_snapshot(conn, caller.owner_id, caller.conversation_id).await?;
             EvidenceBinding {
                 kind: "whitelist".to_owned(),
                 resource_id: None,
@@ -509,17 +519,21 @@ async fn revalidate_live_binding_live(
         }
         "preset" => {
             let Some(preset_id) = expected.resource_id else {
-                return Err(settings_evidence::refresh_error());
+                return stale();
             };
             let reference = PresetRef::Custom(preset_id);
-            let preset = presets::get_for(
+            let preset = match presets::get_for(
                 conn,
                 caller.owner_id,
                 &reference,
                 PresetPurpose::Instructions,
             )
             .await
-            .map_err(|_| settings_evidence::refresh_error())?;
+            {
+                Ok(preset) => preset,
+                Err(presets::PresetError::Db(error)) => return Err(error),
+                Err(_) => return stale(),
+            };
             let text = preset.text.unwrap_or_default();
             let revision = preset.summary.revision.unwrap_or(1);
             preset_evidence_binding(
@@ -531,12 +545,11 @@ async fn revalidate_live_binding_live(
                 &text,
                 revision,
             )
-            .await
-            .map_err(|_| settings_evidence::refresh_error())?
+            .await?
         }
         "opencode" => {
             let Some(machine_id) = expected.resource_id else {
-                return Err(settings_evidence::refresh_error());
+                return stale();
             };
             let name: Option<String> =
                 sqlx::query_scalar("select name from machines where id=$1 and owner_id=$2")
@@ -545,29 +558,25 @@ async fn revalidate_live_binding_live(
                     .fetch_optional(&mut *conn)
                     .await?;
             let Some(name) = name else {
-                return Err(settings_evidence::refresh_error());
+                return stale();
             };
-            let raw_setting = opencode_catalog::load(conn, machine_id)
-                .await
-                .map_err(|_| settings_evidence::refresh_error())?;
+            let raw_setting = opencode_catalog::load(conn, machine_id).await?;
             let raw_value = serde_json::to_value(&raw_setting).unwrap_or(Value::Null);
             let (projected, hidden) = project_opencode_setting(raw_setting.as_ref());
             let revision = opencode_catalog::revision(projected.as_ref());
             let dependencies_match =
-                settings_evidence::dependencies_live_match(conn, &expected.basis)
-                    .await
-                    .map_err(|_| settings_evidence::refresh_error())?;
+                settings_evidence::dependencies_live_match(conn, &expected.basis).await?;
             if expected.basis["raw_setting"] != raw_value
                 || expected.basis["machine_name"] != json!(name)
                 || expected.basis["raw_setting_incomplete"] != json!(hidden)
                 || revision != expected.visible_revision
                 || !dependencies_match
             {
-                return Err(settings_evidence::refresh_error());
+                return stale();
             }
             expected.clone()
         }
-        _ => return Err(settings_evidence::refresh_error()),
+        _ => return stale(),
     };
     if live.kind != expected.kind
         || live.resource_id != expected.resource_id
@@ -576,9 +585,9 @@ async fn revalidate_live_binding_live(
         || live.access_fingerprint != expected.access_fingerprint
         || live.basis_hash() != expected.basis_hash()
     {
-        return Err(settings_evidence::refresh_error());
+        return stale();
     }
-    Ok(())
+    Ok(Ok(()))
 }
 
 /// Создать карточку, событие в ленте, push владельцу и задание на суточный срок.
@@ -2620,6 +2629,91 @@ pub async fn propose_setting(
     )
     .await
 }
+pub(crate) enum ConsentVerdict {
+    Allow,
+    Stale,
+    Expired,
+}
+
+/// Проверка первого согласия владельца на SettingsChange под уже взятыми
+/// блокировками очереди/строки запроса: владелец, срок, роль, доступ, цель,
+/// видимое значение, приватное основание и поколения зависимостей.
+pub(crate) async fn consent_check_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    conversation: Uuid,
+    request: Uuid,
+    limits: &crate::config::LimitsConfig,
+    cloud_configured: bool,
+    config: &SessionToolsConfig,
+) -> Result<ConsentVerdict, sqlx::Error> {
+    let row: Option<(Uuid, String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select c.owner_id, r.kind, r.state, r.expires_at
+           from requests r
+           join conversations c on c.id = r.conversation_id
+          where r.id = $1 and r.conversation_id = $2",
+    )
+    .bind(request)
+    .bind(conversation)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((row_owner, kind, state, expires_at)) = row else {
+        return Ok(ConsentVerdict::Stale);
+    };
+    if row_owner != owner || kind != "settings_change" || state != "open" {
+        return Ok(ConsentVerdict::Stale);
+    }
+    if expires_at.is_some_and(|at| at <= Utc::now()) {
+        return Ok(ConsentVerdict::Expired);
+    }
+    let Some(stored_basis) = settings_evidence::load_proposal_basis(&mut *conn, request).await?
+    else {
+        return Ok(ConsentVerdict::Stale);
+    };
+    if stored_basis.basis_hash != settings_evidence::hash_json(&stored_basis.basis.0) {
+        return Ok(ConsentVerdict::Stale);
+    }
+    let caller = Caller {
+        owner_id: owner,
+        conversation_id: conversation,
+        execution_id: Uuid::nil(),
+        machine_id: Uuid::nil(),
+        call_id: Uuid::nil(),
+    };
+    let role = match owner_settings::current_role(&mut *conn, &caller).await {
+        Ok(role) => role,
+        Err(error) if error.code == ToolErrorCode::Internal => {
+            return Err(sqlx::Error::Protocol(error.message));
+        }
+        Err(_) => return Ok(ConsentVerdict::Stale),
+    };
+    if role.rights_fingerprint(owner, conversation) != stored_basis.role_fingerprint {
+        return Ok(ConsentVerdict::Stale);
+    }
+    let expected_binding = EvidenceBinding {
+        kind: stored_basis.setting_kind.clone(),
+        resource_id: stored_basis.resource_id,
+        projection_hash: stored_basis.projection_hash.clone(),
+        visible_revision: stored_basis.visible_revision,
+        basis: stored_basis.basis.0.clone(),
+        access_fingerprint: stored_basis.access_fingerprint.clone(),
+    };
+    match revalidate_live_binding_live(
+        conn,
+        &caller,
+        &role,
+        &expected_binding,
+        limits,
+        cloud_configured,
+        config,
+    )
+    .await?
+    {
+        Ok(()) => Ok(ConsentVerdict::Allow),
+        Err(_) => Ok(ConsentVerdict::Stale),
+    }
+}
+
 /// Вместо команды машине: решение выполнит задание хаба.
 pub(crate) async fn queue_decision_in_tx(
     conn: &mut PgConnection,
@@ -2723,8 +2817,12 @@ async fn apply(
         machine_id: Uuid::nil(),
         call_id: correlation,
     };
-    let Ok(role) = owner_settings::current_role(&mut *conn, &caller).await else {
-        return Ok(stale());
+    let role = match owner_settings::current_role(&mut *conn, &caller).await {
+        Ok(role) => role,
+        Err(error) if error.code == ToolErrorCode::Internal => {
+            return Err(sqlx::Error::Protocol(error.message).into());
+        }
+        Err(_) => return Ok(stale()),
     };
     if role.rights_fingerprint(owner, parent) != stored_basis.role_fingerprint {
         return Ok(stale());
@@ -2737,7 +2835,7 @@ async fn apply(
         basis: stored_basis.basis.0.clone(),
         access_fingerprint: stored_basis.access_fingerprint.clone(),
     };
-    if revalidate_live_binding_live(
+    match revalidate_live_binding_live(
         conn,
         &caller,
         &role,
@@ -2746,10 +2844,10 @@ async fn apply(
         cloud_configured,
         config,
     )
-    .await
-    .is_err()
+    .await?
     {
-        return Ok(stale());
+        Ok(()) => {}
+        Err(_) => return Ok(stale()),
     }
     if !crate::go_policy::request_permission_pin_valid_in_tx(conn, owner, request).await? {
         return Ok(invalid("go_permission_revoked".to_owned()));
@@ -3281,11 +3379,34 @@ pub(crate) async fn run_job(
     if trashed {
         return Ok(JobOutcome::Done(json!({"skipped": true})));
     }
+    let consent_rejection = settings_evidence::consent_rejection(&mut *conn, request_id).await?;
     let expired = expires_at.is_some_and(|at| at <= Utc::now());
     let Ok(proposal) = serde_json::from_value::<SettingsProposal>(payload) else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };
-    let resolution = if expired {
+    let resolution = if let Some(reason) = consent_rejection {
+        if reason == "expired" {
+            Resolution {
+                state: RequestState::Expired,
+                reason: "expired",
+                text: outcome_text(
+                    request_id,
+                    "expired",
+                    "The 24-hour deadline passed before the decision could be applied; nothing was changed.",
+                ),
+            }
+        } else {
+            Resolution {
+                state: RequestState::SettingChanged,
+                reason: "setting_changed",
+                text: outcome_text(
+                    request_id,
+                    "not applied",
+                    "The setting, its rights or its scope changed before the owner's decision could be applied. Read it again and propose the change again.",
+                ),
+            }
+        }
+    } else if expired {
         Resolution {
             state: RequestState::Expired,
             reason: "expired",

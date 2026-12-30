@@ -501,6 +501,33 @@ pub(crate) async fn save_operation(
     Ok(())
 }
 
+pub(crate) async fn record_consent_rejection(
+    conn: &mut PgConnection,
+    request_id: Uuid,
+    reason: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into settings_consent_rejections(request_id,reason)
+         values($1,$2)
+         on conflict(request_id) do nothing",
+    )
+    .bind(request_id)
+    .bind(reason)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn consent_rejection(
+    conn: &mut PgConnection,
+    request_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+        .bind(request_id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
 pub(crate) async fn request_state(
     conn: &mut PgConnection,
     request_id: Uuid,

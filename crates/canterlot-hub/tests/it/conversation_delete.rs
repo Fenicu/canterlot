@@ -590,6 +590,14 @@ async fn seed_everything(
     .execute(pool)
     .await
     .unwrap();
+    sqlx::query(
+        "insert into settings_consent_rejections(request_id,reason)
+         values($1,'setting_changed')",
+    )
+    .bind(request)
+    .execute(pool)
+    .await
+    .unwrap();
     exec(
         pool,
         "insert into runs(input_command_id,execution_id,conversation_id) values($1,$2,$3)",
@@ -1172,6 +1180,7 @@ async fn delete_leaves_no_row_in_any_table_that_references_the_conversation(pool
         assert_eq!(rows["settings_read_states"].len(), 1);
         assert_eq!(rows["settings_proposal_bases"].len(), 1);
         assert_eq!(rows["settings_proposal_operations"].len(), 1);
+        assert_eq!(rows["settings_consent_rejections"].len(), 1);
     }
     for rows in [&seeded, &untouched] {
         assert_eq!(rows["go_native_input_probes"].len(), 1);
