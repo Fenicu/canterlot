@@ -12,7 +12,7 @@ use canterlot_hub::{
     go_sources::GoConversionPreviewBody,
     http::router,
     machines,
-    session_tools::{SettleConfig, ToolContext, ToolErrorCode},
+    session_tools::{ToolContext, ToolErrorCode, settle::SettleConfig},
     testkit::{self, TestClient},
 };
 use canterlot_proto::worker::v1::worker_data_client::WorkerDataClient;
@@ -1046,11 +1046,7 @@ async fn go_conversion_read_rejects_forged_scopes_contexts_and_proposals() {
             value["cursor"] = json!("cursor");
             value
         },
-        {
-            let mut value =
-                json!({"setting":"hibernate","go_conversion":valid["go_conversion"].clone()});
-            value
-        },
+        json!({"setting":"hibernate","go_conversion":valid["go_conversion"].clone()}),
         {
             let mut value = valid.clone();
             value["setting"] = json!("go_profiles");
