@@ -79,6 +79,22 @@ test-group = "starvation"
 threads-required = 12
 slow-timeout = { period = "30s", terminate-after = 8 }
 
+# Полные TestHub в worker::it тоже держат пул БД на клон. Целевой синтетический замер
+# (не полная статистика workspace) на 32 потоках и max_connections=640 по подмножествам
+# worker::it показал до 23 клиентских соединений PostgreSQL на одновременный клон и
+# 639 клиентов плюс наблюдатель в 129 из 588 замеров. Резервируем по два слота потока
+# на эти семейства полного хаба, сохраняя их тяжёлую группу и сроки; таких клонов
+# одновременно не больше 16.
+[[profile.default.overrides]]
+filter = 'package(canterlot-worker) & binary(it) & (test(/^attachments::terminal_execution_attachment_dir_is_removed_after_ack$/) | test(/^(claude_code_large_result|e2e|exec_attachments|exec_e2e|exec_media|opencode_worker|pilot_e2e|session_tools_e2e)::/))'
+test-group = "heavy-e2e"
+threads-required = 2
+slow-timeout = { period = "30s", terminate-after = 8 }
+
+[[profile.default.overrides]]
+filter = 'package(canterlot-worker) & binary(it) & (test(/^carrier_hub::(carrier_worker_brings_a_runner_online_through_the_real_hub|an_owner_job_with_source_and_outputs_runs_on_the_runner_end_to_end)$/) | test(/^go_catalog_discovery::worker_flow::/) | test(/^go_declarations::worker_registry_declarations_travel_negotiated_path_to_hub_postgres$/) | test(/^legacy_go_suppression::/) | test(/^opencode_adapter::native_receiver::prepared::spawned::/) | test(/^pi_adapter::native_receiver::prepared::[^:]+$/) | test(/^session::(cj_record_the_hub_cannot_read_stops_the_session_and_stays_on_the_worker|cj_truncation_above_the_hub_cursor_is_sealed_and_shown|cj_truncation_at_the_hub_cursor_continues|cj_clean_boundary_cut_below_the_hub_cursor_is_sealed|worker_connects_and_goes_live|worker_rejected_on_installation_mismatch_stops|worker_reconnects_with_backoff_after_hub_restart|received_command_is_stored_and_receipt_shipped|no_listening_socket_on_worker|poisoned_store_waits_for_storage_then_requests_a_restart|retryable_identity_rejection_backs_off_without_displacing_live_worker|wrong_configured_generation_is_rejected_by_hub)$/) | test(/^session::task8::real::/) | test(/^wake_turn_e2e::/))'
+threads-required = 2
+
 [[profile.default.overrides]]
 filter = 'package(canterlot-worker) & binary(it) & test(/^(attachments|claude_code_large_result|e2e|exec_attachments|exec_e2e|exec_media|opencode_worker|pilot_e2e|session_tools_e2e|supervisor|supervisor_requests)::/)'
 test-group = "heavy-e2e"
