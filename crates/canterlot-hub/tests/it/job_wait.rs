@@ -8,11 +8,14 @@ use canterlot_hub::{
     config::{ActivityConfig, LimitsConfig, SchedulerConfig, SessionToolsConfig},
     crunch::JobOutcome,
     db,
-    delivery::receipts::{InputReceipt, apply_input_receipt},
+    delivery::{
+        dispatch::{DispatchOutcome, GateInputs, dispatch_next},
+        receipts::{ApplyOutcome, InputReceipt, apply_input_receipt},
+    },
     dispatcher::Dispatcher,
     executions,
     inplace_jobs::{self, facts},
-    model::ExecutionState,
+    model::{ExecutionState, InputState},
     scheduler::{ClaimedJob, JobKind, Scheduler},
     session::Registry,
     session_tools::{
