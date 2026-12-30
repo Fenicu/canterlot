@@ -360,7 +360,7 @@ async fn stale_and_unknown_times_match_the_live_payload() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    for time in [0, 1, old] {
+    for time in [0, 1, old, 0] {
         let outcome = machine_info::apply_metrics(
             &pool,
             seed.owner_id,

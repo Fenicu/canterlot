@@ -1258,8 +1258,31 @@ pub(crate) async fn apply_metrics_with_registry(
     }).collect();
     // Свежесть стража и будильников — время самой выборки, а не приёма:
     // задержанный отчёт не должен выглядеть свежим.
-    let stored=sqlx::query("insert into machine_metrics(machine_id,machine_time_ms,cpu_cores,cpu_permille,mem_total_bytes,mem_available_bytes,load1_centi,load5_centi,load15_centi,disks,executions,observed_at,received_at,sample_link) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14) on conflict(machine_id) do update set received_at=excluded.received_at,sample_link=excluded.sample_link,invalidated=false,observed_at=excluded.observed_at,machine_time_ms=excluded.machine_time_ms,cpu_cores=excluded.cpu_cores,cpu_permille=excluded.cpu_permille,mem_total_bytes=excluded.mem_total_bytes,mem_available_bytes=excluded.mem_available_bytes,load1_centi=excluded.load1_centi,load5_centi=excluded.load5_centi,load15_centi=excluded.load15_centi,disks=excluded.disks,executions=excluded.executions where machine_metrics.sample_link is distinct from excluded.sample_link or machine_metrics.machine_time_ms<excluded.machine_time_ms or (machine_metrics.observed_at is null and excluded.observed_at is not null)")
- .bind(machine_id).bind(m.machine_time_ms as i64).bind(m.cpu_cores as i32).bind(m.cpu_permille as i32).bind(m.mem_total_bytes as i64).bind(m.mem_available_bytes as i64).bind(m.load1_centi as i32).bind(m.load5_centi as i32).bind(m.load15_centi as i32).bind(json!(disks)).bind(json!(executions)).bind(observed_at).bind(sample.received).bind(sample.link.map(|link| link.key)).execute(&mut *conn).await?.rows_affected();
+    // Сырые часы сравнимы только в одном сеансе. Ноль сообщает об
+    // отсутствии времени и не оставляет прежнюю выборку свежей.
+    let stored = sqlx::query(
+        "insert into machine_metrics(
+            machine_id,machine_time_ms,cpu_cores,cpu_permille,mem_total_bytes,mem_available_bytes,
+            load1_centi,load5_centi,load15_centi,disks,executions,observed_at,received_at,sample_link)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         on conflict(machine_id) do update set
+            received_at=excluded.received_at,sample_link=excluded.sample_link,invalidated=false,
+            observed_at=excluded.observed_at,machine_time_ms=excluded.machine_time_ms,
+            cpu_cores=excluded.cpu_cores,cpu_permille=excluded.cpu_permille,
+            mem_total_bytes=excluded.mem_total_bytes,mem_available_bytes=excluded.mem_available_bytes,
+            load1_centi=excluded.load1_centi,load5_centi=excluded.load5_centi,load15_centi=excluded.load15_centi,
+            disks=excluded.disks,executions=excluded.executions
+         where machine_metrics.sample_link is distinct from excluded.sample_link
+            or excluded.machine_time_ms=0
+            or machine_metrics.machine_time_ms<excluded.machine_time_ms
+            or (machine_metrics.observed_at is null and excluded.observed_at is not null)")
+        .bind(machine_id).bind(m.machine_time_ms as i64)
+        .bind(m.cpu_cores as i32).bind(m.cpu_permille as i32)
+        .bind(m.mem_total_bytes as i64).bind(m.mem_available_bytes as i64)
+        .bind(m.load1_centi as i32).bind(m.load5_centi as i32).bind(m.load15_centi as i32)
+        .bind(json!(disks)).bind(json!(executions)).bind(observed_at)
+        .bind(sample.received).bind(sample.link.map(|link| link.key))
+        .execute(&mut *conn).await?.rows_affected();
     if stored == 0 {
         return Ok(ignored("stale_sample"));
     }
@@ -1299,7 +1322,16 @@ pub(crate) async fn apply_metrics_with_registry(
     .bind(&ids)
     .execute(&mut *conn)
     .await?;
-    emit(&mut *conn,owner_id,"machine_metrics",json!({"machine_id":machine_id,"observed_at":observed_at.map(crate::conversations::time),"received_at":crate::conversations::time(sample.received),"machine_time_ms":m.machine_time_ms,"cpu_cores":m.cpu_cores,"cpu_permille":m.cpu_permille,"mem_total_bytes":m.mem_total_bytes,"mem_available_bytes":m.mem_available_bytes,"load1_centi":m.load1_centi,"load5_centi":m.load5_centi,"load15_centi":m.load15_centi,"disks":disks,"executions":executions}),correlation_id).await?;
+    emit(&mut *conn, owner_id, "machine_metrics", json!({
+        "machine_id": machine_id,
+        "observed_at": observed_at.map(crate::conversations::time),
+        "received_at": crate::conversations::time(sample.received),
+        "machine_time_ms": m.machine_time_ms,
+        "cpu_cores": m.cpu_cores, "cpu_permille": m.cpu_permille,
+        "mem_total_bytes": m.mem_total_bytes, "mem_available_bytes": m.mem_available_bytes,
+        "load1_centi": m.load1_centi, "load5_centi": m.load5_centi, "load15_centi": m.load15_centi,
+        "disks": disks, "executions": executions
+    }),correlation_id).await?;
     // Сторож машины проверяет взведённые будильники этой машины на каждом свежем отчёте.
     // Выборка могла быть снята раньше приёма: оба условия сверяются с её временем.
     if let Some(at) = observed_at {
