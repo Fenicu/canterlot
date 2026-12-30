@@ -885,14 +885,10 @@ async fn parked_start_proof_in_tx(
     let Some(command) = fetch_start_command_in_tx(conn, command_id).await? else {
         return Ok(false);
     };
-    if !command_identity_matches(&command, job, &start, row)
-        || !command_is_withdrawn_proof(&command, &start)
-        || has_cancel_command_in_tx(conn, row.job_id).await?
-        || !active_starts_only_older_in_tx(conn, row.job_id, row.attempt).await?
-    {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(command_identity_matches(&command, job, &start, row)
+        && command_is_withdrawn_proof(&command, &start)
+        && !has_cancel_command_in_tx(conn, row.job_id).await?
+        && active_starts_only_older_in_tx(conn, row.job_id, row.attempt).await?)
 }
 
 pub(crate) async fn current_live_start_command_in_tx(
