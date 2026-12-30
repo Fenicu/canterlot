@@ -586,7 +586,7 @@ async fn saturation_backpressures_then_serves_tail_and_shutdown_cancels_waiters(
     ));
     reached(&mut received, CAPACITY).await;
     for (_, gate) in &locks {
-        blocked(&pool, std::slice::from_ref(&gate)).await;
+        blocked(&pool, std::slice::from_ref(gate)).await;
     }
     assert_eq!(*started.borrow(), PARALLEL);
     assert_eq!(*received.borrow(), CAPACITY);
