@@ -114,6 +114,7 @@ pub const KNOWN_OPTIONAL_CAPABILITIES: &[&str] = &[
     crate::session::CAPABILITY_OPENCODE_LOGIN_V1,
     crate::session::CAPABILITY_FORK_AT_V1_CLAUDE_CODE,
     crate::session::CAPABILITY_FORK_AT_V1_CODEX,
+    canterlot_proto::diagnostics::CAPABILITY,
 ];
 
 #[tonic::async_trait]
@@ -1130,6 +1131,9 @@ impl HubGrpc {
                     .optional_capabilities
                     .iter()
                     .any(|capability| capability == **known);
+                if **known == canterlot_proto::diagnostics::CAPABILITY {
+                    return offered && hello.stream_kind == StreamKind::Control as i32;
+                }
                 if [
                     crate::session::CAPABILITY_GO_NATIVE_EXECUTION_V1,
                     CAPABILITY_DATA_INCARNATION_V1,
@@ -1205,14 +1209,6 @@ impl HubGrpc {
             }
         }
 
-        if hello.stream_kind == StreamKind::Control as i32
-            && hello
-                .optional_capabilities
-                .iter()
-                .any(|c| c == canterlot_proto::diagnostics::CAPABILITY)
-        {
-            capabilities.push(canterlot_proto::diagnostics::CAPABILITY.into());
-        }
         capabilities
     }
 

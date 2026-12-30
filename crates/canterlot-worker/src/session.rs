@@ -544,6 +544,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_SHUTDOWN_STOP_V1,
     CAPABILITY_FORGET_CONVERSATION_V1,
     CAPABILITY_JOURNAL_SEAL_V1,
+    canterlot_proto::diagnostics::CAPABILITY,
 ];
 
 /// Точка обрезки журнала сверяется с курсором хаба на рукопожатии: без неё воркер с
@@ -3378,7 +3379,6 @@ impl Worker {
         {
             optional_capabilities.push(input_audit::CAP.to_owned());
         }
-        optional_capabilities.push(canterlot_proto::diagnostics::CAPABILITY.into());
         optional_capabilities.extend(fork_at_capabilities(
             &self.config,
             claude_version.as_ref(),

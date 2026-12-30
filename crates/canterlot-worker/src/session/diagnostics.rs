@@ -4,12 +4,8 @@ use super::{
     ControlUp, DiagnosticAck, DiagnosticBatch, DiagnosticCode, JournalDiagnostics, Status, Uuid,
     WorkerError, control_up, refused_record,
 };
-use std::{
-    path::PathBuf,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
-use tokio::sync::mpsc;
+use std::{path::PathBuf, sync::Arc, time::Duration};
+use tokio::sync::{Mutex, mpsc};
 use tokio_util::task::AbortOnDropHandle;
 mod outbox;
 
@@ -61,9 +57,9 @@ impl Writer {
             loop {
                 tick.tick().await;
                 let dir = dir.clone();
-                let lock = writer.0.clone();
+                let guard = writer.0.clone().lock_owned().await;
                 let _ = tokio::task::spawn_blocking(move || {
-                    let _guard = lock.lock().expect("diagnostic writer lock");
+                    let _guard = guard;
                     outbox::sweep(&dir)
                 })
                 .await;
@@ -115,10 +111,10 @@ impl Delivery {
                         ..
                     } = self;
                     let path = dir.clone();
-                    let lock = self.writer.0.clone();
+                    let guard = self.writer.0.clone().lock_owned().await;
                     let ack = receipt.clone();
                     let result = tokio::task::spawn_blocking(move || {
-                        let _guard = lock.lock().expect("diagnostic writer lock");
+                        let _guard = guard;
                         let mut store = outbox::load(&path)?
                             .filter(|s| s.journal == journal && s.restore == restore)
                             .unwrap_or_else(|| outbox::Outbox::new(journal, restore));
