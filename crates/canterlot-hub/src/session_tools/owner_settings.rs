@@ -4190,6 +4190,7 @@ async fn resume_cursor(
             finish_dictation_answer(conn, caller, &role, &evidence, answer).await
         }
         Continuation::Text(state) => resume_text(context, caller, selection, state, conn).await,
+        Continuation::PresetCatalog(_) | Continuation::PresetText(_) => Err(refresh()),
     }
 }
 
