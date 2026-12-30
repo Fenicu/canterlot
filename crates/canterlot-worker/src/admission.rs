@@ -2174,15 +2174,17 @@ mod tests {
                 status.pending_jobs
             );
             let proof_two = canterlot_proto::job_quiet::release_proof(&[0x22; 32]);
+            let release_two = FenceRelease {
+                identity: round_two.clone(),
+                process_generation: reopened.process_generation(),
+                lease_generation: reopened.lease_generation(),
+            };
+            let error = reopened
+                .release_bound(&release_two, &binding_two, &proof_two)
+                .unwrap_err();
             assert!(
-                reopened
-                    .release_bound(
-                        &release(&reopened, round_two.clone()),
-                        &binding_two,
-                        &proof_two
-                    )
-                    .is_err(),
-                "site {site:?} failed round must not be releasable"
+                matches!(&error, FenceError::Stale),
+                "site {site:?} failed round must be rejected as stale, got {error:?}"
             );
 
             let retried = reopened
