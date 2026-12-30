@@ -98,6 +98,7 @@ pub async fn replace_settings_in_tx(
     next: PromptSuggestionSettings,
     correlation_id: Uuid,
 ) -> Result<PromptSuggestionSettings, sqlx::Error> {
+    crate::conversations::lock_owner(conn, owner_id).await?;
     // Ждёт пакеты SJ, уже вставившие подсказку по прежней настройке; новые увидят эту.
     lock_for_settings(&mut *conn).await?;
     sqlx::query(

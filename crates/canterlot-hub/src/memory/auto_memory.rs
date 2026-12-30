@@ -55,6 +55,7 @@ pub async fn replace_settings_in_tx(
     owner_id: Uuid,
     next: ClaudeAutoMemorySettings,
 ) -> Result<ClaudeAutoMemorySettings, sqlx::Error> {
+    crate::conversations::lock_owner(conn, owner_id).await?;
     sqlx::query(
         "insert into claude_auto_memory_settings (owner_id, mode) values ($1, $2)
          on conflict (owner_id) do update

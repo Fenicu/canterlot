@@ -3234,6 +3234,15 @@ async fn apply_owner_setting(
                     ),
                 ),
             },
+            owner_settings::Applied::Expired => Resolution {
+                state: RequestState::Expired,
+                reason: "expired",
+                text: outcome_text(
+                    request,
+                    "expired",
+                    "The 24-hour deadline passed before the change could be applied; nothing was changed.",
+                ),
+            },
             owner_settings::Applied::Invalid(message) => Resolution {
                 state: RequestState::DecisionNotApplied,
                 reason: "invalid_value",

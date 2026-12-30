@@ -908,6 +908,13 @@ async fn decision(
     let consent_limits = s.limits.clone();
     let consent_cloud = s.cloud.is_some();
     let consent_config = s.session_tools.clone();
+    let settings_allow = matches!(
+        &body,
+        DecisionBody::Permission {
+            behavior: DecisionBehavior::Allow,
+            ..
+        }
+    );
     // Пустой повтор тоже фиксируется: записей нет, блокировка снята в конце.
     let (view, trigger) = crate::db::in_tx(&s.pool, move |conn| {
         Box::pin(async move {
@@ -920,6 +927,21 @@ async fn decision(
                 .bind(lock_id)
                 .execute(&mut *conn)
                 .await?;
+            if settings_allow {
+                let request_kind: Option<String> = sqlx::query_scalar(
+                    "select r.kind from requests r
+                       join conversations c on c.id = r.conversation_id
+                      where r.id = $1 and r.conversation_id = $2 and c.owner_id = $3",
+                )
+                .bind(request_id)
+                .bind(id)
+                .bind(o.owner_id)
+                .fetch_optional(&mut *conn)
+                .await?;
+                if request_kind.as_deref() == Some("settings_change") {
+                    crate::conversations::lock_owner(&mut *conn, o.owner_id).await?;
+                }
+            }
             // Пакет SJ держит очередь с первой записи: без неё решение встретило бы его
             // на строке запроса и счётчике событий в обратном порядке.
             sqlx::query(

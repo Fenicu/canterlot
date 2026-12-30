@@ -163,6 +163,7 @@ pub enum Applied {
     SettingChanged {
         current: i64,
     },
+    Expired,
     Invalid(String),
 }
 
@@ -871,10 +872,40 @@ pub async fn apply(
     }
     lock_setting(&mut *conn, owner, id).await?;
     let current = current(&mut *conn, owner, config, id, None, None, None).await?;
+    let expires_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+        "select expires_at from requests where id=$1",
+    )
+    .bind(request)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    if expires_at.is_some_and(|at| at <= Utc::now()) {
+        return Ok(Applied::Expired);
+    }
     if current.revision != change.base_revision {
         return Ok(Applied::SettingChanged {
             current: current.revision,
         });
+    }
+    if id != SettingId::DictationTerms {
+        let (source, saved) =
+            source_and_saved(&mut *conn, owner, id, None, None, cloud_configured).await?;
+        let mut live = json!({
+            "value": &current.value,
+            "revision": current.revision,
+            "source": &source,
+            "saved": saved,
+        });
+        let keys = vec![
+            role_dependency_key(conversation_id),
+            simple_setting_dependency_key(id, owner),
+        ];
+        settings_evidence::attach_dependencies(&mut *conn, &mut live, &keys).await?;
+        if stored_basis.basis.0 != live {
+            return Ok(Applied::SettingChanged {
+                current: current.revision,
+            });
+        }
     }
     if id == SettingId::OwnerReserve {
         let before = percents(&current.value["reserve_remaining_pct"]);

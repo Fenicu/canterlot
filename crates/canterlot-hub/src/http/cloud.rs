@@ -157,6 +157,7 @@ async fn budget_put(
         None,
         move |conn| {
             Box::pin(async move {
+                crate::conversations::lock_owner(conn, owner_id).await?;
                 let revision =
                     budget::update_in_tx(conn, &body)
                         .await
@@ -189,15 +190,17 @@ async fn budget_clear_block(
     owner: Owner,
     IdempotencyKey(key): IdempotencyKey,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let owner_id = owner.owner_id;
     let outcome = idempotency::run_in_tx(
         &state.pool,
-        owner.owner_id,
+        owner_id,
         &key,
         "cloud_budget_clear_block",
         &(),
         None,
         move |conn| {
             Box::pin(async move {
+                crate::conversations::lock_owner(conn, owner_id).await?;
                 let cleared = windows::clear_provider_block(conn).await?;
                 Ok::<_, ApiError>(serde_json::json!({"cleared": cleared}))
             })
