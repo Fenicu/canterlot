@@ -180,6 +180,19 @@ impl Fixture {
         prompt: &str,
         precheck: Option<&str>,
     ) {
+        self.seed_schedules_enabled(ids, domain, label, prompt, precheck, false)
+            .await;
+    }
+
+    async fn seed_schedules_enabled(
+        &self,
+        ids: &[Uuid],
+        domain: &str,
+        label: &str,
+        prompt: &str,
+        precheck: Option<&str>,
+        enabled: bool,
+    ) {
         let target = json!({
             "kind":"new_session", "machine_id":self.machine, "workdir":"/tmp/w",
             "route":{"task_type":"bugfix"}, "permission_mode":"ask"
@@ -187,7 +200,7 @@ impl Fixture {
         sqlx::query(
             "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,precheck,
                                    next_fire_at,memory_domain,created_at,enabled)
-             select id,$2,$3,'0 3 * * *','UTC',$4,$5,$6,now() + interval '1 day',$7,now(),false
+             select id,$2,$3,'0 3 * * *','UTC',$4,$5,$6,now() + interval '1 day',$7,now(),$8
                from unnest($1::uuid[]) as batch(id)",
         )
         .bind(ids)
@@ -197,6 +210,7 @@ impl Fixture {
         .bind(prompt)
         .bind(precheck)
         .bind(domain)
+        .bind(enabled)
         .execute(&self.pool)
         .await
         .unwrap();
@@ -291,7 +305,7 @@ fn page_is_bounded(answer: &Value) {
     assert!(bytes <= PAGE_BYTES, "response is {bytes} bytes");
 }
 
-fn refresh_error(error: session_tools::ToolError) -> bool {
+fn refresh_error(error: &session_tools::ToolError) -> bool {
     error.code == ToolErrorCode::InvalidArguments && error.message.contains("refresh_selection")
 }
 
@@ -558,7 +572,7 @@ async fn snippet_list_filters_before_page_and_keeps_old_shape() {
             for row in next["snippets"].as_array().unwrap() {
                 let id = Uuid::parse_str(row["id"].as_str().unwrap()).unwrap();
                 assert!(collected.insert(id), "duplicate snippet {id}");
-                assert_ne!(row["id"], other[0]);
+                assert_ne!(id, other[0]);
             }
             cursor = next["next_cursor"].clone();
             if cursor.is_null() {
@@ -642,7 +656,7 @@ async fn snippet_list_filters_before_page_and_keeps_old_shape() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(stale), "{stale:?}");
+    assert!(refresh_error(&stale), "{stale:?}");
 
     let first = f.read(f.root, json!({"setting": "snippet"})).await;
     let cursor = first["next_cursor"].as_str().unwrap().to_owned();
@@ -654,7 +668,7 @@ async fn snippet_list_filters_before_page_and_keeps_old_shape() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(cross), "{cross:?}");
+    assert!(refresh_error(&cross), "{cross:?}");
     let mixed = f
         .call_as(
             f.root,
@@ -663,7 +677,7 @@ async fn snippet_list_filters_before_page_and_keeps_old_shape() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(mixed), "{mixed:?}");
+    assert!(refresh_error(&mixed), "{mixed:?}");
     sqlx::query("update conversations set permission_mode='read_only' where id=$1")
         .bind(f.root.conversation_id)
         .execute(&f.pool)
@@ -677,7 +691,7 @@ async fn snippet_list_filters_before_page_and_keeps_old_shape() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(role_changed), "{role_changed:?}");
+    assert!(refresh_error(&role_changed), "{role_changed:?}");
 }
 
 #[tokio::test]
@@ -757,7 +771,7 @@ async fn dictation_terms_filter_secrets_and_bind_pages_to_visible_revision() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(stale), "{stale:?}");
+    assert!(refresh_error(&stale), "{stale:?}");
 
     let fresh = f
         .read(f.root, json!({"setting": "dictation_terms", "limit": 1}))
@@ -771,7 +785,7 @@ async fn dictation_terms_filter_secrets_and_bind_pages_to_visible_revision() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(mixed), "{mixed:?}");
+    assert!(refresh_error(&mixed), "{mixed:?}");
     let cross = f
         .call_as(
             f.delegate,
@@ -780,7 +794,7 @@ async fn dictation_terms_filter_secrets_and_bind_pages_to_visible_revision() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(cross), "{cross:?}");
+    assert!(refresh_error(&cross), "{cross:?}");
     let mismatch = f
         .call_as(
             f.root,
@@ -866,7 +880,7 @@ async fn long_snippet_body_is_losslessly_paged_and_bound_to_revision() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(wrong_object), "{wrong_object:?}");
+    assert!(refresh_error(&wrong_object), "{wrong_object:?}");
     let cross = f
         .call_as(
             f.delegate,
@@ -875,7 +889,7 @@ async fn long_snippet_body_is_losslessly_paged_and_bound_to_revision() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(cross), "{cross:?}");
+    assert!(refresh_error(&cross), "{cross:?}");
     sqlx::query("update message_snippets set body=$2,revision=revision+1 where id=$1")
         .bind(id)
         .bind(format!("{body}! "))
@@ -890,7 +904,7 @@ async fn long_snippet_body_is_losslessly_paged_and_bound_to_revision() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(stale), "{stale:?}");
+    assert!(refresh_error(&stale), "{stale:?}");
 
     let first = f
         .read(f.root, json!({"setting": "snippet", "snippet_id": id}))
@@ -909,7 +923,7 @@ async fn long_snippet_body_is_losslessly_paged_and_bound_to_revision() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(role_changed), "{role_changed:?}");
+    assert!(refresh_error(&role_changed), "{role_changed:?}");
 }
 
 #[tokio::test]
@@ -1060,7 +1074,7 @@ async fn schedule_list_uses_visible_scope_and_revision() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(stale), "{stale:?}");
+    assert!(refresh_error(&stale), "{stale:?}");
 
     let personal = f
         .call_as(
@@ -1267,7 +1281,7 @@ async fn opencode_evidence_controls_counts_and_old_worker_stays_unknown() {
     assert_eq!(first_page["page"]["total"], 26);
     assert_eq!(first_page["page"]["count"], 10);
     let cursor = first_page["next_cursor"].as_str().unwrap().to_owned();
-    let mut hidden_old = paged_old;
+    let mut hidden_old = paged_old.clone();
     hidden_old
         .agent_catalog
         .as_mut()
@@ -1308,7 +1322,7 @@ async fn opencode_evidence_controls_counts_and_old_worker_stays_unknown() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(stale), "{stale:?}");
+    assert!(refresh_error(&stale), "{stale:?}");
     let cross = f
         .with_worker(
             &mut worker,
@@ -1321,7 +1335,7 @@ async fn opencode_evidence_controls_counts_and_old_worker_stays_unknown() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(cross), "{cross:?}");
+    assert!(refresh_error(&cross), "{cross:?}");
 }
 
 #[tokio::test]
@@ -1592,7 +1606,7 @@ async fn schedule_visible_revision_survives_hidden_changes_and_event_pruning() {
         )
         .await
         .unwrap_err();
-    assert!(refresh_error(stale), "{stale:?}");
+    assert!(refresh_error(&stale), "{stale:?}");
 
     // Новое продолжение после видимой правки переживает следующую скрытую очистку.
     let next_page = f
@@ -1627,7 +1641,7 @@ async fn schedule_visible_revision_tracks_visible_writes_and_ignores_runtime_fie
     let pool = testkit::db().await;
     let f = Fixture::new(pool).await;
     let id = Uuid::now_v7();
-    f.seed_schedules(&[id], "work", "Видимое", "Текст", None)
+    f.seed_schedules_enabled(&[id], "work", "Видимое", "Текст", None, true)
         .await;
 
     // Служебные поля не меняют видимую ревизию.
@@ -1688,6 +1702,21 @@ async fn schedule_visible_revision_tracks_visible_writes_and_ignores_runtime_fie
     .unwrap();
     assert_eq!((resumed.revision, resumed.enabled), (4, true));
     assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 3);
+    // Повтор того же состояния двигает только сырую ревизию, видимая стоит на месте.
+    let same_state = canterlot_hub::schedules::set_enabled(
+        &f.pool,
+        f.owner,
+        id,
+        "resume-same-state",
+        true,
+        4,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((same_state.revision, same_state.enabled), (5, true));
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 5);
+    assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 3);
     sqlx::query("delete from events where kind='schedule_changed' and payload->>'id'=$1")
         .bind(id.to_string())
         .execute(&f.pool)
@@ -1703,7 +1732,7 @@ async fn schedule_visible_revision_tracks_visible_writes_and_ignores_runtime_fie
     .execute(&f.pool)
     .await
     .unwrap();
-    assert_eq!(raw_schedule_revision(&f, id).await.0, 5);
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 6);
     assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 4);
 
     sqlx::query(
@@ -1713,7 +1742,7 @@ async fn schedule_visible_revision_tracks_visible_writes_and_ignores_runtime_fie
     .execute(&f.pool)
     .await
     .unwrap();
-    assert_eq!(raw_schedule_revision(&f, id).await.0, 6);
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 7);
     assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 5);
     let detail = f
         .read(f.root, json!({"setting": "schedule", "schedule_id": id}))
@@ -1732,7 +1761,7 @@ async fn schedule_visible_revision_tracks_visible_writes_and_ignores_runtime_fie
     .execute(&f.pool)
     .await
     .unwrap();
-    assert_eq!(raw_schedule_revision(&f, id).await.0, 6);
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 7);
     assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 5);
 
     sqlx::query(
@@ -1742,7 +1771,7 @@ async fn schedule_visible_revision_tracks_visible_writes_and_ignores_runtime_fie
     .execute(&f.pool)
     .await
     .unwrap();
-    assert_eq!(raw_schedule_revision(&f, id).await.0, 7);
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 8);
     assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 5);
 }
 
