@@ -4365,7 +4365,7 @@ async fn value_and_role_restore_invalidate_old_proof_and_card() {
     .unwrap();
     sqlx::query("update conversations set pending_settings=$2 where id=$1")
         .bind(f.conversation)
-        .bind(original_pending)
+        .bind(&original_pending)
         .execute(&f.pool)
         .await
         .unwrap();
