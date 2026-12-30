@@ -77,28 +77,37 @@ fn map_error(error: GoSourcesError) -> ToolError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiveCatalogFacts {
+    incarnation: Uuid,
+    report_generation: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LiveEvidenceFacts {
+    native_gate: bool,
+    connection: Option<Uuid>,
+    catalog: Option<LiveCatalogFacts>,
+    start_data: Option<Uuid>,
+}
+
 fn live_evidence_snapshot(
     context: &ToolContext,
     owner: Uuid,
     restore: Uuid,
     machine: Uuid,
-) -> Value {
+) -> LiveEvidenceFacts {
     let connection = context.registry.connection_id(machine);
-    let mut catalog = json!({
-        "present": false,
-        "incarnation": null,
-        "report_generation": null,
-    });
+    let mut catalog = None;
     let mut start_data = None;
     if let Some(control) = connection
         && let Some(snapshot) = context
             .registry
             .native_catalog_snapshot(owner, machine, control, restore)
     {
-        catalog = json!({
-            "present": true,
-            "incarnation": snapshot.incarnation,
-            "report_generation": snapshot.report_generation,
+        catalog = Some(LiveCatalogFacts {
+            incarnation: snapshot.incarnation,
+            report_generation: snapshot.report_generation,
         });
         start_data = context
             .registry
@@ -111,12 +120,28 @@ fn live_evidence_snapshot(
                 report_generation: snapshot.report_generation,
             });
     }
-    json!({
-        "native_gate": context.registry.schedule_release.go_native_execution(),
-        "connection": connection,
-        "catalog": catalog,
-        "start_data": start_data,
-    })
+    LiveEvidenceFacts {
+        native_gate: context.registry.schedule_release.go_native_execution(),
+        connection,
+        catalog,
+        start_data,
+    }
+}
+
+fn validate_final_evidence(
+    _view: &GoConversionPreviewView,
+    before: Option<LiveEvidenceFacts>,
+    after: Option<LiveEvidenceFacts>,
+) -> Result<(), ToolError> {
+    if let Some(before) = before {
+        let Some(after) = after else {
+            return Err(refresh());
+        };
+        if before != after {
+            return Err(refresh());
+        }
+    }
+    Ok(())
 }
 
 fn add_group(map: &mut BTreeMap<String, usize>, raw: &str, altered: &mut bool) {
@@ -502,17 +527,15 @@ pub(super) async fn read_go_conversion(
     )
     .await
     .map_err(map_error)?;
-    if let Some(before) = before {
-        let after = live_evidence_snapshot(
+    let after = before.map(|_| {
+        live_evidence_snapshot(
             context,
             caller.owner_id,
             restore,
             selector.polling_machine_id,
-        );
-        if before != after {
-            return Err(refresh());
-        }
-    }
+        )
+    });
+    validate_final_evidence(&view, before, after)?;
     let observed = wire_time(observed_at(conn).await?);
     let projected = project(&view, &selector, false, false);
     let response = response_value(projected, &observed);
@@ -528,4 +551,162 @@ pub(super) async fn read_go_conversion(
         return Ok(response);
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::go_sources::{
+        GoCatalogExpectationView, GoConversionAffectedView, GoConversionExpectedView,
+    };
+
+    fn synthetic_view(
+        kind: GoConversionKind,
+        status: GoAccountStatus,
+        launch_count: usize,
+    ) -> GoConversionPreviewView {
+        let machine = Uuid::from_u128(0x100);
+        GoConversionPreviewView {
+            preview_id: "synthetic-preview".into(),
+            confirmation_id: Uuid::from_u128(0x200),
+            kind,
+            account: "synthetic-account".into(),
+            status,
+            blockers: Vec::new(),
+            polling_machine_id: machine,
+            polling_machine_name: None,
+            legacy_scopes: Vec::new(),
+            required_legacy_scopes: Vec::new(),
+            expected: GoConversionExpectedView {
+                polling_machine_id: machine,
+                legacy_scopes: Vec::new(),
+                lifecycle_updated_at: None,
+                source_profile_id: None,
+                source_binding_revision: None,
+                source_account_revision: None,
+                snapshot_attempt: None,
+                snapshot_hub_started_at: None,
+                launches: (0..launch_count)
+                    .map(|index| GoCatalogExpectationView {
+                        harness: "opencode".into(),
+                        generation: i64::try_from(index + 1).unwrap(),
+                    })
+                    .collect(),
+                permission_revision: 0,
+                turn_cost_revision: 0,
+            },
+            affected: GoConversionAffectedView {
+                chats: Vec::new(),
+                rules: Vec::new(),
+                schedules: Vec::new(),
+            },
+            notice: String::new(),
+        }
+    }
+
+    fn synthetic_facts(catalog: bool, start_data: bool) -> LiveEvidenceFacts {
+        LiveEvidenceFacts {
+            native_gate: true,
+            connection: Some(Uuid::from_u128(0x300)),
+            catalog: catalog.then(|| LiveCatalogFacts {
+                incarnation: Uuid::from_u128(0x400),
+                report_generation: 7,
+            }),
+            start_data: start_data.then(|| Uuid::from_u128(0x500)),
+        }
+    }
+
+    fn assert_refresh(result: Result<(), ToolError>, label: &str) {
+        let error = result.expect_err(label);
+        assert_eq!(error.code, ToolErrorCode::InvalidArguments, "{label}");
+        assert!(
+            error.message.contains("refresh_selection"),
+            "{label}: {}",
+            error.message
+        );
+    }
+
+    #[test]
+    fn final_evidence_rejects_native_dependent_ready_without_current_data() {
+        let matching_data = synthetic_facts(true, true);
+        let missing_data = synthetic_facts(true, false);
+        let missing_catalog = synthetic_facts(false, false);
+        let gate_off = LiveEvidenceFacts {
+            native_gate: false,
+            ..matching_data
+        };
+
+        let recovery = synthetic_view(GoConversionKind::Recovery, GoAccountStatus::Ready, 0);
+        let native_fresh = synthetic_view(GoConversionKind::Fresh, GoAccountStatus::Ready, 0);
+        let managed_fresh = synthetic_view(GoConversionKind::Fresh, GoAccountStatus::Ready, 1);
+        let conversion = synthetic_view(GoConversionKind::Conversion, GoAccountStatus::Ready, 1);
+
+        assert!(
+            validate_final_evidence(&recovery, Some(matching_data), Some(matching_data)).is_ok()
+        );
+        assert!(
+            validate_final_evidence(&native_fresh, Some(matching_data), Some(matching_data))
+                .is_ok()
+        );
+
+        for (label, view, facts) in [
+            ("recovery absent data", &recovery, missing_data),
+            ("fresh absent data", &native_fresh, missing_data),
+            ("recovery missing catalog", &recovery, missing_catalog),
+            ("fresh missing catalog", &native_fresh, missing_catalog),
+            ("recovery gate off", &recovery, gate_off),
+            ("fresh gate off", &native_fresh, gate_off),
+        ] {
+            assert_refresh(
+                validate_final_evidence(view, Some(facts), Some(facts)),
+                label,
+            );
+        }
+        assert_refresh(
+            validate_final_evidence(&recovery, None, None),
+            "recovery without facts",
+        );
+        assert_refresh(
+            validate_final_evidence(&native_fresh, None, None),
+            "fresh without facts",
+        );
+
+        assert!(
+            validate_final_evidence(&managed_fresh, Some(missing_data), Some(missing_data)).is_ok()
+        );
+        assert!(validate_final_evidence(&managed_fresh, None, None).is_ok());
+        assert!(
+            validate_final_evidence(&conversion, Some(missing_data), Some(missing_data)).is_ok()
+        );
+        assert!(validate_final_evidence(&conversion, None, None).is_ok());
+
+        let blocked_recovery =
+            synthetic_view(GoConversionKind::Recovery, GoAccountStatus::Missing, 0);
+        let blocked_fresh = synthetic_view(GoConversionKind::Fresh, GoAccountStatus::Stale, 0);
+        assert!(validate_final_evidence(&blocked_recovery, None, None).is_ok());
+        assert!(
+            validate_final_evidence(
+                &blocked_recovery,
+                Some(missing_catalog),
+                Some(missing_catalog)
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_final_evidence(&blocked_fresh, Some(missing_data), Some(missing_data)).is_ok()
+        );
+
+        assert_refresh(
+            validate_final_evidence(&conversion, Some(matching_data), Some(missing_data)),
+            "conversion mismatch",
+        );
+        assert_refresh(
+            validate_final_evidence(&managed_fresh, Some(missing_data), Some(matching_data)),
+            "fresh managed mismatch",
+        );
+        assert_refresh(
+            validate_final_evidence(&blocked_recovery, Some(matching_data), Some(missing_data)),
+            "blocked mismatch",
+        );
+    }
 }

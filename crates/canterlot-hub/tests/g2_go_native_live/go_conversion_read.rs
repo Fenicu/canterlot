@@ -396,6 +396,11 @@ async fn go_conversion_read_fresh_matches_direct_preview_without_side_effects() 
     assert_parity(&missing_read, &missing_direct, "fresh", "usage-pi", machine);
     assert!(blocker_codes_from_settings(&missing_read).contains("snapshot_missing"));
     assert_eq!(missing_read["value"]["pending_work"], "unknown");
+    assert_eq!(missing_read["value"]["saved"]["lifecycle"], "none");
+    assert!(
+        missing_read["value"]["saved"]["polling_machine_id"].is_null(),
+        "{missing_read}"
+    );
     let markers = direct_markers(&f, &missing_direct, &[]);
     assert_no_markers(&missing_read.to_string(), &markers);
     assert_no_markers(&missing_read["value"].to_string(), &markers);
@@ -426,6 +431,11 @@ async fn go_conversion_read_fresh_matches_direct_preview_without_side_effects() 
     );
     assert_eq!(read["value"]["proposed"]["confirmation_via_mcp"], false);
     assert_eq!(read["value"]["proposed"]["pending_work"], "unknown");
+    assert_eq!(read["value"]["saved"]["lifecycle"], "none");
+    assert!(
+        read["value"]["saved"]["polling_machine_id"].is_null(),
+        "{read}"
+    );
     let markers = direct_markers(&f, &direct, &["private-conversation-title".to_owned()]);
     assert_no_markers(&read.to_string(), &markers);
     assert_no_markers(&read["value"].to_string(), &markers);
@@ -565,6 +575,11 @@ async fn go_conversion_read_conversion_matches_direct_preview_blockers_and_summa
     assert_eq!(read["value"]["status"], "ready");
     assert_eq!(read["value"]["proposed"]["effect"], "convert_legacy_pair");
     assert_eq!(read["value"]["proposed"]["pending_work"], "not_detected");
+    assert_eq!(read["value"]["saved"]["lifecycle"], "legacy");
+    assert!(
+        read["value"]["saved"]["polling_machine_id"].is_null(),
+        "{read}"
+    );
     assert_eq!(read["value"]["affected"]["chats"]["count"], 1);
     assert_eq!(read["value"]["affected"]["rules"]["count"], 1);
     assert_eq!(read["value"]["affected"]["schedules"]["count"], 1);
@@ -770,6 +785,11 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
     assert!(blocker_codes_from_settings(&missing).contains("snapshot_missing"));
     assert_eq!(missing["value"]["recovery"]["evidence_ready"], false);
     assert_eq!(missing["value"]["pending_work"], "unknown");
+    assert_eq!(missing["value"]["saved"]["lifecycle"], "none");
+    assert!(
+        missing["value"]["saved"]["polling_machine_id"].is_null(),
+        "{missing}"
+    );
     assert_eq!(
         missing["value"]["recovery"]["subscription_continuity"]["confirmed"],
         false
@@ -865,6 +885,11 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
     let read = read_conversion_ok(&f, execution, generation, "recovery", "usage-pi", machine).await;
     assert_parity(&read, &direct, "recovery", "usage-pi", machine);
     assert_eq!(read["value"]["status"], "ready");
+    assert_eq!(read["value"]["saved"]["lifecycle"], "legacy");
+    assert!(
+        read["value"]["saved"]["polling_machine_id"].is_null(),
+        "{read}"
+    );
     assert_eq!(read["value"]["proposed"]["effect"], "recover_unused_pair");
     assert_eq!(read["value"]["recovery"]["evidence_ready"], true);
     assert_eq!(
@@ -950,6 +975,132 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
     assert!(blocker_codes_from_settings(&blocked).contains("recovery_history_missing"));
     assert_eq!(blocked["value"]["recovery"]["evidence_ready"], false);
     assert_eq!(side_effects(&f).await, blocked_before);
+}
+
+#[tokio::test]
+async fn go_conversion_read_saved_lifecycle_is_owner_scoped_and_distinct_from_target() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (_, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let _ = f.reading_at("usage-main", now, now).await;
+    let other = machines::add(&f.pool, owner, "synthetic-saved")
+        .await
+        .unwrap();
+    let confirmation = Uuid::now_v7();
+    sqlx::query(
+        "insert into quota_pair_lifecycle
+           (owner_id,provider,account,mode,origin,converted_at,confirmation_id,
+            polling_machine_id)
+         values($1,'opencode','usage-main','named','fresh',clock_timestamp(),$2,$3)",
+    )
+    .bind(owner)
+    .bind(confirmation)
+    .bind(other.machine_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let before = side_effects(&f).await;
+    let direct = direct_preview(&f, "fresh", "usage-main", machine).await;
+    assert_eq!(direct["status"], "conflicted", "{direct}");
+    assert!(blocker_codes_from_direct(&direct).contains("already_named"));
+    let read = read_conversion_ok(&f, execution, generation, "fresh", "usage-main", machine).await;
+    assert_parity(&read, &direct, "fresh", "usage-main", machine);
+    assert_eq!(read["value"]["status"], "conflicted");
+    assert!(blocker_codes_from_settings(&read).contains("already_named"));
+    assert_eq!(read["value"]["saved"]["lifecycle"], "named");
+    assert_eq!(
+        read["value"]["saved"]["polling_machine_id"],
+        other.machine_id.to_string()
+    );
+    assert_eq!(
+        read["value"]["target"]["polling_machine_id"],
+        machine.to_string()
+    );
+    assert_eq!(read["value"]["saved"]["account"], "usage-main");
+    let markers = direct_markers(&f, &direct, &[confirmation.to_string()]);
+    assert_no_markers(&read.to_string(), &markers);
+    assert_eq!(side_effects(&f).await, before);
+
+    let foreign = testkit::seed(&f.pool).await;
+    sqlx::query(
+        "update quota_pair_lifecycle set polling_machine_id=$2
+          where owner_id=$1 and provider='opencode' and account='usage-main'",
+    )
+    .bind(owner)
+    .bind(foreign.machine_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let foreign_before = side_effects(&f).await;
+    let foreign_direct = direct_preview(&f, "fresh", "usage-main", machine).await;
+    assert_eq!(foreign_direct["status"], "conflicted", "{foreign_direct}");
+    let foreign_read =
+        read_conversion_ok(&f, execution, generation, "fresh", "usage-main", machine).await;
+    assert_parity(
+        &foreign_read,
+        &foreign_direct,
+        "fresh",
+        "usage-main",
+        machine,
+    );
+    assert_eq!(foreign_read["value"]["saved"]["lifecycle"], "named");
+    assert_eq!(
+        foreign_read["value"]["target"]["polling_machine_id"],
+        machine.to_string()
+    );
+    assert!(
+        foreign_read["value"]["saved"]["polling_machine_id"].is_null(),
+        "{foreign_read}"
+    );
+    let foreign_text = foreign_read.to_string();
+    assert!(!foreign_text.contains(&foreign.machine_id.to_string()));
+    assert!(!foreign_text.contains(&foreign.owner_id.to_string()));
+    assert_no_markers(
+        &foreign_text,
+        &direct_markers(&f, &foreign_direct, &[confirmation.to_string()]),
+    );
+    assert_eq!(side_effects(&f).await, foreign_before);
+
+    let unowned = Uuid::now_v7();
+    sqlx::query(
+        "update quota_pair_lifecycle set polling_machine_id=$2
+          where owner_id=$1 and provider='opencode' and account='usage-main'",
+    )
+    .bind(owner)
+    .bind(unowned)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let unowned_before = side_effects(&f).await;
+    let unowned_direct = direct_preview(&f, "fresh", "usage-main", machine).await;
+    assert_eq!(unowned_direct["status"], "conflicted", "{unowned_direct}");
+    let unowned_read =
+        read_conversion_ok(&f, execution, generation, "fresh", "usage-main", machine).await;
+    assert_parity(
+        &unowned_read,
+        &unowned_direct,
+        "fresh",
+        "usage-main",
+        machine,
+    );
+    assert_eq!(unowned_read["value"]["saved"]["lifecycle"], "named");
+    assert_eq!(
+        unowned_read["value"]["target"]["polling_machine_id"],
+        machine.to_string()
+    );
+    assert!(
+        unowned_read["value"]["saved"]["polling_machine_id"].is_null(),
+        "{unowned_read}"
+    );
+    let unowned_text = unowned_read.to_string();
+    assert!(!unowned_text.contains(&unowned.to_string()));
+    assert!(!unowned_text.contains(&foreign.machine_id.to_string()));
+    assert!(!unowned_text.contains(&foreign.owner_id.to_string()));
+    assert_eq!(side_effects(&f).await, unowned_before);
 }
 
 #[tokio::test]
