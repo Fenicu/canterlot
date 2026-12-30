@@ -1062,7 +1062,7 @@ async fn schedule_list_uses_visible_scope_and_revision() {
 
     // Скрытая предпроверка владельца обновляется штатным путём, но агент видит ту же версию.
     let mut conn = f.pool.acquire().await.unwrap();
-    let current = canterlot_hub::schedules::get(&mut *conn, f.owner, visible[0])
+    let current = canterlot_hub::schedules::get(&mut conn, f.owner, visible[0])
         .await
         .unwrap()
         .unwrap();
@@ -1116,7 +1116,7 @@ async fn schedule_list_uses_visible_scope_and_revision() {
 
     // Видимая правка меняет ревизию и отзывает старое продолжение.
     let mut conn = f.pool.acquire().await.unwrap();
-    let current = canterlot_hub::schedules::get(&mut *conn, f.owner, visible[0])
+    let current = canterlot_hub::schedules::get(&mut conn, f.owner, visible[0])
         .await
         .unwrap()
         .unwrap();
@@ -1246,7 +1246,7 @@ async fn opencode_evidence_controls_counts_and_old_worker_stays_unknown() {
     .canonical()
     .expect("valid synthetic filter");
     let mut conn = f.pool.acquire().await.unwrap();
-    opencode_catalog::save(&mut *conn, f.machine, Some(&saved))
+    opencode_catalog::save(&mut conn, f.machine, Some(&saved))
         .await
         .unwrap();
     drop(conn);
@@ -1349,7 +1349,7 @@ async fn opencode_evidence_controls_counts_and_old_worker_stays_unknown() {
     paged_setting.providers = (0..25).map(|index| format!("paper-{index:02}")).collect();
     paged_setting.provider_models.clear();
     let mut conn = f.pool.acquire().await.unwrap();
-    opencode_catalog::save(&mut *conn, f.machine, Some(&paged_setting))
+    opencode_catalog::save(&mut conn, f.machine, Some(&paged_setting))
         .await
         .unwrap();
     drop(conn);
@@ -1476,7 +1476,7 @@ async fn patch_schedule(
     edit: impl FnOnce(&mut canterlot_hub::schedules::PatchSchedule),
 ) {
     let mut conn = f.pool.acquire().await.unwrap();
-    let current = canterlot_hub::schedules::get(&mut *conn, f.owner, id)
+    let current = canterlot_hub::schedules::get(&mut conn, f.owner, id)
         .await
         .unwrap()
         .unwrap();
