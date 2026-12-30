@@ -302,7 +302,7 @@ async fn reader_explains_diagnostics_incident_filters_markers_and_paginates() {
     for marker in [MARKER, OTHER_MARKER, home_marker.as_str(), "fixture_secret"] {
         assert!(!text.contains(marker), "marker {marker} leaked: {text}");
     }
-    assert_eq!(first["machine"]["id"], machine);
+    assert_eq!(first["machine"]["id"], machine.to_string());
     assert_eq!(first["machine"]["role"], "worker");
     assert_eq!(first["versions"]["hub"], env!("CARGO_PKG_VERSION"));
     assert_eq!(first["versions"]["worker"]["value"], "1.2.3");
@@ -615,7 +615,7 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
         seed.owner_id,
         seed.machine_id,
         &report,
-        &["diagnostic_batches_v1"],
+        &["diagnostic_batches_v1".to_owned()],
         Uuid::now_v7(),
     )
     .await
@@ -864,7 +864,7 @@ async fn reader_mcp_permissions_role_scope_and_preflight_unknown_evidence() {
     let read_only = mcp_call(&context, &seed, "machines.diagnostics", json!({}))
         .await
         .unwrap();
-    assert_eq!(read_only["machine"]["id"], seed.machine_id);
+    assert_eq!(read_only["machine"]["id"], seed.machine_id.to_string());
 
     // Собственный раннер несущей виден, как и в runners_list; машинный инструмент только читает.
     let runner = new_owned_machine(&pool, seed.owner_id).await;
