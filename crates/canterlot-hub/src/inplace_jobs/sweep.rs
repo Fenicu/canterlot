@@ -8,8 +8,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    Outcome, State, dispatch_machine_in_tx, fallback_to_message_in_tx, finish_in_tx, lock_machine,
-    lock_row,
+    Outcome, State, dispatch_machine_in_tx, fallback_to_message_in_tx, finish_in_tx,
+    lock_dispatch_admissions, lock_machine, lock_row,
 };
 use crate::session::{Availability, Registry};
 
@@ -167,6 +167,7 @@ pub async fn lost_sweep(
         let ended = crate::db::in_tx(pool, move |conn| {
             Box::pin(async move {
                 lock_machine(conn, machine_id).await?;
+                lock_dispatch_admissions(conn, machine_id, &[]).await?;
                 let Some(job) = lock_row(conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);
                 };

@@ -12,7 +12,8 @@ use uuid::Uuid;
 
 use super::{
     Job, LIVE_TAIL_BYTES, Outcome, RESULT_TAIL_BYTES, State, advance_to_in_tx,
-    dispatch_machine_in_tx, finish_in_tx, load, lock_machine, lock_row, runner_finished_in_tx,
+    dispatch_machine_in_tx, finish_in_tx, load, lock_dispatch_admissions, lock_machine, lock_row,
+    runner_finished_in_tx,
 };
 
 /// Строка задачи этой машины и этой попытки под замками; `None` — чужая или неизвестная.
@@ -33,6 +34,7 @@ async fn locked(
         return Ok(None);
     }
     lock_machine(conn, machine_id).await?;
+    lock_dispatch_admissions(conn, machine_id, &[]).await?;
     let Some(job) = lock_row(conn, id).await? else {
         return Ok(None);
     };
@@ -81,6 +83,7 @@ pub async fn apply_command_rejected(
         return Ok(());
     };
     lock_machine(conn, machine_id).await?;
+    lock_dispatch_admissions(conn, machine_id, &[]).await?;
     let Some(job) = lock_row(conn, id).await? else {
         return Ok(());
     };
@@ -301,6 +304,10 @@ pub async fn apply_report(
     report: &JobsReport,
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    // Снимки публикуют события, а итог будит очередь машины: допуск её заказчиков
+    // берётся до первого события.
+    lock_machine(conn, machine_id).await?;
+    lock_dispatch_admissions(conn, machine_id, &[]).await?;
     for snapshot in &report.jobs {
         apply_snapshot(conn, machine_id, snapshot, correlation_id).await?;
     }
@@ -423,6 +430,7 @@ pub async fn finish_from_report(
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     lock_machine(conn, machine_id).await?;
+    lock_dispatch_admissions(conn, machine_id, &[]).await?;
     let Some(job) = lock_row(conn, id).await? else {
         return Ok(false);
     };

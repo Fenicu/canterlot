@@ -25,8 +25,8 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{
-    Job, Outcome, State, dispatch_machine_in_tx, emit_changed, finish_in_tx, load, lock_machine,
-    lock_row, notify_outbox, place::repo_key,
+    Job, Outcome, State, dispatch_machine_in_tx, emit_changed, finish_in_tx, load,
+    lock_dispatch_admissions, lock_machine, lock_row, notify_outbox, place::repo_key,
 };
 use crate::session::{Availability, Registry};
 
@@ -374,12 +374,12 @@ async fn locked_for_carrier(
     let Ok(id) = Uuid::parse_str(job_id) else {
         return Ok(None);
     };
-    let row: Option<(Option<Uuid>, Option<Uuid>)> =
-        sqlx::query_as("select carrier_id, machine_id from jobs where id=$1")
+    let row: Option<(Option<Uuid>, Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("select carrier_id, machine_id, conversation_id from jobs where id=$1")
             .bind(id)
             .fetch_optional(&mut *conn)
             .await?;
-    let Some((carrier, machine)) = row else {
+    let Some((carrier, machine, conversation)) = row else {
         return Ok(None);
     };
     let gate: bool = sqlx::query_scalar(
@@ -400,6 +400,8 @@ async fn locked_for_carrier(
     }
     if let Some(machine) = machine {
         lock_machine(conn, machine).await?;
+        let extra: Vec<Uuid> = conversation.into_iter().collect();
+        lock_dispatch_admissions(conn, machine, &extra).await?;
     }
     let Some(job) = lock_row(conn, id).await? else {
         return Ok(None);
@@ -732,6 +734,7 @@ pub async fn stage_timeout_sweep(
         let ended = crate::db::in_tx(pool, move |conn| {
             Box::pin(async move {
                 lock_machine(conn, machine).await?;
+                lock_dispatch_admissions(conn, machine, &[]).await?;
                 let Some(job) = lock_row(conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);
                 };

@@ -399,7 +399,7 @@ pub async fn run(
     jobs::lock_machine(&mut tx, machine_id).await?;
     // Допуск заказчика держится до фиксации и читается заново под замком: ни смена режима,
     // ни смена домена не проскочит между проверкой и стартом команды.
-    jobs::lock_admission(&mut tx, &[caller.conversation_id]).await?;
+    jobs::lock_dispatch_admissions(&mut tx, machine_id, &[caller.conversation_id]).await?;
     let facts = jobs::caller_facts(&mut tx, caller.conversation_id)
         .await?
         .ok_or_else(|| ToolError::new(ToolErrorCode::SessionNotFound))?;

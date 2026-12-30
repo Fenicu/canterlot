@@ -422,6 +422,27 @@ pub async fn lock_admission(
     Ok(())
 }
 
+/// Допуск всех заказчиков очереди машины и дополнительных (например, новой заявки):
+/// диспетчер проверит их в этой же транзакции. Берётся под замком машины и до событий,
+/// чтобы событие не держалось в ожидании допуска, который встречная заявка уже взяла.
+pub async fn lock_dispatch_admissions(
+    conn: &mut PgConnection,
+    machine_id: Uuid,
+    extra: &[Uuid],
+) -> Result<(), sqlx::Error> {
+    let mut callers: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct conversation_id from jobs
+         where machine_id=$1 and state='queued' and conversation_id is not null",
+    )
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    callers.extend_from_slice(extra);
+    callers.sort_unstable();
+    callers.dedup();
+    lock_admission(conn, &callers).await
+}
+
 pub async fn load(conn: &mut PgConnection, id: Uuid) -> Result<Option<Job>, sqlx::Error> {
     sqlx::query_as("select * from jobs where id=$1")
         .bind(id)
