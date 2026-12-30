@@ -6282,19 +6282,28 @@ async fn cross_deadline(pool: &PgPool, deadline: chrono::DateTime<Utc>) {
     assert!(crossed, "the deadline must have crossed");
 }
 
-async fn advisory_waiter_appears(pool: &PgPool) -> bool {
+async fn advisory_waiter_appears(pool: &PgPool, holder_pid: i32) -> bool {
     tokio::time::timeout(std::time::Duration::from_secs(5), async {
         loop {
-            let waiters: i64 = sqlx::query_scalar(
-                "select count(*) from pg_locks l
-                   join pg_database d on d.oid=l.database
-                  where d.datname=current_database()
-                    and l.locktype='advisory' and not l.granted",
+            let chain: bool = sqlx::query_scalar(
+                "select exists(
+                   select 1
+                     from pg_locks l
+                     join pg_database db on db.oid=l.database
+                     join pg_stat_activity w on w.pid=l.pid
+                       and w.datname=current_database()
+                     join pg_stat_activity d on d.datname=current_database()
+                    where db.datname=current_database()
+                      and l.locktype='advisory' and not l.granted
+                      and d.pid = any(pg_blocking_pids(w.pid))
+                      and $1 = any(pg_blocking_pids(d.pid))
+                 )",
             )
+            .bind(holder_pid)
             .fetch_one(pool)
             .await
             .unwrap();
-            if waiters > 0 {
+            if chain {
                 break true;
             }
             tokio::task::yield_now().await;
@@ -6596,7 +6605,7 @@ async fn routing_direct_writer_serializes_with_first_consent() {
             )
             .await
     });
-    let observed = advisory_waiter_appears(&f.pool).await;
+    let observed = advisory_waiter_appears(&f.pool, holder_pid).await;
     holder.commit().await.unwrap();
     assert_eq!(u16::from(direct.await.unwrap().status), 200);
     assert_eq!(u16::from(allow.await.unwrap().status), 200);
@@ -6660,7 +6669,7 @@ async fn routing_direct_writer_serializes_with_job() {
         job_id,
         payload,
     ));
-    let observed = advisory_waiter_appears(&f.pool).await;
+    let observed = advisory_waiter_appears(&f.pool, holder_pid).await;
     holder.commit().await.unwrap();
     assert_eq!(u16::from(direct.await.unwrap().status), 200);
     let _ = task.await.unwrap();
@@ -6721,7 +6730,7 @@ async fn whitelist_direct_writer_serializes_with_first_consent() {
             )
             .await
     });
-    let observed = advisory_waiter_appears(&f.pool).await;
+    let observed = advisory_waiter_appears(&f.pool, holder_pid).await;
     holder.commit().await.unwrap();
     assert_eq!(u16::from(direct.await.unwrap().status), 200);
     assert_eq!(u16::from(allow.await.unwrap().status), 200);
@@ -6797,7 +6806,7 @@ async fn opencode_direct_writer_serializes_with_job() {
         job_id,
         payload,
     ));
-    let observed = advisory_waiter_appears(&f.pool).await;
+    let observed = advisory_waiter_appears(&f.pool, holder_pid).await;
     holder.commit().await.unwrap();
     assert_eq!(u16::from(direct.await.unwrap().status), 200);
     let _ = task.await.unwrap();
