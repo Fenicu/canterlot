@@ -2064,3 +2064,868 @@ async fn mixed_pending_and_claimed_work_withdraws_exact_pending_then_finishes_cl
     peer_b.close(&hub, runner.machine_id).await;
     finish_hub(hub).await;
 }
+
+async fn barrier_lock(
+    pool: &PgPool,
+    key: &str,
+) -> (sqlx::Transaction<'static, sqlx::Postgres>, i32) {
+    let mut tx = canterlot_hub::db::begin(pool).await.unwrap();
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(key)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    (tx, pid)
+}
+
+async fn wait_for_advisory_query(pool: &PgPool, pattern: &str, expected: i64) {
+    within("advisory lock waiter", async {
+        loop {
+            let count: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
+                  where datname = current_database()
+                    and wait_event_type = 'Lock'
+                    and wait_event = 'advisory'
+                    and query like $1",
+            )
+            .bind(pattern)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if count >= expected {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+}
+
+async fn start_consume_waiting_on_machine(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+    token: &maintenance_quiet::VerifiedQuiet,
+    machine: Uuid,
+) -> (
+    sqlx::Transaction<'static, sqlx::Postgres>,
+    tokio::task::JoinHandle<
+        Result<maintenance_quiet::HandoffDecision, maintenance_quiet::HandoffError>,
+    >,
+) {
+    let key = format!("canterlot:jobs:{machine}");
+    let (barrier, _pid) = barrier_lock(pool, &key).await;
+    let task = tokio::spawn({
+        let pool = pool.clone();
+        let registry = registry.clone();
+        let owner = owner.clone();
+        let token = token.clone();
+        async move {
+            maintenance_quiet::consume_handoff_decision(&pool, &registry, &owner, &token).await
+        }
+    });
+    wait_for_advisory_query(pool, "%canterlot:jobs:%", 1).await;
+    (barrier, task)
+}
+
+#[tokio::test]
+async fn consume_handoff_has_single_winner_for_simultaneous_identical_clones() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+
+    let (mut barrier, _pid) = barrier_lock(&pool, "canterlot:job-maintenance:fence").await;
+    let first = tokio::spawn({
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let token = token.clone();
+        async move {
+            maintenance_quiet::consume_handoff_decision(&pool, &registry, &owner, &token).await
+        }
+    });
+    let second = tokio::spawn({
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let token = token.clone();
+        async move {
+            maintenance_quiet::consume_handoff_decision(&pool, &registry, &owner, &token).await
+        }
+    });
+    wait_for_advisory_query(&pool, "%job-maintenance:fence%", 2).await;
+    barrier.commit().await.unwrap();
+
+    let first = within("first consumer", first).await.unwrap();
+    let second = within("second consumer", second).await.unwrap();
+    let mut winners = 0;
+    let mut already_consumed = 0;
+    for outcome in [first, second] {
+        match outcome {
+            Ok(decision) => {
+                winners += 1;
+                assert_eq!(decision.owner(), &owner);
+            }
+            Err(maintenance_quiet::HandoffError::AlreadyConsumed) => already_consumed += 1,
+            Err(other) => panic!("unexpected competitor refusal: {other:?}"),
+        }
+    }
+    assert_eq!(winners, 1, "exactly one competitor must win");
+    assert_eq!(already_consumed, 1, "the other competitor must see refusal");
+
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.owner, owner);
+    assert_eq!(view.state, maintenance::MaintenanceState::Held);
+    assert_eq!(view.handoff, maintenance::HandoffState::Unknown);
+    assert!(view.handoff_unknown_at.is_some());
+
+    let retry = maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("identical clone cannot grant twice");
+    match retry {
+        maintenance_quiet::HandoffError::Blocked(blockers) => {
+            assert!(
+                blockers.contains(&QuietBlocker::HandoffUnknown),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected retry refusal: {other:?}"),
+    }
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn consume_handoff_cannot_recover_lost_success() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+
+    let decision =
+        maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+            .await
+            .unwrap();
+    assert_eq!(decision.owner(), &owner);
+    drop(decision);
+
+    let retry = maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("lost decision must not be recoverable");
+    match retry {
+        maintenance_quiet::HandoffError::Blocked(blockers) => {
+            assert!(
+                blockers.contains(&QuietBlocker::HandoffUnknown),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected lost-success refusal: {other:?}"),
+    }
+    let outcome = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(!outcome.ready);
+    assert!(outcome.token.is_none());
+    assert!(outcome.blockers.contains(&QuietBlocker::HandoffUnknown));
+    let abort = maintenance::abort_pre_handoff(&pool, &owner, "late cancel")
+        .await
+        .expect_err("unknown handoff cannot be aborted");
+    assert!(matches!(
+        abort,
+        canterlot_hub::maintenance::MaintenanceError::HandoffUnknown
+    ));
+    let release = maintenance_quiet::release_worker_after_abort(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(!release.released);
+    assert!(release.blockers.contains(&QuietBlocker::HandoffUnknown));
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.state, maintenance::MaintenanceState::Held);
+    assert_eq!(view.handoff, maintenance::HandoffState::Unknown);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn consume_handoff_refuses_marker_only_unknown() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+
+    let marked = maintenance::mark_handoff_unknown(&pool, &owner)
+        .await
+        .unwrap();
+    assert_eq!(marked.handoff, maintenance::HandoffState::Unknown);
+    let marked_again = maintenance::mark_handoff_unknown(&pool, &owner)
+        .await
+        .unwrap();
+    assert_eq!(marked_again.handoff, maintenance::HandoffState::Unknown);
+    assert_eq!(marked_again.handoff_unknown_at, marked.handoff_unknown_at);
+
+    let refused = maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("marker-only unknown is not a grant");
+    match refused {
+        maintenance_quiet::HandoffError::Blocked(blockers) => {
+            assert!(
+                blockers.contains(&QuietBlocker::HandoffUnknown),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected marker-only refusal: {other:?}"),
+    }
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.state, maintenance::MaintenanceState::Held);
+    assert_eq!(view.handoff, maintenance::HandoffState::Unknown);
+    assert!(view.handoff_unknown_at.is_some());
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn consume_handoff_refuses_wrong_owner_round_and_scope() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+
+    let wrong_owners = [
+        MaintenanceOwner {
+            installation_id: Uuid::now_v7(),
+            ..owner.clone()
+        },
+        MaintenanceOwner {
+            operation_id: Uuid::now_v7(),
+            ..owner.clone()
+        },
+        MaintenanceOwner {
+            round: owner.round + 1,
+            ..owner.clone()
+        },
+        MaintenanceOwner {
+            coordinator_id: Uuid::now_v7(),
+            ..owner.clone()
+        },
+        MaintenanceOwner {
+            coordinator_generation: Uuid::now_v7(),
+            ..owner.clone()
+        },
+        MaintenanceOwner {
+            carrier_id: Uuid::now_v7(),
+            ..owner.clone()
+        },
+    ];
+    for wrong in wrong_owners {
+        let refused =
+            maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &wrong, &token)
+                .await
+                .expect_err("wrong owner must not consume the exact owner's proof");
+        assert!(
+            matches!(&refused, maintenance_quiet::HandoffError::StaleProof),
+            "{refused:?}"
+        );
+        let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+        assert_eq!(view.state, maintenance::MaintenanceState::Held);
+        assert_eq!(view.handoff, maintenance::HandoffState::None);
+        assert!(view.handoff_unknown_at.is_none());
+    }
+
+    sqlx::query(
+        "update machines
+            set remote_admission_generation = remote_admission_generation + 1
+          where id=$1",
+    )
+    .bind(machine.machine_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let drift = maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("scope drift invalidates the proof");
+    match drift {
+        maintenance_quiet::HandoffError::Blocked(blockers) => {
+            assert!(
+                blockers
+                    .iter()
+                    .any(|blocker| matches!(blocker, QuietBlocker::ScopeChanged { .. })),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected scope refusal: {other:?}"),
+    }
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.state, maintenance::MaintenanceState::Held);
+    assert_eq!(view.handoff, maintenance::HandoffState::None);
+    assert!(view.scope_changed);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn consume_handoff_refuses_abort_winning_first() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+
+    let aborted = maintenance::abort_pre_handoff(&pool, &owner, "cancel first")
+        .await
+        .unwrap();
+    assert_eq!(aborted.state, maintenance::MaintenanceState::Aborted);
+    assert_eq!(aborted.handoff, maintenance::HandoffState::None);
+    let refused = maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("abort winning first closes the round without a permit");
+    match refused {
+        maintenance_quiet::HandoffError::Blocked(blockers) => {
+            assert!(
+                blockers.contains(&QuietBlocker::FenceNotHeld),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected abort-first refusal: {other:?}"),
+    }
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.state, maintenance::MaintenanceState::Aborted);
+    assert_eq!(view.handoff, maintenance::HandoffState::None);
+    assert!(view.handoff_unknown_at.is_none());
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn consume_handoff_refuses_disconnect_replacement_and_journal_gap() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+
+    sqlx::query(
+        "update journal_cursors set committed_seq=5
+          where machine_id=$1 and journal_id=$2",
+    )
+    .bind(machine.machine_id)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let gap = maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("journal gap must refuse consumption");
+    match gap {
+        maintenance_quiet::HandoffError::Blocked(blockers) => {
+            assert!(
+                blockers
+                    .iter()
+                    .any(|blocker| matches!(blocker, QuietBlocker::JournalNotCommitted { .. })),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected journal gap refusal: {other:?}"),
+    }
+    sqlx::query(
+        "update journal_cursors set committed_seq=4
+          where machine_id=$1 and journal_id=$2",
+    )
+    .bind(machine.machine_id)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    peer.close(&hub, machine.machine_id).await;
+    let disconnected =
+        maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+            .await
+            .expect_err("disconnect invalidates the proof");
+    match disconnected {
+        maintenance_quiet::HandoffError::Blocked(blockers) => {
+            assert!(
+                blockers.iter().any(|blocker| matches!(
+                    blocker,
+                    QuietBlocker::EvidenceChanged { machine_id } if *machine_id == machine.machine_id
+                )),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected disconnect refusal: {other:?}"),
+    }
+
+    let replacement =
+        QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let replaced =
+        maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+            .await
+            .expect_err("replacement connection invalidates the old proof");
+    match replaced {
+        maintenance_quiet::HandoffError::Blocked(blockers) => {
+            assert!(
+                blockers.iter().any(|blocker| matches!(
+                    blocker,
+                    QuietBlocker::EvidenceChanged { machine_id } if *machine_id == machine.machine_id
+                )),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected replacement refusal: {other:?}"),
+    }
+    let fresh = ready_zero_token(&pool, &hub.registry, &owner).await;
+    assert!(
+        maintenance_quiet::verify_quiet_token(&pool, &hub.registry, &fresh)
+            .await
+            .unwrap()
+    );
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.state, maintenance::MaintenanceState::Held);
+    assert_eq!(view.handoff, maintenance::HandoffState::None);
+    replacement.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn consume_handoff_rechecks_state_after_lock_waits() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let (pending_job, pending_command) =
+        insert_unresolved_job(&pool, hub.installation.owner_id, machine.machine_id, false).await;
+    sqlx::query(
+        "update commands
+            set payload = payload || jsonb_build_object(
+                'workdir','/tmp/w','shell','true','env','[]'::jsonb,
+                'timeout_seconds',60,'lease','none')
+          where id=$1",
+    )
+    .bind(pending_command)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let view = maintenance::begin(&pool, &owner, "upgrade with parked work")
+        .await
+        .unwrap();
+    let pending = view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == pending_job)
+        .expect("pending attempt captured");
+    let start = maintenance::MaintenanceStart {
+        job_id: pending.job_id,
+        attempt: pending.attempt,
+        machine_id: pending.machine_id,
+        command_id: pending.command_id.expect("pending command"),
+        dispatch_attempt: pending
+            .command_dispatch_attempt
+            .expect("pending dispatch attempt"),
+    };
+    let parked = maintenance::park_undelivered_start(&pool, &owner, &start, "never sent")
+        .await
+        .unwrap();
+    assert_eq!(parked.pending_undelivered_starts, 0);
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+
+    // Смена поколения допуска во время ожидания машинного замка не должна
+    // остаться незамеченной из-за чтения до ожидания.
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let old_generation: i64 =
+        sqlx::query_scalar("select remote_admission_generation from machines where id=$1")
+            .bind(machine.machine_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let (mut barrier, task) =
+        start_consume_waiting_on_machine(&pool, &hub.registry, &owner, &token, machine.machine_id)
+            .await;
+    sqlx::query(
+        "update machines
+            set remote_admission_generation = remote_admission_generation + 1
+          where id=$1",
+    )
+    .bind(machine.machine_id)
+    .execute(&mut *barrier)
+    .await
+    .unwrap();
+    barrier.commit().await.unwrap();
+    let refused = within("membership wait", task).await.unwrap();
+    assert!(
+        matches!(
+            &refused,
+            Err(maintenance_quiet::HandoffError::Maintenance(
+                canterlot_hub::maintenance::MaintenanceError::MembershipChanged
+            ))
+        ),
+        "{refused:?}"
+    );
+    sqlx::query("update machines set remote_admission_generation=$2 where id=$1")
+        .bind(machine.machine_id)
+        .bind(old_generation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.handoff, maintenance::HandoffState::None);
+    assert!(!view.scope_changed);
+
+    // Пробел журнала, зафиксированный во время ожидания машинного замка.
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let (mut barrier, task) =
+        start_consume_waiting_on_machine(&pool, &hub.registry, &owner, &token, machine.machine_id)
+            .await;
+    sqlx::query(
+        "update journal_cursors set committed_seq=5
+          where machine_id=$1 and journal_id=$2",
+    )
+    .bind(machine.machine_id)
+    .bind(journal)
+    .execute(&mut *barrier)
+    .await
+    .unwrap();
+    barrier.commit().await.unwrap();
+    let refused = within("journal wait", task).await.unwrap();
+    match refused {
+        Err(maintenance_quiet::HandoffError::Blocked(blockers)) => {
+            assert!(
+                blockers.iter().any(|blocker| matches!(
+                    blocker,
+                    QuietBlocker::JournalNotCommitted {
+                        machine_id,
+                        local: 4,
+                        committed: Some(5)
+                    } if *machine_id == machine.machine_id
+                )),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected journal wait result: {other:?}"),
+    }
+    sqlx::query(
+        "update journal_cursors set committed_seq=4
+          where machine_id=$1 and journal_id=$2",
+    )
+    .bind(machine.machine_id)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.handoff, maintenance::HandoffState::None);
+
+    // Отзыв невыданного старта и его команда перепроверяются под переходом.
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let (mut barrier, task) =
+        start_consume_waiting_on_machine(&pool, &hub.registry, &owner, &token, machine.machine_id)
+            .await;
+    sqlx::query(
+        "delete from maintenance_fence_withdrawals
+          where installation_id=$1 and round=$2 and job_id=$3",
+    )
+    .bind(owner.installation_id)
+    .bind(owner.round)
+    .bind(pending_job)
+    .execute(&mut *barrier)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update commands
+            set delivery_state='pending', completed_at=null,
+                last_status=null, last_status_rank=0, result=null
+          where id=$1",
+    )
+    .bind(pending_command)
+    .execute(&mut *barrier)
+    .await
+    .unwrap();
+    barrier.commit().await.unwrap();
+    let refused = within("withdrawal wait", task).await.unwrap();
+    match refused {
+        Err(maintenance_quiet::HandoffError::Blocked(blockers)) => {
+            assert!(
+                blockers.contains(&QuietBlocker::UnresolvedAttempts { count: 1 }),
+                "{blockers:?}"
+            );
+            assert!(
+                blockers.contains(&QuietBlocker::PendingStarts { count: 1 }),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected withdrawal wait result: {other:?}"),
+    }
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.state, maintenance::MaintenanceState::Held);
+    assert_eq!(view.handoff, maintenance::HandoffState::None);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn consume_handoff_succeeds_after_withdrawal_and_claimed_finish() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let (pending_job, pending_command) =
+        insert_unresolved_job(&pool, hub.installation.owner_id, machine.machine_id, false).await;
+    let (claimed_job, _claimed_command) =
+        insert_unresolved_job(&pool, hub.installation.owner_id, machine.machine_id, true).await;
+    sqlx::query(
+        "update commands
+            set payload = payload || jsonb_build_object(
+                'workdir','/tmp/w','shell','true','env','[]'::jsonb,
+                'timeout_seconds',60,'lease','none')
+          where id=$1",
+    )
+    .bind(pending_command)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let view = maintenance::begin(&pool, &owner, "upgrade mixed work")
+        .await
+        .unwrap();
+    assert_eq!(view.unresolved_attempts, 2);
+    assert_eq!(view.pending_undelivered_starts, 1);
+    let pending = view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == pending_job)
+        .expect("pending attempt captured");
+    let start = maintenance::MaintenanceStart {
+        job_id: pending.job_id,
+        attempt: pending.attempt,
+        machine_id: pending.machine_id,
+        command_id: pending.command_id.expect("pending command"),
+        dispatch_attempt: pending
+            .command_dispatch_attempt
+            .expect("pending dispatch attempt"),
+    };
+    maintenance::park_undelivered_start(&pool, &owner, &start, "never sent")
+        .await
+        .unwrap();
+    finish_claimed_job(&pool, machine.machine_id, claimed_job).await;
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let ready = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(ready.unresolved_attempts, 0, "{ready:?}");
+    assert_eq!(ready.pending_undelivered_starts, 0, "{ready:?}");
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let jobs_before: Vec<(Uuid, String, i32)> =
+        sqlx::query_as("select id, state, attempt from jobs order by id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let commands_before = command_snapshots(&pool).await;
+
+    let decision =
+        maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+            .await
+            .unwrap();
+    assert_eq!(decision.owner(), &owner);
+    assert_eq!(
+        decision.restore_generation(),
+        hub.installation.restore_generation
+    );
+    assert_eq!(decision.scope_digest(), ready.scope_digest.as_slice());
+    let jobs_after: Vec<(Uuid, String, i32)> =
+        sqlx::query_as("select id, state, attempt from jobs order by id")
+            .fetch_all(&pool)
+            .await
+            .unwrap();
+    let commands_after = command_snapshots(&pool).await;
+    assert_eq!(jobs_after, jobs_before);
+    assert_eq!(commands_after, commands_before);
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.state, maintenance::MaintenanceState::Held);
+    assert_eq!(view.handoff, maintenance::HandoffState::Unknown);
+    assert!(view.handoff_unknown_at.is_some());
+
+    let retry = maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("committed unknown cannot grant again");
+    assert!(matches!(retry, maintenance_quiet::HandoffError::Blocked(_)));
+    let abort = maintenance::abort_pre_handoff(&pool, &owner, "too late")
+        .await
+        .expect_err("committed unknown remains closed");
+    assert!(matches!(
+        abort,
+        canterlot_hub::maintenance::MaintenanceError::HandoffUnknown
+    ));
+    let release = maintenance_quiet::release_worker_after_abort(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(!release.released);
+    assert!(release.blockers.contains(&QuietBlocker::HandoffUnknown));
+    let status = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(!status.ready);
+    assert!(status.token.is_none());
+    assert!(status.blockers.contains(&QuietBlocker::HandoffUnknown));
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn consume_handoff_denies_permit_on_postcommit_journal_contradiction() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    sqlx::query(
+        "create function synthetic_handoff_journal_gap() returns trigger
+         language plpgsql as $$
+         begin
+           if new.handoff = 'unknown' and old.handoff = 'none' then
+             update journal_cursors
+                set committed_seq = committed_seq + 1
+              where machine_id = old.carrier_id;
+           end if;
+           return new;
+         end
+         $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger synthetic_handoff_journal_gap
+           after update of handoff on maintenance_fences
+           for each row execute function synthetic_handoff_journal_gap()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let refused = maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("postcommit journal contradiction must not return a permit");
+    match refused {
+        maintenance_quiet::HandoffError::PostCommitInvalidated(blockers) => {
+            assert!(
+                blockers
+                    .iter()
+                    .any(|blocker| matches!(blocker, QuietBlocker::JournalNotCommitted { .. })),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected postcommit refusal: {other:?}"),
+    }
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.state, maintenance::MaintenanceState::Held);
+    assert_eq!(view.handoff, maintenance::HandoffState::Unknown);
+    assert!(view.handoff_unknown_at.is_some());
+    let retry = maintenance_quiet::consume_handoff_decision(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("closed unknown cannot be replayed");
+    assert!(matches!(retry, maintenance_quiet::HandoffError::Blocked(_)));
+    let abort = maintenance::abort_pre_handoff(&pool, &owner, "after contradiction")
+        .await
+        .expect_err("contradiction still leaves unknown closed");
+    assert!(matches!(
+        abort,
+        canterlot_hub::maintenance::MaintenanceError::HandoffUnknown
+    ));
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn consume_handoff_denies_permit_on_postcommit_registry_invalidation() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    sqlx::query(
+        "create function synthetic_handoff_pause() returns trigger
+         language plpgsql as $$
+         begin
+           perform pg_advisory_xact_lock(
+             hashtextextended('canterlot:test:handoff-pause',0));
+           return new;
+         end
+         $$",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "create trigger synthetic_handoff_pause
+           before update of handoff on maintenance_fences
+           for each row execute function synthetic_handoff_pause()",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (mut barrier, _pid) = barrier_lock(&pool, "canterlot:test:handoff-pause").await;
+    let task = tokio::spawn({
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let token = token.clone();
+        async move {
+            maintenance_quiet::consume_handoff_decision(&pool, &registry, &owner, &token).await
+        }
+    });
+    wait_for_advisory_query(&pool, "%update maintenance_fences%", 1).await;
+    peer.close(&hub, machine.machine_id).await;
+    barrier.commit().await.unwrap();
+
+    let refused = within("postcommit registry invalidation", task)
+        .await
+        .unwrap()
+        .expect_err("disconnect during transition must not return a permit");
+    match refused {
+        maintenance_quiet::HandoffError::PostCommitInvalidated(blockers) => {
+            assert!(
+                blockers.iter().any(|blocker| matches!(
+                    blocker,
+                    QuietBlocker::EvidenceChanged { machine_id } if *machine_id == machine.machine_id
+                )),
+                "{blockers:?}"
+            );
+        }
+        other => panic!("unexpected postcommit registry refusal: {other:?}"),
+    }
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(view.state, maintenance::MaintenanceState::Held);
+    assert_eq!(view.handoff, maintenance::HandoffState::Unknown);
+    assert!(view.handoff_unknown_at.is_some());
+    finish_hub(hub).await;
+}

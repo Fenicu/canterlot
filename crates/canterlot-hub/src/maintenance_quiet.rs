@@ -1012,3 +1012,61 @@ pub async fn verify_quiet_token(
     let blockers = validate_boundary(pool, registry, &boundary, BoundaryPurpose::HeldQuiet).await?;
     Ok(blockers.is_empty())
 }
+
+/// Одноразовое решение на передачу установщику для точного удерживаемого раунда.
+/// Создаётся только победившим переходом `held/none -> unknown` после повторной
+/// проверки живой тишины; копировать, сериализовать и повторно использовать его нельзя.
+#[derive(Debug)]
+#[must_use = "handoff decision must be consumed before dispatching an update"]
+pub struct HandoffDecision {
+    owner: MaintenanceOwner,
+    restore_generation: Uuid,
+    scope_digest: Vec<u8>,
+}
+
+impl HandoffDecision {
+    pub fn owner(&self) -> &MaintenanceOwner {
+        &self.owner
+    }
+
+    pub fn restore_generation(&self) -> Uuid {
+        self.restore_generation
+    }
+
+    pub fn scope_digest(&self) -> &[u8] {
+        &self.scope_digest
+    }
+}
+
+/// Причина отказа в одноразовом решении на передачу. Отказ не означает ни успеха,
+/// ни права на повторную попытку без нового живого доказательства тишины.
+#[derive(Debug, thiserror::Error)]
+pub enum HandoffError {
+    #[error(transparent)]
+    Maintenance(#[from] MaintenanceError),
+    #[error("quiet proof was not issued for the exact maintenance owner and scope")]
+    StaleProof,
+    #[error("maintenance quiet boundary is not satisfied: {0:?}")]
+    Blocked(Vec<QuietBlocker>),
+    #[error("handoff intent was already recorded for this maintenance round")]
+    AlreadyConsumed,
+    #[error("handoff intent committed but live quiet boundary no longer holds: {0:?}")]
+    PostCommitInvalidated(Vec<QuietBlocker>),
+}
+
+impl From<sqlx::Error> for HandoffError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Maintenance(MaintenanceError::Db(error))
+    }
+}
+
+/// Потребить одноразовое решение на передачу для точного удерживаемого раунда.
+/// Временная заглушка до реализации: всегда отказывает без записи намерения.
+pub async fn consume_handoff_decision(
+    _pool: &PgPool,
+    _registry: &Registry,
+    _owner: &MaintenanceOwner,
+    _proof: &VerifiedQuiet,
+) -> Result<HandoffDecision, HandoffError> {
+    Err(HandoffError::StaleProof)
+}
