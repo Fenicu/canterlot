@@ -2890,6 +2890,31 @@ pub(crate) async fn lock_schedule_row_in_tx(
     Ok(())
 }
 
+async fn request_expired_in_tx(
+    conn: &mut PgConnection,
+    request: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let expired: bool = sqlx::query_scalar(
+        "select coalesce((select expires_at <= clock_timestamp() from requests where id=$1), false)",
+    )
+    .bind(request)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(expired)
+}
+
+fn expired_after_wait(request: Uuid) -> Resolution {
+    Resolution {
+        state: RequestState::Expired,
+        reason: "expired",
+        text: outcome_text(
+            request,
+            "expired",
+            "The 24-hour deadline passed before the change could be applied; nothing was changed.",
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply(
     conn: &mut PgConnection,
@@ -2997,6 +3022,28 @@ async fn apply(
     }
     let applied = match proposal {
         SettingsProposal::Routing { after, .. } => {
+            sqlx::query("select id from owners where id=$1 for update")
+                .bind(owner)
+                .fetch_one(&mut *conn)
+                .await?;
+            if !matches!(
+                revalidate_live_binding_live(
+                    conn,
+                    &caller,
+                    &role,
+                    &expected_binding,
+                    limits,
+                    cloud_configured,
+                    config,
+                )
+                .await?,
+                Revalidation::Fresh
+            ) {
+                return Ok(stale());
+            }
+            if request_expired_in_tx(conn, request).await? {
+                return Ok(expired_after_wait(request));
+            }
             let revision = match routing::save_policy(conn, owner, after.as_ref(), Some(base)).await
             {
                 Ok(revision) => revision,
@@ -3019,6 +3066,28 @@ async fn apply(
             "the routing policy was updated"
         }
         SettingsProposal::Whitelist { after, .. } => {
+            sqlx::query("select id from owners where id=$1 for update")
+                .bind(owner)
+                .fetch_one(&mut *conn)
+                .await?;
+            if !matches!(
+                revalidate_live_binding_live(
+                    conn,
+                    &caller,
+                    &role,
+                    &expected_binding,
+                    limits,
+                    cloud_configured,
+                    config,
+                )
+                .await?,
+                Revalidation::Fresh
+            ) {
+                return Ok(stale());
+            }
+            if request_expired_in_tx(conn, request).await? {
+                return Ok(expired_after_wait(request));
+            }
             match whitelist::replace(conn, owner, after.as_deref(), Some(base), correlation).await {
                 Ok(_) => {}
                 Err(whitelist::WhitelistError::Conflict(current)) => return Ok(changed(current)),
@@ -3278,6 +3347,28 @@ async fn apply(
             let Some((_, live_name)) = owned else {
                 return Ok(invalid("the machine no longer exists".to_owned()));
             };
+            // Строка каталога может ждать чужой прямой писатель; берём её до сверки basis.
+            let _: Option<sqlx::types::Json<OpenCodeSetting>> = sqlx::query_scalar(
+                "select setting from machine_opencode_catalog where machine_id=$1 for update",
+            )
+            .bind(machine_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+            if !matches!(
+                revalidate_live_binding_live(
+                    conn,
+                    &caller,
+                    &role,
+                    &expected_binding,
+                    limits,
+                    cloud_configured,
+                    config,
+                )
+                .await?,
+                Revalidation::Fresh
+            ) {
+                return Ok(stale());
+            }
             let raw_setting = opencode_catalog::load(conn, machine_id).await?;
             let raw_value = serde_json::to_value(&raw_setting).unwrap_or(Value::Null);
             let (projected_setting, live_hidden) = project_opencode_setting(raw_setting.as_ref());
@@ -3298,6 +3389,9 @@ async fn apply(
                 Ok(after) => after,
                 Err(field) => return Ok(invalid(format!("opencode_catalog_invalid: {field}"))),
             };
+            if request_expired_in_tx(conn, request).await? {
+                return Ok(expired_after_wait(request));
+            }
             opencode_catalog::save(conn, machine_id, after.as_ref()).await?;
             "the OpenCode models of the machine were updated"
         }

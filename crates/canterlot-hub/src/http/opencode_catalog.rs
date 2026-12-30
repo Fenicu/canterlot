@@ -139,7 +139,17 @@ async fn set(
     ApiPath(id): ApiPath<Uuid>,
     ApiJson(body): ApiJson<OpenCodeSetting>,
 ) -> Result<Json<OpenCodeCatalogView>, ApiError> {
-    require_owned(&s, o.owner_id, id).await?;
+    let mut tx = s.pool.begin().await?;
+    crate::conversations::lock_owner(&mut *tx, o.owner_id).await?;
+    let owned: Option<Uuid> =
+        sqlx::query_scalar("select id from machines where id=$1 and owner_id=$2 for update")
+            .bind(id)
+            .bind(o.owner_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if owned.is_none() {
+        return Err(ApiError::new(ErrorCode::NotFound));
+    }
     let setting = canonical(body)?;
     // Машине не на связи настройка уйдёт при подключении; подключённый старый воркер её
     // не примет никогда.
@@ -150,9 +160,8 @@ async fn set(
     {
         return Err(ApiError::new(ErrorCode::CapabilityMissing));
     }
-    let mut conn = s.pool.acquire().await?;
-    opencode_catalog::save(&mut conn, id, Some(&setting)).await?;
-    drop(conn);
+    opencode_catalog::save(&mut tx, id, Some(&setting)).await?;
+    tx.commit().await?;
     view(&s, id).await
 }
 
@@ -162,10 +171,19 @@ async fn reset(
     o: Owner,
     ApiPath(id): ApiPath<Uuid>,
 ) -> Result<Json<OpenCodeCatalogView>, ApiError> {
-    require_owned(&s, o.owner_id, id).await?;
-    let mut conn = s.pool.acquire().await?;
-    opencode_catalog::save(&mut conn, id, None).await?;
-    drop(conn);
+    let mut tx = s.pool.begin().await?;
+    crate::conversations::lock_owner(&mut *tx, o.owner_id).await?;
+    let owned: Option<Uuid> =
+        sqlx::query_scalar("select id from machines where id=$1 and owner_id=$2 for update")
+            .bind(id)
+            .bind(o.owner_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if owned.is_none() {
+        return Err(ApiError::new(ErrorCode::NotFound));
+    }
+    opencode_catalog::save(&mut tx, id, None).await?;
+    tx.commit().await?;
     view(&s, id).await
 }
 
