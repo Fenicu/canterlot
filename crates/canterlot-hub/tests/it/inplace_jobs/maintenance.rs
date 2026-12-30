@@ -2649,3 +2649,872 @@ async fn park_waits_for_concurrent_claim_and_fails_closed_when_claim_wins() {
         AttemptKind::PendingUndeliveredStart
     );
 }
+
+#[derive(Debug)]
+enum ParkRace {
+    Blocked(i32),
+    Returned(Result<maintenance::MaintenanceView, MaintenanceError>),
+}
+
+async fn blocked_pid_by(fx: &Fx, blocker: i32) -> i32 {
+    loop {
+        let pid: Option<i32> = sqlx::query_scalar(
+            "select a.pid
+               from pg_stat_activity a
+              where a.datname = current_database()
+                and $1 = any(pg_blocking_pids(a.pid))
+              order by a.pid
+              limit 1",
+        )
+        .bind(blocker)
+        .fetch_optional(&fx.pool)
+        .await
+        .unwrap();
+        if let Some(pid) = pid {
+            return pid;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn wait_park_race(
+    fx: &Fx,
+    blocker: i32,
+    park: &mut tokio::task::JoinHandle<Result<maintenance::MaintenanceView, MaintenanceError>>,
+) -> ParkRace {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            pid = blocked_pid_by(fx, blocker) => ParkRace::Blocked(pid),
+            result = &mut park => ParkRace::Returned(result.unwrap()),
+        }
+    })
+    .await
+    .expect("park race wait")
+}
+
+async fn assert_queued_proof_contradiction_blocks(
+    fx: &Fx,
+    owner: &MaintenanceOwner,
+    start: &maintenance::MaintenanceStart,
+    job: Uuid,
+) {
+    let inspected = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(inspected.unresolved_attempts, 1, "{inspected:?}");
+    assert_eq!(inspected.pending_undelivered_starts, 1, "{inspected:?}");
+    let attempt = inspected
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == job)
+        .unwrap();
+    assert!(!attempt.resolved, "{attempt:?}");
+    let quiet = canterlot_hub::maintenance_quiet::check_worker_quiet(&fx.pool, &fx.registry, owner)
+        .await
+        .unwrap();
+    assert!(!quiet.ready);
+    assert!(quiet.token.is_none());
+    assert!(
+        quiet.blockers.iter().any(|blocker| matches!(
+            blocker,
+            canterlot_hub::maintenance_quiet::QuietBlocker::UnresolvedAttempts { .. }
+        )),
+        "{:?}",
+        quiet.blockers
+    );
+    let replay = maintenance::park_undelivered_start(&fx.pool, owner, start, "replay").await;
+    assert!(replay.is_err(), "{replay:?}");
+}
+
+async fn assert_parked_proof_restored(
+    fx: &Fx,
+    owner: &MaintenanceOwner,
+    start: &maintenance::MaintenanceStart,
+) {
+    let inspected = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(inspected.unresolved_attempts, 0, "{inspected:?}");
+    assert_eq!(inspected.pending_undelivered_starts, 0, "{inspected:?}");
+    assert!(inspected.attempts.iter().all(|attempt| attempt.resolved));
+    let replay = maintenance::park_undelivered_start(&fx.pool, owner, start, "replay")
+        .await
+        .unwrap();
+    assert_eq!(replay.unresolved_attempts, 0, "{replay:?}");
+}
+
+#[tokio::test]
+async fn parked_proof_recheck_rejects_contradictions_and_replays_fail_closed() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let shell = "echo proof recheck";
+    let job = job_id(&submit_remote(&fx, shell, "none").await);
+    let command = command_for_job(&fx, fx.b, job).await;
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    maintenance::begin(&fx.pool, &request, "upgrade proof recheck")
+        .await
+        .unwrap();
+    let start = captured_start(&fx, job).await;
+    maintenance::park_undelivered_start(&fx.pool, &request, &start, "proven")
+        .await
+        .unwrap();
+    assert_parked_proof_restored(&fx, &request, &start).await;
+
+    sqlx::query("update jobs set machine_id=$2 where id=$1")
+        .bind(job)
+        .bind(fx.a)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_queued_proof_contradiction_blocks(&fx, &request, &start, job).await;
+    sqlx::query("update jobs set machine_id=$2 where id=$1")
+        .bind(job)
+        .bind(fx.b)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_parked_proof_restored(&fx, &request, &start).await;
+
+    sqlx::query("update jobs set started_at=clock_timestamp() where id=$1")
+        .bind(job)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_queued_proof_contradiction_blocks(&fx, &request, &start, job).await;
+    sqlx::query("update jobs set started_at=null where id=$1")
+        .bind(job)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_parked_proof_restored(&fx, &request, &start).await;
+
+    sqlx::query("update commands set payload = jsonb_set(payload, '{shell}', to_jsonb('other'::text)) where id=$1")
+        .bind(command.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_queued_proof_contradiction_blocks(&fx, &request, &start, job).await;
+    sqlx::query("update commands set payload = jsonb_set(payload, '{shell}', to_jsonb($2::text)) where id=$1")
+        .bind(command.id)
+        .bind(shell)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_parked_proof_restored(&fx, &request, &start).await;
+
+    sqlx::query("update commands set payload = jsonb_set(payload, '{lease}', to_jsonb('gate'::text)) where id=$1")
+        .bind(command.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_queued_proof_contradiction_blocks(&fx, &request, &start, job).await;
+    sqlx::query("update commands set payload = jsonb_set(payload, '{lease}', to_jsonb('none'::text)) where id=$1")
+        .bind(command.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_parked_proof_restored(&fx, &request, &start).await;
+
+    sqlx::query(
+        "update maintenance_fence_attempts set carrier_id=$2
+          where installation_id=$1 and round=$3 and job_id=$4 and attempt=1",
+    )
+    .bind(request.installation_id)
+    .bind(fx.a)
+    .bind(request.round)
+    .bind(job)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    assert_queued_proof_contradiction_blocks(&fx, &request, &start, job).await;
+    sqlx::query(
+        "update maintenance_fence_attempts set carrier_id=null
+          where installation_id=$1 and round=$2 and job_id=$3 and attempt=1",
+    )
+    .bind(request.installation_id)
+    .bind(request.round)
+    .bind(job)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    assert_parked_proof_restored(&fx, &request, &start).await;
+
+    let cancel_id = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands(id,machine_id,kind,payload,delivery_state)
+         values($1,$2,'cancel_inplace_job',$3,'pending')",
+    )
+    .bind(cancel_id)
+    .bind(fx.b)
+    .bind(json!({"job_id": job.to_string(), "attempt": 1}))
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    assert_queued_proof_contradiction_blocks(&fx, &request, &start, job).await;
+    sqlx::query("delete from commands where id=$1")
+        .bind(cancel_id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    assert_parked_proof_restored(&fx, &request, &start).await;
+}
+
+#[tokio::test]
+async fn terminal_cancellation_after_park_resolves_through_safe_terminal_path() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let job = job_id(&submit_remote(&fx, "echo terminal cancel", "none").await);
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    maintenance::begin(&fx.pool, &request, "upgrade terminal cancel")
+        .await
+        .unwrap();
+    let start = captured_start(&fx, job).await;
+    maintenance::park_undelivered_start(&fx.pool, &request, &start, "proven")
+        .await
+        .unwrap();
+    let canceled = fx.call("job.cancel", json!({"job_id": job})).await.unwrap();
+    assert_eq!(canceled["state"], "canceled");
+    let inspected = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(inspected.unresolved_attempts, 0, "{inspected:?}");
+    assert_eq!(inspected.pending_undelivered_starts, 0, "{inspected:?}");
+    let attempt = inspected
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == job)
+        .unwrap();
+    assert!(attempt.resolved, "{attempt:?}");
+    assert_eq!(attempt.current_job_state.as_deref(), Some("canceled"));
+}
+
+#[tokio::test]
+async fn retired_command_marker_or_evidence_tamper_blocks_next_round_park_and_readiness() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    set_max_running(&fx, fx.b, 2).await;
+    let job = job_id(&submit_remote(&fx, "echo retired tamper", "none").await);
+    let old = command_for_job(&fx, fx.b, job).await;
+    let first = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    maintenance::begin(&fx.pool, &first, "upgrade retired")
+        .await
+        .unwrap();
+    let start1 = captured_start(&fx, job).await;
+    maintenance::park_undelivered_start(&fx.pool, &first, &start1, "proven")
+        .await
+        .unwrap();
+    maintenance::abort_pre_handoff(&fx.pool, &first, "cancel")
+        .await
+        .unwrap();
+    sweep::dispatch_machine(&fx.pool, fx.b).await.unwrap();
+    let new = command_for_job(&fx, fx.b, job).await;
+    assert_ne!(new.id, old.id);
+    let second = MaintenanceOwner {
+        operation_id: Uuid::now_v7(),
+        round: 2,
+        coordinator_id: Uuid::now_v7(),
+        coordinator_generation: Uuid::now_v7(),
+        ..first.clone()
+    };
+    let recaptured = maintenance::begin(&fx.pool, &second, "round two retired")
+        .await
+        .unwrap();
+    assert_eq!(recaptured.attempts.len(), 1, "{recaptured:?}");
+    let start2 = start_ref(&recaptured.attempts[0]);
+    assert_eq!(start2.command_id, new.id);
+
+    sqlx::query("update commands set last_status='tampered' where id=$1")
+        .bind(old.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let rejected =
+        maintenance::park_undelivered_start(&fx.pool, &second, &start2, "tampered marker").await;
+    assert!(
+        matches!(rejected, Err(MaintenanceError::NotWithdrawable)),
+        "{rejected:?}"
+    );
+    let inspected = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(inspected.unresolved_attempts, 1, "{inspected:?}");
+    assert_eq!(inspected.pending_undelivered_starts, 1, "{inspected:?}");
+    let quiet =
+        canterlot_hub::maintenance_quiet::check_worker_quiet(&fx.pool, &fx.registry, &second)
+            .await
+            .unwrap();
+    assert!(!quiet.ready);
+    assert!(quiet.token.is_none());
+    assert!(
+        quiet.blockers.iter().any(|blocker| matches!(
+            blocker,
+            canterlot_hub::maintenance_quiet::QuietBlocker::UnresolvedAttempts { .. }
+        )),
+        "{:?}",
+        quiet.blockers
+    );
+    sqlx::query("update commands set last_status='withdrawn_before_delivery' where id=$1")
+        .bind(old.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+    sqlx::query("update maintenance_fence_withdrawals set machine_id=$2 where command_id=$1")
+        .bind(old.id)
+        .bind(fx.a)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let rejected =
+        maintenance::park_undelivered_start(&fx.pool, &second, &start2, "tampered evidence").await;
+    assert!(
+        matches!(rejected, Err(MaintenanceError::NotWithdrawable)),
+        "{rejected:?}"
+    );
+    let inspected = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(inspected.unresolved_attempts, 1, "{inspected:?}");
+    sqlx::query("update maintenance_fence_withdrawals set machine_id=$2 where command_id=$1")
+        .bind(old.id)
+        .bind(fx.b)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+
+    let parked = maintenance::park_undelivered_start(&fx.pool, &second, &start2, "restored")
+        .await
+        .unwrap();
+    assert_eq!(parked.unresolved_attempts, 0, "{parked:?}");
+    assert_eq!(parked.pending_undelivered_starts, 0, "{parked:?}");
+}
+
+#[tokio::test]
+async fn retired_command_restored_pending_or_malformed_duplicate_fails_closed() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    set_max_running(&fx, fx.b, 3).await;
+    let job = job_id(&submit_remote(&fx, "echo retired pending", "none").await);
+    let old = command_for_job(&fx, fx.b, job).await;
+    let first = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    maintenance::begin(&fx.pool, &first, "upgrade retired pending")
+        .await
+        .unwrap();
+    let start1 = captured_start(&fx, job).await;
+    maintenance::park_undelivered_start(&fx.pool, &first, &start1, "proven")
+        .await
+        .unwrap();
+    let old_completed: Option<chrono::DateTime<chrono::Utc>> =
+        sqlx::query_scalar("select completed_at from commands where id=$1")
+            .bind(old.id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert!(old_completed.is_some());
+    maintenance::abort_pre_handoff(&fx.pool, &first, "cancel")
+        .await
+        .unwrap();
+    sweep::dispatch_machine(&fx.pool, fx.b).await.unwrap();
+    let new = command_for_job(&fx, fx.b, job).await;
+    assert_ne!(new.id, old.id);
+    let second = MaintenanceOwner {
+        operation_id: Uuid::now_v7(),
+        round: 2,
+        coordinator_id: Uuid::now_v7(),
+        coordinator_generation: Uuid::now_v7(),
+        ..first.clone()
+    };
+    let recaptured = maintenance::begin(&fx.pool, &second, "round two pending")
+        .await
+        .unwrap();
+    let start2 = start_ref(
+        recaptured
+            .attempts
+            .iter()
+            .find(|attempt| attempt.job_id == job)
+            .unwrap(),
+    );
+    assert_eq!(start2.command_id, new.id);
+
+    sqlx::query(
+        "update commands set delivery_state='pending', completed_at=null,
+                last_status=null, last_status_rank=0, result=null
+          where id=$1",
+    )
+    .bind(old.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let rejected =
+        maintenance::park_undelivered_start(&fx.pool, &second, &start2, "old restored pending")
+            .await;
+    assert!(
+        matches!(rejected, Err(MaintenanceError::NotWithdrawable)),
+        "{rejected:?}"
+    );
+    let inspected = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(inspected.unresolved_attempts, 1, "{inspected:?}");
+    assert_eq!(inspected.pending_undelivered_starts, 1, "{inspected:?}");
+    sqlx::query(
+        "update commands set delivery_state='completed', completed_at=$2,
+                last_status='withdrawn_before_delivery', last_status_rank=3,
+                result='{\"status\":\"withdrawn_before_delivery\"}'::jsonb
+          where id=$1",
+    )
+    .bind(old.id)
+    .bind(old_completed.unwrap())
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let parked = maintenance::park_undelivered_start(&fx.pool, &second, &start2, "restored")
+        .await
+        .unwrap();
+    assert_eq!(parked.unresolved_attempts, 0, "{parked:?}");
+
+    let pool_malformed = canterlot_hub::testkit::db().await;
+    let fx_malformed = Fx::new(pool_malformed).await;
+    bind_runner(&fx_malformed).await;
+    fx_malformed.switch(true).await;
+    set_max_running(&fx_malformed, fx_malformed.b, 4).await;
+    let malformed_job = job_id(&submit_remote(&fx_malformed, "echo malformed dup", "none").await);
+    let huge_job = job_id(&submit_remote(&fx_malformed, "echo huge dup", "none").await);
+    let malformed_duplicate = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands(id,machine_id,kind,payload,delivery_state)
+         values($1,$2,'start_inplace_job',$3,'pending')",
+    )
+    .bind(malformed_duplicate)
+    .bind(fx_malformed.b)
+    .bind(json!({"job_id": malformed_job.to_string(), "attempt": "bad"}))
+    .execute(&fx_malformed.pool)
+    .await
+    .unwrap();
+    let huge_duplicate = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands(id,machine_id,kind,payload,delivery_state)
+         values($1,$2,'start_inplace_job',
+                jsonb_build_object('job_id',$3::text,'attempt',
+                                   999999999999999999999999999999::numeric),
+                'pending')",
+    )
+    .bind(huge_duplicate)
+    .bind(fx_malformed.b)
+    .bind(huge_job.to_string())
+    .execute(&fx_malformed.pool)
+    .await
+    .unwrap();
+    let request = owner(&fx_malformed, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    let view = maintenance::begin(&fx_malformed.pool, &request, "upgrade malformed")
+        .await
+        .unwrap();
+    assert_eq!(view.pending_undelivered_starts, 2, "{view:?}");
+    assert_eq!(view.unresolved_attempts, 2, "{view:?}");
+    let start_malformed = start_ref(
+        view.attempts
+            .iter()
+            .find(|attempt| attempt.job_id == malformed_job)
+            .unwrap(),
+    );
+    let start_huge = start_ref(
+        view.attempts
+            .iter()
+            .find(|attempt| attempt.job_id == huge_job)
+            .unwrap(),
+    );
+    for start in [&start_malformed, &start_huge] {
+        let rejected =
+            maintenance::park_undelivered_start(&fx_malformed.pool, &request, start, "dup").await;
+        assert!(
+            matches!(rejected, Err(MaintenanceError::NotWithdrawable)),
+            "{rejected:?}"
+        );
+    }
+    let inspected = maintenance::inspect(&fx_malformed.pool)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(inspected.unresolved_attempts, 2, "{inspected:?}");
+    assert_eq!(inspected.pending_undelivered_starts, 2, "{inspected:?}");
+    for duplicate in [malformed_duplicate, huge_duplicate] {
+        sqlx::query("delete from commands where id=$1")
+            .bind(duplicate)
+            .execute(&fx_malformed.pool)
+            .await
+            .unwrap();
+    }
+    for start in [&start_malformed, &start_huge] {
+        let parked =
+            maintenance::park_undelivered_start(&fx_malformed.pool, &request, start, "clean")
+                .await
+                .unwrap();
+        assert_eq!(parked.unresolved_attempts, 1, "{parked:?}");
+    }
+    let done = maintenance::inspect(&fx_malformed.pool)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(done.unresolved_attempts, 0, "{done:?}");
+    assert_eq!(done.pending_undelivered_starts, 0, "{done:?}");
+}
+
+async fn reject_start_via_ingest(
+    fx: &Fx,
+    machine: Uuid,
+    command: Uuid,
+    attempt: i32,
+    reason: &'static str,
+) {
+    let reason = reason.to_owned();
+    fx.apply(move |conn| {
+        Box::pin(async move {
+            canterlot_hub::ingest::apply_command_rejected_in_tx(
+                conn,
+                machine,
+                command,
+                attempt,
+                &reason,
+                Uuid::now_v7(),
+            )
+            .await
+            .map_err(|_| sqlx::Error::Protocol("ingest".into()))
+        })
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn withdrawn_start_rejection_is_ignored_but_current_rejection_fails_job() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let job = job_id(&submit_remote(&fx, "echo stale rejection", "none").await);
+    let old = command_for_job(&fx, fx.b, job).await;
+    let first = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    maintenance::begin(&fx.pool, &first, "upgrade rejection")
+        .await
+        .unwrap();
+    let start1 = captured_start(&fx, job).await;
+    maintenance::park_undelivered_start(&fx.pool, &first, &start1, "proven")
+        .await
+        .unwrap();
+    assert_eq!(fx.state(job).await, "queued");
+    let events_before = job_changed_events(&fx, job).await;
+    reject_start_via_ingest(
+        &fx,
+        fx.b,
+        old.id,
+        old.dispatch_attempt,
+        "capability_missing",
+    )
+    .await;
+    assert_eq!(fx.state(job).await, "queued");
+    assert_eq!(job_changed_events(&fx, job).await, events_before);
+
+    maintenance::abort_pre_handoff(&fx.pool, &first, "cancel")
+        .await
+        .unwrap();
+    sweep::dispatch_machine(&fx.pool, fx.b).await.unwrap();
+    let new = command_for_job(&fx, fx.b, job).await;
+    assert_ne!(new.id, old.id);
+    assert_eq!(fx.state(job).await, "dispatched");
+    reject_start_via_ingest(
+        &fx,
+        fx.b,
+        old.id,
+        old.dispatch_attempt,
+        "capability_missing",
+    )
+    .await;
+    assert_eq!(fx.state(job).await, "dispatched");
+    let job_row = fx.job(job).await;
+    assert!(job_row.end_reason.is_none(), "{job_row:?}");
+    let new_state: String = sqlx::query_scalar("select delivery_state from commands where id=$1")
+        .bind(new.id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(new_state, "pending");
+    let old_status: Option<String> =
+        sqlx::query_scalar("select result->>'status' from commands where id=$1")
+            .bind(old.id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(old_status.as_deref(), Some("withdrawn_before_delivery"));
+
+    reject_start_via_ingest(
+        &fx,
+        fx.b,
+        new.id,
+        new.dispatch_attempt,
+        "capability_missing",
+    )
+    .await;
+    let failed = fx.job(job).await;
+    assert_eq!(failed.state, "failed", "{failed:?}");
+    assert_eq!(failed.end_reason.as_deref(), Some("capability_missing"));
+    let new_state: String = sqlx::query_scalar("select delivery_state from commands where id=$1")
+        .bind(new.id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(new_state, "completed");
+}
+
+#[tokio::test]
+async fn park_rechecks_restore_after_waiting_for_locks() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let job = job_id(&submit_remote(&fx, "echo restore wait", "none").await);
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    maintenance::begin(&fx.pool, &request, "upgrade restore wait")
+        .await
+        .unwrap();
+    let start = captured_start(&fx, job).await;
+    let (_installation_id, old_restore): (Uuid, Uuid) = installation(&fx).await;
+
+    let mut blocker = fx.pool.begin().await.unwrap();
+    let mut locks = vec![fx.a, fx.b];
+    locks.sort_unstable();
+    for machine in locks {
+        sqlx::query(
+            "select pg_advisory_xact_lock(hashtextextended('canterlot:jobs:'||$1::text,0))",
+        )
+        .bind(machine)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    }
+    let holder_pid = blocker_pid(&mut blocker).await;
+    let park_pool = fx.pool.clone();
+    let park_owner = request.clone();
+    let park_start = start.clone();
+    let mut park = tokio::spawn(async move {
+        maintenance::park_undelivered_start(&park_pool, &park_owner, &park_start, "restore race")
+            .await
+    });
+    match wait_park_race(&fx, holder_pid, &mut park).await {
+        ParkRace::Blocked(pid) => assert_ne!(pid, holder_pid),
+        ParkRace::Returned(result) => {
+            blocker.rollback().await.unwrap();
+            panic!("park did not wait for machine locks: {result:?}");
+        }
+    }
+    let new_restore = Uuid::now_v7();
+    assert_ne!(new_restore, old_restore);
+    sqlx::query("update installation set restore_generation=$1 where singleton")
+        .bind(new_restore)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    blocker.commit().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), park)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result, Err(MaintenanceError::GenerationChanged)),
+        "{result:?}"
+    );
+    assert_eq!(fx.state(job).await, "dispatched");
+    assert!(withdrawal_rows(&fx).await.is_empty());
+}
+
+#[tokio::test]
+async fn park_rechecks_other_member_admission_generation_after_waiting_for_locks() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let extra = add_worker(&fx, "park-extra-member").await;
+    sqlx::query(
+        "update machines set role='runner', parent_machine_id=$2, root_dir='/tmp' where id=$1",
+    )
+    .bind(extra)
+    .bind(fx.a)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into machine_credentials(machine_id, token_sha256)
+         values($1, $2) on conflict do nothing",
+    )
+    .bind(extra)
+    .bind(Uuid::now_v7().as_bytes().to_vec())
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let job = job_id(&submit_remote(&fx, "echo member wait", "none").await);
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    let begun = maintenance::begin(&fx.pool, &request, "upgrade member wait")
+        .await
+        .unwrap();
+    assert!(
+        begun
+            .members
+            .iter()
+            .any(|member| member.machine_id == extra),
+        "{begun:?}"
+    );
+    let start = captured_start(&fx, job).await;
+    let generation: i64 =
+        sqlx::query_scalar("select remote_admission_generation from machines where id=$1")
+            .bind(extra)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+
+    let mut blocker = fx.pool.begin().await.unwrap();
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('canterlot:jobs:'||$1::text,0))")
+        .bind(extra)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let holder_pid = blocker_pid(&mut blocker).await;
+    let park_pool = fx.pool.clone();
+    let park_owner = request.clone();
+    let park_start = start.clone();
+    let mut park = tokio::spawn(async move {
+        maintenance::park_undelivered_start(&park_pool, &park_owner, &park_start, "member race")
+            .await
+    });
+    match wait_park_race(&fx, holder_pid, &mut park).await {
+        ParkRace::Blocked(pid) => assert_ne!(pid, holder_pid),
+        ParkRace::Returned(result) => {
+            blocker.rollback().await.unwrap();
+            panic!("park did not wait for another member lock: {result:?}");
+        }
+    }
+    sqlx::query("update machines set remote_admission_generation=$2 where id=$1")
+        .bind(extra)
+        .bind(generation + 1)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    blocker.commit().await.unwrap();
+    let result = tokio::time::timeout(Duration::from_secs(10), park)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(result, Err(MaintenanceError::MembershipChanged)),
+        "{result:?}"
+    );
+    assert_eq!(fx.state(job).await, "dispatched");
+    assert!(withdrawal_rows(&fx).await.is_empty());
+}
+
+#[tokio::test]
+async fn park_rejects_target_outside_captured_scope() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let outside = add_worker(&fx, "park-outside-scope").await;
+    let reply = fx
+        .call(
+            "job.run",
+            json!({
+                "machine": "park-outside-scope",
+                "workdir": "/tmp/w",
+                "shell": "echo outside scope",
+                "wait_seconds": 0
+            }),
+        )
+        .await
+        .unwrap();
+    let job = job_id(&reply);
+    assert_eq!(fx.state(job).await, "dispatched");
+    let command = command_for_job(&fx, outside, job).await;
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    maintenance::begin(&fx.pool, &request, "upgrade outside target")
+        .await
+        .unwrap();
+    let outside_start = maintenance::MaintenanceStart {
+        job_id: job,
+        attempt: 1,
+        machine_id: outside,
+        command_id: command.id,
+        dispatch_attempt: command.dispatch_attempt,
+    };
+    let result =
+        maintenance::park_undelivered_start(&fx.pool, &request, &outside_start, "outside").await;
+    assert!(
+        matches!(result, Err(MaintenanceError::ScopeMismatch)),
+        "{result:?}"
+    );
+    assert_eq!(fx.state(job).await, "dispatched");
+    let state: String = sqlx::query_scalar("select delivery_state from commands where id=$1")
+        .bind(command.id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "pending");
+}
+
+#[tokio::test]
+async fn retired_command_unknown_check_requires_exact_marker_and_evidence() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let job = job_id(&submit_remote(&fx, "echo retired unknown", "none").await);
+    let old = command_for_job(&fx, fx.b, job).await;
+    let first = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    maintenance::begin(&fx.pool, &first, "upgrade retired unknown")
+        .await
+        .unwrap();
+    let start1 = captured_start(&fx, job).await;
+    maintenance::park_undelivered_start(&fx.pool, &first, &start1, "proven")
+        .await
+        .unwrap();
+    maintenance::abort_pre_handoff(&fx.pool, &first, "cancel")
+        .await
+        .unwrap();
+    sweep::dispatch_machine(&fx.pool, fx.b).await.unwrap();
+    let new = command_for_job(&fx, fx.b, job).await;
+    assert_ne!(new.id, old.id);
+    sqlx::query(
+        "update jobs set dispatched_at=clock_timestamp() - interval '1 day',
+                last_fact_at=clock_timestamp() - interval '1 day' where id=$1",
+    )
+    .bind(job)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update commands set completed_at=clock_timestamp() - interval '1 day' where id=$1",
+    )
+    .bind(old.id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let report = JobsReport {
+        jobs: Vec::new(),
+        observed_at_ms: 0,
+    };
+    let machine = fx.b;
+    let first_report = report.clone();
+    fx.apply(move |conn| {
+        Box::pin(
+            async move { facts::apply_report(conn, machine, &first_report, Uuid::now_v7()).await },
+        )
+    })
+    .await;
+    assert_eq!(fx.state(job).await, "dispatched");
+
+    sqlx::query("update commands set last_status='tampered' where id=$1")
+        .bind(old.id)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let machine = fx.b;
+    fx.apply(move |conn| {
+        Box::pin(async move { facts::apply_report(conn, machine, &report, Uuid::now_v7()).await })
+    })
+    .await;
+    let lost = fx.job(job).await;
+    assert_eq!(lost.state, "lost", "{lost:?}");
+    assert_eq!(lost.end_reason.as_deref(), Some("unknown_to_worker"));
+}
