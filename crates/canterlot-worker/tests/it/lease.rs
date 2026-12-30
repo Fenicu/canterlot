@@ -2,7 +2,7 @@
 //! каталоге и обёртки `canterlot-worker lease run`.
 
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -1059,4 +1059,73 @@ fn active_fence_refuses_forged_held_without_prior_evidence() {
     assert!(stdout.is_empty(), "{stdout}");
     assert!(!marker.exists());
     assert!(stderr.contains("admission"), "{stderr}");
+}
+
+/// Устаревшая/унаследованная HELD на открытом управляемом запрете в Rust-клиенте
+/// регистрирует процесс до exec: begin видит запущенную команду и ждёт её выхода.
+#[test]
+fn managed_open_held_rust_client_is_registered_before_begin_and_waits_for_exit() {
+    for held in ["unleased", "outer"] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let installation = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000410").unwrap();
+        let participant = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000411").unwrap();
+        let fence = AdmissionFence::managed(&data, installation, participant);
+        fence.initialize().unwrap();
+        let identity = FenceIdentity::new(
+            installation,
+            participant,
+            uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000412").unwrap(),
+            1,
+        );
+        let marker = dir.path().join("held-rust");
+        let script = format!(
+            "echo ready; read line; touch '{}'; echo finished",
+            marker.display()
+        );
+        let mut command = Command::new(WORKER);
+        command
+            .args(["lease", "run", "--kind", "build", "--", "sh", "-c"])
+            .arg(script)
+            .env(FENCE_ENV, fence.path())
+            .env(lease::HELD_ENV, held)
+            .env("HOME", dir.path())
+            .env_remove(LEASE_SOCKET_ENV)
+            .env_remove("XDG_RUNTIME_DIR")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = command.spawn().unwrap();
+        let mut stdout = BufReader::new(child.stdout.take().unwrap());
+        let mut line = String::new();
+        stdout.read_line(&mut line).unwrap();
+        assert_eq!(line.trim(), "ready", "held={held}");
+
+        let begun = fence.begin(&identity).unwrap();
+        assert_eq!(begun.drain, DrainState::Pending, "held={held}: {begun:?}");
+        assert_eq!(begun.pending_fallbacks, 1, "held={held}: {begun:?}");
+        assert!(
+            fence
+                .release(&release_for(&fence, identity.clone()))
+                .is_err()
+        );
+        assert!(!marker.exists());
+
+        writeln!(child.stdin.as_mut().unwrap(), "go").unwrap();
+        drop(child.stdin.take());
+        let mut rest = String::new();
+        stdout.read_to_string(&mut rest).unwrap();
+        let status = child.wait().unwrap();
+        let mut stderr = String::new();
+        std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+        assert!(status.success(), "held={held}: {stderr}");
+        assert!(marker.exists());
+        assert!(rest.contains("finished"), "{rest}");
+        assert_eq!(fence.drain().unwrap().drain, DrainState::Drained);
+        assert_eq!(
+            fence.release(&release_for(&fence, identity)).unwrap().state,
+            FenceState::Open
+        );
+    }
 }

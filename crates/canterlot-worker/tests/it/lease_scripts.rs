@@ -10,6 +10,7 @@ use std::{
 };
 
 use canterlot_worker::admission::{AdmissionFence, FENCE_ENV, FenceIdentity};
+use canterlot_worker::lease;
 
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -661,4 +662,92 @@ fn managed_fence_refuses_forged_held_script() {
     assert_eq!(out.status.code(), Some(75), "{stderr}");
     assert!(!marker.exists());
     assert!(stderr.contains("admission"), "{stderr}");
+}
+
+/// Устаревшая/унаследованная метка HELD на открытом управляемом запрете не обходит
+/// учёт: оболочка регистрирует свой процесс до продолжения, и begin видит её живой.
+#[test]
+fn managed_open_held_script_is_registered_before_begin_and_waits_for_exit() {
+    for held in ["unleased", "outer"] {
+        for old_bin in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            std::fs::create_dir(&data).unwrap();
+            let installation =
+                uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000310").unwrap();
+            let participant =
+                uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000311").unwrap();
+            let fence = AdmissionFence::managed(&data, installation, participant);
+            fence.initialize().unwrap();
+            let identity = FenceIdentity::new(
+                installation,
+                participant,
+                uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000312").unwrap(),
+                1,
+            );
+            let marker = dir.path().join("held-script");
+            let lib = repo().join("scripts/lease.sh");
+            let old = fake_worker(dir.path(), false);
+            let mut child = Command::new("bash")
+                .arg("-c")
+                .arg(format!(
+                    "set -e; source {lib:?}; lease_self_wrap build label true; echo ready; IFS= read -r line; touch '{}'; echo finished",
+                    marker.display()
+                ))
+                .env(lease::HELD_ENV, held)
+                .env_remove("CANTERLOT_NO_LEASE")
+                .env_remove("CANTERLOT_LEASE_DRY")
+                .env_remove("CANTERLOT_WORKER_BIN")
+                .env(FENCE_ENV, fence.path())
+                .env("PATH", "/usr/bin:/bin")
+                .env("HOME", empty_home())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            if old_bin {
+                child.env("CANTERLOT_WORKER_BIN", &old);
+            }
+            let mut child = child.spawn().unwrap();
+            let mut stdout = BufReader::new(child.stdout.take().unwrap());
+            let mut line = String::new();
+            stdout.read_line(&mut line).unwrap();
+            assert_eq!(line.trim(), "ready", "held={held} old_bin={old_bin}");
+
+            let begun = fence.begin(&identity).unwrap();
+            assert_eq!(
+                begun.drain,
+                canterlot_worker::admission::DrainState::Pending,
+                "held={held} old_bin={old_bin}: {begun:?}"
+            );
+            assert_eq!(
+                begun.pending_fallbacks, 1,
+                "held={held} old_bin={old_bin}: {begun:?}"
+            );
+            assert!(
+                fence
+                    .release(&canterlot_worker::admission::FenceRelease {
+                        identity: identity.clone(),
+                        process_generation: fence.process_generation(),
+                        lease_generation: fence.lease_generation(),
+                    })
+                    .is_err()
+            );
+            assert!(!marker.exists());
+
+            writeln!(child.stdin.as_mut().unwrap(), "go").unwrap();
+            drop(child.stdin.take());
+            let mut rest = String::new();
+            stdout.read_to_string(&mut rest).unwrap();
+            let status = child.wait().unwrap();
+            let mut stderr = String::new();
+            std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+            assert!(status.success(), "held={held} old_bin={old_bin}: {stderr}");
+            assert!(marker.exists());
+            assert!(rest.contains("finished"), "{rest}");
+            assert_eq!(
+                fence.drain().unwrap().drain,
+                canterlot_worker::admission::DrainState::Drained
+            );
+        }
+    }
 }
