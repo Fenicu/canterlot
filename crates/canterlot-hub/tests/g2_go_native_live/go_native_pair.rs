@@ -396,6 +396,37 @@ async fn proposal_request(f: &Fixture, execution: Uuid, generation: i64) -> (Uui
 }
 
 #[tokio::test]
+async fn go_native_pair_direct_pwa_confirm_matches_settings_semantics() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let pwa = pwa_client(&f);
+    let pair = pwa_pair(&pwa, MAIN.0).await;
+    let before_scope = scope_snapshot(&f).await;
+    assert_eq!(pwa_confirm(&pwa, &pair, "pwa-direct-confirm").await, 200);
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(facts.state, "active");
+    assert_eq!(facts.harness, "opencode");
+    assert_eq!(facts.profile, MAIN.0);
+    assert_eq!(facts.usage_source, MAIN.1);
+    assert_eq!(facts.owner_auto, None);
+    assert_eq!(facts.delegate_auto, None);
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.auto_revision, 0);
+    assert_eq!(facts.delegation_revision, 0);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+    assert!(matches!(
+        f.eligible(MAIN.0).await,
+        Eligibility::AwaitingFreshPoll(_)
+    ));
+    assert_eq!(scope_snapshot(&f).await, before_scope);
+    let after_pair = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(after_pair["approved"], true);
+    assert_eq!(after_pair["delegates_allowed"], false);
+    assert_eq!(after_pair["owner_auto_allowed"], false);
+    assert_eq!(after_pair["delegate_auto_allowed"], false);
+}
+
+#[tokio::test]
 async fn go_native_pair_confirm_exact_through_authenticated_agent_call() {
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down) = active_fixture(pool).await;
