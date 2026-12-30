@@ -126,7 +126,21 @@ struct Fx {
 
 impl Fx {
     async fn new(pool: PgPool) -> Self {
-        let (deps, dir) =
+        Self::build(pool, false, false).await
+    }
+
+    /// Та же база, но облако настроено в общем HTTP/MCP/job пути.
+    async fn new_cloud(pool: PgPool) -> Self {
+        Self::build(pool, true, true).await
+    }
+
+    /// Намеренно рассогласованная конфигурация: HTTP не видит облако, а MCP/job видит.
+    async fn new_cloud_http_missing(pool: PgPool) -> Self {
+        Self::build(pool, true, false).await
+    }
+
+    async fn build(pool: PgPool, with_cloud: bool, share_http_cloud: bool) -> Self {
+        let (mut deps, dir) =
             testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
         let owner = deps.installation.owner_id;
         let machine = Uuid::now_v7();
@@ -155,8 +169,7 @@ impl Fx {
         .execute(&pool)
         .await
         .unwrap();
-        let router = http::router(AppState::new(deps));
-        let context = ToolContext {
+        let mut context = ToolContext {
             memory: Default::default(),
             pool: pool.clone(),
             config: Arc::new(SessionToolsConfig::default()),
@@ -186,9 +199,19 @@ impl Fx {
                 "session_tools_v1".to_owned(),
             ],
         );
+        let mut cloud = None;
+        if with_cloud {
+            let service = test_cloud_service(&pool, &context.registry, machine);
+            context.cloud = Some(service.clone());
+            if share_http_cloud {
+                deps.cloud = Some(service.clone());
+            }
+            cloud = Some(service);
+        }
+        let router = http::router(AppState::new(deps));
         Self {
             pool,
-            cloud: None,
+            cloud,
             context,
             client: TestClient::in_process(router.clone()).as_owner(),
             agent_client: TestClient::in_process(router)
@@ -201,15 +224,6 @@ impl Fx {
             _lease: lease,
             _dir: dir,
         }
-    }
-
-    /// Та же база, но облако настроено: бюджет и блок доступны агенту.
-    async fn new_cloud(pool: PgPool) -> Self {
-        let mut fx = Self::new(pool).await;
-        let service = test_cloud_service(&fx.pool, &fx.context.registry, fx.machine);
-        fx.context.cloud = Some(service.clone());
-        fx.cloud = Some(service);
-        fx
     }
 
     async fn call_as(
@@ -5495,6 +5509,58 @@ async fn hibernate_fresh_allow_denial_and_replay_stay_safe() {
         f.get("/api/v1/hibernate-settings").await["idle_minutes"],
         120
     );
+}
+
+/// Настоящая потеря конфигурации облака в HTTP при живом сервисе задания:
+/// согласие фиксирует устаревший результат, задание только финализирует отказ.
+#[tokio::test]
+async fn cloud_consent_configuration_loss_marks_stale_without_budget_mutation() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new_cloud_http_missing(pool).await;
+    let current = f.read_setting("cloud_budget").await;
+    let revision = current["revision"].as_i64().unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"cloud_budget",
+                "reason":"потеря конфигурации облака",
+                "base_revision":revision,
+                "after":{"monthly_budget_kopecks":100_000,"auto_mode":false},
+            }),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    let marker: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some("setting_changed"));
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let stored: (i64, i64) =
+        sqlx::query_as("select monthly_budget_kopecks,revision from cloud_budget where singleton")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, (0, 0));
+    let read = f.read_setting("cloud_budget").await;
+    assert_eq!(read["value"]["monthly_budget_kopecks"], 0);
+    assert_eq!(read["revision"], 0);
+    let closed: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, 1, "single finalization");
 }
 
 #[tokio::test]
