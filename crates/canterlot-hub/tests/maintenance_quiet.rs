@@ -17,6 +17,7 @@ use canterlot_hub::{
     machines::{self, NewMachine},
     maintenance::{self, AttemptKind, MaintenanceOwner},
     maintenance_quiet::{self, QuietBlocker},
+    session::Registry,
     testkit::{self, TestHub},
 };
 use canterlot_proto::{
@@ -1516,4 +1517,340 @@ async fn begin_with_work_and_unknown_handoff_sends_no_begin() {
 async fn begin_with_work_and_scope_drift_sends_no_begin() {
     let pool = testkit::db().await;
     assert_work_with_hard_blocker_sends_no_begin(&pool, "scope_drift").await;
+}
+
+async fn ready_zero_token(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+) -> maintenance_quiet::VerifiedQuiet {
+    let outcome = maintenance_quiet::check_worker_quiet(pool, registry, owner)
+        .await
+        .unwrap();
+    assert!(outcome.ready, "blockers: {:?}", outcome.blockers);
+    outcome.token.expect("ready token")
+}
+
+async fn assert_zero_tail_blocked(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+    expected: QuietBlocker,
+) {
+    let outcome = maintenance_quiet::check_worker_quiet(pool, registry, owner)
+        .await
+        .unwrap();
+    assert!(!outcome.ready, "blockers: {:?}", outcome.blockers);
+    assert!(outcome.token.is_none());
+    assert_eq!(outcome.blockers, vec![expected]);
+}
+
+async fn assert_token_rejected_without_probe(
+    pool: &PgPool,
+    registry: &Registry,
+    token: &maintenance_quiet::VerifiedQuiet,
+    peer: &QuietPeer,
+    heartbeat_seq: u64,
+    expected_requests: usize,
+) {
+    assert!(
+        !maintenance_quiet::verify_quiet_token(pool, registry, token)
+            .await
+            .unwrap()
+    );
+    // Heartbeat-барьер: проверка токена не должна порождать новых запросов пиру.
+    peer.sync_heartbeat(heartbeat_seq).await;
+    assert_eq!(peer.requests().len(), expected_requests);
+    assert!(peer.start_commands().is_empty());
+}
+
+#[tokio::test]
+async fn zero_tail_proof_rejects_global_journal_conflicts_and_ignores_unrelated() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let other = machines::add(&pool, hub.installation.owner_id, "quiet-other")
+        .await
+        .unwrap();
+    let other_journal = Uuid::now_v7();
+    let unrelated_stop_journal = Uuid::now_v7();
+    sqlx::query("update machines set cj_journal_id=$2 where id=$1")
+        .bind(other.machine_id)
+        .bind(other_journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "insert into journal_cursors(machine_id, journal_id, kind, committed_seq)
+         values($1, $2, 'cj', 5)",
+    )
+    .bind(other.machine_id)
+    .bind(other_journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into journal_stops(journal_id, machine_id, kind, seq, reason)
+         values($1, $2, 'cj', 2, 'unrelated_stop')",
+    )
+    .bind(unrelated_stop_journal)
+    .bind(other.machine_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query("delete from journal_cursors where machine_id=$1 and journal_id=$2")
+        .bind(machine.machine_id)
+        .bind(journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 0)).await;
+    maintenance::begin(&pool, &owner, "upgrade zero tail")
+        .await
+        .unwrap();
+
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    assert!(
+        maintenance_quiet::verify_quiet_token(&pool, &hub.registry, &token)
+            .await
+            .unwrap()
+    );
+
+    // Чужой курсор того же journal_id блокирует и токен, и свежий STATUS.
+    sqlx::query(
+        "insert into journal_cursors(machine_id, journal_id, kind, committed_seq)
+         values($1, $2, 'cj', 0)",
+    )
+    .bind(other.machine_id)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_token_rejected_without_probe(&pool, &hub.registry, &token, &peer, 1, 1).await;
+    assert_zero_tail_blocked(
+        &pool,
+        &hub.registry,
+        &owner,
+        QuietBlocker::JournalNotCurrent {
+            machine_id: machine.machine_id,
+        },
+    )
+    .await;
+    sqlx::query("delete from journal_cursors where machine_id=$1 and journal_id=$2")
+        .bind(other.machine_id)
+        .bind(journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+
+    // Чужая остановка того же journal_id блокирует независимо от владельца строки.
+    sqlx::query(
+        "insert into journal_stops(journal_id, machine_id, kind, seq, reason)
+         values($1, $2, 'cj', 3, 'foreign_stop')",
+    )
+    .bind(journal)
+    .bind(other.machine_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_token_rejected_without_probe(&pool, &hub.registry, &token, &peer, 2, 3).await;
+    assert_zero_tail_blocked(
+        &pool,
+        &hub.registry,
+        &owner,
+        QuietBlocker::JournalStopped {
+            machine_id: machine.machine_id,
+        },
+    )
+    .await;
+    sqlx::query("delete from journal_stops where journal_id=$1")
+        .bind(journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+
+    // Дублирующийся указатель текущего CJ на другой машине при отсутствии курсора и нуле.
+    sqlx::query("update machines set cj_journal_id=$2 where id=$1")
+        .bind(other.machine_id)
+        .bind(journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_token_rejected_without_probe(&pool, &hub.registry, &token, &peer, 3, 5).await;
+    assert_zero_tail_blocked(
+        &pool,
+        &hub.registry,
+        &owner,
+        QuietBlocker::JournalNotCurrent {
+            machine_id: machine.machine_id,
+        },
+    )
+    .await;
+    sqlx::query("update machines set cj_journal_id=$2 where id=$1")
+        .bind(other.machine_id)
+        .bind(other_journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+
+    // Неверный вид и отрицательный курсор текущей машины — отказ без запроса.
+    sqlx::query(
+        "insert into journal_cursors(machine_id, journal_id, kind, committed_seq)
+         values($1, $2, 'sj', 0)",
+    )
+    .bind(machine.machine_id)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_token_rejected_without_probe(&pool, &hub.registry, &token, &peer, 4, 7).await;
+    sqlx::query(
+        "update journal_cursors set kind='cj', committed_seq=-1
+          where machine_id=$1 and journal_id=$2",
+    )
+    .bind(machine.machine_id)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_token_rejected_without_probe(&pool, &hub.registry, &token, &peer, 5, 7).await;
+    assert_zero_tail_blocked(
+        &pool,
+        &hub.registry,
+        &owner,
+        QuietBlocker::JournalInvalid {
+            machine_id: machine.machine_id,
+        },
+    )
+    .await;
+    sqlx::query("delete from journal_cursors where machine_id=$1 and journal_id=$2")
+        .bind(machine.machine_id)
+        .bind(journal)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    assert!(
+        maintenance_quiet::verify_quiet_token(&pool, &hub.registry, &token)
+            .await
+            .unwrap()
+    );
+    peer.sync_heartbeat(6).await;
+    assert_eq!(peer.requests().len(), 9);
+    assert!(peer.start_commands().is_empty());
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn validation_uses_consistent_journal_snapshot_for_mixed_state() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    sqlx::query(
+        "update journal_cursors set committed_seq=3
+          where machine_id=$1 and journal_id=$2",
+    )
+    .bind(machine.machine_id)
+    .bind(journal)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    peer.set_mode(Mode::Hold);
+    maintenance::begin(&pool, &owner, "upgrade mixed snapshot")
+        .await
+        .unwrap();
+    let mut check = tokio::spawn({
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        async move { maintenance_quiet::check_worker_quiet(&pool, &registry, &owner).await }
+    });
+    peer.wait_seen(1).await;
+
+    // Пир уже подключён и получил запрос; блокировка таблицы берётся только теперь,
+    // до отпускания ответа, чтобы чтение курсора гарантированно упёрлось в неё.
+    let mut lock = canterlot_hub::db::begin(&pool).await.unwrap();
+    within("lock journal cursors", async {
+        sqlx::query("lock table journal_cursors in access exclusive mode")
+            .execute(&mut *lock)
+            .await
+            .unwrap();
+    })
+    .await;
+    let locker_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    peer.release_held();
+
+    within("cursor waiter", async {
+        loop {
+            let waiter: Option<i32> = sqlx::query_scalar(
+                "select pid from pg_stat_activity
+                  where datname = current_database()
+                    and wait_event_type = 'Lock'
+                    and $1 = any(pg_blocking_pids(pid))
+                    and query like '%from journal_cursors%'
+                  order by pid limit 1",
+            )
+            .bind(locker_pid)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            if waiter.is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+
+    // Фиксация переводит курсор в 4 и одновременно ставит остановку: ни старое,
+    // ни новое состояние не является валидным доказательством.
+    sqlx::query(
+        "update journal_cursors set committed_seq=4
+          where machine_id=$1 and journal_id=$2",
+    )
+    .bind(machine.machine_id)
+    .bind(journal)
+    .execute(&mut *lock)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into journal_stops(journal_id, machine_id, kind, seq, reason)
+         values($1, $2, 'cj', 5, 'mixed_snapshot')",
+    )
+    .bind(journal)
+    .bind(machine.machine_id)
+    .execute(&mut *lock)
+    .await
+    .unwrap();
+    lock.commit().await.unwrap();
+
+    let outcome = within("mixed snapshot check", check)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!outcome.ready);
+    assert!(outcome.token.is_none());
+    assert_eq!(
+        outcome.blockers,
+        vec![QuietBlocker::JournalNotCommitted {
+            machine_id: machine.machine_id,
+            local: 4,
+            committed: Some(3),
+        }]
+    );
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
 }
