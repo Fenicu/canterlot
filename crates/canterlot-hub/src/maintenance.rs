@@ -429,7 +429,7 @@ async fn staging_resolved(conn: &mut PgConnection, row: &AttemptRow) -> Result<b
            from commands where id=$1",
     )
     .bind(command_id)
-    .fetch_optional(conn)
+    .fetch_optional(&mut *conn)
     .await?;
     let Some((kind, machine_id, dispatch_attempt, delivery_state, job_id, attempt, target)) = live
     else {
@@ -453,7 +453,7 @@ async fn staging_resolved(conn: &mut PgConnection, row: &AttemptRow) -> Result<b
     )
     .bind(row.job_id.to_string())
     .bind(row.attempt)
-    .fetch_one(conn)
+    .fetch_one(&mut *conn)
     .await?;
     Ok(!started)
 }
@@ -487,15 +487,21 @@ async fn build_view(
         let current_same_attempt = current
             .as_ref()
             .is_some_and(|(attempt, _)| *attempt == row.attempt);
-        let terminal_safe = current.as_ref().is_some_and(|(attempt, state)| {
+        let safe_terminal = current.as_ref().is_some_and(|(attempt, state)| {
             *attempt == row.attempt
                 && State::parse(state)
                     .is_some_and(|state| state.is_terminal() && state != State::Lost)
         });
+        let staged_parked = current_same_attempt
+            && current.as_ref().is_some_and(|(_, state)| {
+                state == "queued"
+                    || State::parse(state)
+                        .is_some_and(|state| state.is_terminal() && state != State::Lost)
+            });
         let issue = AttemptKind::parse(&row.issue_kind);
         let resolved = if row.job_state_snapshot == "staging" {
-            if current_same_attempt {
-                staging_resolved(conn, &row).await?
+            if staged_parked {
+                staging_resolved(&mut *conn, &row).await?
             } else {
                 false
             }
@@ -504,7 +510,7 @@ async fn build_view(
             // терминальным состоянием строки задачи.
             false
         } else {
-            terminal_safe
+            safe_terminal
         };
         attempts.push(MaintenanceAttempt {
             job_id: row.job_id,

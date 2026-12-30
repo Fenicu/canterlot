@@ -6,18 +6,18 @@
 //!
 //! Порядок блокировок (общий с расстановкой и отменой, см. `inplace_jobs`):
 //!
-//! 1. замки машин несущей и её раннеров (`lock_machine`, по возрастанию идентификатора);
+//! 1. замки машин несущей и её раннеров (`lock_machine`, по возрастанию идентификатора) —
+//!    их берут автоматический выбор и окно-замена до бюджета и слота;
 //! 2. строка `cloud_budget` (`for update`), затем замок слота «карточка или окно»
 //!    (`lock_card_slot`);
 //! 3. строки задач: расстановка и отмена берут их `for update`, создание окна — `for share`
 //!    только у ждущих задач облачного спроса;
 //! 4. счётчик событий.
 //!
-//! Создание окна не берёт замков машин и не пишет событий, поэтому в цикл не входит. Ни один
-//! путь не берёт строки ждущих задач раньше строки бюджета или слота карточки: замена
-//! прерванного окна держит строки задач в `retry_pending`, а спрос читает только
-//! `waiting_runner`, и эти строки он не ждёт. Расстановка, отмена ждущей задачи, подача и
-//! перерасстановка по сроку берут замки машин несущей раньше строк (`place::lock_candidates`).
+//! Автоматическое создание и замена не ждут машину под замком бюджета или задач: машинный
+//! допуск берётся первым, затем под ним перепроверяется запрет обслуживания и спрос. Ручное
+//! создание карточки спрос не читает, машин не ждёт и машинных замков не берёт. Ни один
+//! путь не берёт строки ждущих задач раньше строки бюджета или слота карточки.
 
 use std::{
     collections::HashMap,
@@ -528,6 +528,15 @@ pub async fn create_detailed_in_tx(
     if !carrier {
         return Err(CreateRefusal::CarrierUnavailable);
     }
+    // Автоматический выбор и замена — части допуска несущей: машинные замки берутся до
+    // бюджета и слота карточки, иначе ожидание машины под замком бюджета переворачивает
+    // общий порядок блокировок. Ручное создание карточки спрос не читает и машин не ждёт.
+    let needs_admission = request.replaces_window_id.is_some()
+        || (auto.is_some() && request.trigger == Trigger::Auto);
+    if needs_admission {
+        let _ =
+            crate::inplace_jobs::place::lock_candidates(conn, config.carrier_machine_id).await?;
+    }
     let (budget, block, auto_mode): (i64, Option<String>, bool) = sqlx::query_as(
         "select monthly_budget_kopecks, provider_block_code, auto_mode from cloud_budget
          where singleton for update",
@@ -555,6 +564,12 @@ pub async fn create_detailed_in_tx(
     // что проверяется здесь, — автоматический режим не выключили между прерыванием и концом.
     let replacement = request.replaces_window_id.is_some();
     if replacement {
+        if crate::maintenance::active_block_in_tx(conn, config.carrier_machine_id)
+            .await?
+            .is_some()
+        {
+            return Err(CreateRefusal::AutoConditionsChanged);
+        }
         if request.trigger == Trigger::Auto && !auto_mode {
             return Err(CreateRefusal::AutoConditionsChanged);
         }
@@ -1140,6 +1155,15 @@ pub async fn on_preempted_cleanup_done_in_tx(
         .min(MAX_HARD_CAP_MINUTES);
     if minutes == 0 {
         enqueue_replacement_skipped(conn, window, "no_time").await?;
+        return Ok(());
+    }
+    // Снос и освобождение ждущих повтора уже выполнены; при активном запрете новое
+    // резервирование окна-замены откладывается, не мешая очистке и ручной работе.
+    if crate::maintenance::active_block_in_tx(conn, config.carrier_machine_id)
+        .await?
+        .is_some()
+    {
+        enqueue_replacement_skipped(conn, window, "maintenance").await?;
         return Ok(());
     }
     let trigger = match window.trigger.as_str() {

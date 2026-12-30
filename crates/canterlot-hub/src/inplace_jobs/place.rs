@@ -371,9 +371,6 @@ async fn demand_for(
     now: DateTime<Utc>,
     lock: bool,
 ) -> Result<crate::cloud::budget::CloudDemand, sqlx::Error> {
-    if lock {
-        lock_machine(conn, carrier).await?;
-    }
     if crate::maintenance::active_block_in_tx(conn, carrier)
         .await?
         .is_some()
