@@ -391,6 +391,23 @@ fn pending_request(value: &Value) -> Uuid {
     uuid(&value["request_id"])
 }
 
+async fn fill_release_history(pool: &PgPool, owner: Uuid, release_id: Uuid, from: i64, to: i64) {
+    for seq in from..=to {
+        sqlx::query(
+            "insert into release_history
+             (release_id,seq,owner_id,memory_domain,project_id,kind,revision,state,actor_kind,payload)
+             values($1,$2,$3,'work',null,'stage_changed',1,'draft','agent',$4)",
+        )
+        .bind(release_id)
+        .bind(seq)
+        .bind(owner)
+        .bind(json!({"n": seq}))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn manual_release_lifecycle_owner_decisions_replay_and_reload() {
     let pool = canterlot_hub::testkit::db().await;
@@ -1689,6 +1706,51 @@ async fn trusted_publication_is_bound_and_manual_claim_cannot_verify() {
     assert_eq!(history[0]["actor"], "system");
     assert_eq!(history[0]["payload"]["verified"], true);
 
+    let trusted_same = fx
+        .ok(
+            "release.stage",
+            json!({
+                "idempotency_key": "trusted-noop-same",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "published",
+                "build_id": "build-trusted"
+            }),
+        )
+        .await;
+    assert_eq!(trusted_same, published);
+    assert_eq!(trusted_same["publication"]["source"], "trusted");
+    assert_eq!(
+        fx.call(
+            "release.stage",
+            json!({
+                "idempotency_key": "trusted-noop-other",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "published",
+                "build_id": "build-other"
+            }),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ToolErrorCode::ReleaseConflict
+    );
+    assert_eq!(
+        fx.call(
+            "release.stage",
+            json!({
+                "idempotency_key": "trusted-noop-missing",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "published"
+            }),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ToolErrorCode::InvalidArguments
+    );
     let another = PublicationIdentity {
         build_id: "build-other".into(),
         ..identity
@@ -1836,6 +1898,410 @@ async fn task_edit_and_first_publication_serialize_under_journal_lock() {
     assert_eq!(still["publication"], Value::Null);
     let history = fx.history(fx.conversation, &release, Some(1)).await;
     assert_ne!(history[0]["kind"], "published");
+}
+
+#[tokio::test]
+async fn replay_requires_current_release_visibility() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let project = Uuid::now_v7();
+    fx.bind(fx.conversation, project, Uuid::now_v7()).await;
+    let mut create = manual("vis-create", "1.0");
+    create["project_id"] = json!(project);
+    let created = fx.ok("release.create", create).await;
+    let base = created["revision"].as_i64().unwrap();
+    let edit = json!({
+        "idempotency_key": "vis-edit",
+        "release_id": created["id"],
+        "base_revision": base,
+        "version": "1.1"
+    });
+    let edited = fx.ok("release.update", edit.clone()).await;
+    assert_eq!(edited["revision"], 2);
+    assert_eq!(
+        fx.call(
+            "release.update",
+            json!({
+                "idempotency_key": "vis-edit",
+                "release_id": created["id"],
+                "base_revision": 2,
+                "version": "other"
+            }),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ToolErrorCode::ReleaseConflict
+    );
+    let evidence = json!({
+        "idempotency_key": "vis-evidence",
+        "release_id": created["id"],
+        "base_revision": 2,
+        "kind": "readiness",
+        "member_position": 0,
+        "note": "Проверено"
+    });
+    let recorded = fx.ok("release.evidence", evidence.clone()).await;
+    assert_eq!(recorded["evidence"]["source"], "manual");
+    let freeze = json!({
+        "idempotency_key": "vis-freeze",
+        "release_id": created["id"],
+        "base_revision": 2,
+        "stage": "agreed"
+    });
+    let pending = fx.ok("release.stage", freeze.clone()).await;
+    assert_eq!(pending["status"], "pending_approval");
+
+    let mut create_replay = manual("vis-create", "1.0");
+    create_replay["project_id"] = json!(project);
+    releases::revoke(&fx.pool, fx.owner, fx.conversation, project)
+        .await
+        .unwrap();
+    for (tool, args) in [
+        ("release.create", create_replay),
+        ("release.update", edit),
+        ("release.evidence", evidence),
+        ("release.stage", freeze),
+    ] {
+        assert_eq!(
+            fx.call(tool, args).await.unwrap_err().code,
+            ToolErrorCode::ReleaseNotFound,
+            "{tool}: cached result must not be returned without current visibility"
+        );
+    }
+}
+
+#[tokio::test]
+async fn history_finalization_boundary_keeps_decisions_and_membership() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let project = Uuid::now_v7();
+    let repository = Uuid::now_v7();
+    fx.bind(fx.conversation, project, repository).await;
+    let task = fx.add_task(fx.conversation, "Работа").await;
+    let release = fx
+        .ok(
+            "release.create",
+            linked(project, &task, "boundary", "Обещание"),
+        )
+        .await;
+    let release_id = uuid(&release["id"]);
+    // 199 записей: предложение занимает 200-й слот, решение — ограниченный запас.
+    fill_release_history(&fx.pool, fx.owner, release_id, 2, 199).await;
+    let pending = fx
+        .ok(
+            "release.stage",
+            json!({
+                "idempotency_key": "boundary-freeze",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "agreed"
+            }),
+        )
+        .await;
+    let request = pending_request(&pending);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select max(seq) from release_history where release_id=$1")
+            .bind(release_id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap(),
+        200
+    );
+    let allowed = fx
+        .decide(fx.conversation, request, "boundary-allow", true)
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{:?}", allowed.body);
+    fx.run_job(fx.conversation, request).await;
+    let agreed = fx
+        .ok("release.get", json!({"release_id":release["id"]}))
+        .await;
+    assert_eq!(agreed["state"], "agreed");
+    assert_eq!(agreed["revision"], 1);
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "select kind from release_history where release_id=$1 order by seq desc limit 1",
+        )
+        .bind(release_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap(),
+        "frozen"
+    );
+    let cancelled = fx
+        .ok(
+            "release.stage",
+            json!({
+                "idempotency_key": "boundary-cancel",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "cancelled"
+            }),
+        )
+        .await;
+    assert_eq!(cancelled["state"], "cancelled");
+    let controlling: i64 = sqlx::query_scalar(
+        "select count(*) from release_members where release_id=$1 and controlling",
+    )
+    .bind(release_id)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(controlling, 0);
+    let advanced: i64 =
+        sqlx::query_scalar("select max(seq) from release_history where release_id=$1")
+            .bind(release_id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(advanced, 202);
+    assert!(advanced <= 204, "finalization history must stay bounded");
+    let freed = fx
+        .ok(
+            "release.create",
+            linked(project, &task, "boundary-freed", "Освобождён"),
+        )
+        .await;
+    assert_eq!(freed["tasks"][0]["task_id"], task["id"]);
+
+    // Отказ на 200-м слоте тоже получает запись истории.
+    let refused = fx
+        .ok("release.create", manual("boundary-refuse", "2.0"))
+        .await;
+    let refused_id = uuid(&refused["id"]);
+    fill_release_history(&fx.pool, fx.owner, refused_id, 2, 199).await;
+    let pending = fx
+        .ok(
+            "release.stage",
+            json!({
+                "idempotency_key": "refuse-freeze",
+                "release_id": refused["id"],
+                "base_revision": 1,
+                "stage": "agreed"
+            }),
+        )
+        .await;
+    let request = pending_request(&pending);
+    let denied = fx
+        .decide(fx.conversation, request, "boundary-deny", false)
+        .await;
+    assert_eq!(denied.status, StatusCode::OK, "{:?}", denied.body);
+    fx.run_job(fx.conversation, request).await;
+    let state: String = sqlx::query_scalar("select state from requests where id=$1")
+        .bind(request)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "declined");
+    assert_eq!(
+        sqlx::query_scalar::<_, String>(
+            "select kind from release_history where release_id=$1 order by seq desc limit 1",
+        )
+        .bind(refused_id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap(),
+        "change_refused"
+    );
+
+    // Закрытие на полном 200-м журнале тоже финализируется одной записью.
+    let closed_release = fx
+        .ok("release.create", manual("boundary-close", "3.0"))
+        .await;
+    let closed_id = uuid(&closed_release["id"]);
+    fill_release_history(&fx.pool, fx.owner, closed_id, 2, 200).await;
+    sqlx::query(
+        "update releases set state='published', agreed_revision=1, published_build_id='build-boundary'
+         where id=$1",
+    )
+    .bind(closed_id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let closed = fx
+        .ok(
+            "release.stage",
+            json!({
+                "idempotency_key": "boundary-close-stage",
+                "release_id": closed_release["id"],
+                "base_revision": 1,
+                "stage": "closed"
+            }),
+        )
+        .await;
+    assert_eq!(closed["state"], "closed");
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select max(seq) from release_history where release_id=$1")
+            .bind(closed_id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap(),
+        201
+    );
+}
+
+#[tokio::test]
+async fn reorder_diff_shows_positions_and_matches_duplicates() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let mut create = manual("reorder", "1.0");
+    create["tasks"] = json!([
+        {"title":"A", "acceptance":"a1"},
+        {"title":"B", "acceptance":"b2"},
+        {"title":"D", "acceptance":"x"},
+        {"title":"D", "acceptance":"y"}
+    ]);
+    let release = fx.ok("release.create", create).await;
+    let agreed = fx.freeze(fx.conversation, &release).await;
+    assert_eq!(agreed["state"], "agreed");
+    fx.ok(
+        "release.evidence",
+        json!({
+            "idempotency_key": "reorder-evidence",
+            "release_id": release["id"],
+            "base_revision": 1,
+            "kind": "readiness",
+            "member_position": 0,
+            "note": "Старое свидетельство"
+        }),
+    )
+    .await;
+    let proposed = fx
+        .ok(
+            "release.update",
+            json!({
+                "idempotency_key": "reorder-propose",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "tasks": [
+                    {"title":"D", "acceptance":"y"},
+                    {"title":"D", "acceptance":"x"},
+                    {"title":"B", "acceptance":"b2"},
+                    {"title":"A", "acceptance":"a1"}
+                ]
+            }),
+        )
+        .await;
+    let request = pending_request(&proposed);
+    let payload: Value = sqlx::query_scalar("select request_payload from requests where id=$1")
+        .bind(request)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    let changes = payload["diff"]["tasks"].as_array().unwrap();
+    assert_eq!(changes.len(), 4);
+    let check = |title: &str, acceptance: &str, before: i64, after: i64| {
+        let found = changes
+            .iter()
+            .find(|change| {
+                change["change"] == "moved"
+                    && change["after"]["title"] == title
+                    && change["after"]["acceptance"] == acceptance
+            })
+            .unwrap_or_else(|| panic!("missing moved {title}/{acceptance}: {changes:?}"));
+        assert_eq!(found["before_position"], before);
+        assert_eq!(found["after_position"], after);
+    };
+    check("D", "y", 3, 0);
+    check("D", "x", 2, 1);
+    check("B", "b2", 1, 2);
+    check("A", "a1", 0, 3);
+    let allowed = fx
+        .decide(fx.conversation, request, "reorder-allow", true)
+        .await;
+    assert_eq!(allowed.status, StatusCode::OK, "{:?}", allowed.body);
+    fx.run_job(fx.conversation, request).await;
+    let reordered = fx
+        .ok("release.get", json!({"release_id":release["id"]}))
+        .await;
+    assert_eq!(reordered["revision"], 2);
+    assert_eq!(reordered["state"], "agreed");
+    assert_eq!(reordered["tasks"][0]["title"], "D");
+    assert_eq!(reordered["tasks"][0]["acceptance"], "y");
+    let readiness = fx
+        .ok("release.readiness", json!({"release_id":release["id"]}))
+        .await;
+    assert_eq!(readiness["ready"], false);
+    assert_eq!(readiness["reasons"][0]["code"], "manual_evidence_missing");
+    assert_eq!(readiness["members"][0]["position"], 0);
+}
+
+#[tokio::test]
+async fn published_noop_requires_exact_build_and_keeps_history() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let release = fx
+        .ok("release.create", manual("published-noop", "1.0"))
+        .await;
+    let ready = fx.goto_ready(fx.conversation, &release).await;
+    let published = fx
+        .publish_manual(fx.conversation, &ready, "build-one")
+        .await;
+    assert_eq!(published["state"], "published");
+    let before = fx
+        .ok("release.get", json!({"release_id":release["id"]}))
+        .await;
+    assert_eq!(before["publication"]["source"], "manual");
+    assert_eq!(before["publication"]["verified"], false);
+    assert_eq!(
+        fx.call(
+            "release.stage",
+            json!({
+                "idempotency_key": "noop-missing",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "published"
+            }),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ToolErrorCode::InvalidArguments
+    );
+    assert_eq!(
+        fx.call(
+            "release.stage",
+            json!({
+                "idempotency_key": "noop-other",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "published",
+                "build_id": "build-other"
+            }),
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ToolErrorCode::ReleaseConflict
+    );
+    assert_eq!(
+        fx.ok("release.get", json!({"release_id":release["id"]}))
+            .await,
+        before
+    );
+    let same = fx
+        .ok(
+            "release.stage",
+            json!({
+                "idempotency_key": "noop-same",
+                "release_id": release["id"],
+                "base_revision": 1,
+                "stage": "published",
+                "build_id": "build-one"
+            }),
+        )
+        .await;
+    assert_eq!(same, before);
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select max(seq) from release_history where release_id=$1")
+            .bind(uuid(&release["id"]))
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap(),
+        before["history"].as_array().unwrap().last().unwrap()["seq"]
+            .as_i64()
+            .unwrap()
+    );
 }
 
 #[tokio::test]

@@ -1,5 +1,5 @@
 // Карточка решения владельца по обещанию выпуска: точная цель, версия, состав,
-// критерии и разница «было → стало» без догадок по тексту чата.
+// критерии и разница «было → стало» с позициями без догадок по тексту чата.
 
 export type ReleaseDiffMark = 'added' | 'removed' | 'changed' | 'context' | 'warning';
 
@@ -9,16 +9,16 @@ export interface ReleaseDiffLine {
 }
 
 export interface ReleaseMember {
-  title?: string;
-  acceptance?: string | null;
-  task_id?: string | null;
-  revision?: number | null;
+  title: string;
+  acceptance: string | null;
+  task_id: string | null;
+  revision: number | null;
 }
 
 export interface ReleasePromise {
-  version?: string;
-  goal?: string;
-  tasks?: ReleaseMember[];
+  version: string;
+  goal: string;
+  tasks: ReleaseMember[];
 }
 
 /** Полезная нагрузка карточки `release_change`: так её кладёт хаб (snake_case). */
@@ -42,6 +42,9 @@ export interface ReleaseChangeView {
   after: ReleasePromise | null;
   lines: ReleaseDiffLine[];
   unchanged: number;
+  /** Можно ли показать точное обещание целиком: иначе подтверждение недоступно. */
+  complete: boolean;
+  problem: string;
 }
 
 export type ReleaseOutcomeTone = 'done' | 'warning' | 'danger' | 'quiet';
@@ -53,35 +56,60 @@ export interface ReleaseOutcome {
 }
 
 function record(value: unknown): Record<string, unknown> {
-  return value && typeof value === 'object' ? (value as Record<string, unknown>) : {};
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : {};
 }
 
 function text(value: unknown): string {
   return typeof value === 'string' ? value : '';
 }
 
-function memberOf(raw: unknown): ReleaseMember {
+function memberOf(raw: unknown): ReleaseMember | null {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const item = record(raw);
+  if (typeof item.title !== 'string' || !item.title.trim()) return null;
+  if (item.acceptance !== undefined && item.acceptance !== null && typeof item.acceptance !== 'string') {
+    return null;
+  }
+  if (item.task_id !== undefined && item.task_id !== null && typeof item.task_id !== 'string') {
+    return null;
+  }
+  if (
+    item.revision !== undefined &&
+    item.revision !== null &&
+    (typeof item.revision !== 'number' || !Number.isFinite(item.revision) || item.revision < 1)
+  ) {
+    return null;
+  }
+  const taskId = typeof item.task_id === 'string' && item.task_id ? item.task_id : null;
+  const revision = typeof item.revision === 'number' ? item.revision : null;
+  if ((taskId === null) !== (revision === null)) return null;
   return {
-    title: text(item.title),
+    title: item.title,
     acceptance: typeof item.acceptance === 'string' ? item.acceptance : null,
-    task_id: typeof item.task_id === 'string' && item.task_id ? item.task_id : null,
-    revision: typeof item.revision === 'number' ? item.revision : null
+    task_id: taskId,
+    revision
   };
 }
 
 function promiseOf(raw: unknown): ReleasePromise | null {
-  if (!raw || typeof raw !== 'object') return null;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const item = record(raw);
-  return {
-    version: text(item.version),
-    goal: text(item.goal),
-    tasks: Array.isArray(item.tasks) ? item.tasks.map(memberOf) : []
-  };
+  if (typeof item.version !== 'string' || !item.version.trim()) return null;
+  if (typeof item.goal !== 'string' || !item.goal.trim()) return null;
+  if (!Array.isArray(item.tasks)) return null;
+  const tasks: ReleaseMember[] = [];
+  for (const rawMember of item.tasks) {
+    const member = memberOf(rawMember);
+    if (!member) return null;
+    tasks.push(member);
+  }
+  return { version: item.version, goal: item.goal, tasks };
 }
 
 function memberText(member: ReleaseMember): string {
-  const parts = [member.title ?? ''];
+  const parts = [member.title];
   if (member.acceptance) parts.push(`критерий: ${member.acceptance}`);
   if (member.task_id) {
     parts.push(`задача ${member.task_id}${member.revision ? `@${member.revision}` : ''}`);
@@ -92,75 +120,97 @@ function memberText(member: ReleaseMember): string {
 }
 
 function memberKey(member: ReleaseMember): string {
-  return member.task_id ? `task:${member.task_id}` : `manual:${member.title ?? ''}`;
+  return member.task_id ? `task:${member.task_id}` : `manual:${member.title}`;
 }
 
 function sameMember(a: ReleaseMember, b: ReleaseMember): boolean {
   return (
-    (a.title ?? '') === (b.title ?? '') &&
+    a.title === b.title &&
     (a.acceptance ?? '') === (b.acceptance ?? '') &&
     (a.task_id ?? '') === (b.task_id ?? '') &&
     (a.revision ?? null) === (b.revision ?? null)
   );
 }
 
-function taskLines(before: ReleaseMember[], after: ReleaseMember[]): { lines: ReleaseDiffLine[]; unchanged: number } {
+function taskLines(
+  before: ReleaseMember[],
+  after: ReleaseMember[]
+): { lines: ReleaseDiffLine[]; unchanged: number } {
   const lines: ReleaseDiffLine[] = [];
   let unchanged = 0;
   const used = new Set<number>();
-  for (const next of after) {
+  for (let afterIndex = 0; afterIndex < after.length; afterIndex += 1) {
+    const next = after[afterIndex]!;
     const key = memberKey(next);
-    let index = before.findIndex((old, position) => !used.has(position) && memberKey(old) === key);
-    if (index < 0 && next.task_id) {
-      index = before.findIndex((old, position) => !used.has(position) && old.task_id === next.task_id);
+    let index = before.findIndex(
+      (old, position) => !used.has(position) && memberKey(old) === key && sameMember(old, next)
+    );
+    if (index < 0) {
+      index = before.findIndex((old, position) => !used.has(position) && memberKey(old) === key);
     }
     if (index < 0) {
-      lines.push({ mark: 'added', text: `+ ${memberText(next)}` });
+      lines.push({
+        mark: 'added',
+        text: `+ Позиция ${afterIndex + 1} · ${memberText(next)}`
+      });
       continue;
     }
     used.add(index);
     const previous = before[index]!;
     if (sameMember(previous, next)) {
-      unchanged += 1;
+      if (index !== afterIndex) {
+        lines.push({
+          mark: 'changed',
+          text: `Позиция ${index + 1} → ${afterIndex + 1} · ${memberText(next)}`
+        });
+      } else {
+        unchanged += 1;
+      }
     } else {
       lines.push({
         mark: 'changed',
-        text: `Было: ${memberText(previous)}\nСтало: ${memberText(next)}`
+        text: `Позиция ${index + 1} → ${afterIndex + 1}\nБыло: ${memberText(previous)}\nСтало: ${memberText(next)}`
       });
     }
   }
   before.forEach((previous, index) => {
     if (!used.has(index)) {
-      lines.push({ mark: 'removed', text: `− ${memberText(previous)}` });
+      lines.push({
+        mark: 'removed',
+        text: `− Позиция ${index + 1} · ${memberText(previous)}`
+      });
     }
   });
   return { lines, unchanged };
 }
 
-function diffLines(before: ReleasePromise | null, after: ReleasePromise): { lines: ReleaseDiffLine[]; unchanged: number } {
+function diffLines(
+  before: ReleasePromise | null,
+  after: ReleasePromise
+): { lines: ReleaseDiffLine[]; unchanged: number } {
   if (!before) {
     const lines: ReleaseDiffLine[] = [
-      { mark: 'added', text: `Версия: ${after.version ?? ''}` },
-      { mark: 'added', text: `Цель: ${after.goal ?? ''}` }
+      { mark: 'added', text: `Версия: ${after.version}` },
+      { mark: 'added', text: `Цель: ${after.goal}` }
     ];
-    for (const member of after.tasks ?? []) {
-      lines.push({ mark: 'added', text: `+ ${memberText(member)}` });
-    }
+    after.tasks.forEach((member, index) => {
+      lines.push({ mark: 'added', text: `+ Позиция ${index + 1} · ${memberText(member)}` });
+    });
     return { lines, unchanged: 0 };
   }
   const lines: ReleaseDiffLine[] = [];
   let unchanged = 0;
-  if ((before.version ?? '') !== (after.version ?? '')) {
-    lines.push({ mark: 'changed', text: `Версия: ${before.version ?? ''} → ${after.version ?? ''}` });
+  if (before.version !== after.version) {
+    lines.push({ mark: 'changed', text: `Версия: ${before.version} → ${after.version}` });
   } else {
     unchanged += 1;
   }
-  if ((before.goal ?? '') !== (after.goal ?? '')) {
-    lines.push({ mark: 'changed', text: `Цель: ${before.goal ?? ''} → ${after.goal ?? ''}` });
+  if (before.goal !== after.goal) {
+    lines.push({ mark: 'changed', text: `Цель: ${before.goal} → ${after.goal}` });
   } else {
     unchanged += 1;
   }
-  const tasks = taskLines(before.tasks ?? [], after.tasks ?? []);
+  const tasks = taskLines(before.tasks, after.tasks);
   lines.push(...tasks.lines);
   unchanged += tasks.unchanged;
   return { lines, unchanged };
@@ -168,20 +218,42 @@ function diffLines(before: ReleasePromise | null, after: ReleasePromise): { line
 
 export function releaseChangeView(payload: unknown): ReleaseChangeView {
   const raw = record(payload) as ReleaseCardPayload;
-  const operation = raw.operation === 'freeze' ? 'freeze' : raw.operation === 'change' ? 'change' : 'unknown';
-  const before = promiseOf(raw.before);
+  const operation =
+    raw.operation === 'freeze' ? 'freeze' : raw.operation === 'change' ? 'change' : 'unknown';
   const after = promiseOf(raw.after);
-  const diff = after ? diffLines(before, after) : { lines: [], unchanged: 0 };
+  const before = raw.before === null || raw.before === undefined ? null : promiseOf(raw.before);
+  let complete = false;
+  let problem = '';
+  if (operation === 'unknown') {
+    problem = 'Неизвестный вид решения по выпуску.';
+  } else if (!after) {
+    problem = 'В карточке не удалось разобрать новое обещание выпуска.';
+  } else if (operation === 'change' && !before) {
+    problem = 'В карточке не удалось разобрать прежнее обещание выпуска.';
+  } else if (operation === 'freeze' && before) {
+    problem = 'Карточка фиксации содержит лишнее прежнее обещание.';
+  } else {
+    complete = true;
+  }
+  const shownBefore = complete ? before : null;
+  const shownAfter = complete ? after : null;
+  const diff =
+    complete && shownAfter
+      ? diffLines(shownBefore, shownAfter)
+      : { lines: [], unchanged: 0 };
   return {
     operation,
-    title: operation === 'freeze' ? 'Зафиксировать выпуск' : operation === 'change' ? 'Изменить выпуск' : 'Выпуск',
-    version: after?.version ?? '',
+    title:
+      operation === 'freeze' ? 'Зафиксировать выпуск' : operation === 'change' ? 'Изменить выпуск' : 'Выпуск',
+    version: shownAfter?.version ?? '',
     baseRevision: typeof raw.base_revision === 'number' ? raw.base_revision : null,
     reason: text(raw.reason).trim(),
-    before,
-    after,
+    before: shownBefore,
+    after: shownAfter,
     lines: diff.lines,
-    unchanged: diff.unchanged
+    unchanged: diff.unchanged,
+    complete,
+    problem
   };
 }
 

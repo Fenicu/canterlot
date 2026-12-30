@@ -16,6 +16,7 @@
   const view = $derived(releaseChangeView(request.payload));
   const outcome = $derived(releaseOutcome(request.closedReason));
   const isDisabled = $derived(disabled || request.state !== 'open');
+  const canApprove = $derived(!isDisabled && view.complete);
   const isTerminal = $derived(
     request.state === 'applied' ||
       request.state === 'closed' ||
@@ -33,7 +34,7 @@
   }
 
   async function handleAllow() {
-    if (isDisabled) return;
+    if (!canApprove) return;
     await onDecision({ kind: 'permission', behavior: 'allow' });
   }
 
@@ -56,6 +57,12 @@
   {#if view.reason}
     <p class="meta">Причина</p>
     <p class="reason">{view.reason}</p>
+  {/if}
+
+  {#if !view.complete}
+    <p class="warning" role="alert" data-release-incomplete>
+      {view.problem} Подтвердить обещание нельзя; отклонить решение можно.
+    </p>
   {/if}
 
   {#if view.after}
@@ -111,7 +118,7 @@
       type="button"
       class="btn btn-allow"
       data-action="allow"
-      use:disableIf={isDisabled}
+      use:disableIf={!canApprove}
       onclick={handleAllow}
     >
       {view.operation === 'freeze' ? 'Зафиксировать' : 'Разрешить'}
@@ -156,6 +163,15 @@
     font-size: var(--fs-body);
     white-space: pre-wrap;
     overflow-wrap: anywhere;
+  }
+
+  .warning {
+    margin: var(--s0);
+    padding: var(--s2) var(--s3);
+    border-radius: var(--radius-sm);
+    background: var(--warning-soft);
+    color: var(--text);
+    font-size: var(--fs-meta);
   }
 
   .promise {

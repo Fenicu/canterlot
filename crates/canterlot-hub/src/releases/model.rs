@@ -14,6 +14,8 @@ use crate::session_tools::{ToolError, ToolErrorCode};
 pub const MAX_MEMBERS: usize = 100;
 pub const MAX_PROMISE_BYTES: usize = 32768;
 pub const MAX_HISTORY: i64 = 200;
+/// Ограниченный запас для финализации решений и терминальных переходов.
+pub const MAX_FINAL_HISTORY: i64 = MAX_HISTORY + 4;
 pub const MAX_HISTORY_LIMIT: i64 = 50;
 pub const DEFAULT_HISTORY_LIMIT: i64 = 20;
 pub const MAX_HISTORY_BYTES: usize = 32768;
@@ -273,34 +275,68 @@ pub fn sha256_hex(data: &[u8]) -> String {
         .collect()
 }
 
+fn same_member(left: &MemberSnapshot, right: &MemberSnapshot) -> bool {
+    left.title == right.title
+        && left.acceptance == right.acceptance
+        && left.task_id == right.task_id
+        && left.revision == right.revision
+}
+
 fn task_changes(before: &[MemberSnapshot], after: &[MemberSnapshot]) -> Vec<Value> {
     let mut used = vec![false; before.len()];
     let mut changes = Vec::new();
-    for new in after {
-        let found = before.iter().enumerate().position(|(index, old)| {
-            if used[index] {
-                return false;
-            }
-            match (old.task_id, new.task_id) {
-                (Some(left), Some(right)) => left == right,
-                (None, None) => old.title == new.title,
-                _ => false,
-            }
+    for (after_position, new) in after.iter().enumerate() {
+        let key_matches = |old: &MemberSnapshot| match (old.task_id, new.task_id) {
+            (Some(left), Some(right)) => left == right,
+            (None, None) => old.title == new.title,
+            _ => false,
+        };
+        let exact = before
+            .iter()
+            .enumerate()
+            .position(|(index, old)| !used[index] && key_matches(old) && same_member(old, new));
+        let found = exact.or_else(|| {
+            before
+                .iter()
+                .enumerate()
+                .position(|(index, old)| !used[index] && key_matches(old))
         });
         match found {
             Some(index) => {
                 used[index] = true;
                 let old = &before[index];
-                if old != new {
-                    changes.push(json!({"change":"changed", "before":old, "after":new}));
+                if !same_member(old, new) {
+                    changes.push(json!({
+                        "change": "changed",
+                        "before": old,
+                        "after": new,
+                        "before_position": index,
+                        "after_position": after_position,
+                    }));
+                } else if index != after_position {
+                    changes.push(json!({
+                        "change": "moved",
+                        "before": old,
+                        "after": new,
+                        "before_position": index,
+                        "after_position": after_position,
+                    }));
                 }
             }
-            None => changes.push(json!({"change":"added", "after":new})),
+            None => changes.push(json!({
+                "change": "added",
+                "after": new,
+                "after_position": after_position,
+            })),
         }
     }
     for (index, old) in before.iter().enumerate() {
         if !used[index] {
-            changes.push(json!({"change":"removed", "before":old}));
+            changes.push(json!({
+                "change": "removed",
+                "before": old,
+                "before_position": index,
+            }));
         }
     }
     changes

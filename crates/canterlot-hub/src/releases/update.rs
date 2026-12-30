@@ -15,8 +15,8 @@ use super::store::{
     self, EvidenceRow, ReleaseRow, append_history, check_origins, close_open_release_requests,
     close_request_in_tx, compute_readiness, ensure_origins, key_hash, latest_publication,
     load_members, load_release, load_release_owned, lock_journal, lock_tasks_owned_board,
-    open_release_request, replace_members, require_history, save_revision, snapshot_from,
-    store_command, view_detail_locked,
+    open_release_request, replace_members, require_final_history, require_history, save_revision,
+    snapshot_from, store_command, view_detail_locked,
 };
 use crate::crunch::JobOutcome;
 use crate::delivery::SubmitError;
@@ -93,6 +93,7 @@ pub(crate) async fn update(
     let hash = store::intent_hash("release.update", &intent)?;
     let mut tx = crate::db::begin(&ctx.pool).await?;
     let scope = authority::scope(&mut tx, caller, true).await?;
+    load_release(&mut tx, caller, &scope, args.release_id, false).await?;
     if let Some(result) = store::lookup_command(&mut tx, caller, &scope, &key, &hash, false).await?
     {
         tx.commit().await?;
@@ -324,6 +325,7 @@ pub(crate) async fn stage(
     let hash = store::intent_hash("release.stage", &intent)?;
     let mut tx = crate::db::begin(&ctx.pool).await?;
     let scope = authority::scope(&mut tx, caller, true).await?;
+    load_release(&mut tx, caller, &scope, args.release_id, false).await?;
     if let Some(result) = store::lookup_command(&mut tx, caller, &scope, &key, &hash, false).await?
     {
         tx.commit().await?;
@@ -336,6 +338,16 @@ pub(crate) async fn stage(
     }
     let current = store::release_state(&release)?;
     if current == target {
+        if target == ReleaseState::Published {
+            let Some(build_id) = build_id.as_deref() else {
+                return Err(invalid("build_id is required to publish"));
+            };
+            if release.published_build_id.as_deref() != Some(build_id) {
+                return Err(conflict(
+                    "Release is already published with another build id",
+                ));
+            }
+        }
         let result =
             view_detail_locked(&mut tx, caller, &scope, release.id, DEFAULT_HISTORY_LIMIT).await?;
         store_command(
@@ -534,7 +546,7 @@ pub(crate) async fn stage(
                 .execute(&mut *tx)
                 .await?;
             close_open_release_requests(&mut tx, release.id, "superseded", caller.call_id).await?;
-            require_history(
+            require_final_history(
                 &mut tx,
                 &release,
                 "closed",
@@ -572,7 +584,7 @@ pub(crate) async fn stage(
                 .execute(&mut *tx)
                 .await?;
             close_open_release_requests(&mut tx, release.id, "superseded", caller.call_id).await?;
-            require_history(
+            require_final_history(
                 &mut tx,
                 &release,
                 "cancelled",
@@ -680,6 +692,7 @@ pub(crate) async fn evidence(
     let hash = store::intent_hash("release.evidence", &intent)?;
     let mut tx = crate::db::begin(&ctx.pool).await?;
     let scope = authority::scope(&mut tx, caller, true).await?;
+    load_release(&mut tx, caller, &scope, args.release_id, false).await?;
     if let Some(result) = store::lookup_command(&mut tx, caller, &scope, &key, &hash, false).await?
     {
         tx.commit().await?;
@@ -990,7 +1003,7 @@ async fn history_job(
     request_id: Option<Uuid>,
     payload: Value,
 ) -> Result<(), sqlx::Error> {
-    let _ = append_history(
+    match append_history(
         conn,
         release,
         kind,
@@ -1000,9 +1013,16 @@ async fn history_job(
         actor_conversation_id,
         request_id,
         payload,
+        MAX_FINAL_HISTORY,
     )
-    .await?;
-    Ok(())
+    .await?
+    {
+        store::HistoryWrite::Written => Ok(()),
+        store::HistoryWrite::Full => Err(sqlx::Error::Protocol("release_history_full".into())),
+        store::HistoryWrite::TooLarge => {
+            Err(sqlx::Error::Protocol("release_history_too_large".into()))
+        }
+    }
 }
 
 async fn deny_job(

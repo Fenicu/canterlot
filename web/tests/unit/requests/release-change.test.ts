@@ -152,6 +152,76 @@ describe('releaseChangeView', () => {
     expect(text).toContain('Зафиксировать');
     void unmount(instance);
   });
+
+  it('shows_positions_for_a_pure_reorder_and_matches_duplicate_titles', () => {
+    const reorder = {
+      release_id: '11111111-1111-7111-8111-111111111111',
+      operation: 'change',
+      base_revision: 1,
+      before: {
+        version: '1.0',
+        goal: 'Цель',
+        tasks: [
+          { title: 'A', acceptance: 'a1', task_id: null, revision: null },
+          { title: 'B', acceptance: 'b2', task_id: null, revision: null },
+          { title: 'D', acceptance: 'x', task_id: null, revision: null },
+          { title: 'D', acceptance: 'y', task_id: null, revision: null }
+        ]
+      },
+      after: {
+        version: '1.0',
+        goal: 'Цель',
+        tasks: [
+          { title: 'D', acceptance: 'y', task_id: null, revision: null },
+          { title: 'D', acceptance: 'x', task_id: null, revision: null },
+          { title: 'B', acceptance: 'b2', task_id: null, revision: null },
+          { title: 'A', acceptance: 'a1', task_id: null, revision: null }
+        ]
+      }
+    };
+    const view = releaseChangeView(reorder);
+    expect(view.complete).toBe(true);
+    const texts = view.lines.map((line: { text: string }) => line.text);
+    expect(texts.some((line) => line.includes('Позиция 4 → 1') && line.includes('критерий: y'))).toBe(true);
+    expect(texts.some((line) => line.includes('Позиция 3 → 2') && line.includes('критерий: x'))).toBe(true);
+    expect(texts.some((line) => line.includes('Позиция 2 → 3') && line.includes('критерий: b2'))).toBe(true);
+    expect(texts.some((line) => line.includes('Позиция 1 → 4') && line.includes('критерий: a1'))).toBe(true);
+    expect(view.unchanged).toBe(0);
+  });
+
+  it('disables_approval_for_malformed_or_unsupported_cards_but_keeps_denial', () => {
+    expect(releaseChangeView({ ...payload('change'), after: { version: '1.1', goal: 'Цель' } }).complete).toBe(false);
+    expect(releaseChangeView({ ...payload('freeze'), operation: 'deploy' }).complete).toBe(false);
+    const malformed = releaseChangeView({
+      ...payload('change'),
+      before: { version: '1.1', goal: 'Цель' },
+      after: { version: '1.1', goal: 'Цель' }
+    });
+    expect(malformed.complete).toBe(false);
+    expect(malformed.problem.length).toBeGreaterThan(0);
+    const target = document.createElement('div');
+    document.body.appendChild(target);
+    const onDecision = vi.fn().mockResolvedValue(undefined);
+    const request: RequestItem = {
+      id: 'req-broken',
+      conversationId: 'conv-1',
+      kind: 'release_change',
+      state: 'open',
+      payload: { ...payload('change'), after: { version: '1.1', goal: 'Цель' } }
+    };
+    const instance = mount(ReleaseChangeCard, { target, props: { request, onDecision } });
+    flushSync();
+    expect(target.textContent).toContain('Подтвердить обещание нельзя');
+    const allow = target.querySelector<HTMLButtonElement>('[data-action="allow"]')!;
+    const deny = target.querySelector<HTMLButtonElement>('[data-action="deny"]')!;
+    expect(allow.disabled).toBe(true);
+    expect(deny.disabled).toBe(false);
+    allow.click();
+    expect(onDecision).not.toHaveBeenCalled();
+    deny.click();
+    expect(onDecision).toHaveBeenCalledWith({ kind: 'permission', behavior: 'deny' });
+    void unmount(instance);
+  });
 });
 
 describe('release_change in requests and wait copy', () => {

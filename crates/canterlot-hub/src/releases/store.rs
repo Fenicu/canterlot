@@ -417,6 +417,7 @@ pub async fn append_history(
     actor_conversation_id: Option<Uuid>,
     request_id: Option<Uuid>,
     payload: Value,
+    limit: i64,
 ) -> Result<HistoryWrite, sqlx::Error> {
     let next: i64 = sqlx::query_scalar(
         "select coalesce(max(seq),0)+1 from release_history where release_id=$1",
@@ -424,7 +425,7 @@ pub async fn append_history(
     .bind(release.id)
     .fetch_one(&mut *conn)
     .await?;
-    if next > MAX_HISTORY {
+    if next > limit {
         return Ok(HistoryWrite::Full);
     }
     let bytes = match serde_json::to_vec(&payload) {
@@ -458,7 +459,7 @@ pub async fn append_history(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub async fn require_history(
+async fn require_history_with_limit(
     conn: &mut PgConnection,
     release: &ReleaseRow,
     kind: &str,
@@ -468,6 +469,7 @@ pub async fn require_history(
     actor_conversation_id: Option<Uuid>,
     request_id: Option<Uuid>,
     payload: Value,
+    limit: i64,
 ) -> Result<(), ToolError> {
     match append_history(
         conn,
@@ -479,6 +481,7 @@ pub async fn require_history(
         actor_conversation_id,
         request_id,
         payload,
+        limit,
     )
     .await?
     {
@@ -486,6 +489,62 @@ pub async fn require_history(
         HistoryWrite::Full => Err(conflict("Release history is full")),
         HistoryWrite::TooLarge => Err(conflict("Release history entry is too large")),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn require_history(
+    conn: &mut PgConnection,
+    release: &ReleaseRow,
+    kind: &str,
+    revision: i64,
+    state: ReleaseState,
+    actor_kind: &str,
+    actor_conversation_id: Option<Uuid>,
+    request_id: Option<Uuid>,
+    payload: Value,
+) -> Result<(), ToolError> {
+    require_history_with_limit(
+        conn,
+        release,
+        kind,
+        revision,
+        state,
+        actor_kind,
+        actor_conversation_id,
+        request_id,
+        payload,
+        MAX_HISTORY,
+    )
+    .await
+}
+
+/// Терминальные переходы и решения по уже открытым карточкам помещаются в
+/// ограниченный запас, чтобы не остаться без записи истории.
+#[allow(clippy::too_many_arguments)]
+pub async fn require_final_history(
+    conn: &mut PgConnection,
+    release: &ReleaseRow,
+    kind: &str,
+    revision: i64,
+    state: ReleaseState,
+    actor_kind: &str,
+    actor_conversation_id: Option<Uuid>,
+    request_id: Option<Uuid>,
+    payload: Value,
+) -> Result<(), ToolError> {
+    require_history_with_limit(
+        conn,
+        release,
+        kind,
+        revision,
+        state,
+        actor_kind,
+        actor_conversation_id,
+        request_id,
+        payload,
+        MAX_FINAL_HISTORY,
+    )
+    .await
 }
 
 pub async fn lock_tasks_owned_board(
