@@ -18,8 +18,8 @@ use std::{
     fs::File,
     io::{self, Read as _, Write as _},
     os::{
-        fd::OwnedFd,
-        unix::net::{UnixListener as StdUnixListener, UnixStream as StdUnixStream},
+        fd::{AsRawFd as _, OwnedFd},
+        unix::net::UnixListener as StdUnixListener,
     },
     path::{Path, PathBuf},
     sync::Arc,
@@ -29,10 +29,14 @@ use std::{
 use canterlot_proto::job_quiet;
 use rustix::{
     fs::{
-        AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, ResolveFlags, Stat, fchmod, flock,
-        fstat, mkdirat, openat, openat2, statat, unlinkat,
+        AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, ResolveFlags, Stat, chmod, fchmod,
+        flock, fstat, mkdirat, openat, openat2, statat, unlinkat,
     },
     io::Errno,
+    net::{
+        AddressFamily, SocketAddrUnix, SocketFlags, SocketType, connect as unix_connect,
+        socket_with,
+    },
     process::geteuid,
 };
 use serde::{Deserialize, Deserializer, Serialize};
@@ -231,11 +235,14 @@ fn valid_lock_file(stat: &Stat, expected_uid: u32) -> bool {
         && (stat.st_mode & 0o7777) == 0o600
 }
 
-fn valid_socket(stat: &Stat, expected_uid: u32) -> bool {
+fn valid_socket_identity(stat: &Stat, expected_uid: u32) -> bool {
     FileType::from_raw_mode(stat.st_mode) == FileType::Socket
         && stat.st_uid == expected_uid
         && stat.st_nlink == 1
-        && (stat.st_mode & 0o7777) == 0o600
+}
+
+fn valid_socket(stat: &Stat, expected_uid: u32) -> bool {
+    valid_socket_identity(stat, expected_uid) && (stat.st_mode & 0o7777) == 0o600
 }
 
 fn open_store_dir(store_dir: &Path, expected_uid: u32) -> Result<OwnedFd, TransportError> {
@@ -394,6 +401,31 @@ fn open_lifetime_lock(child_fd: &OwnedFd, expected_uid: u32) -> Result<File, Tra
     }
 }
 
+enum SocketProbe {
+    Active,
+    Stale,
+    Missing,
+    Busy,
+}
+
+fn probe_socket(socket_path: &Path) -> Result<SocketProbe, TransportError> {
+    let probe = socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::NONBLOCK | SocketFlags::CLOEXEC,
+        None,
+    )
+    .map_err(|_| TransportError::Io)?;
+    let address = SocketAddrUnix::new(socket_path).map_err(|_| TransportError::Io)?;
+    match unix_connect(&probe, &address) {
+        Ok(()) => Ok(SocketProbe::Active),
+        Err(Errno::CONNREFUSED) => Ok(SocketProbe::Stale),
+        Err(Errno::NOENT) => Ok(SocketProbe::Missing),
+        Err(Errno::AGAIN | Errno::WOULDBLOCK | Errno::INPROGRESS) => Ok(SocketProbe::Busy),
+        Err(_) => Ok(SocketProbe::Busy),
+    }
+}
+
 fn prepare_socket_path(
     child_fd: &OwnedFd,
     socket_path: &Path,
@@ -407,9 +439,10 @@ fn prepare_socket_path(
     if !valid_socket(&stat, expected_uid) {
         return Err(TransportError::SocketUnsafe);
     }
-    match StdUnixStream::connect(socket_path) {
-        Ok(_) => Err(TransportError::Busy),
-        Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
+    match probe_socket(socket_path)? {
+        SocketProbe::Active | SocketProbe::Busy => Err(TransportError::Busy),
+        SocketProbe::Missing => Ok(()),
+        SocketProbe::Stale => {
             let again = statat(child_fd, TRANSPORT_SOCKET, AtFlags::SYMLINK_NOFOLLOW)
                 .map_err(|_| TransportError::Io)?;
             if !valid_socket(&again, expected_uid) || !same_inode(&stat, &again) {
@@ -420,13 +453,12 @@ fn prepare_socket_path(
                 Err(_) => Err(TransportError::Io),
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(_) => Err(TransportError::SocketUnsafe),
     }
 }
 
 struct TransportSocketGuard {
     child: OwnedFd,
+    _node: OwnedFd,
     _lock: File,
     socket_dev: u64,
     socket_ino: u64,
@@ -438,7 +470,7 @@ impl Drop for TransportSocketGuard {
         let Ok(stat) = statat(&self.child, TRANSPORT_SOCKET, AtFlags::SYMLINK_NOFOLLOW) else {
             return;
         };
-        if valid_socket(&stat, self.expected_uid)
+        if valid_socket_identity(&stat, self.expected_uid)
             && stat.st_dev == self.socket_dev
             && stat.st_ino == self.socket_ino
         {
@@ -460,37 +492,46 @@ fn bind_socket(store_dir: &Path) -> Result<(UnixListener, TransportSocketGuard),
         io::ErrorKind::PermissionDenied => TransportError::SocketUnsafe,
         _ => TransportError::Io,
     })?;
-    if fchmod(&listener, Mode::from_raw_mode(0o600)).is_err() {
-        let _ = unlinkat(&child, TRANSPORT_SOCKET, AtFlags::empty());
-        return Err(TransportError::Io);
+    // На Linux fstat слушающего AF_UNIX-дескриптора не совпадает с inode
+    // файлового узла, поэтому права и личность берутся у held O_PATH-узла.
+    let node = openat(
+        &child,
+        TRANSPORT_SOCKET,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|_| TransportError::Io)?;
+    let before = fstat(&node).map_err(|_| TransportError::Io)?;
+    if !valid_socket_identity(&before, expected_uid) {
+        return Err(TransportError::SocketUnsafe);
     }
-    if listener.set_nonblocking(true).is_err() {
-        let _ = unlinkat(&child, TRANSPORT_SOCKET, AtFlags::empty());
-        return Err(TransportError::Io);
-    }
-    let socket_stat = match fstat(&listener) {
-        Ok(stat) => stat,
-        Err(_) => {
-            let _ = unlinkat(&child, TRANSPORT_SOCKET, AtFlags::empty());
-            return Err(TransportError::Io);
-        }
-    };
-    if !valid_socket(&socket_stat, expected_uid) {
-        let _ = unlinkat(&child, TRANSPORT_SOCKET, AtFlags::empty());
+    let path_before = statat(&child, TRANSPORT_SOCKET, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|_| TransportError::SocketUnsafe)?;
+    if !valid_socket_identity(&path_before, expected_uid) || !same_inode(&before, &path_before) {
         return Err(TransportError::SocketUnsafe);
     }
     let guard = TransportSocketGuard {
         child,
+        _node: node,
         _lock: lock,
-        socket_dev: socket_stat.st_dev,
-        socket_ino: socket_stat.st_ino,
+        socket_dev: before.st_dev,
+        socket_ino: before.st_ino,
         expected_uid,
     };
-    let path_stat = statat(&guard.child, TRANSPORT_SOCKET, AtFlags::SYMLINK_NOFOLLOW)
-        .map_err(|_| TransportError::SocketUnsafe)?;
-    if !valid_socket(&path_stat, expected_uid) || !same_inode(&socket_stat, &path_stat) {
+    let proc_path = format!("/proc/self/fd/{}", guard._node.as_raw_fd());
+    chmod(proc_path, Mode::from_raw_mode(0o600)).map_err(|_| TransportError::Io)?;
+    let after = fstat(&guard._node).map_err(|_| TransportError::Io)?;
+    if !valid_socket(&after, expected_uid) || !same_inode(&before, &after) {
         return Err(TransportError::SocketUnsafe);
     }
+    let path_after = statat(&guard.child, TRANSPORT_SOCKET, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|_| TransportError::SocketUnsafe)?;
+    if !valid_socket(&path_after, expected_uid) || !same_inode(&before, &path_after) {
+        return Err(TransportError::SocketUnsafe);
+    }
+    listener
+        .set_nonblocking(true)
+        .map_err(|_| TransportError::Io)?;
     let listener = UnixListener::from_std(listener).map_err(|_| TransportError::Io)?;
     Ok((listener, guard))
 }

@@ -65,7 +65,7 @@ ipnet = { version = "2.12.2", features = ["serde"] }
 maxminddb = { version = "0.32.0", features = ["mmap"] }
 percent-encoding = "2.3.2"
 prost = "0.14.4"
-rustix = { version = "1.1.6", features = ["fs", "process", "termios"] }
+rustix = { version = "1.1.6", features = ["fs", "net", "process", "termios"] }
 rustls = { version = "0.23.46", default-features = false, features = ["aws_lc_rs", "prefer-post-quantum", "std", "tls12"] }
 ring = { version = "0.17.14", default-features = false }
 reqwest = { version = "0.12.28", default-features = false, features = ["rustls-tls-native-roots-no-provider", "json"] }
