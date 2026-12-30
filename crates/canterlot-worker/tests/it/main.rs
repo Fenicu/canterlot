@@ -121,6 +121,7 @@ mod go_catalog_discovery;
 mod go_catalog_live;
 mod go_conversion_settings;
 mod go_declarations;
+mod go_legacy_conversion_settings;
 mod go_native_pair_settings;
 mod go_profiles;
 mod go_profiles_settings;
