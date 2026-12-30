@@ -1,0 +1,423 @@
+//! Внутренний координатор обслуживания хаба для будущего транспорта установщика.
+//!
+//! Слой вызывает только доверенный локальный установщик. Он не открывает сокет,
+//! не запускает фоновые задачи и не держит сетевые запросы или файловый ввод-вывод
+//! под блокировками PostgreSQL. Входные данные — только проверенная установка,
+//! личность операции и точная цель сборки; доказательства тишины и одноразовые
+//! решения координатор получает сам и наружу не отдаёт.
+//!
+//! Между файлом внешней записи, базой и памятью нет атомарности. После сбоя или
+//! потери ответа состояние закрыто до явной сверки при запуске; координатор не
+//! чинит и не усыновляет запрет только из базы, не отменяет операцию сам и не
+//! переписывает историю.
+
+use std::path::PathBuf;
+
+use sqlx::PgPool;
+use uuid::Uuid;
+
+use crate::{
+    config::{DeploymentKind, HubConfig},
+    installation::Installation,
+    maintenance::{
+        self, AttemptKind, HandoffState, MaintenanceError, MaintenanceOwner, MaintenanceStart,
+        MaintenanceState, MaintenanceView,
+    },
+    maintenance_external::{
+        DeploymentTarget, ExternalError, ExternalPhase, ExternalStore, OperationBinding,
+        PbsSnapshotReceipt, PinnedSnapshot, SnapshotAttempt,
+    },
+    maintenance_quiet::{self, HandoffDecision, HandoffError, QuietBlocker},
+    maintenance_startup::{self, StartupReconcileError},
+    session::Registry,
+};
+
+const OPEN_REASON: &str = "installer_operation";
+const ABORT_REASON: &str = "installer_abort";
+const PARK_REASON: &str = "installer_park_undelivered";
+const MAX_WAIT_BLOCKERS: usize = 32;
+
+/// Постоянный запрос установщика на точную операцию и цель обновления.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OperationRequest {
+    pub installation_id: Uuid,
+    pub restore_generation: Uuid,
+    pub operation_id: Uuid,
+    pub round: i64,
+    pub coordinator_id: Uuid,
+    pub coordinator_generation: Uuid,
+    pub carrier_id: Uuid,
+    pub target: DeploymentTarget,
+}
+
+/// Безопасная граница ожидания: только фиксированные коды без текста воркера,
+/// путей, команд или содержимого базы.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoordinatorBlocker {
+    PendingStartParked,
+    PendingStarts,
+    UnresolvedAttempts,
+    MissingSession,
+    MissingCapability,
+    MissingAnnouncement,
+    RequestFailed,
+    WorkerReplyRejected,
+    WorkerNotQuiet,
+    GenerationMismatch,
+    JournalNotCommitted,
+    JournalStopped,
+    JournalInvalid,
+    JournalNotCurrent,
+    EvidenceChanged,
+    ScopeChanged,
+    FenceNotHeld,
+    HandoffUnknown,
+    HandoffNotUnknown,
+    NotAborted,
+    NoActiveFence,
+    QuietNotReady,
+}
+
+/// Безопасный код ошибки координатора. Сырые ошибки базы, файловой системы и
+/// воркеров сюда не попадают.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoordinatorError {
+    InvalidInput,
+    UnsupportedDeployment,
+    IdentityMismatch,
+    RestoreGenerationMismatch,
+    TargetMismatch,
+    BindingMismatch,
+    RoundNotNewer,
+    ReleaseNotMatched,
+    NoActiveOperation,
+    AlreadyVerified,
+    HandoffIntentRecorded,
+    PendingAttempt,
+    NotOwner,
+    StoreMissingRecord,
+    StoreBusy,
+    StoreUnsafe,
+    StoreCorrupt,
+    StoreContradiction,
+    StoreIo,
+    StoreTaskFailed,
+    QuietBlocked,
+    HandoffStaleProof,
+    HandoffBlocked,
+    HandoffAlreadyConsumed,
+    HandoffPostCommitInvalidated,
+    ReceiptRejected,
+    Reconcile(StartupReconcileError),
+    Maintenance(MaintenanceFailure),
+    InvalidState,
+}
+
+impl CoordinatorError {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidInput => "coordinator_invalid_input",
+            Self::UnsupportedDeployment => "coordinator_unsupported_deployment",
+            Self::IdentityMismatch => "coordinator_identity_mismatch",
+            Self::RestoreGenerationMismatch => "coordinator_restore_generation_mismatch",
+            Self::TargetMismatch => "coordinator_target_mismatch",
+            Self::BindingMismatch => "coordinator_binding_mismatch",
+            Self::RoundNotNewer => "coordinator_round_not_newer",
+            Self::ReleaseNotMatched => "coordinator_release_not_matched",
+            Self::NoActiveOperation => "coordinator_no_active_operation",
+            Self::AlreadyVerified => "coordinator_already_verified",
+            Self::HandoffIntentRecorded => "coordinator_handoff_intent_recorded",
+            Self::PendingAttempt => "coordinator_pending_attempt",
+            Self::NotOwner => "coordinator_not_owner",
+            Self::StoreMissingRecord => "coordinator_store_missing",
+            Self::StoreBusy => "coordinator_store_busy",
+            Self::StoreUnsafe => "coordinator_store_unsafe",
+            Self::StoreCorrupt => "coordinator_store_corrupt",
+            Self::StoreContradiction => "coordinator_store_contradiction",
+            Self::StoreIo => "coordinator_store_io",
+            Self::StoreTaskFailed => "coordinator_store_task_failed",
+            Self::QuietBlocked => "coordinator_quiet_blocked",
+            Self::HandoffStaleProof => "coordinator_handoff_stale_proof",
+            Self::HandoffBlocked => "coordinator_handoff_blocked",
+            Self::HandoffAlreadyConsumed => "coordinator_handoff_already_consumed",
+            Self::HandoffPostCommitInvalidated => "coordinator_handoff_post_commit_invalidated",
+            Self::ReceiptRejected => "coordinator_receipt_rejected",
+            Self::Reconcile(error) => error.code(),
+            Self::Maintenance(error) => error.code(),
+            Self::InvalidState => "coordinator_invalid_state",
+        }
+    }
+}
+
+impl std::fmt::Display for CoordinatorError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.code())
+    }
+}
+
+impl std::error::Error for CoordinatorError {}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MaintenanceFailure {
+    InvalidRequest,
+    InstallationMismatch,
+    CoordinatorConflict,
+    StaleRound,
+    NotOwner,
+    ScopeMismatch,
+    GenerationChanged,
+    MembershipChanged,
+    ActiveHold,
+    HandoffUnknown,
+    CarrierNotCarrier,
+    CarrierNotFound,
+    NotFound,
+    NotWithdrawable,
+    WithdrawalConflict,
+    Database,
+}
+
+impl MaintenanceFailure {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::InvalidRequest => "maintenance_invalid_request",
+            Self::InstallationMismatch => "maintenance_installation_mismatch",
+            Self::CoordinatorConflict => "maintenance_coordinator_conflict",
+            Self::StaleRound => "maintenance_stale_round",
+            Self::NotOwner => "maintenance_not_owner",
+            Self::ScopeMismatch => "maintenance_scope_mismatch",
+            Self::GenerationChanged => "maintenance_generation_changed",
+            Self::MembershipChanged => "maintenance_membership_changed",
+            Self::ActiveHold => "maintenance_active_hold",
+            Self::HandoffUnknown => "maintenance_handoff_unknown",
+            Self::CarrierNotCarrier => "maintenance_carrier_not_carrier",
+            Self::CarrierNotFound => "maintenance_carrier_not_found",
+            Self::NotFound => "maintenance_not_found",
+            Self::NotWithdrawable => "maintenance_not_withdrawable",
+            Self::WithdrawalConflict => "maintenance_withdrawal_conflict",
+            Self::Database => "maintenance_database",
+        }
+    }
+}
+
+impl From<MaintenanceError> for CoordinatorError {
+    fn from(error: MaintenanceError) -> Self {
+        let mapped = match error {
+            MaintenanceError::InvalidRequest => MaintenanceFailure::InvalidRequest,
+            MaintenanceError::InstallationMismatch => MaintenanceFailure::InstallationMismatch,
+            MaintenanceError::CoordinatorConflict => MaintenanceFailure::CoordinatorConflict,
+            MaintenanceError::StaleRound => MaintenanceFailure::StaleRound,
+            MaintenanceError::NotOwner => MaintenanceFailure::NotOwner,
+            MaintenanceError::ScopeMismatch => MaintenanceFailure::ScopeMismatch,
+            MaintenanceError::GenerationChanged => MaintenanceFailure::GenerationChanged,
+            MaintenanceError::MembershipChanged => MaintenanceFailure::MembershipChanged,
+            MaintenanceError::ActiveHold => MaintenanceFailure::ActiveHold,
+            MaintenanceError::HandoffUnknown => MaintenanceFailure::HandoffUnknown,
+            MaintenanceError::CarrierNotCarrier => MaintenanceFailure::CarrierNotCarrier,
+            MaintenanceError::CarrierNotFound => MaintenanceFailure::CarrierNotFound,
+            MaintenanceError::NotFound => MaintenanceFailure::NotFound,
+            MaintenanceError::NotWithdrawable => MaintenanceFailure::NotWithdrawable,
+            MaintenanceError::WithdrawalConflict => MaintenanceFailure::WithdrawalConflict,
+            MaintenanceError::Db(_) => MaintenanceFailure::Database,
+        };
+        Self::Maintenance(mapped)
+    }
+}
+
+impl From<StartupReconcileError> for CoordinatorError {
+    fn from(error: StartupReconcileError) -> Self {
+        Self::Reconcile(error)
+    }
+}
+
+impl From<ExternalError> for CoordinatorError {
+    fn from(error: ExternalError) -> Self {
+        match error {
+            ExternalError::InvalidInput(_) => Self::InvalidInput,
+            ExternalError::MissingRecord => Self::StoreMissingRecord,
+            ExternalError::UnsafeStore(_) => Self::StoreUnsafe,
+            ExternalError::Corrupt(_) => Self::StoreCorrupt,
+            ExternalError::Contradiction(_) => Self::StoreContradiction,
+            ExternalError::NotOwner => Self::NotOwner,
+            ExternalError::BindingMismatch => Self::BindingMismatch,
+            ExternalError::QuietBlocked(_) => Self::QuietBlocked,
+            ExternalError::PendingAttempt(_) => Self::PendingAttempt,
+            ExternalError::Busy => Self::StoreBusy,
+            ExternalError::ReceiptRejected(_) => Self::ReceiptRejected,
+            ExternalError::HandoffIntentRecorded => Self::HandoffIntentRecorded,
+            ExternalError::Io(_) => Self::StoreIo,
+            ExternalError::TaskFailed => Self::StoreTaskFailed,
+            ExternalError::Maintenance(error) => Self::from(error),
+            ExternalError::Handoff(error) => match error {
+                HandoffError::Maintenance(error) => Self::from(error),
+                HandoffError::StaleProof => Self::HandoffStaleProof,
+                HandoffError::Blocked(_) => Self::HandoffBlocked,
+                HandoffError::AlreadyConsumed => Self::HandoffAlreadyConsumed,
+                HandoffError::PostCommitInvalidated(_) => Self::HandoffPostCommitInvalidated,
+            },
+        }
+    }
+}
+
+/// Результат открытия или продолжения точной операции.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OpenOutcome {
+    pub binding: OperationBinding,
+    pub phase: ExternalPhase,
+    pub attempt_id: Option<Uuid>,
+    pub replayed: bool,
+}
+
+/// Результат шага подготовки снимка PBS. Готовность к снимку не означает
+/// разрешения на второй снимок или на передачу.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PreparePbsOutcome {
+    Prepared(SnapshotAttempt),
+    Pending { attempt_id: Uuid },
+    Waiting { blockers: Vec<CoordinatorBlocker> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbortOutcome {
+    pub binding: OperationBinding,
+    pub released: bool,
+    pub blockers: Vec<CoordinatorBlocker>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReleaseOutcome {
+    pub released: bool,
+    pub blockers: Vec<CoordinatorBlocker>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordinatorActive {
+    pub binding: OperationBinding,
+    pub phase: ExternalPhase,
+    pub attempt_id: Option<Uuid>,
+}
+
+/// Только наблюдаемая сводка для выбора следующего раунда. Здесь нет готовности,
+/// доказательства тишины или одноразового решения.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordinatorStatus {
+    pub installation_id: Uuid,
+    pub restore_generation: Uuid,
+    pub maximum_round: i64,
+    pub active: Option<CoordinatorActive>,
+    pub last_aborted: Option<OperationBinding>,
+}
+
+#[derive(Clone)]
+pub struct MaintenanceCoordinator {
+    pool: PgPool,
+    registry: Registry,
+    store_dir: PathBuf,
+    installation: Installation,
+    store: ExternalStore,
+}
+
+impl MaintenanceCoordinator {
+    pub async fn new(
+        pool: PgPool,
+        registry: Registry,
+        config: &HubConfig,
+        installation: Installation,
+    ) -> Result<Self, CoordinatorError> {
+        if installation.installation_id.is_nil()
+            || installation.restore_generation.is_nil()
+            || installation.owner_id.is_nil()
+        {
+            return Err(CoordinatorError::InvalidInput);
+        }
+        if config.deployment.kind != DeploymentKind::Installer {
+            return Err(CoordinatorError::UnsupportedDeployment);
+        }
+        let store_dir = maintenance_startup::installer_record_store_dir(config)?;
+        let store = ExternalStore::open(&store_dir).await?;
+        Ok(Self {
+            pool,
+            registry,
+            store_dir,
+            installation,
+            store,
+        })
+    }
+
+    #[cfg(feature = "testkit")]
+    pub fn fail_next_write(&self) {
+        self.store.fail_next_write();
+    }
+
+    #[cfg(feature = "testkit")]
+    pub fn pause_next_write_before_publish(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        std::sync::mpsc::Sender<()>,
+    ) {
+        self.store.pause_next_write_before_publish()
+    }
+
+    pub async fn status(&self) -> Result<CoordinatorStatus, CoordinatorError> {
+        let _ = &self.store_dir;
+        Err(CoordinatorError::InvalidState)
+    }
+
+    pub async fn open(&self, request: &OperationRequest) -> Result<OpenOutcome, CoordinatorError> {
+        let _ = request;
+        Err(CoordinatorError::InvalidState)
+    }
+
+    pub async fn prepare_pbs_snapshot(
+        &self,
+        request: &OperationRequest,
+    ) -> Result<PreparePbsOutcome, CoordinatorError> {
+        let _ = request;
+        Err(CoordinatorError::InvalidState)
+    }
+
+    pub async fn record_pbs_receipt(
+        &self,
+        request: &OperationRequest,
+        expected_attempt: &SnapshotAttempt,
+        receipt: &PbsSnapshotReceipt,
+    ) -> Result<PinnedSnapshot, CoordinatorError> {
+        let _ = (request, expected_attempt, receipt);
+        Err(CoordinatorError::InvalidState)
+    }
+
+    pub async fn verify_pbs_continuity(
+        &self,
+        request: &OperationRequest,
+        expected_pin: &PinnedSnapshot,
+    ) -> Result<(), CoordinatorError> {
+        let _ = (request, expected_pin);
+        Err(CoordinatorError::InvalidState)
+    }
+
+    pub async fn dispatch_handoff(
+        &self,
+        request: &OperationRequest,
+        expected_pin: &PinnedSnapshot,
+    ) -> Result<HandoffDecision, CoordinatorError> {
+        let _ = (request, expected_pin);
+        Err(CoordinatorError::InvalidState)
+    }
+
+    pub async fn abort(
+        &self,
+        request: &OperationRequest,
+    ) -> Result<AbortOutcome, CoordinatorError> {
+        let _ = request;
+        Err(CoordinatorError::InvalidState)
+    }
+
+    pub async fn release_after_abort(
+        &self,
+        request: &OperationRequest,
+    ) -> Result<ReleaseOutcome, CoordinatorError> {
+        let _ = request;
+        Err(CoordinatorError::InvalidState)
+    }
+}

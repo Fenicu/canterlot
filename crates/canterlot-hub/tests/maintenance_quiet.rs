@@ -5232,3 +5232,5 @@ async fn startup_reconcile_rejects_older_held_round_behind_terminal_abort() {
     assert_eq!(states, vec![(1, "held".into()), (2, "aborted".into())]);
     finish_hub(hub).await;
 }
+
+mod coordinator;
