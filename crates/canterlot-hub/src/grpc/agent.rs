@@ -670,7 +670,7 @@ async fn save(
                                     base_revision,
                                 },
                                 actor,
-                                *call_id,
+                                caller.call_id,
                                 crate::presets::PresetPurpose::Instructions,
                             )
                             .await;
