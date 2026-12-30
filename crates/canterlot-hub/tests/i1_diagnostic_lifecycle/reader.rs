@@ -1169,9 +1169,14 @@ async fn reader_keeps_filtered_capabilities_distinct_and_rejects_marker_versions
     assert_eq!(empty["capabilities"]["filtered"], false);
 
     for kept in ["1.2.3", "2.1.311-rc.1", "0.177.4", "1.83.0-beta.2"] {
+        sqlx::query("update machines set worker_version=$2 where id=$1")
+            .bind(machine)
+            .bind(kept)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(
-            "update machines set worker_version=$2 where id=$1;
-             update machine_harnesses set installed_version=$2,min_version=$2,latest_version=$2
+            "update machine_harnesses set installed_version=$2,min_version=$2,latest_version=$2
              where machine_id=$1 and harness='claude_code'",
         )
         .bind(machine)
@@ -1210,9 +1215,14 @@ async fn reader_keeps_filtered_capabilities_distinct_and_rejects_marker_versions
         "v1.2.3",
         "1.2.3_fixture",
     ] {
+        sqlx::query("update machines set worker_version=$2 where id=$1")
+            .bind(machine)
+            .bind(rejected)
+            .execute(&pool)
+            .await
+            .unwrap();
         sqlx::query(
-            "update machines set worker_version=$2 where id=$1;
-             update machine_harnesses set installed_version=$2,min_version=$2,latest_version=$2
+            "update machine_harnesses set installed_version=$2,min_version=$2,latest_version=$2
              where machine_id=$1 and harness='claude_code'",
         )
         .bind(machine)
