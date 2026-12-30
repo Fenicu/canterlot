@@ -4,8 +4,8 @@
 mod authority;
 mod create;
 
-pub(crate) use authority::check_adoption;
 pub use authority::{Binding, bind, revoke};
+pub(crate) use authority::{check_adoption, project_for};
 pub(crate) use create::create;
 
 use serde::Deserialize;

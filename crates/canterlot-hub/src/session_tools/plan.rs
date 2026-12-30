@@ -992,6 +992,8 @@ async fn adopt_once(context: &ToolContext, caller: &Caller, from: Uuid) -> Resul
         )
         .into());
     }
+    // Допуск держим до фиксации, но читаем до журнала и досок.
+    let project = crate::releases::project_for(&mut tx, caller).await?;
     lock_journal(&mut tx, caller.owner_id).await?;
     // Счётчики обоих по возрастанию ID.
     let mut mine = 0;
@@ -1009,7 +1011,7 @@ async fn adopt_once(context: &ToolContext, caller: &Caller, from: Uuid) -> Resul
     .fetch_all(&mut *tx)
     .await?;
     let ids: Vec<_> = moving.iter().map(|row| row.id).collect();
-    crate::releases::check_adoption(&mut tx, caller, &ids).await?;
+    crate::releases::check_adoption(&mut tx, project, me.sends_read_only(), &ids).await?;
     archive_old_in_tx(&mut tx, caller.conversation_id).await?;
     let existing = active_count(&mut tx, caller.conversation_id).await?;
     let deficit = existing + moving.len() as i64 - MAX_TASKS;

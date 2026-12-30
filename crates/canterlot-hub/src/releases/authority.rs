@@ -125,14 +125,6 @@ pub(super) async fn scope(
             .await?
             .ok_or_else(hidden)?;
     }
-    current_scope(conn, caller, write).await
-}
-
-async fn current_scope(
-    conn: &mut PgConnection,
-    caller: &Caller,
-    write: bool,
-) -> Result<Scope, ToolError> {
     let (domain, readonly): (String, bool) = sqlx::query_as(
         "select memory_domain,permission_mode='read_only' or coalesce(pending_settings->>'permission_mode','')='read_only'
          from conversations where id=$1 and owner_id=$2 and machine_id=$3 and memory_domain is not null
@@ -147,7 +139,7 @@ async fn current_scope(
     Ok(Scope { domain, project })
 }
 
-async fn project_for(
+pub(crate) async fn project_for(
     conn: &mut PgConnection,
     caller: &Caller,
 ) -> Result<Option<Uuid>, sqlx::Error> {
@@ -167,7 +159,8 @@ async fn project_for(
 /// может быть в корзине или уже лишён права вести выпуск.
 pub(crate) async fn check_adoption(
     conn: &mut PgConnection,
-    caller: &Caller,
+    project: Option<Uuid>,
+    read_only: bool,
     ids: &[Uuid],
 ) -> Result<(), ToolError> {
     let projects: Vec<Uuid> = sqlx::query_scalar(
@@ -179,11 +172,11 @@ pub(crate) async fn check_adoption(
     if projects.is_empty() {
         return Ok(());
     }
-    // Обе строки разговоров уже удерживает plan.adopt. Захватывать за ними
-    // очередь настроек нельзя: у смены прав порядок обратный.
-    if projects.len() != 1 || current_scope(conn, caller, true).await?.project != Some(projects[0])
-    {
+    if projects.len() != 1 || project != Some(projects[0]) {
         return Err(hidden());
+    }
+    if read_only {
+        return Err(ToolError::new(ToolErrorCode::ReadOnlySession));
     }
     Ok(())
 }
