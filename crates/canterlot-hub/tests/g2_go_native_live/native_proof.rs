@@ -1294,5 +1294,8 @@ mod go_profiles_live;
 #[path = "go_conversion_read.rs"]
 mod go_conversion_read;
 
+#[path = "go_registration.rs"]
+mod go_registration;
+
 #[path = "go_native_pair.rs"]
 mod go_native_pair;

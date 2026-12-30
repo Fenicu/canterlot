@@ -791,6 +791,7 @@ pub(crate) enum CommandSendError {
 #[derive(Clone)]
 pub struct Registry {
     pub(crate) schedule_release: ReleaseGates,
+    pub(crate) go_direct_poll: bool,
     entries: Arc<Mutex<HashMap<Uuid, SessionEntry>>>,
     // Живёт только в экземпляре хаба, чтобы восстановленная база не вернула допуск.
     legacy_retirement_instance: Uuid,
@@ -890,6 +891,7 @@ impl Registry {
     pub fn new(timers: HubTimers) -> Self {
         Self {
             schedule_release: ReleaseGates::RELEASE,
+            go_direct_poll: ReleaseGates::RELEASE.go_direct_poll(),
             entries: Arc::new(Mutex::new(HashMap::new())),
             legacy_retirement_instance: Uuid::now_v7(),
             timers,
@@ -1076,6 +1078,11 @@ impl Registry {
         {
             entry.info.secrets_epoch = Some(epoch);
         }
+    }
+
+    /// Прямой опрос Go открыт выпускным рубильником.
+    pub(crate) fn go_direct_poll(&self) -> bool {
+        self.go_direct_poll
     }
 
     /// Живое управляющее соединение машины.

@@ -300,6 +300,37 @@ pub(crate) async fn load_read_proof(
     .await
 }
 
+pub(crate) async fn load_authorized_read_proof_basis(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    role_fingerprint: &str,
+    token: &str,
+    kind: &str,
+    resource_id: Option<Uuid>,
+    access_fingerprint: &str,
+) -> Result<Value, ToolError> {
+    if token.is_empty() {
+        return Err(refresh_error());
+    }
+    let Some(stored) = load_read_proof(&mut *conn, token).await? else {
+        return Err(refresh_error());
+    };
+    let valid = stored.expires_at > Utc::now()
+        && stored.owner_id == caller.owner_id
+        && stored.conversation_id == caller.conversation_id
+        && stored.execution_id == caller.execution_id
+        && stored.machine_id == caller.machine_id
+        && stored.setting_kind == kind
+        && stored.resource_id == resource_id
+        && stored.role_fingerprint == role_fingerprint
+        && stored.access_fingerprint == access_fingerprint
+        && stored.basis_hash == hash_json(&stored.basis.0);
+    if !valid {
+        return Err(refresh_error());
+    }
+    Ok(stored.basis.0)
+}
+
 pub(crate) fn verify_read_proof(
     proof: &StoredReadProof,
     caller: &Caller,

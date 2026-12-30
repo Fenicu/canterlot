@@ -151,6 +151,7 @@ pub(crate) struct GoPairActionPin {
 pub(crate) struct NativePairRuntime<'a> {
     pub(crate) registry: Option<&'a crate::session::Registry>,
     pub(crate) gate_enabled: bool,
+    pub(crate) direct_poll: bool,
     pub(crate) restore_generation: Option<Uuid>,
 }
 
@@ -159,6 +160,7 @@ impl<'a> NativePairRuntime<'a> {
         Self {
             registry: None,
             gate_enabled: false,
+            direct_poll: false,
             restore_generation: None,
         }
     }

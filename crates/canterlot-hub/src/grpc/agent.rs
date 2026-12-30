@@ -302,6 +302,7 @@ async fn handle(
                         arguments,
                         crate::session_tools::owner_settings::GoLiveReadContext {
                             enabled: grpc.go_native_execution,
+                            direct_poll: grpc.go_direct_poll,
                             restore_generation: grpc.installation.restore_generation,
                         },
                     ),
@@ -315,6 +316,7 @@ async fn handle(
                         arguments,
                         crate::session_tools::owner_settings::GoLiveReadContext {
                             enabled: grpc.go_native_execution,
+                            direct_poll: grpc.go_direct_poll,
                             restore_generation: grpc.installation.restore_generation,
                         },
                     ),

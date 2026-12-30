@@ -39,7 +39,7 @@ fn wire_time(at: DateTime<Utc>) -> String {
     at.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-fn safe_code(raw: &str) -> String {
+pub(crate) fn safe_code(raw: &str) -> String {
     if !raw.is_empty()
         && raw.len() <= 64
         && raw
@@ -60,7 +60,7 @@ fn kind_name(kind: GoConversionKind) -> &'static str {
     }
 }
 
-fn status_name(status: GoAccountStatus) -> &'static str {
+pub(crate) fn status_name(status: GoAccountStatus) -> &'static str {
     match status {
         GoAccountStatus::Ready => "ready",
         GoAccountStatus::Conflicted => "conflicted",
@@ -84,44 +84,40 @@ struct LiveCatalogFacts {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LiveEvidenceFacts {
+pub(crate) struct LiveEvidenceFacts {
     native_gate: bool,
     connection: Option<Uuid>,
     catalog: Option<LiveCatalogFacts>,
     start_data: Option<Uuid>,
 }
 
-fn live_evidence_snapshot(
-    context: &ToolContext,
+pub(crate) fn live_evidence_snapshot(
+    registry: &crate::session::Registry,
     owner: Uuid,
     restore: Uuid,
     machine: Uuid,
 ) -> LiveEvidenceFacts {
-    let connection = context.registry.connection_id(machine);
+    let connection = registry.connection_id(machine);
     let mut catalog = None;
     let mut start_data = None;
     if let Some(control) = connection
-        && let Some(snapshot) = context
-            .registry
-            .native_catalog_snapshot(owner, machine, control, restore)
+        && let Some(snapshot) = registry.native_catalog_snapshot(owner, machine, control, restore)
     {
         catalog = Some(LiveCatalogFacts {
             incarnation: snapshot.incarnation,
             report_generation: snapshot.report_generation,
         });
-        start_data = context
-            .registry
-            .go_native_start_data(crate::session::NativeCommandScope {
-                owner,
-                machine,
-                connection: control,
-                restore,
-                incarnation: snapshot.incarnation,
-                report_generation: snapshot.report_generation,
-            });
+        start_data = registry.go_native_start_data(crate::session::NativeCommandScope {
+            owner,
+            machine,
+            connection: control,
+            restore,
+            incarnation: snapshot.incarnation,
+            report_generation: snapshot.report_generation,
+        });
     }
     LiveEvidenceFacts {
-        native_gate: context.registry.schedule_release.go_native_execution(),
+        native_gate: registry.schedule_release.go_native_execution(),
         connection,
         catalog,
         start_data,
@@ -129,14 +125,14 @@ fn live_evidence_snapshot(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum SavedLifecycleMode {
+pub(crate) enum SavedLifecycleMode {
     None,
     Legacy,
     Named,
 }
 
 impl SavedLifecycleMode {
-    fn as_str(self) -> &'static str {
+    pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::None => "none",
             Self::Legacy => "legacy",
@@ -146,12 +142,12 @@ impl SavedLifecycleMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct SavedLifecycleFacts {
-    mode: SavedLifecycleMode,
-    polling_machine_id: Option<Uuid>,
+pub(crate) struct SavedLifecycleFacts {
+    pub(crate) mode: SavedLifecycleMode,
+    pub(crate) polling_machine_id: Option<Uuid>,
 }
 
-async fn saved_lifecycle_in_tx(
+pub(crate) async fn saved_lifecycle_in_tx(
     conn: &mut PgConnection,
     owner: Uuid,
     account: &str,
@@ -188,7 +184,7 @@ fn requires_current_native_evidence(view: &GoConversionPreviewView) -> bool {
         || (view.kind == GoConversionKind::Fresh && view.expected.launches.is_empty())
 }
 
-fn validate_final_evidence(
+pub(crate) fn validate_final_evidence(
     view: &GoConversionPreviewView,
     before: Option<LiveEvidenceFacts>,
     after: Option<LiveEvidenceFacts>,
@@ -572,7 +568,7 @@ pub(super) async fn read_go_conversion(
     let native_enabled = live.enabled && context.registry.schedule_release.go_native_execution();
     let before = native_enabled.then(|| {
         live_evidence_snapshot(
-            context,
+            &context.registry,
             caller.owner_id,
             restore,
             selector.polling_machine_id,
@@ -596,7 +592,7 @@ pub(super) async fn read_go_conversion(
     .map_err(map_error)?;
     let after = before.map(|_| {
         live_evidence_snapshot(
-            context,
+            &context.registry,
             caller.owner_id,
             restore,
             selector.polling_machine_id,
