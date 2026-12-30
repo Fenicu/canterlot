@@ -1317,6 +1317,21 @@ async fn claim_for_send_inner(
             let execution_id = locked.execution_id;
             let execution_generation = locked.execution_generation;
             let payload = locked.payload;
+            if kind == "start_inplace_job"
+                && let Some(block) =
+                    crate::maintenance::active_block_in_tx(conn, machine_id).await?
+            {
+                tracing::info!(
+                    kind = "maintenance_start_withheld",
+                    command_id = %id,
+                    machine_id = %machine_id,
+                    round = block.round,
+                    operation_id = %block.operation_id,
+                    reason = %block.reason,
+                    "pending job start withheld by maintenance fence"
+                );
+                return Ok(None);
+            }
             if crate::go_named::is_named_command_kind(&kind) {
                 let Some(named_context) = named_context.as_ref() else {
                     return Ok(None);

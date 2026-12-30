@@ -371,6 +371,12 @@ async fn demand_for(
     now: DateTime<Utc>,
     lock: bool,
 ) -> Result<crate::cloud::budget::CloudDemand, sqlx::Error> {
+    if crate::maintenance::active_block_in_tx(conn, carrier)
+        .await?
+        .is_some()
+    {
+        return Ok(crate::cloud::budget::CloudDemand::default());
+    }
     let mut all = candidates(conn, carrier).await?;
     order(&mut all, Some(cloud));
     let env = Env {
@@ -527,6 +533,46 @@ pub(crate) async fn lock_candidates(
         lock_machine(conn, candidate.id).await?;
     }
     Ok(all)
+}
+
+/// Сортированный машинный допуск для сноса облачного окна и выпуска ждущих повтора:
+/// несущая, текущие кандидаты и старый cloud id (даже если раннер уже отозван).
+/// Возвращает false, если состав или cloud id изменились, пока ждали замки; новые
+/// машины после этого не добираются.
+pub(crate) async fn lock_cleanup_admission_in_tx(
+    conn: &mut PgConnection,
+    carrier: Uuid,
+    old_cloud: Option<Uuid>,
+) -> Result<bool, sqlx::Error> {
+    let mut ids: Vec<Uuid> = candidates(conn, carrier)
+        .await?
+        .into_iter()
+        .map(|candidate| candidate.id)
+        .collect();
+    if let Some(cloud) = old_cloud {
+        ids.push(cloud);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    for id in &ids {
+        lock_machine(conn, *id).await?;
+    }
+    let mut after: Vec<Uuid> = candidates(conn, carrier)
+        .await?
+        .into_iter()
+        .map(|candidate| candidate.id)
+        .collect();
+    let current_cloud: Option<Uuid> =
+        sqlx::query_scalar("select cloud_machine_id from cloud_budget where singleton")
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+    if let Some(cloud) = current_cloud {
+        after.push(cloud);
+    }
+    after.sort_unstable();
+    after.dedup();
+    Ok(ids == after)
 }
 
 /// Задача, которую можно когда-нибудь разместить: есть настроенное место с её метками среди
@@ -688,6 +734,25 @@ pub async fn bind_explicit_in_tx(
     target: Uuid,
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
+    if let Some(block) = crate::maintenance::active_block_in_tx(conn, target).await? {
+        tracing::info!(
+            kind = "job_bind_held",
+            carrier_id = %carrier,
+            target_id = %target,
+            round = block.round,
+            operation_id = %block.operation_id,
+            reason = %block.reason,
+            "job binding held by maintenance fence"
+        );
+        sqlx::query(
+            "update jobs set requested_machine_id=$2, updated_at=clock_timestamp() where id=$1",
+        )
+        .bind(job.id)
+        .bind(target)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(false);
+    }
     if occupied_in_tx(conn, target).await? >= max_running_in_tx(conn, target).await? {
         sqlx::query(
             "update jobs set requested_machine_id=$2, updated_at=clock_timestamp() where id=$1",
@@ -769,6 +834,17 @@ pub async fn place_waiting_in_tx(
         return Ok(0);
     }
     let mut all = lock_candidates(conn, carrier).await?;
+    if let Some(block) = crate::maintenance::active_block_in_tx(conn, carrier).await? {
+        tracing::info!(
+            kind = "job_place_held",
+            carrier_id = %carrier,
+            round = block.round,
+            operation_id = %block.operation_id,
+            reason = %block.reason,
+            "job placement held by maintenance fence"
+        );
+        return Ok(0);
+    }
     let quote = crate::cloud::budget::fresh_quote(conn, carrier).await?;
     // Профиль облака: из свежего снимка, а без него из идущего окна, где он записан.
     let spec = match &quote {
@@ -803,6 +879,18 @@ pub async fn place_waiting_in_tx(
             None => Hold::No,
         };
         if let Verdict::Place(index) = decide(conn, &env, &job, job_hold).await? {
+            let target = all[index].id;
+            if let Some(block) = crate::maintenance::active_block_in_tx(conn, target).await? {
+                tracing::info!(
+                    kind = "job_place_target_held",
+                    carrier_id = %carrier,
+                    target_id = %target,
+                    round = block.round,
+                    reason = %block.reason,
+                    "job placement target held by maintenance fence"
+                );
+                continue;
+            }
             bind_in_tx(conn, &job, carrier, &all[index], correlation_id).await?;
             placed += 1;
         }

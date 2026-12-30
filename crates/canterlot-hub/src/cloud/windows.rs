@@ -6,18 +6,18 @@
 //!
 //! Порядок блокировок (общий с расстановкой и отменой, см. `inplace_jobs`):
 //!
-//! 1. замки машин несущей и её раннеров (`lock_machine`, по возрастанию идентификатора);
+//! 1. замки машин несущей и её раннеров (`lock_machine`, по возрастанию идентификатора) —
+//!    их берут автоматический выбор и окно-замена до бюджета и слота;
 //! 2. строка `cloud_budget` (`for update`), затем замок слота «карточка или окно»
 //!    (`lock_card_slot`);
 //! 3. строки задач: расстановка и отмена берут их `for update`, создание окна — `for share`
 //!    только у ждущих задач облачного спроса;
 //! 4. счётчик событий.
 //!
-//! Создание окна не берёт замков машин и не пишет событий, поэтому в цикл не входит. Ни один
-//! путь не берёт строки ждущих задач раньше строки бюджета или слота карточки: замена
-//! прерванного окна держит строки задач в `retry_pending`, а спрос читает только
-//! `waiting_runner`, и эти строки он не ждёт. Расстановка, отмена ждущей задачи, подача и
-//! перерасстановка по сроку берут замки машин несущей раньше строк (`place::lock_candidates`).
+//! Автоматическое создание и замена не ждут машину под замком бюджета или задач: машинный
+//! допуск берётся первым, затем под ним перепроверяется запрет обслуживания и спрос. Ручное
+//! создание карточки спрос не читает, машин не ждёт и машинных замков не берёт. Ни один
+//! путь не берёт строки ждущих задач раньше строки бюджета или слота карточки.
 
 use std::{
     collections::HashMap,
@@ -505,6 +505,18 @@ pub async fn create_in_tx(
         .map(|(id, _)| id)
 }
 
+async fn create_in_tx_prelocked(
+    conn: &mut PgConnection,
+    config: &CloudConfig,
+    pricing: Pricing,
+    request: CreateRequest,
+    auto: Option<AutoGuard<'_>>,
+) -> Result<WindowId, CreateRefusal> {
+    create_detailed_inner(conn, config, pricing, request, auto, true)
+        .await
+        .map(|(id, _)| id)
+}
+
 /// То же, но вместе с резервом, записанным в окно: пуш и карточка говорят о нём, а не о
 /// числе, посчитанном до транзакции.
 pub async fn create_detailed_in_tx(
@@ -513,6 +525,17 @@ pub async fn create_detailed_in_tx(
     pricing: Pricing,
     request: CreateRequest,
     auto: Option<AutoGuard<'_>>,
+) -> Result<(WindowId, i64), CreateRefusal> {
+    create_detailed_inner(conn, config, pricing, request, auto, false).await
+}
+
+async fn create_detailed_inner(
+    conn: &mut PgConnection,
+    config: &CloudConfig,
+    pricing: Pricing,
+    request: CreateRequest,
+    auto: Option<AutoGuard<'_>>,
+    admission_prelocked: bool,
 ) -> Result<(WindowId, i64), CreateRefusal> {
     if request.hard_cap_minutes == 0 || request.hard_cap_minutes > MAX_HARD_CAP_MINUTES {
         return Err(CreateRefusal::Invalid("hard_cap_minutes"));
@@ -527,6 +550,15 @@ pub async fn create_detailed_in_tx(
     .await?;
     if !carrier {
         return Err(CreateRefusal::CarrierUnavailable);
+    }
+    // Автоматический выбор и замена — части допуска несущей: машинные замки берутся до
+    // бюджета и слота карточки, иначе ожидание машины под замком бюджета переворачивает
+    // общий порядок блокировок. Ручное создание карточки спрос не читает и машин не ждёт.
+    let needs_admission = request.replaces_window_id.is_some()
+        || (auto.is_some() && request.trigger == Trigger::Auto);
+    if needs_admission && !admission_prelocked {
+        let _ =
+            crate::inplace_jobs::place::lock_candidates(conn, config.carrier_machine_id).await?;
     }
     let (budget, block, auto_mode): (i64, Option<String>, bool) = sqlx::query_as(
         "select monthly_budget_kopecks, provider_block_code, auto_mode from cloud_budget
@@ -555,6 +587,12 @@ pub async fn create_detailed_in_tx(
     // что проверяется здесь, — автоматический режим не выключили между прерыванием и концом.
     let replacement = request.replaces_window_id.is_some();
     if replacement {
+        if crate::maintenance::active_block_in_tx(conn, config.carrier_machine_id)
+            .await?
+            .is_some()
+        {
+            return Err(CreateRefusal::AutoConditionsChanged);
+        }
         if request.trigger == Trigger::Auto && !auto_mode {
             return Err(CreateRefusal::AutoConditionsChanged);
         }
@@ -818,6 +856,54 @@ pub async fn request_delete(
     .await
 }
 
+async fn cloud_machine_and_carrier(
+    conn: &mut PgConnection,
+) -> Result<Option<(Uuid, Option<Uuid>)>, sqlx::Error> {
+    let row: Option<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "select b.cloud_machine_id, m.parent_machine_id
+           from cloud_budget b
+           left join machines m on m.id = b.cloud_machine_id
+          where b.singleton",
+    )
+    .fetch_optional(conn)
+    .await?;
+    Ok(row.and_then(|(cloud, carrier)| cloud.map(|cloud| (cloud, carrier))))
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CleanupScope {
+    pub(crate) cloud_machine: Option<Uuid>,
+    stable: bool,
+}
+
+/// Берёт машинный допуск сноса до строки окна и возвращает уже взятый id облачной машины.
+/// Пока мы ждали, набор машин мог измениться: новую машину под замком окна не берём, снос
+/// этого окна трогает только прежнюю, уже взятую строку.
+pub(crate) async fn lock_cleanup_scope_before_window_in_tx(
+    conn: &mut PgConnection,
+) -> Result<CleanupScope, sqlx::Error> {
+    let Some((cloud, carrier)) = cloud_machine_and_carrier(conn).await? else {
+        return Ok(CleanupScope {
+            cloud_machine: None,
+            stable: true,
+        });
+    };
+    let stable = match carrier {
+        Some(carrier) => {
+            crate::inplace_jobs::place::lock_cleanup_admission_in_tx(conn, carrier, Some(cloud))
+                .await?
+        }
+        None => {
+            crate::inplace_jobs::lock_machine(conn, cloud).await?;
+            cloud_machine_id(&mut *conn).await? == Some(cloud)
+        }
+    };
+    Ok(CleanupScope {
+        cloud_machine: Some(cloud),
+        stable,
+    })
+}
+
 /// Переход «удалить сейчас» в чужой транзакции. Переход в `deleting` сам отзывает раннера
 /// `cloud`: только текущее живое окно владеет его строкой.
 pub async fn request_delete_in_tx(
@@ -826,6 +912,7 @@ pub async fn request_delete_in_tx(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<DeleteRequested, sqlx::Error> {
+    let scope = lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
     let Some(window) = load_for_update(conn, id).await? else {
         return Ok(DeleteRequested::NotFound);
     };
@@ -836,7 +923,8 @@ pub async fn request_delete_in_tx(
         }
         "create_intent" | "create_unknown" => Ok(DeleteRequested::NotYet),
         "identified" | "ready" | "draining" => {
-            begin_cleanup_in_tx(conn, id, Cleanup::because(reason), now).await?;
+            begin_cleanup_window_locked_in_tx(conn, id, Cleanup::because(reason), now, scope)
+                .await?;
             Ok(DeleteRequested::Deleting)
         }
         // Поздний снос уже идёт: это то же удаление, только без места в правиле одного окна.
@@ -897,6 +985,25 @@ pub async fn begin_cleanup_in_tx(
     cleanup: Cleanup<'_>,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
+    let scope = lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
+    begin_cleanup_window_locked_in_tx(conn, id, cleanup, now, scope).await
+}
+
+/// Переход под уже взятой строкой окна. `scope` несёт прежний id облачной машины: даже если
+/// связка успела смениться, под замком окна не появляется новая машина.
+pub(crate) async fn begin_cleanup_window_locked_in_tx(
+    conn: &mut PgConnection,
+    id: Uuid,
+    cleanup: Cleanup<'_>,
+    now: DateTime<Utc>,
+    scope: CleanupScope,
+) -> Result<bool, sqlx::Error> {
+    if !scope.stable {
+        tracing::debug!(
+            window_id = %id,
+            "cleanup scope changed while locking; using the already locked cloud machine"
+        );
+    }
     let Some(window) = load_for_update(conn, id).await? else {
         return Ok(false);
     };
@@ -932,7 +1039,9 @@ pub async fn begin_cleanup_in_tx(
         } else {
             crate::machines::RevokeJobs::Lose
         };
-        revoke_cloud_machine_in_tx(conn, jobs).await?;
+        if let Some(machine) = scope.cloud_machine {
+            crate::machines::revoke_jobs_in_tx(conn, machine, jobs).await?;
+        }
     }
     // Команда подключения, которую несущая ещё не исполнила, больше не нужна.
     sqlx::query(
@@ -944,8 +1053,11 @@ pub async fn begin_cleanup_in_tx(
     .await?;
     // Отсутствие машины уже подтверждено полным списком каталога: прежний процесс идти не
     // может, и ждущие повтора задачи можно выпускать сразу.
-    if cleanup.server_gone && cleanup.reason == REASON_PREEMPTED {
-        release_cloud_retry_pending_in_tx(conn).await?;
+    if cleanup.server_gone
+        && cleanup.reason == REASON_PREEMPTED
+        && let Some(machine) = scope.cloud_machine
+    {
+        release_cloud_retry_pending_for_in_tx(conn, machine).await?;
     }
     Ok(true)
 }
@@ -967,6 +1079,7 @@ pub async fn apply_prepare_failed_in_tx(
     output_tail: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
+    let scope = lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
     let Some(window) = load_for_update(conn, id).await? else {
         return Ok(false);
     };
@@ -999,7 +1112,7 @@ pub async fn apply_prepare_failed_in_tx(
     }
     let tail = clip_tail(output_tail);
     let last_error = format!("{REASON_PREPARE_FAILED}:{exit_code}");
-    if !begin_cleanup_in_tx(
+    if !begin_cleanup_window_locked_in_tx(
         conn,
         id,
         Cleanup {
@@ -1009,6 +1122,7 @@ pub async fn apply_prepare_failed_in_tx(
             server_gone: false,
         },
         now,
+        scope,
     )
     .await?
     {
@@ -1064,6 +1178,7 @@ pub async fn confirm_server_gone_in_tx(
     id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
+    let scope = lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
     let Some(window) = load_for_update(conn, id).await? else {
         return Ok(Vec::new());
     };
@@ -1082,7 +1197,10 @@ pub async fn confirm_server_gone_in_tx(
     if marked == 0 || window.delete_reason.as_deref() != Some(REASON_PREEMPTED) {
         return Ok(Vec::new());
     }
-    release_cloud_retry_pending_in_tx(conn).await
+    match scope.cloud_machine {
+        Some(machine) => release_cloud_retry_pending_for_in_tx(conn, machine).await,
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Выпуск ждущих повтора задач облачной машины. Вызывается только там, где прежний процесс
@@ -1093,6 +1211,13 @@ pub async fn release_cloud_retry_pending_in_tx(
     let Some(machine) = cloud_machine_id(&mut *conn).await? else {
         return Ok(Vec::new());
     };
+    release_cloud_retry_pending_for_in_tx(conn, machine).await
+}
+
+async fn release_cloud_retry_pending_for_in_tx(
+    conn: &mut PgConnection,
+    machine: Uuid,
+) -> Result<Vec<Uuid>, sqlx::Error> {
     crate::inplace_jobs::retry::release_retry_pending_in_tx(conn, machine).await
 }
 
@@ -1114,10 +1239,34 @@ pub async fn on_preempted_cleanup_done_in_tx(
     window: &Window,
     now: DateTime<Utc>,
 ) -> Result<(), sqlx::Error> {
+    let cloud = cloud_machine_id(&mut *conn).await?;
+    let stable = crate::inplace_jobs::place::lock_cleanup_admission_in_tx(
+        conn,
+        config.carrier_machine_id,
+        cloud,
+    )
+    .await?;
+    on_preempted_cleanup_done_prelocked_in_tx(conn, config, window, now, cloud, stable).await
+}
+
+pub(crate) async fn on_preempted_cleanup_done_prelocked_in_tx(
+    conn: &mut PgConnection,
+    config: &CloudConfig,
+    window: &Window,
+    now: DateTime<Utc>,
+    cloud_machine: Option<Uuid>,
+    admission_stable: bool,
+) -> Result<(), sqlx::Error> {
     // Снос машины мог подтвердиться раньше, чем окно закончилось, и тогда задачи уже
     // выпущены. Если же хаб упал между отзывом и отметкой, pending остались: выпускаем их
     // здесь, в транзакции конца. Выпуск идемпотентен.
-    release_cloud_retry_pending_in_tx(conn).await?;
+    if let Some(machine) = cloud_machine {
+        release_cloud_retry_pending_for_in_tx(conn, machine).await?;
+    }
+    if !admission_stable {
+        enqueue_replacement_skipped(conn, window, "unavailable").await?;
+        return Ok(());
+    }
     if window.replaces_window_id.is_some() {
         enqueue_replacement_skipped(conn, window, "window_exists").await?;
         return Ok(());
@@ -1140,6 +1289,15 @@ pub async fn on_preempted_cleanup_done_in_tx(
         .min(MAX_HARD_CAP_MINUTES);
     if minutes == 0 {
         enqueue_replacement_skipped(conn, window, "no_time").await?;
+        return Ok(());
+    }
+    // Снос и освобождение ждущих повтора уже выполнены; при активном запрете новое
+    // резервирование окна-замены откладывается, не мешая очистке и ручной работе.
+    if crate::maintenance::active_block_in_tx(conn, config.carrier_machine_id)
+        .await?
+        .is_some()
+    {
+        enqueue_replacement_skipped(conn, window, "maintenance").await?;
         return Ok(());
     }
     let trigger = match window.trigger.as_str() {
@@ -1167,7 +1325,7 @@ pub async fn on_preempted_cleanup_done_in_tx(
     sqlx::query("savepoint cloud_replacement")
         .execute(&mut *conn)
         .await?;
-    match create_in_tx(&mut *conn, config, pricing, request, None).await {
+    match create_in_tx_prelocked(&mut *conn, config, pricing, request, None).await {
         Ok(id) => {
             sqlx::query("release savepoint cloud_replacement")
                 .execute(&mut *conn)
