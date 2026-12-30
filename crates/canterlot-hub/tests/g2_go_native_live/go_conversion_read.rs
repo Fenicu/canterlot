@@ -509,19 +509,6 @@ async fn go_conversion_read_conversion_matches_direct_preview_blockers_and_summa
     );
     assert_eq!(
         sqlx::query(
-            "insert into quota_pair_legacy_scopes(owner_id,provider,account,machine_id,harness)
-             values($1,'opencode','usage-main',$2,'opencode')",
-        )
-        .bind(owner)
-        .bind(machine)
-        .execute(&f.pool)
-        .await
-        .unwrap()
-        .rows_affected(),
-        1
-    );
-    assert_eq!(
-        sqlx::query(
             "insert into machine_harnesses(machine_id,harness,provider,title,account)
              values($1,'opencode','opencode','OpenCode','usage-main')
              on conflict (machine_id,harness) do update set
@@ -583,9 +570,45 @@ async fn go_conversion_read_conversion_matches_direct_preview_blockers_and_summa
         1
     );
 
+    let converted_scopes: i64 = sqlx::query_scalar(
+        "select count(*) from quota_pair_legacy_scopes
+          where owner_id=$1 and provider='opencode' and account='usage-main'",
+    )
+    .bind(owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(converted_scopes, 0);
+
     let before = side_effects(&f).await;
     let direct = direct_preview(&f, "conversion", "usage-main", machine).await;
     assert_eq!(direct["status"], "ready", "{direct}");
+    let direct_chats = direct["affected"]["chats"]
+        .as_array()
+        .expect("direct affected chats");
+    assert_eq!(direct_chats.len(), 1);
+    assert_eq!(direct_chats[0]["conversation_id"], json!(chat.to_string()));
+    let direct_rules = direct["affected"]["rules"]
+        .as_array()
+        .expect("direct affected rules");
+    assert_eq!(direct_rules.len(), 1);
+    assert_eq!(direct_rules[0]["harness"], "opencode");
+    assert_eq!(direct_rules[0]["group_kind"], "prefix");
+    assert_eq!(direct_rules[0]["provider_group"], "opencode-go");
+    assert_eq!(direct_rules[0]["target_kind"], "pair");
+    let direct_schedules = direct["affected"]["schedules"]
+        .as_array()
+        .expect("direct affected schedules");
+    assert_eq!(direct_schedules.len(), 1);
+    assert_eq!(
+        direct_schedules[0]["schedule_id"],
+        json!(schedule.to_string())
+    );
+    assert_eq!(direct_schedules[0]["enabled"], true);
+    assert_eq!(
+        direct["required_legacy_scopes"].as_array().unwrap().len(),
+        1
+    );
     let read = read_conversion_ok(
         &f,
         execution,
@@ -642,53 +665,122 @@ async fn go_conversion_read_conversion_matches_direct_preview_blockers_and_summa
     assert_no_markers(&read.to_string(), &markers);
     assert_eq!(side_effects(&f).await, before);
 
-    assert_eq!(
-        sqlx::query(
-            "insert into machine_harnesses(machine_id,harness,provider,title,account)
-             select $1,'h'||i,'opencode','Synthetic','usage-main'
-               from generate_series(0,8) i",
-        )
-        .bind(machine)
-        .execute(&f.pool)
-        .await
-        .unwrap()
-        .rows_affected(),
-        9
-    );
-    assert_eq!(
-        sqlx::query(
-            "insert into conversations(id,owner_id,machine_id,harness,workdir,model)
-             select gen_random_uuid(),$1,$2,'h'||i,'/tmp/w',$3
-               from generate_series(0,8) i",
-        )
-        .bind(owner)
-        .bind(machine)
-        .bind("opencode-go/deepseek-v4.1-flash")
-        .execute(&f.pool)
-        .await
-        .unwrap()
-        .rows_affected(),
-        9
-    );
-    assert_eq!(
-        sqlx::query(
-            "insert into quota_binding_overrides
-               (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
-                target_subscription,target_account,revision)
-             select $1,$2,'h'||i,'prefix','opencode-go','pair',
-                    'opencode','usage-main',1
-               from generate_series(0,8) i",
-        )
-        .bind(owner)
-        .bind(machine)
-        .execute(&f.pool)
-        .await
-        .unwrap()
-        .rows_affected(),
-        9
-    );
+    let mut bounded_markers = markers;
+    let mut bounded_chat_ids = BTreeSet::new();
+    bounded_chat_ids.insert(chat.to_string());
+    for index in 0..9 {
+        let extra = machines::add(&f.pool, owner, &format!("synthetic-extra-{index}"))
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query(
+                "insert into machine_harnesses(machine_id,harness,provider,title,account)
+                 values($1,'opencode','opencode','OpenCode','usage-main')",
+            )
+            .bind(extra.machine_id)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
+        );
+        let extra_chat = Uuid::now_v7();
+        let title = format!("private-bounded-chat-{index}");
+        assert_eq!(
+            sqlx::query(
+                "insert into conversations
+                   (id,owner_id,machine_id,harness,workdir,model,title)
+                 values($1,$2,$3,'opencode','/tmp/w',$4,$5)",
+            )
+            .bind(extra_chat)
+            .bind(owner)
+            .bind(extra.machine_id)
+            .bind("opencode-go/deepseek-v4.1-flash")
+            .bind(&title)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
+        );
+        assert_eq!(
+            sqlx::query(
+                "insert into quota_binding_overrides
+                   (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
+                    target_subscription,target_account,revision)
+                 values($1,$2,'opencode','prefix','opencode-go','pair',
+                        'opencode','usage-main',1)",
+            )
+            .bind(owner)
+            .bind(extra.machine_id)
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
+        );
+        bounded_chat_ids.insert(extra_chat.to_string());
+        bounded_markers.push(extra_chat.to_string());
+        bounded_markers.push(title);
+    }
+    let polling_sources: i64 = sqlx::query_scalar(
+        "select count(*) from go_profile_sources s
+           join machines m on m.id=s.machine_id
+          where m.owner_id=$1 and s.account='usage-main'",
+    )
+    .bind(owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(polling_sources, 1);
+    let polling_snapshots: i64 = sqlx::query_scalar(
+        "select count(*) from go_usage_snapshots
+          where owner_id=$1 and provider='opencode' and account='usage-main'",
+    )
+    .bind(owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(polling_snapshots, 1);
     let bounded_before = side_effects(&f).await;
     let bounded_direct = direct_preview(&f, "conversion", "usage-main", machine).await;
+    assert_eq!(bounded_direct["status"], "ready", "{bounded_direct}");
+    let bounded_direct_chats = bounded_direct["affected"]["chats"]
+        .as_array()
+        .expect("bounded direct chats");
+    assert_eq!(bounded_direct_chats.len(), 10);
+    let direct_chat_ids: BTreeSet<String> = bounded_direct_chats
+        .iter()
+        .filter_map(|chat| chat["conversation_id"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(direct_chat_ids, bounded_chat_ids);
+    let bounded_direct_rules = bounded_direct["affected"]["rules"]
+        .as_array()
+        .expect("bounded direct rules");
+    assert_eq!(bounded_direct_rules.len(), 10);
+    assert!(bounded_direct_rules.iter().all(|rule| {
+        rule["harness"] == "opencode"
+            && rule["group_kind"] == "prefix"
+            && rule["provider_group"] == "opencode-go"
+            && rule["target_kind"] == "pair"
+            && rule["target_account"] == "usage-main"
+    }));
+    let bounded_direct_schedules = bounded_direct["affected"]["schedules"]
+        .as_array()
+        .expect("bounded direct schedules");
+    assert_eq!(bounded_direct_schedules.len(), 1);
+    assert_eq!(
+        bounded_direct_schedules[0]["schedule_id"],
+        json!(schedule.to_string())
+    );
+    assert_eq!(bounded_direct_schedules[0]["enabled"], true);
+    assert_eq!(
+        bounded_direct["required_legacy_scopes"]
+            .as_array()
+            .unwrap()
+            .len(),
+        10
+    );
     let bounded = read_conversion_ok(
         &f,
         execution,
@@ -705,39 +797,42 @@ async fn go_conversion_read_conversion_matches_direct_preview_blockers_and_summa
         "usage-main",
         machine,
     );
-    assert_eq!(bounded["value_complete"], false);
+    assert_eq!(bounded["value_complete"], true);
+    assert_eq!(bounded["value"]["incomplete"], json!([]));
     assert_eq!(bounded["value"]["affected"]["chats"]["count"], 10);
     assert_eq!(
-        bounded["value"]["affected"]["chats"]["by_harness"]
-            .as_array()
-            .unwrap()
-            .len(),
-        8
+        bounded["value"]["affected"]["chats"]["by_harness"],
+        json!([{"harness": "opencode", "count": 10}])
     );
-    assert_eq!(bounded["value"]["affected"]["chats"]["complete"], false);
+    assert_eq!(bounded["value"]["affected"]["chats"]["complete"], true);
     assert_eq!(bounded["value"]["affected"]["rules"]["count"], 10);
     assert_eq!(
-        bounded["value"]["affected"]["rules"]["by_harness"]
+        bounded["value"]["affected"]["rules"]["by_harness"],
+        json!([{"harness": "opencode", "count": 10}])
+    );
+    assert_eq!(
+        bounded["value"]["affected"]["rules"]["by_group_kind"],
+        json!([{"group_kind": "prefix", "count": 10}])
+    );
+    assert_eq!(bounded["value"]["affected"]["rules"]["complete"], true);
+    assert_eq!(bounded["value"]["affected"]["schedules"]["count"], 1);
+    assert_eq!(bounded["value"]["affected"]["schedules"]["enabled"], 1);
+    assert_eq!(bounded["value"]["affected"]["schedules"]["disabled"], 0);
+    assert_eq!(bounded["value"]["affected"]["complete"], true);
+    assert_eq!(
+        bounded["value"]["required_legacy_scopes"]
             .as_array()
             .unwrap()
             .len(),
-        8
+        10
     );
-    assert_eq!(bounded["value"]["affected"]["rules"]["complete"], false);
-    assert!(
-        bounded["value"]["incomplete"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item == "chat_summary_incomplete")
+    assert_eq!(bounded["value"]["required_legacy_scopes_complete"], true);
+    assert_eq!(
+        bounded["value"]["saved"]["required_legacy_scopes_count"],
+        10
     );
-    assert!(
-        bounded["value"]["incomplete"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| item == "rule_summary_incomplete")
-    );
+    assert_eq!(bounded["value"]["proposed"]["affected_complete"], true);
+    assert_no_markers(&bounded.to_string(), &bounded_markers);
     assert_eq!(side_effects(&f).await, bounded_before);
 
     let stale_before = side_effects(&f).await;
