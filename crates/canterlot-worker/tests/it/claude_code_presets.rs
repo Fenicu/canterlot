@@ -345,6 +345,8 @@ fn settings_json_modes_match_the_plan() {
                 "mcp__canterlot__canterlot_opencode_catalog",
                 "mcp__canterlot__settings_propose_opencode",
                 "mcp__canterlot__runners_list",
+                "mcp__canterlot__machine_diagnostics",
+                "mcp__canterlot__machine_config_preflight",
             ]},
         })
     );
