@@ -85,6 +85,7 @@ fn compatible_with_worker(frame: &control_down::Msg, caps: &[String]) -> bool {
                 false
             }
         }
+        Down::JobQuietRequest(_) => has(crate::session::CAPABILITY_JOB_QUIET_V1),
     }
 }
 
@@ -985,6 +986,7 @@ impl WorkerControl for HubGrpc {
             let Some(acceptance) = state.registry.accept_control(&lease, &accepted.capabilities) else {
                 return;
             };
+            state.registry.set_quiet_session(&lease, &hello, &accepted.capabilities);
             #[cfg(feature = "testkit")]
             state.registry.remember_proof_control(&lease, &hello, &accepted);
             accepted.data_incarnation = acceptance.data_incarnation.map(|id| id.to_string());
@@ -1347,6 +1349,26 @@ impl WorkerControl for HubGrpc {
                                 }else{
                                     Err(session_log.error("control_cap_diagnostic", Status::invalid_argument("capability_missing")))?;
                                 }
+                            }
+                            Some(control_up::Msg::JobQuietReply(reply)) => {
+                                if !negotiated(
+                                    &state,
+                                    machine_id,
+                                    connection_id,
+                                    crate::session::CAPABILITY_JOB_QUIET_V1,
+                                ) {
+                                    Err(session_log.error(
+                                        "control_cap_job_quiet_reply",
+                                        Status::invalid_argument("capability_missing"),
+                                    ))?;
+                                }
+                                if !canterlot_proto::job_quiet::valid_reply(&reply) {
+                                    Err(session_log.error(
+                                        "control_job_quiet_malformed",
+                                        Status::invalid_argument("malformed_quiet_reply"),
+                                    ))?;
+                                }
+                                state.registry.receive_quiet_reply(&lease, &reply);
                             }
                             Some(control_up::Msg::MachineMetrics(metrics)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error("control_cap_machine_metrics", Status::invalid_argument("capability_missing")))?;}

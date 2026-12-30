@@ -114,6 +114,7 @@ pub const KNOWN_OPTIONAL_CAPABILITIES: &[&str] = &[
     crate::session::CAPABILITY_OPENCODE_LOGIN_V1,
     crate::session::CAPABILITY_FORK_AT_V1_CLAUDE_CODE,
     crate::session::CAPABILITY_FORK_AT_V1_CODEX,
+    crate::session::CAPABILITY_JOB_QUIET_V1,
     canterlot_proto::diagnostics::CAPABILITY,
 ];
 
@@ -1096,6 +1097,24 @@ impl HubGrpc {
         {
             return Err(rejection(RejectReason::UnknownRequiredCapability));
         }
+        let offers_quiet = hello
+            .optional_capabilities
+            .iter()
+            .any(|capability| capability == crate::session::CAPABILITY_JOB_QUIET_V1);
+        if kind == StreamKind::Control {
+            if offers_quiet {
+                let Some(announcement) = &hello.job_quiet else {
+                    return Err(rejection(RejectReason::ProtocolIncompatible));
+                };
+                if !canterlot_proto::job_quiet::valid_announcement(announcement) {
+                    return Err(rejection(RejectReason::ProtocolIncompatible));
+                }
+            } else if hello.job_quiet.is_some() {
+                return Err(rejection(RejectReason::ProtocolIncompatible));
+            }
+        } else if hello.job_quiet.is_some() {
+            return Err(rejection(RejectReason::ConnectionBindingMismatch));
+        }
         if kind == StreamKind::Control && hello.data_incarnation.is_some() {
             return Err(rejection(RejectReason::ConnectionBindingMismatch));
         }
@@ -1131,7 +1150,9 @@ impl HubGrpc {
                     .optional_capabilities
                     .iter()
                     .any(|capability| capability == **known);
-                if **known == canterlot_proto::diagnostics::CAPABILITY {
+                if **known == canterlot_proto::diagnostics::CAPABILITY
+                    || **known == crate::session::CAPABILITY_JOB_QUIET_V1
+                {
                     return offered && hello.stream_kind == StreamKind::Control as i32;
                 }
                 if [
@@ -1637,6 +1658,78 @@ mod tests {
         assert_eq!(
             accepted_control_offer(&grpc(false), &[READY, NATIVE, DATA, CAPABILITY_EXEC_V1]),
             [CAPABILITY_EXEC_V1]
+        );
+    }
+
+    #[tokio::test]
+    async fn job_quiet_requires_worker_offer_hub_acceptance_and_control_announcement() {
+        let hub = release_grpc();
+        let quiet = crate::session::CAPABILITY_JOB_QUIET_V1;
+        // Старый воркер не предлагает возможность — новый хаб её не согласует.
+        assert!(
+            !hub.accepted_capabilities(&offer(&[]))
+                .contains(&quiet.to_owned())
+        );
+        let machine = Uuid::from_u128(1);
+        let connection = Uuid::from_u128(2);
+        let mut hello = Hello {
+            installation_id: hub.installation.installation_id.to_string(),
+            restore_generation: hub.installation.restore_generation.to_string(),
+            machine_id: machine.to_string(),
+            connection_id: connection.to_string(),
+            cj_journal_id: Uuid::from_u128(3).to_string(),
+            boot_id: Uuid::from_u128(4).to_string(),
+            protocol_version: PROTOCOL_VERSION,
+            stream_kind: StreamKind::Control as i32,
+            optional_capabilities: vec![quiet.to_owned()],
+            job_quiet: Some(JobQuietAnnouncement {
+                process_generation: Uuid::now_v7().to_string(),
+                lease_generation: Uuid::now_v7().to_string(),
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            hub.validate_hello(&hello, machine, StreamKind::Control)
+                .unwrap(),
+            connection
+        );
+        assert!(
+            hub.accepted_capabilities(&hello)
+                .contains(&quiet.to_owned())
+        );
+
+        // Предложение без объявления поколений отклоняется.
+        let mut missing = hello.clone();
+        missing.job_quiet = None;
+        assert!(
+            hub.validate_hello(&missing, machine, StreamKind::Control)
+                .is_err()
+        );
+
+        // На Data возможность не согласуется и объявление запрещено.
+        let mut data = hello.clone();
+        data.stream_kind = StreamKind::Data as i32;
+        assert!(
+            hub.validate_hello(&data, machine, StreamKind::Data)
+                .is_err()
+        );
+        data.job_quiet = None;
+        assert_eq!(
+            hub.validate_hello(&data, machine, StreamKind::Data)
+                .unwrap(),
+            connection
+        );
+        assert!(!hub.accepted_capabilities(&data).contains(&quiet.to_owned()));
+
+        // Мусор в поколениях тоже отклоняется до согласования.
+        let mut malformed = hello;
+        malformed.job_quiet = Some(JobQuietAnnouncement {
+            process_generation: "invalid".into(),
+            lease_generation: Uuid::now_v7().to_string(),
+        });
+        assert!(
+            hub.validate_hello(&malformed, machine, StreamKind::Control)
+                .is_err()
         );
     }
 
