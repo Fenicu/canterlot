@@ -645,7 +645,7 @@ async fn open_proposal(
     if generation.is_none() {
         return Err(ToolError::new(ToolErrorCode::ConversationClosed));
     }
-    let live_role = owner_settings::current_role(&mut *tx, caller).await?;
+    let live_role = owner_settings::current_role(&mut tx, caller).await?;
     if !live_role.can_propose {
         return Err(ToolError::with_message(
             ToolErrorCode::ReadOnlySession,
@@ -658,7 +658,7 @@ async fn open_proposal(
         return Err(settings_evidence::refresh_error());
     }
     if let Some(existing) = settings_evidence::load_operation(
-        &mut *tx,
+        &mut tx,
         caller.owner_id,
         caller.conversation_id,
         &basis.operation_key,
@@ -679,19 +679,19 @@ async fn open_proposal(
             &live_role,
             &existing.setting_kind,
             existing.resource_id,
-            &mut *tx,
+            &mut tx,
         )
         .await?;
         if access != existing.access_fingerprint {
             return Err(settings_evidence::refresh_error());
         }
-        let state = settings_evidence::request_state(&mut *tx, existing.request_id)
+        let state = settings_evidence::request_state(&mut tx, existing.request_id)
             .await?
             .ok_or_else(settings_evidence::refresh_error)?;
         tx.commit().await?;
         return Ok(operation_answer(existing.request_id, &state));
     }
-    revalidate_live_binding(context, caller, &live_role, &mut *tx, &basis.binding).await?;
+    revalidate_live_binding(context, caller, &live_role, &mut tx, &basis.binding).await?;
     let id = Uuid::now_v7();
     let deadline: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp() + $1::interval")
         .bind(format!("{} seconds", EXPIRY.num_seconds()))
@@ -755,7 +755,7 @@ async fn open_proposal(
     )
     .await?;
     settings_evidence::save_proposal_basis(
-        &mut *tx,
+        &mut tx,
         id,
         caller,
         &basis.role_fingerprint,
@@ -764,7 +764,7 @@ async fn open_proposal(
     )
     .await?;
     settings_evidence::save_operation(
-        &mut *tx,
+        &mut tx,
         id,
         caller,
         &basis.operation_key,
@@ -2241,11 +2241,12 @@ pub async fn propose_opencode(
     for value in [
         snapshot.projected.setting.as_ref(),
         snapshot.projected.local.as_ref(),
-    ] {
-        if let Some(value) = value {
-            visible_units += value.providers.len();
-            visible_units += value.provider_models.values().map(Vec::len).sum::<usize>();
-        }
+    ]
+    .into_iter()
+    .flatten()
+    {
+        visible_units += value.providers.len();
+        visible_units += value.provider_models.values().map(Vec::len).sum::<usize>();
     }
     let legacy_safe = !snapshot.hidden
         && visible_units <= owner_settings::DEFAULT_SETTINGS_PAGE

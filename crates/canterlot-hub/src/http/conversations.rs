@@ -928,8 +928,8 @@ async fn decision(
                 .execute(&mut *conn)
                 .await?;
             let mut prelocked_schedule = None;
-            if settings_allow {
-                if let Some((kind, schedule_id)) =
+            if settings_allow
+                && let Some((kind, schedule_id)) =
                     crate::session_tools::settings_change::settings_request_lock_target(
                         &mut *conn,
                         o.owner_id,
@@ -937,19 +937,18 @@ async fn decision(
                         request_id,
                     )
                     .await?
-                    && kind == "settings_change"
-                {
-                    if let Some(schedule_id) = schedule_id {
-                        crate::session_tools::settings_change::lock_schedule_row_in_tx(
-                            &mut *conn,
-                            o.owner_id,
-                            schedule_id,
-                        )
-                        .await?;
-                        prelocked_schedule = Some(schedule_id);
-                    }
-                    crate::conversations::lock_owner(&mut *conn, o.owner_id).await?;
+                && kind == "settings_change"
+            {
+                if let Some(schedule_id) = schedule_id {
+                    crate::session_tools::settings_change::lock_schedule_row_in_tx(
+                        &mut *conn,
+                        o.owner_id,
+                        schedule_id,
+                    )
+                    .await?;
+                    prelocked_schedule = Some(schedule_id);
                 }
+                crate::conversations::lock_owner(&mut *conn, o.owner_id).await?;
             }
             // Пакет SJ держит очередь с первой записи: без неё решение встретило бы его
             // на строке запроса и счётчике событий в обратном порядке.

@@ -1167,10 +1167,7 @@ pub(crate) async fn schedule_target_currently_blocked(
                 return Ok(true);
             }
             let domain = crate::memory::path_domain(&mut *conn, *machine_id, workdir).await?;
-            if domain.map(crate::memory::MemoryDomain::as_str) != caller.domain.as_deref() {
-                return Ok(true);
-            }
-            Ok(false)
+            Ok(domain.map(crate::memory::MemoryDomain::as_str) != caller.domain.as_deref())
         }
         crate::schedules::ScheduleTarget::SessionReport { conversation_id } => {
             let row: Option<(Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
@@ -3019,7 +3016,7 @@ async fn schedule_basis(
         "precheck": &schedule.precheck,
         "precheck_timeout_seconds": schedule.precheck_timeout_seconds,
         "catch_up_minutes": schedule.catch_up_minutes,
-        "overlap": serde_json::to_value(&schedule.overlap).unwrap_or(Value::Null),
+        "overlap": serde_json::to_value(schedule.overlap).unwrap_or(Value::Null),
         "title_template": &schedule.title_template,
         "go_intent": serde_json::to_value(&schedule.go_intent).unwrap_or(Value::Null),
         "go_account": &schedule.go_account,
