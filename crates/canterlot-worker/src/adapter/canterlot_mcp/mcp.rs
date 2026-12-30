@@ -2495,6 +2495,73 @@ mod tests {
     }
 
     #[test]
+    fn machine_diagnostics_tools_are_read_only_and_absent_from_side() {
+        for (set, provider) in [
+            (ToolSet::ApproveAndLimits, "claude"),
+            (ToolSet::LimitsOnly, "codex"),
+            (ToolSet::LimitsOnly, "opencode"),
+            (ToolSet::LimitsOnly, "pi"),
+        ] {
+            let listing = tools_list(set, provider);
+            let tools = listing["tools"].as_array().expect("tools");
+            for name in ["machine_diagnostics", "machine_config_preflight"] {
+                let tool = tools
+                    .iter()
+                    .find(|tool| tool["name"] == name)
+                    .unwrap_or_else(|| panic!("{provider}: {name}"));
+                assert_eq!(
+                    tool["annotations"]["readOnlyHint"], true,
+                    "{provider}: {name}"
+                );
+                assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+                assert!(MODE_FREE_TOOLS.contains(&name), "{name}");
+            }
+            let diagnostics = tools
+                .iter()
+                .find(|tool| tool["name"] == "machine_diagnostics")
+                .unwrap();
+            assert_eq!(
+                diagnostics["inputSchema"]["properties"]["limit"]["maximum"],
+                50
+            );
+            assert_eq!(
+                diagnostics["inputSchema"]["properties"]["cursor"]["type"],
+                "string"
+            );
+            assert_eq!(
+                diagnostics["inputSchema"]["properties"]["machine"]["type"],
+                "string"
+            );
+        }
+        for (name, hub) in [
+            ("machine_diagnostics", "machines.diagnostics"),
+            ("machine_config_preflight", "machines.config_preflight"),
+        ] {
+            let action = handle_rpc_with_provider(
+                &json!({"jsonrpc": "2.0", "id": 9, "method": "tools/call",
+                    "params": {"name": name, "arguments": {}}}),
+                ToolSet::LimitsOnly,
+                "codex",
+            );
+            assert!(
+                matches!(action, McpAction::ToolCall {
+                    kind: ToolKind::Agent { tool },
+                    ..
+                } if tool == hub),
+                "{name}: {action:?}"
+            );
+            let side = tools_list(ToolSet::Side, "claude");
+            assert!(
+                side["tools"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .all(|tool| tool["name"] != name)
+            );
+        }
+    }
+
+    #[test]
     fn instructions_stay_short() {
         let lines: Vec<&str> = SERVER_INSTRUCTIONS.lines().collect();
         assert!((10..=15).contains(&lines.len()), "{SERVER_INSTRUCTIONS}");
