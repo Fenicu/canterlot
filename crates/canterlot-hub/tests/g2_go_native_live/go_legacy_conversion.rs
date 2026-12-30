@@ -1212,6 +1212,11 @@ async fn go_legacy_conversion_rejects_forged_inputs_mixing_roles_and_trust() {
         catalog_response.error_message
     );
     let catalog: Value = serde_json::from_str(&catalog_response.result_json).unwrap();
+    let catalog_len = serde_json::to_vec(&catalog).unwrap().len();
+    assert!(
+        catalog_len <= 8192,
+        "root catalog is {catalog_len} bytes, limit is 8192"
+    );
     let reference = catalog["references"]
         .as_array()
         .expect("catalog references")
@@ -1543,7 +1548,7 @@ async fn go_legacy_conversion_rejects_forged_inputs_mixing_roles_and_trust() {
 #[tokio::test]
 async fn go_legacy_conversion_hides_private_fields_and_blocks_invisible_or_oversized_scope() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (_conversation, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -1739,6 +1744,126 @@ async fn go_legacy_conversion_hides_private_fields_and_blocks_invisible_or_overs
     scheduler2.release().await;
 }
 
+#[tokio::test]
+async fn go_legacy_conversion_suspends_new_session_go_executor_schedule_once() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let affected_schedule = Uuid::now_v7();
+    let unrelated_schedule = Uuid::now_v7();
+    for (id, name, model) in [
+        (affected_schedule, "private-new-session-go", MODEL),
+        (
+            unrelated_schedule,
+            "private-new-session-outside",
+            "opencode/outside-model",
+        ),
+    ] {
+        let target = json!({
+            "kind": "new_session",
+            "machine_id": machine.to_string(),
+            "workdir": "/tmp/synthetic-new-session",
+            "executor": {
+                "harness": "opencode",
+                "model": model,
+                "effort": "medium"
+            }
+        });
+        assert_eq!(
+            sqlx::query(
+                "insert into schedules
+                   (id,owner_id,name,enabled,cron,timezone,target,prompt,next_fire_at,
+                    memory_domain)
+                 values($1,$2,$3,true,'0 13 * * *','UTC',$4::jsonb,$5,$6,'work')",
+            )
+            .bind(id)
+            .bind(owner)
+            .bind(name)
+            .bind(serde_json::to_string(&target).unwrap())
+            .bind(format!("{name} prompt"))
+            .bind(now + chrono::TimeDelta::days(1))
+            .execute(&f.pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+            1
+        );
+    }
+    let before = conversion_state(&f, ACCOUNT).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    assert_eq!(read["value_complete"], true);
+    assert!(read["read_proof"].is_string());
+    let schedules = read["value"]["affected"]["schedules"].as_array().unwrap();
+    assert_eq!(schedules.len(), 3, "{read}");
+    let affected_row = schedules
+        .iter()
+        .find(|row| row["schedule_id"] == json!(affected_schedule.to_string()))
+        .expect("new_session Go executor schedule in affected scope");
+    assert_eq!(affected_row["enabled"], true);
+    assert_eq!(affected_row["will_suspend"], true);
+    assert!(
+        !read.to_string().contains(&unrelated_schedule.to_string()),
+        "{read}"
+    );
+    let suspended: Vec<Uuid> = read["value"]["proposed"]["schedules_suspended"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .map(|value| Uuid::parse_str(value).unwrap())
+        .collect();
+    assert!(suspended.contains(&setup.schedule_enabled));
+    assert!(suspended.contains(&affected_schedule));
+    assert!(!suspended.contains(&setup.schedule_disabled));
+    assert!(!suspended.contains(&unrelated_schedule));
+
+    let pending = propose_ok(
+        &f,
+        execution,
+        generation,
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "new_session Go executor conversion",
+            "legacy-conversion-new-session-key",
+        ),
+    )
+    .await;
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "decision_applied");
+
+    assert_eq!(schedule_row(&f, affected_schedule).await, (false, 2, 2));
+    assert_eq!(schedule_event_count(&f, affected_schedule).await, 1);
+    assert_eq!(
+        schedule_row(&f, setup.schedule_enabled).await,
+        (false, 2, 2)
+    );
+    assert_eq!(schedule_event_count(&f, setup.schedule_enabled).await, 1);
+    assert_eq!(
+        schedule_row(&f, setup.schedule_disabled).await,
+        (false, 1, 1)
+    );
+    assert_eq!(schedule_event_count(&f, setup.schedule_disabled).await, 0);
+    assert_eq!(schedule_row(&f, unrelated_schedule).await, (true, 1, 1));
+    assert_eq!(schedule_event_count(&f, unrelated_schedule).await, 0);
+    let schedule_rows: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(schedule_rows, 4);
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
+}
+
 async fn delayed_stale_case(
     mutate: impl AsyncFnOnce(&mut Fixture, &LegacySetup) -> String,
 ) -> (String, Value) {
@@ -1766,6 +1891,30 @@ async fn delayed_stale_case(
     assert_eq!(conversion_state(&f, ACCOUNT).await, before);
     let note = mutate(&mut f, &setup).await;
     let after_mutation = conversion_state(&f, ACCOUNT).await;
+    let expected_visible = if note == "schedule_change_and_return" {
+        3
+    } else {
+        1
+    };
+    let mut expected_after = before.clone();
+    if expected_visible != 1 {
+        let rows = expected_after["schedules"].as_array_mut().unwrap();
+        let row = rows
+            .iter_mut()
+            .find(|row| row["id"] == json!(setup.schedule_enabled.to_string()))
+            .expect("enabled schedule row");
+        row["visible_revision"] = json!(expected_visible);
+    }
+    assert_eq!(
+        after_mutation, expected_after,
+        "{note}: unexpected mutation before apply"
+    );
+    let schedule_rows: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(schedule_rows, 2, "{note}");
     run_settings_change_job(&f, conversation, request).await;
     let state = request_state(&f, request).await;
     assert_eq!(state, "setting_changed", "{note}");
@@ -1795,7 +1944,11 @@ async fn delayed_stale_case(
     .unwrap();
     assert_eq!(scopes, 0, "{note}");
     let (enabled, revision, visible) = schedule_row(&f, setup.schedule_enabled).await;
-    assert_eq!((enabled, revision, visible), (true, 1, 1), "{note}");
+    assert_eq!(
+        (enabled, revision, visible),
+        (true, 1, expected_visible),
+        "{note}"
+    );
     assert_eq!(schedule_event_count(&f, setup.schedule_enabled).await, 0);
     assert_eq!(request_count(&f).await, 1, "{note}");
     assert!(scheduler.still_held().await);
@@ -1952,7 +2105,7 @@ async fn go_legacy_conversion_delayed_stale_scope_access_schedule_rule_and_free_
 #[tokio::test]
 async fn go_legacy_conversion_revalidates_at_owner_allow_and_direct_poll_gate() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -1985,6 +2138,27 @@ async fn go_legacy_conversion_revalidates_at_owner_allow_and_direct_poll_gate() 
         .execute(&f.pool)
         .await
         .unwrap();
+    let after_mutation = conversion_state(&f, ACCOUNT).await;
+    let mut expected_after = before.clone();
+    let rows = expected_after["schedules"].as_array_mut().unwrap();
+    let row = rows
+        .iter_mut()
+        .find(|row| row["id"] == json!(setup.schedule_enabled.to_string()))
+        .expect("enabled schedule row");
+    row["visible_revision"] = json!(3);
+    assert_eq!(
+        after_mutation, expected_after,
+        "consent mutation must change only visible revision 1 -> 3"
+    );
+    let (enabled, revision, visible) = schedule_row(&f, setup.schedule_enabled).await;
+    assert_eq!((enabled, revision, visible), (true, 1, 3));
+    let schedule_rows: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(schedule_rows, 2);
+    assert_eq!(schedule_event_count(&f, setup.schedule_enabled).await, 0);
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
     let rejection: Option<String> =
         sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
@@ -1993,11 +2167,12 @@ async fn go_legacy_conversion_revalidates_at_owner_allow_and_direct_poll_gate() 
             .await
             .unwrap();
     assert_eq!(rejection.as_deref(), Some("setting_changed"));
+    assert_eq!(conversion_state(&f, ACCOUNT).await, after_mutation);
     run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "setting_changed");
-    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    assert_eq!(conversion_state(&f, ACCOUNT).await, after_mutation);
     let (enabled, revision, visible) = schedule_row(&f, setup.schedule_enabled).await;
-    assert_eq!((enabled, revision, visible), (true, 1, 1));
+    assert_eq!((enabled, revision, visible), (true, 1, 3));
     assert_eq!(schedule_event_count(&f, setup.schedule_enabled).await, 0);
     scheduler.release().await;
 
@@ -2321,7 +2496,7 @@ async fn go_legacy_conversion_scope_change_and_return_invalidates_every_consent_
     // Этап предложения: сохранённое доказательство не переживает появление и
     // исчезновение подходящей области на уже существующей машине владельца.
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (_, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -2356,7 +2531,7 @@ async fn go_legacy_conversion_scope_change_and_return_invalidates_every_consent_
 
     // Этап согласия владельца: согласие должно быть окончательно отклонено до применения.
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -2396,7 +2571,7 @@ async fn go_legacy_conversion_scope_change_and_return_invalidates_every_consent_
 
     // Этап отложенного применения: тот же возврат после сохранённого согласия не должен применяться.
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -2434,7 +2609,7 @@ async fn go_legacy_conversion_scope_change_and_return_invalidates_every_consent_
 async fn go_legacy_conversion_chat_model_binding_and_visibility_changes_return_invalidate() {
     // Этап предложения со сменой и возвратом модели.
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (_, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -2489,7 +2664,7 @@ async fn go_legacy_conversion_chat_model_binding_and_visibility_changes_return_i
 
     // Отложенное применение: смена и возврат модели.
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -2542,7 +2717,7 @@ async fn go_legacy_conversion_chat_model_binding_and_visibility_changes_return_i
 
     // Отложенное применение: вставка и удаление привязки go_chat_bindings.
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -2611,7 +2786,7 @@ async fn go_legacy_conversion_chat_model_binding_and_visibility_changes_return_i
 
     // Отложенное применение: смена и возврат видимости через side_of.
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -2680,7 +2855,7 @@ async fn go_legacy_conversion_unrelated_changes_and_same_machine_refresh_do_not_
     // Несвязанные изменения на другой машине или харнессе и смена несовпадающей
     // модели на том же харнессе не должны отзывать предложение.
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -2812,7 +2987,7 @@ async fn go_legacy_conversion_unrelated_changes_and_same_machine_refresh_do_not_
     // Обычный отчёт машины с тем же составом харнессов не должен двигать
     // поколение состава областей и отклонять правильный перевод.
     let pool = testkit::db().await;
-    let (mut f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
+    let (mut f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
