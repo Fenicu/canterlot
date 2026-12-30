@@ -96,10 +96,15 @@ fn projection_for(
     saved: SavedLifecycleFacts,
 ) -> Value {
     let ready = ready(view);
+    let (registered, registration_effect) = match saved.mode {
+        SavedLifecycleMode::None => (false, "not_registered"),
+        SavedLifecycleMode::Legacy => (false, "legacy_pair_not_registered"),
+        SavedLifecycleMode::Named => (true, "registered_named_fresh_pair"),
+    };
     json!({
         "action": "register",
         "kind": "fresh",
-        "registered": false,
+        "registered": registered,
         "account": selector.account,
         "machine_id": selector.polling_machine_id,
         "machine_name": super::go_profiles::safe_name(
@@ -122,7 +127,9 @@ fn projection_for(
             "schedules": "unchanged"
         },
         "effect": {
-            "registration": "not_registered",
+            "registration": registration_effect,
+            "transition_reading": "not_published",
+            "limit_alarms": "not_evaluated",
             "auto": "unchanged",
             "delegates": "unchanged",
             "native_approval": "unchanged",
@@ -138,8 +145,12 @@ fn projection_for(
 pub(crate) fn registration_after(before: &Value) -> Value {
     let mut after = before.clone();
     if let Some(object) = after.as_object_mut() {
+        let requested_machine = object.get("machine_id").cloned();
         object.insert("registered".to_owned(), json!(true));
         object.insert("lifecycle".to_owned(), json!("named"));
+        if let Some(requested_machine) = requested_machine {
+            object.insert("saved_polling_machine_id".to_owned(), requested_machine);
+        }
         object.insert(
             "next_steps".to_owned(),
             json!(["fresh_named_measurement_before_paid_use"]),
@@ -149,6 +160,8 @@ pub(crate) fn registration_after(before: &Value) -> Value {
                 "registration".to_owned(),
                 json!("registered_named_fresh_pair"),
             );
+            effect.insert("transition_reading".to_owned(), json!("published"));
+            effect.insert("limit_alarms".to_owned(), json!("may_evaluate"));
         }
     }
     after
