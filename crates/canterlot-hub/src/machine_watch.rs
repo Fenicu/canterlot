@@ -126,8 +126,11 @@ pub async fn apply(
         return Ok(ignored(reason));
     }
     let now = Utc::now();
-    let observed_at =
-        crate::machine_info::sample_observed_at(registry, machine_id, watch.observed_at_ms, now);
+    let Some(observed_at) =
+        crate::machine_info::sample_observed_at(registry, machine_id, watch.observed_at_ms, now)
+    else {
+        return Ok(ignored("unknown_watch_time"));
+    };
     let hotspots: Vec<Value> = watch
         .hotspots
         .iter()

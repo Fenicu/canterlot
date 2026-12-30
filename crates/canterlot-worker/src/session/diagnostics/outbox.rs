@@ -111,7 +111,12 @@ impl Outbox {
         let p = self.pending.as_ref()?;
         Some(DiagnosticBatch {
             connection_id: connection.to_string(),
-            origin: p.fact.origin.to_string(),
+            origin: if p.fact.code == DiagnosticCode::Gap as i32 {
+                connection
+            } else {
+                p.fact.origin
+            }
+            .to_string(),
             seq: p.seq,
             code: p.fact.code,
             count: p.fact.count,

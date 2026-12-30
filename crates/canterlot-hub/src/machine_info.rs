@@ -1146,19 +1146,18 @@ pub async fn apply_metrics(
 /// заметно раньше приёма или в будущем, не доказывает свежесть условия.
 const SAMPLE_TIME_MAX_AGE: TimeDelta = TimeDelta::hours(24);
 const SAMPLE_TIME_MAX_AHEAD: TimeDelta = TimeDelta::minutes(5);
-const METRICS_STALE_AGE: TimeDelta = TimeDelta::seconds(91);
 
 /// Время выборки в часах хаба: смещение сеанса, если оно известно, иначе
 /// собственные часы выборки в пределах правдоподобия. Нулевая или нелепая
-/// отметка не должна доказывать условие: такая выборка считается устаревшей.
+/// отметка не даёт даже приблизительного времени наблюдения.
 pub(crate) fn sample_observed_at(
     registry: Option<&Registry>,
     machine_id: Uuid,
     machine_ms: u64,
     now: DateTime<Utc>,
-) -> DateTime<Utc> {
+) -> Option<DateTime<Utc>> {
     if machine_ms == 0 {
-        return now;
+        return None;
     }
     let mapped = registry
         .and_then(|registry| registry.to_hub_time(machine_id, machine_ms))
@@ -1167,10 +1166,7 @@ pub(crate) fn sample_observed_at(
                 .ok()
                 .and_then(DateTime::from_timestamp_millis)
         });
-    match mapped {
-        Some(at) if at >= now - SAMPLE_TIME_MAX_AGE && at <= now + SAMPLE_TIME_MAX_AHEAD => at,
-        _ => now - METRICS_STALE_AGE,
-    }
+    mapped.filter(|at| *at >= now - SAMPLE_TIME_MAX_AGE && *at <= now + SAMPLE_TIME_MAX_AHEAD)
 }
 
 /// Время фиксируется при приёме, а не при освобождении очереди записи.
@@ -1188,14 +1184,7 @@ impl SampleTime {
         millis: u64,
     ) -> Self {
         let received = Utc::now();
-        let observed = source
-            .and_then(|(r, _)| r.to_hub_time(machine, millis))
-            .or_else(|| DateTime::from_timestamp_millis(i64::try_from(millis).ok()?))
-            .filter(|at| {
-                millis != 0
-                    && *at >= received - SAMPLE_TIME_MAX_AGE
-                    && *at <= received + SAMPLE_TIME_MAX_AHEAD
-            });
+        let observed = sample_observed_at(source.map(|(r, _)| r), machine, millis, received);
         Self {
             received,
             observed,
@@ -1546,7 +1535,7 @@ pub async fn run_status_projection_with(
         shutdown,
         || async {
             let first = first_acquire.load(std::sync::atomic::Ordering::Relaxed);
-            if crate::diagnostics::history::sweep(&pool).await.is_err(){
+            if crate::diagnostics::history::sweep(&pool,&registry).await.is_err(){
                 tracing::warn!(kind="diagnostic_sweep_failed","diagnostic history sweep failed");
             }
             if project(
@@ -1574,7 +1563,7 @@ pub async fn run_status_projection_with(
             sweep.tick().await;
             loop {
                 tokio::select! {_=tick.tick()=>{},_=changes.recv()=>{},_=sweep.tick()=>{
-                    if crate::diagnostics::history::sweep(&pool).await.is_err() {
+                    if crate::diagnostics::history::sweep(&pool,&registry).await.is_err() {
                         tracing::warn!(kind="diagnostic_sweep_failed","diagnostic history sweep failed");
                     }
                 }}

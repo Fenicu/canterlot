@@ -18,12 +18,14 @@ create table diagnostic_episodes (
     journal_id uuid not null,
     restore_generation uuid not null,
     authority uuid not null,
+    observer uuid not null default gen_random_uuid(),
     opened_at timestamptz not null default clock_timestamp(),
+    coverage_lost_at timestamptz,
     closed_at timestamptz,
     close_reason text,
     primary key(machine_id, connection_id)
 );
-create index diagnostic_episodes_age on diagnostic_episodes(machine_id,closed_at desc,connection_id);
+create index diagnostic_episodes_age on diagnostic_episodes(machine_id,(coalesce(closed_at,coverage_lost_at)) desc,connection_id);
 
 -- Курсор не зависит от очистки истории. Для одного источника разрешён
 -- только один неподтверждённый пакет, поэтому достаточно последнего исхода.
@@ -50,4 +52,4 @@ create table diagnostic_facts (
 );
 create index diagnostic_facts_age on diagnostic_facts(machine_id,received_at desc,id);
 create index diagnostic_facts_expiry on diagnostic_facts(received_at);
-create index diagnostic_episodes_expiry on diagnostic_episodes(closed_at);
+create index diagnostic_episodes_expiry on diagnostic_episodes((coalesce(closed_at,coverage_lost_at)));
