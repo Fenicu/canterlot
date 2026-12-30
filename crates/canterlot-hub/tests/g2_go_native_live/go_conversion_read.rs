@@ -839,9 +839,27 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
         false
     );
 
-    let now = f.now().await;
-    let snapshot = f.reading_at("usage-pi", now, now).await;
-    sqlx::query(
+    let first_at = f.now().await;
+    let first = f.reading_at("usage-pi", first_at, first_at).await;
+    let second_at = f.now().await;
+    let second = f.reading_at("usage-pi", second_at, second_at).await;
+    let third_at = f.now().await;
+    let third = f.reading_at("usage-pi", third_at, third_at).await;
+    assert_eq!(first.attempt, 1);
+    assert_eq!(second.attempt, 2);
+    assert_eq!(third.attempt, 3);
+    assert_eq!(first.completion_boundary, 0);
+    assert_eq!(second.completion_boundary, 0);
+    assert_eq!(third.completion_boundary, 0);
+    for snapshot in [&first, &second] {
+        assert_eq!(snapshot.machine_id, third.machine_id);
+        assert_eq!(snapshot.profile_id, third.profile_id);
+        assert_eq!(snapshot.binding_revision, third.binding_revision);
+        assert_eq!(snapshot.connection_id, third.connection_id);
+        assert_eq!(snapshot.restore_generation, third.restore_generation);
+    }
+
+    let lifecycle_insert = sqlx::query(
         "insert into quota_pair_lifecycle(owner_id,provider,account,mode,origin)
          values($1,'opencode','usage-pi','legacy','fresh')",
     )
@@ -849,6 +867,7 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
     .execute(&f.pool)
     .await
     .unwrap();
+    assert_eq!(lifecycle_insert.rows_affected(), 1);
     let installed_on: chrono::DateTime<Utc> = sqlx::query_scalar(
         "select installed_on from _sqlx_migrations where version=215 and success",
     )
@@ -856,7 +875,7 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
     .await
     .unwrap();
     let old = installed_on - TimeDelta::seconds(2);
-    sqlx::query(
+    let lifecycle_update = sqlx::query(
         "update quota_pair_lifecycle set updated_at=$2
           where owner_id=$1 and provider='opencode' and account='usage-pi'",
     )
@@ -865,67 +884,160 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
     .execute(&f.pool)
     .await
     .unwrap();
-    let snapshot_id: Uuid = sqlx::query_scalar(
-        "select id from go_usage_snapshots
-          where owner_id=$1 and account='usage-pi'
-          order by attempt desc limit 1",
+    assert_eq!(lifecycle_update.rows_affected(), 1);
+
+    let historical_first = old - TimeDelta::minutes(10);
+    let historical_second = old - TimeDelta::minutes(5);
+    assert!(historical_first < historical_second);
+    assert!(historical_second < old);
+    assert!(historical_second < installed_on);
+    for (attempt, historical_at) in [(1_i64, historical_first), (2_i64, historical_second)] {
+        let normalized = sqlx::query(
+            "update go_usage_snapshots
+                set poll_kind=null, activation_epoch=null, confirmation_id=null,
+                    source_revision=null, completion_boundary=0,
+                    hub_started_at=$3, worker_fetched_at=$3, hub_received_at=$3
+              where owner_id=$1 and provider='opencode' and account='usage-pi' and attempt=$2",
+        )
+        .bind(owner)
+        .bind(attempt)
+        .bind(historical_at)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(normalized.rows_affected(), 1);
+    }
+
+    let snapshots: Vec<(
+        i64,
+        Option<String>,
+        Option<i64>,
+        Option<Uuid>,
+        Option<Uuid>,
+        i64,
+        chrono::DateTime<Utc>,
+        chrono::DateTime<Utc>,
+    )> = sqlx::query_as(
+        "select attempt, poll_kind, source_revision, activation_epoch, confirmation_id,
+                completion_boundary, hub_started_at, hub_received_at
+           from go_usage_snapshots
+          where owner_id=$1 and provider='opencode' and account='usage-pi'
+          order by attempt",
+    )
+    .bind(owner)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(snapshots.len(), 3);
+    for (index, historical_at) in [(0_usize, historical_first), (1_usize, historical_second)] {
+        let row = &snapshots[index];
+        assert_eq!(row.0, i64::try_from(index + 1).unwrap());
+        assert_eq!(row.1, None);
+        assert_eq!(row.2, None);
+        assert_eq!(row.3, None);
+        assert_eq!(row.4, None);
+        assert_eq!(row.5, 0);
+        assert_eq!(row.6, historical_at);
+        assert_eq!(row.7, historical_at);
+        assert!(row.0 < snapshots[2].0);
+    }
+    let trial = &snapshots[2];
+    assert_eq!(trial.0, i64::try_from(third.attempt).unwrap());
+    assert_eq!(trial.1.as_deref(), Some("trial"));
+    assert_eq!(trial.2, Some(1));
+    assert_eq!(trial.3, None);
+    assert_eq!(trial.4, None);
+    assert_eq!(trial.5, 0);
+    assert!(trial.6 > old);
+    assert!(trial.6 <= f.now().await);
+    assert_eq!(trial.6, third.hub_started_at);
+    assert_eq!(trial.7, third.hub_received_at);
+
+    let trial_identity: (
+        Uuid,
+        Uuid,
+        Uuid,
+        Uuid,
+        Uuid,
+        Option<String>,
+        Option<i64>,
+        Option<Uuid>,
+        Option<Uuid>,
+    ) = sqlx::query_as(
+        "select source_machine_id, profile_id, binding_revision, connection_id,
+                restore_generation, poll_kind, source_revision, activation_epoch,
+                confirmation_id
+           from go_usage_snapshots
+          where owner_id=$1 and provider='opencode' and account='usage-pi' and attempt=$2",
+    )
+    .bind(owner)
+    .bind(i64::try_from(third.attempt).unwrap())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(trial_identity.0, third.machine_id);
+    assert_eq!(trial_identity.1, third.profile_id);
+    assert_eq!(trial_identity.2, third.binding_revision);
+    assert_eq!(trial_identity.3, third.connection_id);
+    assert_eq!(trial_identity.4, third.restore_generation);
+    assert_eq!(trial_identity.5.as_deref(), Some("trial"));
+    assert_eq!(trial_identity.6, Some(1));
+    assert_eq!(trial_identity.7, None);
+    assert_eq!(trial_identity.8, None);
+
+    let poll_state: (
+        i64,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        Option<i64>,
+        i64,
+        Option<i64>,
+        Option<String>,
+    ) = sqlx::query_as(
+        "select latest_attempt, last_success_attempt, attempt_provenance_attempt,
+                attempt_poll_kind, attempt_source_revision, completion_seq,
+                last_failure_attempt, hard_failure_code
+           from go_usage_poll_state
+          where owner_id=$1 and provider='opencode' and account='usage-pi'",
     )
     .bind(owner)
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    assert_eq!(snapshot.attempt, 1);
-    sqlx::query("update go_usage_snapshots set completion_boundary=0 where id=$1")
-        .bind(snapshot_id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "update go_usage_poll_state set completion_seq=0
+    assert_eq!(poll_state.0, 3);
+    assert_eq!(poll_state.1, Some(3));
+    assert_eq!(poll_state.2, Some(3));
+    assert_eq!(poll_state.3.as_deref(), Some("trial"));
+    assert_eq!(poll_state.4, Some(1));
+    assert_eq!(poll_state.5, 0);
+    assert_eq!(poll_state.6, None);
+    assert_eq!(poll_state.7, None);
+
+    let lifecycle_mode: (String, Option<Uuid>) = sqlx::query_as(
+        "select mode, polling_machine_id from quota_pair_lifecycle
           where owner_id=$1 and provider='opencode' and account='usage-pi'",
     )
     .bind(owner)
-    .execute(&f.pool)
+    .fetch_one(&f.pool)
     .await
     .unwrap();
-    sqlx::query(
-        "delete from go_completed_paid_workload
+    assert_eq!(lifecycle_mode.0, "legacy");
+    assert_eq!(lifecycle_mode.1, None);
+    let paid_rows: i64 = sqlx::query_scalar(
+        "select count(*) from go_completed_paid_workload
           where owner_id=$1 and account='usage-pi'",
     )
     .bind(owner)
-    .execute(&f.pool)
+    .fetch_one(&f.pool)
     .await
     .unwrap();
-    let historical = old - TimeDelta::minutes(5);
-    for attempt in [90_i64, 91_i64] {
-        sqlx::query(
-            "insert into go_usage_snapshots
-               (id,owner_id,provider,account,source_machine_id,connection_id,
-                restore_generation,profile_id,binding_revision,attempt,hub_started_at,
-                worker_fetched_at,hub_received_at,completion_boundary,provider_as_of,
-                rolling_status,rolling_percent,rolling_resets_at,
-                weekly_status,weekly_percent,weekly_resets_at,
-                monthly_status,monthly_percent,monthly_resets_at,
-                poll_kind,activation_epoch,confirmation_id,source_revision)
-             select gen_random_uuid(),owner_id,provider,account,source_machine_id,connection_id,
-                restore_generation,profile_id,binding_revision,$1,$2,$2,$2,0,null,
-                rolling_status,rolling_percent,rolling_resets_at,
-                weekly_status,weekly_percent,weekly_resets_at,
-                monthly_status,monthly_percent,monthly_resets_at,
-                null,null,null,null
-               from go_usage_snapshots where id=$3",
-        )
-        .bind(attempt)
-        .bind(historical)
-        .bind(snapshot_id)
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    }
+    assert_eq!(paid_rows, 0);
 
     let before = side_effects(&f).await;
     let direct = direct_preview(&f, "recovery", "usage-pi", machine).await;
     assert_eq!(direct["status"], "ready", "{direct}");
+    assert_eq!(direct["expected"]["snapshot_attempt"], json!(3));
     let read = read_conversion_ok(&f, execution, generation, "recovery", "usage-pi", machine).await;
     assert_parity(&read, &direct, "recovery", "usage-pi", machine);
     assert_eq!(read["value"]["status"], "ready");
@@ -979,16 +1091,18 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
     assert_eq!(side_effects(&f).await, before);
 
     let contradictory_before = side_effects(&f).await;
-    sqlx::query(
+    let corrupted = sqlx::query(
         "update go_usage_snapshots
             set binding_revision=$2
-          where owner_id=$1 and account='usage-pi' and attempt=90",
+          where owner_id=$1 and provider='opencode' and account='usage-pi'
+            and attempt=1",
     )
     .bind(owner)
     .bind(Uuid::now_v7())
     .execute(&f.pool)
     .await
     .unwrap();
+    assert_eq!(corrupted.rows_affected(), 1);
     let contradictory_direct = direct_preview(&f, "recovery", "usage-pi", machine).await;
     let contradictory =
         read_conversion_ok(&f, execution, generation, "recovery", "usage-pi", machine).await;
@@ -1003,14 +1117,16 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
     assert_eq!(contradictory["value"]["recovery"]["evidence_ready"], false);
     assert_eq!(side_effects(&f).await, contradictory_before);
 
-    sqlx::query(
+    let deleted = sqlx::query(
         "delete from go_usage_snapshots
-          where owner_id=$1 and account='usage-pi' and attempt in (90,91)",
+          where owner_id=$1 and provider='opencode' and account='usage-pi'
+            and attempt in (1,2)",
     )
     .bind(owner)
     .execute(&f.pool)
     .await
     .unwrap();
+    assert_eq!(deleted.rows_affected(), 2);
     let blocked_before = side_effects(&f).await;
     let blocked_direct = direct_preview(&f, "recovery", "usage-pi", machine).await;
     let blocked =
