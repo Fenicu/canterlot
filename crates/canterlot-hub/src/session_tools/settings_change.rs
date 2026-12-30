@@ -3859,12 +3859,9 @@ async fn apply_go_native_pair(
         profile: &pin_selector.profile,
         usage_source: &pin_selector.usage_source,
     };
-    enum Prepared {
-        Confirm(crate::go_native_approval::owner::PreparedNativeConfirm),
-        Action(
-            go_pair::GoPairAction,
-            crate::go_native_approval::owner::PreparedNativeAction,
-        ),
+    enum PreparedWrite {
+        Confirm(Box<crate::go_native_approval::Preview>),
+        Action(crate::go_native_approval::owner::GoNativePairDecision),
     }
     let prepared = match action {
         None => {
@@ -3873,7 +3870,12 @@ async fn apply_go_native_pair(
             )
             .await
             {
-                Ok(Some(prepared)) => Prepared::Confirm(prepared),
+                Ok(Some(prepared)) => {
+                    if !go_pair::verify_snapshot_binding(&prepared.snapshot, &expected, owner) {
+                        return stale();
+                    }
+                    PreparedWrite::Confirm(Box::new(prepared.preview))
+                }
                 Ok(None) => return stale(),
                 Err(crate::go_native_approval::ApprovalError::Db(error)) => {
                     return Err(error.into());
@@ -3892,7 +3894,21 @@ async fn apply_go_native_pair(
             )
             .await
             {
-                Ok(Some(prepared)) => Prepared::Action(action, prepared),
+                Ok(Some(prepared)) => {
+                    if !go_pair::verify_action_binding(&prepared.snapshot, &expected, owner, action)
+                    {
+                        return stale();
+                    }
+                    let Some(revision) =
+                        go_pair::action_decision_revision(&prepared.snapshot, action)
+                    else {
+                        return stale();
+                    };
+                    PreparedWrite::Action(crate::go_native_approval::owner::GoNativePairDecision {
+                        action: action.owner_action(),
+                        revision,
+                    })
+                }
                 Ok(None) => return stale(),
                 Err(crate::go_native_approval::ApprovalError::Db(error)) => {
                     return Err(error.into());
@@ -3900,17 +3916,6 @@ async fn apply_go_native_pair(
             }
         }
     };
-    let bound = match &prepared {
-        Prepared::Confirm(prepared) => {
-            go_pair::verify_snapshot_binding(&prepared.snapshot, &expected, owner)
-        }
-        Prepared::Action(action, prepared) => {
-            go_pair::verify_action_binding(&prepared.snapshot, &expected, owner, *action)
-        }
-    };
-    if !bound {
-        return stale();
-    }
     let role_after = match owner_settings::current_role(&mut *conn, &caller).await {
         Ok(role) => role,
         Err(error) if error.code == ToolErrorCode::Internal => {
@@ -3938,86 +3943,40 @@ async fn apply_go_native_pair(
             ),
         });
     }
-    let action_decision = match &prepared {
-        Prepared::Confirm(_) => None,
-        Prepared::Action(action, prepared) => {
-            let Some(revision) = go_pair::action_decision_revision(&prepared.snapshot, *action)
-            else {
-                return stale();
-            };
-            Some((*action, revision))
-        }
-    };
-    // Точка сохранения только для записи подтверждения: если срок карточки
-    // истекает, пока защищённый писатель ждёт замки и вносит изменение,
+    // Точка сохранения только для записи подтверждения или действия: если срок
+    // карточки истекает, пока защищённый писатель ждёт замки и вносит изменение,
     // откатываем нативное изменение и закрываем внешний запрос как просроченный.
     let mut savepoint = conn.begin().await?; // db::begin: savepoint
-    match prepared {
-        Prepared::Confirm(prepared) => {
-            let outcome = match crate::go_native_approval::owner::confirm_prepared_in_tx(
+    enum WriterOutcome {
+        ConfirmApplied,
+        ConfirmRejected,
+        ActionApplied,
+        ActionRejected,
+    }
+    let outcome = match prepared {
+        PreparedWrite::Confirm(preview) => {
+            match crate::go_native_approval::owner::confirm_prepared_in_tx(
                 &mut savepoint,
                 registry,
                 owner,
-                &prepared.preview,
+                preview.as_ref(),
                 limits,
             )
             .await
             {
-                Ok(outcome) => outcome,
+                Ok(crate::go_native_approval::Outcome::Applied(_))
+                | Ok(crate::go_native_approval::Outcome::Replay(_)) => {
+                    WriterOutcome::ConfirmApplied
+                }
+                Ok(crate::go_native_approval::Outcome::Rejected) => WriterOutcome::ConfirmRejected,
                 Err(crate::go_native_approval::ApprovalError::Db(error)) => {
                     savepoint.rollback().await?;
                     return Err(error.into());
                 }
-            };
-            let expired_after_write = match request_expired_in_tx(&mut savepoint, request).await {
-                Ok(expired) => expired,
-                Err(error) => {
-                    savepoint.rollback().await?;
-                    return Err(error.into());
-                }
-            };
-            if expired_after_write {
-                savepoint.rollback().await?;
-                return Ok(Resolution {
-                    state: RequestState::Expired,
-                    reason: "expired",
-                    text: outcome_text(
-                        request,
-                        "expired",
-                        "The 24-hour deadline passed before the change could be applied; nothing was changed.",
-                    ),
-                });
-            }
-            match outcome {
-                crate::go_native_approval::Outcome::Applied(_)
-                | crate::go_native_approval::Outcome::Replay(_) => {
-                    savepoint.commit().await?;
-                    Ok(Resolution {
-                        state: RequestState::DecisionApplied,
-                        reason: "allowed",
-                        text: outcome_text(
-                            request,
-                            "allowed",
-                            "the native Go pair was linked for the owner's chats; no Auto or delegate grants were added, and a fresh measurement is still required before paid turns.",
-                        ),
-                    })
-                }
-                crate::go_native_approval::Outcome::Rejected => {
-                    savepoint.rollback().await?;
-                    stale()
-                }
             }
         }
-        Prepared::Action(action, _prepared) => {
-            let Some((decision_action, decision_revision)) = action_decision else {
-                savepoint.rollback().await?;
-                return stale();
-            };
-            let decision = crate::go_native_approval::owner::GoNativePairDecision {
-                action: decision_action.owner_action(),
-                revision: decision_revision,
-            };
-            let applied = match crate::go_native_approval::owner::decide_in_tx(
+        PreparedWrite::Action(decision) => {
+            match crate::go_native_approval::owner::decide_in_tx(
                 &mut savepoint,
                 registry,
                 owner,
@@ -4027,35 +3986,48 @@ async fn apply_go_native_pair(
             )
             .await
             {
-                Ok(applied) => applied,
+                Ok(true) => WriterOutcome::ActionApplied,
+                Ok(false) => WriterOutcome::ActionRejected,
                 Err(crate::go_native_approval::ApprovalError::Db(error)) => {
                     savepoint.rollback().await?;
                     return Err(error.into());
                 }
-            };
-            let expired_after_write = match request_expired_in_tx(&mut savepoint, request).await {
-                Ok(expired) => expired,
-                Err(error) => {
-                    savepoint.rollback().await?;
-                    return Err(error.into());
-                }
-            };
-            if expired_after_write {
-                savepoint.rollback().await?;
-                return Ok(Resolution {
-                    state: RequestState::Expired,
-                    reason: "expired",
-                    text: outcome_text(
-                        request,
-                        "expired",
-                        "The 24-hour deadline passed before the change could be applied; nothing was changed.",
-                    ),
-                });
             }
-            if !applied {
-                savepoint.rollback().await?;
-                return stale();
-            }
+        }
+    };
+    let expired_after_write = match request_expired_in_tx(&mut savepoint, request).await {
+        Ok(expired) => expired,
+        Err(error) => {
+            savepoint.rollback().await?;
+            return Err(error.into());
+        }
+    };
+    if expired_after_write {
+        savepoint.rollback().await?;
+        return Ok(Resolution {
+            state: RequestState::Expired,
+            reason: "expired",
+            text: outcome_text(
+                request,
+                "expired",
+                "The 24-hour deadline passed before the change could be applied; nothing was changed.",
+            ),
+        });
+    }
+    match outcome {
+        WriterOutcome::ConfirmApplied => {
+            savepoint.commit().await?;
+            Ok(Resolution {
+                state: RequestState::DecisionApplied,
+                reason: "allowed",
+                text: outcome_text(
+                    request,
+                    "allowed",
+                    "the native Go pair was linked for the owner's chats; no Auto or delegate grants were added, and a fresh measurement is still required before paid turns.",
+                ),
+            })
+        }
+        WriterOutcome::ActionApplied => {
             savepoint.commit().await?;
             Ok(Resolution {
                 state: RequestState::DecisionApplied,
@@ -4066,6 +4038,10 @@ async fn apply_go_native_pair(
                     "the requested native Go pair permission was updated; no unrelated permissions changed, and a fresh measurement is still required before paid turns.",
                 ),
             })
+        }
+        WriterOutcome::ConfirmRejected | WriterOutcome::ActionRejected => {
+            savepoint.rollback().await?;
+            stale()
         }
     }
 }
