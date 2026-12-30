@@ -32261,7 +32261,6 @@
       "MetricsView": {
         "type": "object",
         "required": [
-          "observed_at",
           "machine_time_ms",
           "cpu_cores",
           "cpu_permille",
@@ -32319,7 +32318,17 @@
             "format": "int64"
           },
           "observed_at": {
-            "type": "string",
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "date-time"
+          },
+          "received_at": {
+            "type": [
+              "string",
+              "null"
+            ],
             "format": "date-time"
           }
         }

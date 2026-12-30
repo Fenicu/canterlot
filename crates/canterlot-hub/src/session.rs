@@ -4093,7 +4093,7 @@ pub(crate) struct DataControl {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ReportLink {
     pub(crate) connection_id: Uuid,
-    key: Uuid,
+    pub(crate) key: Uuid,
 }
 
 #[derive(Clone, Copy)]

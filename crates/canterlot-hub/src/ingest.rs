@@ -2457,11 +2457,10 @@ fn bounded_text(value: &str, limit: usize) -> String {
     value
 }
 
-/// Сколько имён ключей неизвестного кадра хранит событие диагностики.
-const MAX_DIAGNOSTIC_FIELD_NAMES: usize = 32;
-
 /// Тело события `adapter_diagnostic`; `field_names` нет у старых воркеров и у пустого списка.
 fn diagnostic_payload(fact: &AdapterDiagnostic) -> Value {
+    let mut fact = fact.clone();
+    canterlot_proto::diagnostics::sanitize(&mut fact);
     let mut payload = json!({"kind": fact.kind, "event_type": fact.event_type});
     if !fact.field_names.is_empty() {
         payload["field_names"] = json!(fact.field_names);
@@ -2510,14 +2509,7 @@ fn bounded_metadata(body: &Body) -> Cow<'_, Body> {
             f.tool_name = bounded_text(&f.tool_name, 128);
             f.summary = bounded_text(&f.summary, 1024);
         }
-        Body::AdapterDiagnostic(f) => {
-            f.kind = bounded_text(&f.kind, 128);
-            f.event_type = bounded_text(&f.event_type, 128);
-            f.field_names.truncate(MAX_DIAGNOSTIC_FIELD_NAMES);
-            for name in &mut f.field_names {
-                *name = bounded_text(name, 64);
-            }
-        }
+        Body::AdapterDiagnostic(f) => canterlot_proto::diagnostics::sanitize(f),
         Body::ExecutionState(f) => {
             f.outcome = bounded_text(&f.outcome, 1024);
             blocks::replace_nul(&mut f.native_conversation_id);
@@ -5703,6 +5695,7 @@ impl crate::grpc::Ingest for Ingest {
         &self,
         machine_id: Uuid,
         metrics: canterlot_proto::worker::v1::MachineMetrics,
+        sample: crate::machine_info::SampleTime,
     ) -> Result<(), tonic::Status> {
         let owner: Uuid = sqlx::query_scalar("select owner_id from machines where id=$1")
             .bind(machine_id)
@@ -5715,6 +5708,7 @@ impl crate::grpc::Ingest for Ingest {
             machine_id,
             &metrics,
             self.registry.as_ref(),
+            sample,
             Uuid::now_v7(),
         )
         .await

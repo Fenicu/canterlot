@@ -8101,6 +8101,9 @@
                 "unknown"
               ]
             },
+            "metrics_invalidated": {
+              "type": "boolean"
+            },
             "observed_at": {
               "$ref": "#/$defs/Time"
             }
@@ -8309,6 +8312,14 @@
           "properties": {
             "machine_id": {
               "$ref": "#/$defs/Uuid"
+            },
+            "observed_at": {
+              "type": ["string", "null"],
+              "format": "date-time"
+            },
+            "received_at": {
+              "type": "string",
+              "format": "date-time"
             },
             "machine_time_ms": {
               "type": "integer",

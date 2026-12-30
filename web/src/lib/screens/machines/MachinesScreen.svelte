@@ -70,7 +70,7 @@
   const goMissing = $derived(goMissingMachines(machines).find((item) => item.machine_id === machine?.id) ?? null);
   let loginOpen = $state(false);
   const metrics = $derived(machine?.metrics);
-  const stale = $derived(Boolean(metrics && (now - Date.parse(metrics.observed_at) > config.metrics_stale_after_secs * 1000 || machine?.warnings.includes('metrics_stale'))));
+  const stale = $derived(Boolean(metrics && (!metrics.observed_at || now - Date.parse(metrics.observed_at) >= config.metrics_stale_after_secs * 1000 || machine?.warnings.includes('metrics_stale'))));
   const limits = $derived(diskLimits(config));
   const memory = $derived(metrics?.mem_total_bytes);
   const usedMemory = $derived(memory !== undefined && metrics?.mem_available_bytes !== undefined ? memory - metrics.mem_available_bytes : null);
@@ -88,7 +88,7 @@
   const parent = $derived(machine?.parent_machine_id ? enrolled.find(m => m.id === machine.parent_machine_id) : undefined);
   const carrier = $derived(machine ? carrierLine(machine, enrolled) : null);
   const remoteText = $derived(remoteWorkText(machine ?? {}));
-  const heartbeat = $derived(machine?.heartbeat_age_ms != null ? (machine.heartbeat_received_at === undefined ? now : machine.heartbeat_received_at + clock.offset) - machine.heartbeat_age_ms : metrics ? Date.parse(metrics.observed_at) : null);
+  const heartbeat = $derived(machine?.heartbeat_age_ms != null ? (machine.heartbeat_received_at === undefined ? now : machine.heartbeat_received_at + clock.offset) - machine.heartbeat_age_ms : null);
 
   // Лист задачи: ссылка из карточки ленты `?job=<id>` открывает его, а экран встаёт на машину задачи.
   let openJob = $state<string | null>(null);

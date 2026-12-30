@@ -544,6 +544,7 @@ pub const OPTIONAL_CAPABILITIES: &[&str] = &[
     CAPABILITY_SHUTDOWN_STOP_V1,
     CAPABILITY_FORGET_CONVERSATION_V1,
     CAPABILITY_JOURNAL_SEAL_V1,
+    canterlot_proto::diagnostics::CAPABILITY,
 ];
 
 /// Точка обрезки журнала сверяется с курсором хаба на рукопожатии: без неё воркер с
@@ -1182,6 +1183,7 @@ pub struct Worker {
     config: WorkerConfig,
     config_path: Option<PathBuf>,
     store: StoreThread,
+    diagnostic_writer: diagnostics::Writer,
     state: watch::Sender<SessionState>,
     runtime_dir: Option<PathBuf>,
     /// Оболочка задач на месте; `None` — этот же исполняемый файл.
@@ -1813,6 +1815,7 @@ impl Worker {
         });
         Self {
             config_path: None,
+            diagnostic_writer: diagnostics::Writer::default(),
             runners,
             watchdog: std::sync::Arc::new(watchdog),
             systemd_watchdog: crate::watchdog::SystemdWatchdog::from_env(),
@@ -2125,6 +2128,7 @@ impl Worker {
         // Изоляция агентских деревьев до первого запуска: пробы каталогов и служебные
         // команды запускаются из `control`, а сопровождения должны попасть в `agents`.
         crate::machine::cgroup_isolation::start(&self.config);
+        let _diagnostic_sweep = self.diagnostic_writer.sweeper(self.config.data_dir.clone());
         let configured = self.config.restore_generation;
         self.store
             .call(move |slot| initialize_generation(store_mut(slot)?, configured))
@@ -3451,6 +3455,8 @@ impl Worker {
             (None, None)
         };
         let (data_tx, data_rx) = mpsc::channel(8);
+        // Пакет с повтором не занимает место heartbeat и квитанций команд.
+        let (diagnostic_tx, diagnostic_rx) = mpsc::channel(1);
         let (mut inbound, data_inbound, accepted) = timeout(self.config.timers.handshake, async {
             hello.machine_time_ms = crate::machine::now_ms();
             send(
@@ -3462,7 +3468,7 @@ impl Worker {
             )
             .await
             .map_err(at("control_hello_send"))?;
-            let main = ReceiverStream::new(rx);
+            let main = ReceiverStream::new(rx).merge(ReceiverStream::new(diagnostic_rx));
             let reply = match readiness_rx {
                 Some(replies) => {
                     let replies = ReceiverStream::new(replies);
@@ -3700,6 +3706,22 @@ impl Worker {
             .iter()
             .any(|cap| cap == CAPABILITY_PROVIDER_CREDITS_V1);
         let diagnostics = JournalDiagnostics::default();
+        let (diagnostic_ack, receipts) = mpsc::channel(1);
+        let _delivery = accepted
+            .capabilities
+            .iter()
+            .any(|c| c == canterlot_proto::diagnostics::CAPABILITY)
+            .then(|| {
+                diagnostics::Delivery {
+                    dir: self.config.data_dir.clone(),
+                    journal: Uuid::parse_str(&hello.cj_journal_id).expect("local journal id"),
+                    restore: generation,
+                    connection: connection_id,
+                    writer: self.diagnostic_writer.clone(),
+                    journals: diagnostics.clone(),
+                }
+                .start(diagnostic_tx, receipts)
+            });
         if cj_pilot && !pilot {
             diagnostics.withheld(
                 Uuid::parse_str(&cursor.journal_id)
@@ -4886,6 +4908,10 @@ impl Worker {
                 message = inbound.message(), if commands.len() < 32 => {
                     self.systemd_watchdog.phase("control_receive");
                     let message = message.map_err(hub_error("control_receive"))?.ok_or_else(|| failure("control_eof", WorkerError::Transport))?;
+                    if let Some(control_down::Msg::DiagnosticAck(ack))=&message.msg {
+                        let _=diagnostic_ack.try_send(ack.clone());
+                        continue;
+                    }
                     inbound::Inbound {
                         ignored_frames: &mut ignored_frames,
                         config: &self.config,

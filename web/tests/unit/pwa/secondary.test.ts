@@ -122,10 +122,43 @@ it('fresh_machine_metrics_clear_the_snapshot_stale_warning', () => {
   const id = '00000000-0000-4000-8000-000000000001';
   const store = new MachinesStore({ connection: {} as never, clock: { now: Date.now }, api: { snapshot: async () => ({ cursor: '0', data: { items: [] } }), events: async () => ({ events: [], head: '0' }) } });
   store.applier.applySnapshot({ items: [{ id, name: 'Машина', os: null, availability: 'available', warnings: ['metrics_stale'], metrics: null, harnesses: [], profiles: [] }] }, '0');
-  const event = hub.append('machines', { kind: 'machine_metrics', payload: { machine_id: id, machine_time_ms: Date.now(), cpu_cores: 8, cpu_permille: 240, mem_total_bytes: 1000, mem_available_bytes: 600, load1_centi: 100, load5_centi: 100, load15_centi: 100, disks: [], executions: [] } });
+  const event = hub.append('machines', { kind: 'machine_metrics', payload: { machine_id: id, observed_at: new Date().toISOString(), machine_time_ms: Date.now(), cpu_cores: 8, cpu_permille: 240, mem_total_bytes: 1000, mem_available_bytes: 600, load1_centi: 100, load5_centi: 100, load15_centi: 100, disks: [], executions: [] } });
   store.applier.applyEvents([{ event, overlap: false }]);
   expect(store.metricsStale(id)).toBe(false);
   expect(store.items.get(id)?.metrics?.mem_total_bytes).toBe(1000);
+});
+it.each(['2026-01-01T00:00:00Z', null, undefined])('preserves old or unknown sample time %s without inventing heartbeat', (observed_at) => {
+  const id = 'machine';
+  const committed_at = '2026-01-01T01:00:00Z';
+  let now = Date.parse(committed_at);
+  const store = new MachinesStore({ api: { snapshot: vi.fn(), events: vi.fn() }, connection: {} as never, clock: { now: () => now } });
+  store.applier.applySnapshot({ items: [{ id, name: 'Машина', os: null, availability: 'available', warnings: [], metrics: null, heartbeat_age_ms: 123, harnesses: [] }] }, '0');
+  const received = now;
+  now += 5000;
+  store.applier.applyEvents([{ event: { kind: 'machine_metrics', committed_at, payload: { machine_id: id, observed_at, disks: [], executions: [] } } }] as never);
+  expect(store.metricsStale(id)).toBe(true);
+  expect(store.items.get(id)?.metrics?.observed_at).toBe(observed_at ?? null);
+  expect(store.items.get(id)).toMatchObject({ heartbeat_age_ms: 123, heartbeat_received_at: received });
+});
+it('an immediate reconnect invalidates pre-disconnect metrics even at unchanged availability', () => {
+  const id = 'machine';
+  const committed_at = '2026-01-01T01:00:00Z';
+  const store = new MachinesStore({ api: { snapshot: vi.fn(), events: vi.fn() }, connection: {} as never, clock: { now: () => Date.parse(committed_at) } });
+  store.applier.applySnapshot({ items: [{ id, name: 'Машина', os: null, availability: 'available', warnings: [], metrics: { observed_at: committed_at }, harnesses: [] }] }, '0');
+  expect(store.metricsStale(id)).toBe(false);
+  store.applier.applyEvents([{ event: { kind: 'machine_availability_changed', committed_at, payload: { machine_id: id, availability: 'available', metrics_invalidated: true } } }] as never);
+  expect(store.metricsStale(id)).toBe(true);
+});
+it.each([
+  { signal: {}, stale: true },
+  { signal: { metrics_invalidated: false }, stale: false }
+])('unavailable respects the legacy default and a surviving new sample: $signal', ({ signal, stale }) => {
+  const id = 'machine';
+  const committed_at = '2026-01-01T01:00:00Z';
+  const store = new MachinesStore({ api: { snapshot: vi.fn(), events: vi.fn() }, connection: {} as never, clock: { now: () => Date.parse(committed_at) } });
+  store.applier.applySnapshot({ items: [{ id, name: 'Машина', os: null, availability: 'available', warnings: [], metrics: { observed_at: committed_at }, harnesses: [] }] }, '0');
+  store.applier.applyEvents([{ event: { kind: 'machine_availability_changed', committed_at, payload: { machine_id: id, availability: 'unavailable', ...signal } } }] as never);
+  expect(store.metricsStale(id)).toBe(stale);
 });
 it('lease_event_replaces_the_queue_and_unavailability_drops_it', () => {
   const id = '00000000-0000-4000-8000-000000000001';

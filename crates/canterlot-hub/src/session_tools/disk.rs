@@ -615,7 +615,7 @@ async fn sweep_once(
                 "select m.id,m.owner_id,mm.disks,mm.mem_total_bytes,mm.mem_available_bytes,
                         mm.executions,mm.observed_at
                  from machines m join machine_metrics mm on mm.machine_id=m.id
-                 where mm.observed_at >= $1
+                 where not mm.invalidated and mm.observed_at >= $1
                  order by m.id for no key update of m",
             )
             .bind(cutoff)

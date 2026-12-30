@@ -6,6 +6,47 @@ use crate::{
     session_store::StoreThread,
 };
 
+#[test]
+fn old_diagnostic_replay_drops_untrusted_labels_even_for_old_hub() {
+    let mut record = placeholder(9, "fixture_untrusted_event");
+    if let Some(record_body::Body::AdapterDiagnostic(f)) =
+        record.body.as_mut().and_then(|b| b.body.as_mut())
+    {
+        f.field_names = vec!["type".into(), "fixture_untrusted_key".into()];
+    }
+    for modern in [false, true] {
+        let replay = compatible_for_hub(record.clone(), hub_of(modern));
+        assert_eq!(replay.seq, 9);
+        let Some(record_body::Body::AdapterDiagnostic(f)) = replay.body.and_then(|b| b.body) else {
+            panic!("missing diagnostic");
+        };
+        assert_eq!(f.event_type, "unknown_reason");
+        assert_eq!(f.field_names, ["type"]);
+    }
+}
+
+#[test]
+fn refusal_survives_old_and_new_hub_replay_without_private_fields() {
+    let mut record = placeholder(9, "request_too_large");
+    let Some(record_body::Body::AdapterDiagnostic(f)) =
+        record.body.as_mut().and_then(|b| b.body.as_mut())
+    else {
+        panic!("missing diagnostic");
+    };
+    f.field_names = vec!["type".into(), "fixture_private_key".into()];
+    for modern in [false, true] {
+        record = compatible_for_hub(record, hub_of(modern));
+        assert_eq!(record.seq, 9);
+        let Some(record_body::Body::AdapterDiagnostic(f)) =
+            record.body.as_ref().and_then(|b| b.body.as_ref())
+        else {
+            panic!("missing diagnostic");
+        };
+        assert_eq!(f.event_type, "request_too_large");
+        assert_eq!(f.field_names, ["type"]);
+    }
+}
+
 fn limit_observed(seq: u64, window: LimitWindow) -> JournalRecord {
     JournalRecord {
         seq,

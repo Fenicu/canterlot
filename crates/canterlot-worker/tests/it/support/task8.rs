@@ -101,6 +101,7 @@ async fn worker_without_exec_capability_echo_rejects_start() {
             "shutdown_stop_v1",
             "forget_conversation_v1",
             "journal_seal_v1",
+            "diagnostic_batches_v1",
             "go_declarations_v1",
             "go_usage_poll_v1",
             "go_legacy_suppression_v1",

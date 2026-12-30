@@ -531,7 +531,13 @@ fn placeholder(seq: u64, event_type: &str) -> JournalRecord {
 /// журнал. Наблюдение Fable и подсказка заменяются безвредной отметкой, упор Fable едет
 /// недельным окном с тем же сбросом. Замена делается при отправке, поэтому покрывает и
 /// записи, попавшие в журнал при прежнем хабе.
-fn compatible_for_hub(record: JournalRecord, hub: HubRecords) -> JournalRecord {
+fn compatible_for_hub(mut record: JournalRecord, hub: HubRecords) -> JournalRecord {
+    // Старый журнал мог содержать произвольные ключи, а прежний хаб их не проверит.
+    if let Some(record_body::Body::AdapterDiagnostic(f)) =
+        record.body.as_mut().and_then(|b| b.body.as_mut())
+    {
+        canterlot_proto::diagnostics::sanitize(f);
+    }
     let Some(body) = record.body.as_ref().and_then(|body| body.body.as_ref()) else {
         return record;
     };

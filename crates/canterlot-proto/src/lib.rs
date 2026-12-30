@@ -46,6 +46,7 @@ pub fn retry_category(raw: &str) -> &'static str {
 }
 
 pub mod codex_failure;
+pub mod diagnostics;
 pub mod go_declarations;
 pub mod go_native_catalog;
 pub mod go_native_execution;

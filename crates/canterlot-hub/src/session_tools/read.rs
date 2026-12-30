@@ -224,7 +224,7 @@ fn within_budget(mut rows: Vec<Value>, count: usize) -> (Vec<Value>, usize) {
 async fn processes(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Value>, sqlx::Error> {
     let metrics: Option<(Value, DateTime<Utc>)> = sqlx::query_as(
         "select mm.executions,mm.observed_at from machine_metrics mm
-         join conversations c on c.machine_id=mm.machine_id where c.id=$1",
+         join conversations c on c.machine_id=mm.machine_id where c.id=$1 and mm.observed_at is not null and not mm.invalidated",
     )
     .bind(id)
     .fetch_optional(&mut *conn)

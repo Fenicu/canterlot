@@ -2783,6 +2783,12 @@ async fn adapter_diagnostic_keeps_bounded_field_names_and_omits_empty_ones(
     };
     let noisy: Vec<String> = (0..40)
         .map(|n| format!("name{n:02}{}", "k".repeat(100)))
+        .chain(
+            canterlot_proto::diagnostics::FIELDS
+                .iter()
+                .copied()
+                .map(str::to_owned),
+        )
         .collect();
     Ingest::new(pool.clone())
         .apply_batch(
@@ -2793,7 +2799,7 @@ async fn adapter_diagnostic_keeps_bounded_field_names_and_omits_empty_ones(
                 Uuid::now_v7(),
                 vec![
                     diagnostic("old_worker", Vec::new()),
-                    diagnostic("new_worker", vec!["alpha".into(), "beta".into()]),
+                    diagnostic("new_worker", vec!["type".into(), "data".into()]),
                     diagnostic("noisy", noisy),
                 ],
             ),
@@ -2807,9 +2813,9 @@ async fn adapter_diagnostic_keeps_bounded_field_names_and_omits_empty_ones(
     assert_eq!(rows.len(), 3);
     assert_eq!(
         rows[0],
-        json!({"kind": "unknown_optional_event", "event_type": "old_worker"})
+        json!({"kind": "unknown_optional_event", "event_type": "unknown_reason"})
     );
-    assert_eq!(rows[1]["field_names"], json!(["alpha", "beta"]));
+    assert_eq!(rows[1]["field_names"], json!(["data", "type"]));
     let names = rows[2]["field_names"].as_array().unwrap();
     assert_eq!(names.len(), 32);
     assert!(

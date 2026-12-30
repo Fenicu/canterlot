@@ -1683,6 +1683,7 @@ export interface MachineAvailabilityChanged {
   payload: {
     machine_id: Uuid;
     availability: "available" | "degraded" | "unavailable" | "online" | "offline" | "unknown";
+    metrics_invalidated?: boolean;
     observed_at?: Time;
   };
 }
@@ -1725,6 +1726,8 @@ export interface MachineMetrics {
   kind: "machine_metrics";
   payload: {
     machine_id: Uuid;
+    observed_at?: string | null;
+    received_at?: string;
     machine_time_ms: number;
     cpu_cores: number;
     cpu_permille: number;

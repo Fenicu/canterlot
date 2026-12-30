@@ -1138,26 +1138,26 @@ pub async fn apply_metrics(
     m: &MachineMetrics,
     correlation_id: Uuid,
 ) -> Result<MetricsOutcome, sqlx::Error> {
-    apply_metrics_with_registry(pool, owner_id, machine_id, m, None, correlation_id).await
+    let sample = SampleTime::capture(None, machine_id, m.machine_time_ms);
+    apply_metrics_with_registry(pool, owner_id, machine_id, m, None, sample, correlation_id).await
 }
 
 /// Окно правдоподобия часов машины без сверенного смещения: выборка, снятая
 /// заметно раньше приёма или в будущем, не доказывает свежесть условия.
 const SAMPLE_TIME_MAX_AGE: TimeDelta = TimeDelta::hours(24);
 const SAMPLE_TIME_MAX_AHEAD: TimeDelta = TimeDelta::minutes(5);
-const METRICS_STALE_AGE: TimeDelta = TimeDelta::seconds(91);
 
 /// Время выборки в часах хаба: смещение сеанса, если оно известно, иначе
 /// собственные часы выборки в пределах правдоподобия. Нулевая или нелепая
-/// отметка не должна доказывать условие: такая выборка считается устаревшей.
+/// отметка не даёт даже приблизительного времени наблюдения.
 pub(crate) fn sample_observed_at(
     registry: Option<&Registry>,
     machine_id: Uuid,
     machine_ms: u64,
     now: DateTime<Utc>,
-) -> DateTime<Utc> {
+) -> Option<DateTime<Utc>> {
     if machine_ms == 0 {
-        return now;
+        return None;
     }
     let mapped = registry
         .and_then(|registry| registry.to_hub_time(machine_id, machine_ms))
@@ -1166,9 +1166,30 @@ pub(crate) fn sample_observed_at(
                 .ok()
                 .and_then(DateTime::from_timestamp_millis)
         });
-    match mapped {
-        Some(at) if at >= now - SAMPLE_TIME_MAX_AGE && at <= now + SAMPLE_TIME_MAX_AHEAD => at,
-        _ => now - METRICS_STALE_AGE,
+    mapped.filter(|at| *at >= now - SAMPLE_TIME_MAX_AGE && *at <= now + SAMPLE_TIME_MAX_AHEAD)
+}
+
+/// Время фиксируется при приёме, а не при освобождении очереди записи.
+#[derive(Clone, Copy)]
+pub struct SampleTime {
+    received: DateTime<Utc>,
+    observed: Option<DateTime<Utc>>,
+    link: Option<crate::session::ReportLink>,
+}
+
+impl SampleTime {
+    pub(crate) fn capture(
+        source: Option<(&Registry, crate::session::ReportLink)>,
+        machine: Uuid,
+        millis: u64,
+    ) -> Self {
+        let received = Utc::now();
+        let observed = sample_observed_at(source.map(|(r, _)| r), machine, millis, received);
+        Self {
+            received,
+            observed,
+            link: source.map(|(_, link)| link),
+        }
     }
 }
 
@@ -1178,6 +1199,7 @@ pub(crate) async fn apply_metrics_with_registry(
     machine_id: Uuid,
     m: &MachineMetrics,
     registry: Option<&Registry>,
+    sample: SampleTime,
     correlation_id: Uuid,
 ) -> Result<MetricsOutcome, sqlx::Error> {
     if let Some(reason) = validate(m) {
@@ -1203,13 +1225,15 @@ pub(crate) async fn apply_metrics_with_registry(
     if ids.len() != m.executions.len() {
         return Ok(ignored("duplicate_execution"));
     }
-    let now = Utc::now();
-    // Свежесть условия считается по времени выборки, а не по времени приёма:
-    // задержанный отчёт не должен срабатывать старыми показаниями.
-    let observed_at = sample_observed_at(registry, machine_id, m.machine_time_ms, now);
+    let observed_at = sample.observed;
+    let registry = registry.cloned();
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
     machine(&mut *conn, owner_id, machine_id).await?;
+    if let (Some(registry), Some(link)) = (&registry, sample.link)
+        && !registry.report_link_is_current(machine_id, link) {
+        return Ok(ignored("replaced_connection"));
+    }
     let owned:i64=sqlx::query_scalar("select count(*) from executions e join conversations c on c.id=e.conversation_id where e.id=any($1) and c.machine_id=$2 and c.owner_id=$3").bind(&ids).bind(machine_id).bind(owner_id).fetch_one(&mut *conn).await?;
     if owned as usize != ids.len() {
         return Ok(ignored("foreign_execution"));
@@ -1234,8 +1258,31 @@ pub(crate) async fn apply_metrics_with_registry(
     }).collect();
     // Свежесть стража и будильников — время самой выборки, а не приёма:
     // задержанный отчёт не должен выглядеть свежим.
-    let stored=sqlx::query("insert into machine_metrics(machine_id,machine_time_ms,cpu_cores,cpu_permille,mem_total_bytes,mem_available_bytes,load1_centi,load5_centi,load15_centi,disks,executions,observed_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) on conflict(machine_id) do update set observed_at=excluded.observed_at,machine_time_ms=excluded.machine_time_ms,cpu_cores=excluded.cpu_cores,cpu_permille=excluded.cpu_permille,mem_total_bytes=excluded.mem_total_bytes,mem_available_bytes=excluded.mem_available_bytes,load1_centi=excluded.load1_centi,load5_centi=excluded.load5_centi,load15_centi=excluded.load15_centi,disks=excluded.disks,executions=excluded.executions where machine_metrics.machine_time_ms<excluded.machine_time_ms")
- .bind(machine_id).bind(m.machine_time_ms as i64).bind(m.cpu_cores as i32).bind(m.cpu_permille as i32).bind(m.mem_total_bytes as i64).bind(m.mem_available_bytes as i64).bind(m.load1_centi as i32).bind(m.load5_centi as i32).bind(m.load15_centi as i32).bind(json!(disks)).bind(json!(executions)).bind(observed_at).execute(&mut *conn).await?.rows_affected();
+    // Сырые часы сравнимы только в одном сеансе. Ноль сообщает об
+    // отсутствии времени и не оставляет прежнюю выборку свежей.
+    let stored = sqlx::query(
+        "insert into machine_metrics(
+            machine_id,machine_time_ms,cpu_cores,cpu_permille,mem_total_bytes,mem_available_bytes,
+            load1_centi,load5_centi,load15_centi,disks,executions,observed_at,received_at,sample_link)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)
+         on conflict(machine_id) do update set
+            received_at=excluded.received_at,sample_link=excluded.sample_link,invalidated=false,
+            observed_at=excluded.observed_at,machine_time_ms=excluded.machine_time_ms,
+            cpu_cores=excluded.cpu_cores,cpu_permille=excluded.cpu_permille,
+            mem_total_bytes=excluded.mem_total_bytes,mem_available_bytes=excluded.mem_available_bytes,
+            load1_centi=excluded.load1_centi,load5_centi=excluded.load5_centi,load15_centi=excluded.load15_centi,
+            disks=excluded.disks,executions=excluded.executions
+         where machine_metrics.sample_link is distinct from excluded.sample_link
+            or excluded.machine_time_ms=0
+            or machine_metrics.machine_time_ms<excluded.machine_time_ms
+            or (machine_metrics.observed_at is null and excluded.observed_at is not null)")
+        .bind(machine_id).bind(m.machine_time_ms as i64)
+        .bind(m.cpu_cores as i32).bind(m.cpu_permille as i32)
+        .bind(m.mem_total_bytes as i64).bind(m.mem_available_bytes as i64)
+        .bind(m.load1_centi as i32).bind(m.load5_centi as i32).bind(m.load15_centi as i32)
+        .bind(json!(disks)).bind(json!(executions)).bind(observed_at)
+        .bind(sample.received).bind(sample.link.map(|link| link.key))
+        .execute(&mut *conn).await?.rows_affected();
     if stored == 0 {
         return Ok(ignored("stale_sample"));
     }
@@ -1245,7 +1292,7 @@ pub(crate) async fn apply_metrics_with_registry(
         let Ok(id) = Uuid::parse_str(&e.execution_id) else {
             continue;
         };
-        let busy = e.alive && e.cpu_permille >= 150;
+        let busy = observed_at.is_some() && e.alive && e.cpu_permille >= 150;
         if busy {
             sqlx::query(
                 "update executions set cpu_busy_streak=cpu_busy_streak+1,
@@ -1275,18 +1322,23 @@ pub(crate) async fn apply_metrics_with_registry(
     .bind(&ids)
     .execute(&mut *conn)
     .await?;
-    emit(&mut *conn,owner_id,"machine_metrics",json!({"machine_id":machine_id,"machine_time_ms":m.machine_time_ms,"cpu_cores":m.cpu_cores,"cpu_permille":m.cpu_permille,"mem_total_bytes":m.mem_total_bytes,"mem_available_bytes":m.mem_available_bytes,"load1_centi":m.load1_centi,"load5_centi":m.load5_centi,"load15_centi":m.load15_centi,"disks":disks,"executions":executions}),correlation_id).await?;
+    emit(&mut *conn, owner_id, "machine_metrics", json!({
+        "machine_id": machine_id,
+        "observed_at": observed_at.map(crate::conversations::time),
+        "received_at": crate::conversations::time(sample.received),
+        "machine_time_ms": m.machine_time_ms,
+        "cpu_cores": m.cpu_cores, "cpu_permille": m.cpu_permille,
+        "mem_total_bytes": m.mem_total_bytes, "mem_available_bytes": m.mem_available_bytes,
+        "load1_centi": m.load1_centi, "load5_centi": m.load5_centi, "load15_centi": m.load15_centi,
+        "disks": disks, "executions": executions
+    }),correlation_id).await?;
     // Сторож машины проверяет взведённые будильники этой машины на каждом свежем отчёте.
     // Выборка могла быть снята раньше приёма: оба условия сверяются с её временем.
-    crate::session_tools::alarms::evaluate_machine_in_tx(
-        &mut *conn,
-        machine_id,
-        &m,
-        observed_at,
-        now,
-        correlation_id,
-    )
-    .await?;
+    if let Some(at) = observed_at {
+        crate::session_tools::alarms::evaluate_machine_in_tx(
+            &mut *conn, machine_id, &m, at, Utc::now(), correlation_id,
+        ).await?;
+    }
     Ok(MetricsOutcome::Stored)
         })
     })
@@ -1370,6 +1422,11 @@ async fn project(
                     .iter()
                     .find(|(machine, _)| *machine == id)
                     .map(|(_, at)| *at);
+                let invalidated = if registry.is_none() || detached_at.is_some() || (old != new && new == "unavailable") {
+                    sqlx::query("update machine_metrics set invalidated=true where machine_id=$1
+                        and not invalidated and ($2::timestamptz is null or received_at is null or received_at <= $2)")
+                        .bind(id).bind(detached_at).execute(&mut *conn).await?.rows_affected() != 0
+                } else { false };
                 if old != new || detached_at.is_some() {
                     // `disconnected_at` — уход по живому реестру. Первый проход после старта
                     // хаба идёт без реестра: это неизвестность, а не обрыв, и задание
@@ -1389,8 +1446,8 @@ async fn project(
                     .bind(detached_at)
                     .execute(&mut *conn)
                     .await?;
-                    if old != new {
-                        changes.push((owner, id, new, role == crate::machines::ROLE_RUNNER));
+                    if old != new || invalidated {
+                        changes.push((owner, id, new, role == crate::machines::ROLE_RUNNER, invalidated));
                     }
                 }
                 if role == crate::machines::ROLE_RUNNER {
@@ -1426,17 +1483,33 @@ async fn project(
             }
             changes.sort_unstable();
             runner_changes.sort_unstable_by_key(|change| (change.0, change.1));
-            for &(owner, id, new, is_runner) in &changes {
+            for &(owner, id, new, is_runner, invalidated) in &changes {
                 if new == "unavailable" {
                     crate::leases::clear_in_tx(&mut *conn, owner, id, decided_at, correlation_id)
                         .await?;
                 }
                 if !is_runner {
+                    let mut payload = json!({"machine_id":id,"availability":new});
+                    if invalidated {
+                        payload["metrics_invalidated"] = json!(true);
+                    } else if new == "unavailable" {
+                        // Без поля клиент считает прежний замер устаревшим. Исключение —
+                        // замер нового сеанса, уже принятый после отложенного обрыва.
+                        let survived: bool = sqlx::query_scalar(
+                            "select exists(select 1 from machine_metrics where machine_id=$1 and not invalidated)",
+                        )
+                        .bind(id)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                        if survived {
+                            payload["metrics_invalidated"] = json!(false);
+                        }
+                    }
                     emit(
                         &mut *conn,
                         owner,
                         "machine_availability_changed",
-                        json!({"machine_id":id,"availability":new}),
+                        payload,
                         correlation_id,
                     )
                     .await?;
@@ -1510,6 +1583,9 @@ pub async fn run_status_projection_with(
         shutdown,
         || async {
             let first = first_acquire.load(std::sync::atomic::Ordering::Relaxed);
+            if crate::diagnostics::history::sweep(&pool,&registry).await.is_err(){
+                tracing::warn!(kind="diagnostic_sweep_failed","diagnostic history sweep failed");
+            }
             if project(
                 &pool,
                 if first { None } else { Some(&registry) },
@@ -1531,8 +1607,14 @@ pub async fn run_status_projection_with(
             }
             let mut changes = registry.subscribe_changes();
             let mut tick = tokio::time::interval(timers.tick);
+            let mut sweep = tokio::time::interval(Duration::from_secs(300));
+            sweep.tick().await;
             loop {
-                tokio::select! {_=tick.tick()=>{},_=changes.recv()=>{}}
+                tokio::select! {_=tick.tick()=>{},_=changes.recv()=>{},_=sweep.tick()=>{
+                    if crate::diagnostics::history::sweep(&pool,&registry).await.is_err() {
+                        tracing::warn!(kind="diagnostic_sweep_failed","diagnostic history sweep failed");
+                    }
+                }}
                 if project_availability(&pool, &registry, Uuid::now_v7())
                     .await
                     .is_err()

@@ -735,11 +735,11 @@ pub async fn load_inputs(
         // Потоковые блоки обновляют `executions.last_event_at` тем же приёмом журнала:
         // отметить прогресс по блокам здесь значило бы прочитать все строки исполнения.
         let detail: Option<Value> = e.try_get("phase_detail")?;
-        let metrics:Option<(Value, DateTime<Utc>)>=sqlx::query_as("select mm.executions, mm.observed_at from machine_metrics mm join conversations c on c.machine_id=mm.machine_id where c.id=$1 and mm.observed_at <= $2 and mm.observed_at > $2 - $3 * interval '1 second'")
+        let metrics:Option<(Value, DateTime<Utc>)>=sqlx::query_as("select mm.executions, mm.observed_at from machine_metrics mm join conversations c on c.machine_id=mm.machine_id where c.id=$1 and not mm.invalidated and mm.observed_at <= $2 and mm.observed_at > $2 - $3 * interval '1 second'")
             .bind(conversation_id).bind(now).bind(stale_after.as_secs_f64()).fetch_optional(&mut *conn).await?;
         if metrics.is_none() {
             hang.sample_ahead = sqlx::query_scalar(
-                "select exists(select 1 from machine_metrics mm join conversations c on c.machine_id=mm.machine_id where c.id=$1 and mm.observed_at > $2)",
+                "select exists(select 1 from machine_metrics mm join conversations c on c.machine_id=mm.machine_id where c.id=$1 and not mm.invalidated and mm.observed_at > $2)",
             )
             .bind(conversation_id)
             .bind(now)

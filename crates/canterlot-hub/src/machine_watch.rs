@@ -126,8 +126,11 @@ pub async fn apply(
         return Ok(ignored(reason));
     }
     let now = Utc::now();
-    let observed_at =
-        crate::machine_info::sample_observed_at(registry, machine_id, watch.observed_at_ms, now);
+    let Some(observed_at) =
+        crate::machine_info::sample_observed_at(registry, machine_id, watch.observed_at_ms, now)
+    else {
+        return Ok(ignored("unknown_watch_time"));
+    };
     let hotspots: Vec<Value> = watch
         .hotspots
         .iter()
@@ -185,6 +188,7 @@ pub async fn apply(
             if stored == 0 {
                 return Ok(ignored("stale_watch"));
             }
+            crate::diagnostics::history::record_watch(&mut *conn,machine_id).await?;
             emit_changed(&mut *conn, owner_id, machine_id, correlation_id).await?;
             Ok(WatchOutcome::Stored)
         })

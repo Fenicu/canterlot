@@ -1344,7 +1344,7 @@ async fn machines_endpoint_lists_catalog_os_metrics_and_disk_warning(f: &mut Fix
     let path = format!("/api/v1/machines/{}", f.machine);
     let m = f.request(Method::GET, &path, None, 200).await;
     assert_eq!(m["os"], "linux");
-    assert_eq!(m["capabilities"], json!(["pilot_v1"]));
+    assert_eq!(m["capabilities"], json!(["pilot_v1", "instructions_v1"]));
     assert_eq!(m["allowed_roots"], json!(["/tmp"]));
     assert_eq!(
         m["harnesses"][0]["models"][0]["efforts"],
