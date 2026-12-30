@@ -804,7 +804,8 @@ fn validate_decision(
             RequestKind::Permission
             | RequestKind::SpawnApproval
             | RequestKind::SettingsChange
-            | RequestKind::CloudWindow,
+            | RequestKind::CloudWindow
+            | RequestKind::ReleaseChange,
             DecisionBody::Permission { message, .. },
         ) if message.as_deref().is_some_and(|text| text.contains('\0')) => {
             Err(invalid_decision(None))
@@ -813,7 +814,8 @@ fn validate_decision(
             RequestKind::Permission
             | RequestKind::SpawnApproval
             | RequestKind::SettingsChange
-            | RequestKind::CloudWindow,
+            | RequestKind::CloudWindow
+            | RequestKind::ReleaseChange,
             DecisionBody::Permission { .. },
         ) => Ok(()),
         (RequestKind::Question, DecisionBody::Question { answers }) => {

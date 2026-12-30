@@ -1,12 +1,25 @@
-//! Черновики выпусков. У первой редакции собственный снимок обещаний:
-//! при чтении не обращаемся ни к переписке, ни к текущему тексту доски.
+//! Выпуски: черновик, согласованная редакция, работа, готовность, публикация и закрытие.
+//! Снимок обещания, история и доказательства хранятся отдельно от доски и переписки.
 
 mod authority;
 mod create;
+mod model;
+mod store;
+mod update;
 
 pub use authority::{Binding, bind, revoke};
 pub(crate) use authority::{check_adoption, project_for};
 pub(crate) use create::create;
+pub use update::ingest_trusted_publication;
+pub(crate) use update::{
+    abandon_in_tx, evidence, queue_decision_in_tx, readiness, run_job, stage, update,
+};
+
+use serde::Deserialize;
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+use crate::session_tools::{Caller, ToolContext, ToolError, parse_arguments};
 
 /// Граница доверенного приёма факта публикации: вызывается только кодом хаба,
 /// не MCP и не HTTP. Агент не может назвать свидетельство проверенным.
@@ -18,34 +31,16 @@ pub struct PublicationIdentity {
     pub build_id: String,
 }
 
-/// Временная заглушка RED-контроля; реализация принимает факт под замками.
-pub async fn ingest_trusted_publication(
-    _pool: &sqlx::PgPool,
-    _owner: Uuid,
-    _domain: &str,
-    _identity: &PublicationIdentity,
-    _correlation: Uuid,
-) -> Result<Value, ToolError> {
-    Err(ToolError::new(ToolErrorCode::Internal))
-}
-
-use serde::Deserialize;
-use serde_json::{Value, json};
-use sqlx::PgConnection;
-use uuid::Uuid;
-
-use crate::session_tools::{Caller, ToolContext, ToolError, ToolErrorCode, parse_arguments};
-
 fn hidden() -> ToolError {
-    ToolError::new(ToolErrorCode::ReleaseNotFound)
-}
-
-fn invalid(message: &str) -> ToolError {
-    ToolError::with_message(ToolErrorCode::InvalidArguments, message)
+    model::hidden()
 }
 
 fn conflict(message: &str) -> ToolError {
-    ToolError::with_message(ToolErrorCode::ReleaseConflict, message)
+    model::conflict(message)
+}
+
+fn invalid(message: &str) -> ToolError {
+    model::invalid(message)
 }
 
 #[derive(Deserialize)]
@@ -59,6 +54,7 @@ struct List {
 #[serde(deny_unknown_fields)]
 struct Get {
     release_id: Uuid,
+    history_limit: Option<i64>,
 }
 
 pub(crate) async fn list(
@@ -73,13 +69,20 @@ pub(crate) async fn list(
         return Err(hidden());
     }
     let mut rows: Vec<Value> = sqlx::query_scalar(
-        "select jsonb_build_object('id',id,'project_id',project_id,'version',version,'state','draft','revision',1)
+        "select jsonb_build_object('id',id,'project_id',project_id,'version',version,
+            'state',state,'revision',revision,'agreed_revision',agreed_revision)
          from releases where owner_id=$1 and memory_domain=$2 and ($5::uuid is null or id<$5)
            and (project_id=$3 or ($6 and project_id is null and creator_id=$4))
          order by id desc limit 51",
     )
-    .bind(caller.owner_id).bind(&scope.domain).bind(scope.project).bind(caller.conversation_id)
-    .bind(args.before).bind(args.project_id.is_none()).fetch_all(&mut *tx).await?;
+    .bind(caller.owner_id)
+    .bind(&scope.domain)
+    .bind(scope.project)
+    .bind(caller.conversation_id)
+    .bind(args.before)
+    .bind(args.project_id.is_none())
+    .fetch_all(&mut *tx)
+    .await?;
     let next = if rows.len() > 50 {
         rows.pop();
         Some(rows[49]["id"].clone())
@@ -96,34 +99,10 @@ pub(crate) async fn get(
     args: Value,
 ) -> Result<Value, ToolError> {
     let args: Get = parse_arguments("release_get", args)?;
+    let limit = model::history_limit(args.history_limit)?;
     let mut tx = crate::db::begin(&ctx.pool).await?;
     let scope = authority::scope(&mut tx, caller, false).await?;
-    let result = view(&mut tx, caller, &scope, args.release_id).await?;
+    let result = store::view_detail(&mut tx, caller, &scope, args.release_id, limit).await?;
     tx.commit().await?;
     Ok(result)
-}
-
-async fn view(
-    conn: &mut PgConnection,
-    caller: &Caller,
-    scope: &authority::Scope,
-    id: Uuid,
-) -> Result<Value, ToolError> {
-    sqlx::query_scalar(
-        "select jsonb_build_object('id',r.id,'project_id',r.project_id,'version',r.version,
-            'goal',r.goal,'state','draft','revision',1,'tasks',coalesce((
-                select jsonb_agg(jsonb_build_object('title',title,'acceptance',acceptance,
-                    'task_id',task_id,'revision',task_revision) order by position)
-                from release_members where release_id=r.id), '[]'::jsonb))
-         from releases r where r.id=$1 and r.owner_id=$2 and r.memory_domain=$3
-           and (r.project_id=$4 or (r.project_id is null and r.creator_id=$5))",
-    )
-    .bind(id)
-    .bind(caller.owner_id)
-    .bind(&scope.domain)
-    .bind(scope.project)
-    .bind(caller.conversation_id)
-    .fetch_optional(conn)
-    .await?
-    .ok_or_else(hidden)
 }

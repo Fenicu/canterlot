@@ -517,11 +517,28 @@ async fn manual_release_lifecycle_owner_decisions_replay_and_reload() {
         )
         .await;
     assert_eq!(frozen_replay, frozen);
+    let waiting = fx
+        .ok("release.get", json!({"release_id":created["id"]}))
+        .await;
+    for field in [
+        "id",
+        "project_id",
+        "version",
+        "goal",
+        "state",
+        "revision",
+        "agreed_revision",
+        "tasks",
+        "publication",
+    ] {
+        assert_eq!(
+            waiting[field], edited[field],
+            "a waiting owner decision does not change {field}"
+        );
+    }
     assert_eq!(
-        fx.ok("release.get", json!({"release_id":created["id"]}))
-            .await,
-        edited,
-        "a waiting owner decision does not change the promise"
+        waiting["history"].as_array().unwrap().last().unwrap()["kind"],
+        "change_proposed"
     );
 
     let snapshot = fx.snapshot(fx.conversation).await;
@@ -983,6 +1000,11 @@ async fn linked_readiness_recalculates_and_history_survives_adoption_and_deletio
         json!({"number": 1, "state": "done"}),
     )
     .await;
+    sqlx::query("update executions set state='stopped' where conversation_id=$1")
+        .bind(fx.conversation)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
     let adopted = fx
         .ok_as(
             other,
@@ -1038,6 +1060,11 @@ async fn linked_readiness_recalculates_and_history_survives_adoption_and_deletio
     // Удаление разговора с доской сохраняет историю и делает задачу отсутствующей.
     let deletion = testkit::scratch_dir().unwrap();
     let (_, blobs) = testkit::test_blob_store(deletion.path());
+    sqlx::query("update executions set state='stopped' where conversation_id=$1")
+        .bind(other)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
     canterlot_hub::deletion::delete(
         &fx.pool,
         blobs.as_ref(),
@@ -1823,7 +1850,7 @@ async fn history_and_output_are_bounded() {
              values($1,$2,$3,'work',null,$4,1,$5,'agent',$6)",
         )
         .bind(release_id)
-        .bind(seq)
+        .bind(seq as i64)
         .bind(fx.owner)
         .bind(kind)
         .bind(state)

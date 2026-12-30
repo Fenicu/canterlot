@@ -84,6 +84,10 @@ pub const TOOLS: &[&str] = &[
     "release.create",
     "release.list",
     "release.get",
+    "release.update",
+    "release.stage",
+    "release.evidence",
+    "release.readiness",
     "history.search",
     "memory.search",
     "memory.get",
@@ -649,6 +653,12 @@ pub async fn call(
         }
         "release.list" => crate::releases::list(context, caller, arguments).await,
         "release.get" => crate::releases::get(context, caller, arguments).await,
+        "release.update" => {
+            boxed_tool(|| crate::releases::update(context, caller, arguments)).await
+        }
+        "release.stage" => boxed_tool(|| crate::releases::stage(context, caller, arguments)).await,
+        "release.evidence" => crate::releases::evidence(context, caller, arguments).await,
+        "release.readiness" => crate::releases::readiness(context, caller, arguments).await,
         "history.search" => search::search(context, caller, arguments).await,
         "memory.search" => memory::search(context, caller, arguments).await,
         "memory.get" => memory::get(context, caller, arguments).await,
