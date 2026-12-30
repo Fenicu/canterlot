@@ -96,9 +96,7 @@ fn arrival_labels(observation: &Observation) -> bool {
 }
 
 fn wait_continues(first: &QueueWait, second: &Observation) -> bool {
-    // Метки wait_event могут кратковременно пропадать у того же запроса;
-    // непрерывность держится на точной идентичности живой заявки на замок.
-    second.request == *first
+    arrival_labels(second) && second.request == *first
 }
 
 async fn observe_wait(
@@ -139,17 +137,13 @@ async fn observe_wait(
     rows.pop()
 }
 
-async fn observe_holders(
-    observer: &mut sqlx::PgConnection,
-    holders: &[Lock],
-    require_labels: bool,
-) -> Option<WaitProof> {
+async fn observe_holders(observer: &mut sqlx::PgConnection, holders: &[Lock]) -> Option<WaitProof> {
     let mut found: Option<WaitProof> = None;
     for holder in holders {
         let Some(observation) = observe_wait(observer, holder.pid, &holder.tuple).await else {
             continue;
         };
-        if require_labels && !arrival_labels(&observation) {
+        if !arrival_labels(&observation) {
             continue;
         }
         let proof = WaitProof {
@@ -166,22 +160,28 @@ async fn observe_holders(
     found
 }
 
-async fn waiter(pool: &PgPool, holders: &[Lock]) -> Option<WaitProof> {
-    let mut observer = pool.acquire().await.unwrap();
-    observe_holders(&mut observer, holders, false).await
-}
-
 async fn blocked(pool: &PgPool, holders: &[Lock]) -> WaitProof {
     let mut observer = pool.acquire().await.unwrap();
     timeout(LIMIT, async {
         loop {
-            if let Some(proof) = observe_holders(&mut observer, holders, true).await {
+            if let Some(proof) = observe_holders(&mut observer, holders).await {
                 return proof;
             }
         }
     })
     .await
     .expect("no queue waiter")
+}
+
+async fn confirm_wait(pool: &PgPool, holder: &Lock, expected: &WaitProof) -> Option<WaitProof> {
+    let mut observer = pool.acquire().await.unwrap();
+    let observation = observe_wait(&mut observer, holder.pid, &holder.tuple).await?;
+    let continues = wait_continues(&expected.request, &observation);
+    let current = WaitProof {
+        holder_pid: holder.pid,
+        request: observation.request,
+    };
+    (continues && current.eq(expected)).then_some(current)
 }
 
 async fn arrive_wait(observer: &mut sqlx::PgConnection, holder: &Lock) -> Observation {
@@ -288,12 +288,12 @@ async fn measure(pool: PgPool, wake: Wake, contended: bool) {
         // SQL не обещает порядок обхода. Оставляем занятым первый встреченный чат,
         // освобождаем второй и отсчитываем задержку с момента его готовности.
         let pair = blocked(&pool, &locks).await;
-        wait = Some(pair);
         if pair.holder_pid != locks[0].pid {
             chats.swap(0, 1);
             inputs.swap(0, 1);
             locks.swap(0, 1);
         }
+        wait = Some(pair);
         start = stamp(&pool).await;
         if locks.len() == 2 {
             locks.pop().unwrap().tx.rollback().await.unwrap();
@@ -313,16 +313,14 @@ async fn measure(pool: PgPool, wake: Wake, contended: bool) {
     .await
     .expect("B did not dispatch");
     let still_waiting = if let Some(l) = locks.pop() {
-        let current = waiter(&pool, std::slice::from_ref(&l)).await;
+        let expected = wait.as_ref().expect("blocked wait proof");
+        let current = confirm_wait(&pool, &l, expected).await;
         let before = state(&pool, inputs[0]).await;
         eprintln!(
             "R8 {wake:?} B_us={latency} A={before} B={SENT} blocker_waiter={wait:?} at_B={current:?}"
         );
         assert_eq!(before, QUEUED);
         l.tx.rollback().await.unwrap();
-        if current.is_none() {
-            dispatcher.trigger(chats[0]);
-        }
         current
     } else {
         eprintln!("R8 {wake:?} idle B_us={latency} B={SENT}");
@@ -400,17 +398,10 @@ async fn queue_wait_continuity_ignores_transient_event_labels() {
     assert_eq!(first.request.query, WAIT_SQL);
     assert!(first.request.wait_start >= first.request.query_start);
     let first_request = first.request.clone();
-    let second = timeout(LIMIT, async {
-        loop {
-            if let Some(observation) = observe_wait(&mut observer, holder.pid, &holder.tuple).await
-                && observation.request == first_request
-            {
-                return observation;
-            }
-        }
-    })
-    .await
-    .expect("second wait observation");
+    let second = observe_wait(&mut observer, holder.pid, &holder.tuple)
+        .await
+        .expect("second wait observation");
+    assert_eq!(second.request, first_request);
 
     let mut masked = second.clone();
     masked.wait_event_type = None;
@@ -488,7 +479,7 @@ async fn busy_chat_gets_one_fresh_gate_after_a_burst_and_channel_close() {
     reached(&mut received, 101).await;
     reached(&mut scans, 2).await;
     assert_eq!(*started.borrow(), 1);
-    assert_eq!(waiter(&pool, std::slice::from_ref(&gate)).await, Some(pair));
+    assert_eq!(confirm_wait(&pool, &gate, &pair).await, Some(pair));
     gate.tx.rollback().await.unwrap();
     reached(&mut finished, 2).await;
     stop.send(true).unwrap();
@@ -540,7 +531,7 @@ async fn recover(pool: PgPool, point: &'static str) {
     reached(&mut finished, 1).await;
     assert!(!pending(&pool, b).await);
     assert!(pending(&pool, a).await);
-    assert_eq!(waiter(&pool, std::slice::from_ref(&gate)).await, Some(pair));
+    assert_eq!(confirm_wait(&pool, &gate, &pair).await, Some(pair));
     if point == "dispatch_received" {
         assert_eq!(*starts.borrow(), 2);
     }
