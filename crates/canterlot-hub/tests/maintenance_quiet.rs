@@ -34,7 +34,7 @@ use tokio::{
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{
     Request,
-    transport::{Certificate, Channel, ClientTlsConfig, Endpoint},
+    transport::{Certificate, ClientTlsConfig, Endpoint},
 };
 use uuid::Uuid;
 
@@ -154,7 +154,7 @@ impl QuietPeer {
         })
         .await
         .unwrap();
-        let mut rx = worker_control_client::WorkerControlClient::new(channel)
+        let mut rx = pb::worker_control_client::WorkerControlClient::new(channel)
             .control(authenticated(ReceiverStream::new(incoming), machine))
             .await
             .expect("open Control")

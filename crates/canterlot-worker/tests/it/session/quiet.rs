@@ -355,25 +355,40 @@ async fn quiet_request_burst_keeps_heartbeat_moving_and_replies_bounded() {
         })
         .await;
     }
-    hub.send(ControlDown {
-        msg: Some(Down::Heartbeat(Heartbeat {
-            seq: 99,
-            machine_time_ms: 0,
-        })),
-    })
-    .await;
     let replies = timeout(Duration::from_secs(5), async {
-        let mut replies = 0;
+        let mut seen_replies = std::collections::HashSet::new();
+        let mut saw_reply = false;
+        let mut last_heartbeat = None;
+        let mut heartbeats_after_reply = 0usize;
         loop {
             match hub.event().await {
                 Observed::Control(message) => match message.msg {
-                    Some(Up::HeartbeatAck(ack)) if ack.seq == 99 => return replies,
                     Some(Up::JobQuietReply(reply)) => {
                         assert!(ids.contains(&reply.request_id));
-                        replies += 1;
-                        assert!(replies <= 8);
+                        assert!(
+                            seen_replies.insert(reply.request_id),
+                            "duplicate quiet reply"
+                        );
+                        assert!(seen_replies.len() <= 8);
+                        saw_reply = true;
                     }
-                    Some(Up::Heartbeat(_) | Up::ReconcileReport(_) | Up::CjRecords(_)) => {}
+                    Some(Up::Heartbeat(heartbeat)) => {
+                        if let Some(previous) = last_heartbeat {
+                            assert!(
+                                heartbeat.seq > previous,
+                                "heartbeat sequence must advance after reply: {previous} -> {}",
+                                heartbeat.seq
+                            );
+                        }
+                        last_heartbeat = Some(heartbeat.seq);
+                        if saw_reply {
+                            heartbeats_after_reply += 1;
+                            if heartbeats_after_reply >= 2 {
+                                return seen_replies.len();
+                            }
+                        }
+                    }
+                    Some(Up::ReconcileReport(_) | Up::CjRecords(_)) => {}
                     other => panic!("unexpected control frame: {other:?}"),
                 },
                 Observed::Data(_) => {}
@@ -382,7 +397,8 @@ async fn quiet_request_burst_keeps_heartbeat_moving_and_replies_bounded() {
         }
     })
     .await
-    .expect("heartbeat ack under quiet requests");
+    .expect("reply then advancing heartbeats under quiet requests");
+    assert!(replies >= 1);
     assert!(replies <= 8);
     stop_worker(stop, join).await;
 }

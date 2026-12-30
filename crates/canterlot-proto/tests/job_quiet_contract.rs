@@ -9,10 +9,21 @@ use canterlot_proto::{
     worker::v1::*,
 };
 use prost::Message;
-use uuid::Uuid;
 
 fn id(n: u128) -> String {
-    Uuid::from_u128(n).to_string()
+    let raw = format!("{n:032x}");
+    format!(
+        "{}-{}-{}-{}-{}",
+        &raw[0..8],
+        &raw[8..12],
+        &raw[12..16],
+        &raw[16..20],
+        &raw[20..32]
+    )
+}
+
+fn nil_id() -> String {
+    "00000000-0000-0000-0000-000000000000".to_owned()
 }
 
 fn announcement() -> JobQuietAnnouncement {
@@ -89,15 +100,19 @@ fn job_quiet_wire_fields_are_additive_and_old_readers_skip_them() {
         ..Default::default()
     };
     let encoded = hello.encode_to_vec();
-    assert_eq!(encoded[0], 16 << 3 | 2, "Hello.job_quiet is field 16");
+    assert!(
+        encoded.starts_with(&[0x82, 0x01]),
+        "Hello.job_quiet is field 16: {:?}",
+        &encoded[..encoded.len().min(2)]
+    );
 
     let req = request(JobQuietAction::Begin);
     assert_roundtrip(req.clone());
-    let mut down = ControlDown::default();
-    down.msg = Some(control_down::Msg::JobQuietRequest(req));
-    assert_eq!(
-        down.encode_to_vec()[0],
-        35 << 3 | 2,
+    let down = ControlDown {
+        msg: Some(control_down::Msg::JobQuietRequest(req)),
+    };
+    assert!(
+        down.encode_to_vec().starts_with(&[0x9a, 0x02]),
         "ControlDown.job_quiet_request is field 35"
     );
     assert_roundtrip(down.clone());
@@ -107,9 +122,8 @@ fn job_quiet_wire_fields_are_additive_and_old_readers_skip_them() {
     let up = ControlUp {
         msg: Some(control_up::Msg::JobQuietReply(up_reply)),
     };
-    assert_eq!(
-        up.encode_to_vec()[0],
-        37 << 3 | 2,
+    assert!(
+        up.encode_to_vec().starts_with(&[0xaa, 0x02]),
         "ControlUp.job_quiet_reply is field 37"
     );
     assert_roundtrip(up.clone());
@@ -117,36 +131,36 @@ fn job_quiet_wire_fields_are_additive_and_old_readers_skip_them() {
     // Старый получатель знает только прежние поля: новое сообщение пропускается целиком.
     #[derive(Clone, PartialEq, prost::Message)]
     struct OldHello {
-        #[prost(string, tag = "15")]
-        data_incarnation: String,
+        #[prost(string, optional, tag = "15")]
+        data_incarnation: Option<String>,
     }
     #[derive(Clone, PartialEq, prost::Message)]
     struct OldControlDown {
-        #[prost(uint32, tag = "34")]
-        diagnostic_ack: u32,
+        #[prost(message, optional, tag = "34")]
+        diagnostic_ack: Option<DiagnosticAck>,
     }
     #[derive(Clone, PartialEq, prost::Message)]
     struct OldControlUp {
-        #[prost(uint32, tag = "36")]
-        diagnostic_batch: u32,
+        #[prost(message, optional, tag = "36")]
+        diagnostic_batch: Option<DiagnosticBatch>,
     }
     assert!(
         OldHello::decode(hello.encode_to_vec().as_slice())
             .unwrap()
             .data_incarnation
-            .is_empty()
+            .is_none()
     );
     assert!(
         OldControlDown::decode(down.encode_to_vec().as_slice())
             .unwrap()
             .diagnostic_ack
-            == 0
+            .is_none()
     );
     assert!(
         OldControlUp::decode(up.encode_to_vec().as_slice())
             .unwrap()
             .diagnostic_batch
-            == 0
+            .is_none()
     );
 }
 
@@ -180,7 +194,7 @@ fn validation_rejects_malformed_bindings_and_requires_exact_release_proof() {
     bad.process_generation = "not-a-uuid".into();
     assert!(!valid_announcement(&bad));
     let mut bad = announcement();
-    bad.lease_generation = Uuid::nil().to_string();
+    bad.lease_generation = nil_id();
     assert!(!valid_announcement(&bad));
 
     let begin = request(JobQuietAction::Begin);
@@ -195,7 +209,7 @@ fn validation_rejects_malformed_bindings_and_requires_exact_release_proof() {
     malformed.request_id = String::new();
     assert!(!valid_request(&malformed));
     let mut malformed = begin.clone();
-    malformed.machine_id = Uuid::nil().to_string();
+    malformed.machine_id = nil_id();
     assert!(!valid_request(&malformed));
     let mut malformed = begin.clone();
     malformed.admission_generation = -1;
