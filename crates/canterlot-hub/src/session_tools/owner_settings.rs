@@ -1668,7 +1668,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_rpc": "settings.propose",
             "propose_tool": "settings_propose",
             "actions": ["read", "propose"],
-            "note": "Только явное подтверждение одной нативной пары для чатов владельца; без Авто, делегатов и платной готовности.",
+            "note": "Явное подтверждение или одно из шести действий разрешений нативной пары через необязательный go_action; без обходных прав, платной готовности и изменений вне пары.",
         }));
     }
     json!(references)
@@ -4324,6 +4324,7 @@ struct SettingReadArgs {
     schedule_id: Option<String>,
     go_account: Option<String>,
     go_pair: Option<go_native_pair::GoPairSelectorArgs>,
+    go_action: Option<go_native_pair::GoPairAction>,
     limit: Option<i64>,
     cursor: Option<String>,
 }
@@ -4368,6 +4369,9 @@ async fn read_setting_in_tx(
         if args.go_pair.is_some() {
             return Err(invalid("go_pair needs setting 'go_native_pair'"));
         }
+        if args.go_action.is_some() {
+            return Err(invalid("go_action needs setting 'go_native_pair'"));
+        }
         if args.limit.is_some() || args.cursor.is_some() {
             return Err(invalid("limit and cursor need a setting"));
         }
@@ -4378,6 +4382,9 @@ async fn read_setting_in_tx(
     }
     if args.go_pair.is_some() {
         return Err(invalid("go_pair is only for the go_native_pair setting"));
+    }
+    if args.go_action.is_some() {
+        return Err(invalid("go_action is only for the go_native_pair setting"));
     }
     if raw == "go_profiles" {
         return go_profiles::read_go_profiles(context, caller, args, conn, go_live).await;

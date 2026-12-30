@@ -167,3 +167,134 @@ fn settings_go_native_pair_schema_and_forwarding() {
         );
     }
 }
+
+#[test]
+fn settings_go_native_pair_actions_schema_and_forwarding() {
+    let pair = json!({
+        "machine_id": "019a1b10-0000-7000-8000-000000000001",
+        "harness": "opencode",
+        "profile": "native-main",
+        "usage_source": "usage-main"
+    });
+    let actions = [
+        "grant",
+        "revoke",
+        "grant_owner_auto",
+        "revoke_owner_auto",
+        "grant_delegate_auto",
+        "revoke_delegate_auto",
+    ];
+    for (set, provider) in [
+        (ToolSet::ApproveAndLimits, "claude"),
+        (ToolSet::LimitsOnly, "codex"),
+        (ToolSet::LimitsOnly, "opencode"),
+    ] {
+        let tools = listing(set, provider);
+        let tools = tools.as_array().expect("tools");
+        let read = tools
+            .iter()
+            .find(|tool| tool["name"] == "canterlot_settings")
+            .expect("canterlot_settings");
+        let read_description = read["description"].as_str().expect("description");
+        for phrase in ["go_action", "go_native_pair"] {
+            assert!(
+                read_description.contains(phrase),
+                "{provider}: read description missing {phrase}: {read_description}"
+            );
+        }
+        for action in actions {
+            assert!(
+                read_description.contains(action),
+                "{provider}: read description missing {action}: {read_description}"
+            );
+        }
+        let go_action = &read["inputSchema"]["properties"]["go_action"];
+        assert_eq!(go_action["type"], "string", "{provider}");
+        let allowed: Vec<&str> = go_action["enum"]
+            .as_array()
+            .expect("go_action enum")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(allowed, actions, "{provider}");
+        assert!(
+            read["inputSchema"]["properties"].get("revision").is_none(),
+            "{provider}: read schema must not accept revision"
+        );
+
+        let propose = tools
+            .iter()
+            .find(|tool| tool["name"] == "settings_propose")
+            .expect("settings_propose");
+        let propose_description = propose["description"].as_str().expect("description");
+        for action in actions {
+            assert!(
+                propose_description.contains(action),
+                "{provider}: propose description missing {action}: {propose_description}"
+            );
+        }
+        assert!(
+            propose["inputSchema"]["properties"]
+                .get("go_action")
+                .is_none(),
+            "{provider}: propose schema must take action through after"
+        );
+
+        let read_args = json!({
+            "setting": "go_native_pair",
+            "go_pair": pair,
+            "go_action": "grant"
+        });
+        let action = handle_rpc_with_provider(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": "canterlot_settings", "arguments": read_args}
+            }),
+            set,
+            provider,
+        );
+        assert!(
+            matches!(
+                action,
+                McpAction::ToolCall {
+                    kind: ToolKind::Agent { tool: "settings.read" },
+                    arguments,
+                    ..
+                } if arguments == read_args
+            ),
+            "{provider}: go_action read must forward unchanged"
+        );
+        let propose_args = json!({
+            "setting": "go_native_pair",
+            "go_pair": pair,
+            "after": {"action": "grant_owner_auto"},
+            "reason": "synthetic",
+            "base_revision": 7,
+            "read_proof": "opaque-proof",
+            "operation_key": "go-action-key"
+        });
+        let action = handle_rpc_with_provider(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 22,
+                "method": "tools/call",
+                "params": {"name": "settings_propose", "arguments": propose_args}
+            }),
+            set,
+            provider,
+        );
+        assert!(
+            matches!(
+                action,
+                McpAction::ToolCall {
+                    kind: ToolKind::Agent { tool: "settings.propose" },
+                    arguments,
+                    ..
+                } if arguments == propose_args
+            ),
+            "{provider}: go action propose must forward unchanged"
+        );
+    }
+}

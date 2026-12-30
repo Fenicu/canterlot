@@ -2769,6 +2769,30 @@ async fn propose_setting_with_go_live(
     .await
 }
 
+fn go_pair_after_action(after: &Value) -> Result<Option<go_pair::GoPairAction>, ToolError> {
+    if after == &json!({"action": "confirm"}) {
+        return Ok(None);
+    }
+    let Some(object) = after.as_object() else {
+        return Err(invalid(
+            "go_native_pair: after must be {\"action\":\"confirm\"} or {\"action\": one of grant, revoke, grant_owner_auto, revoke_owner_auto, grant_delegate_auto, revoke_delegate_auto}",
+        ));
+    };
+    if object.len() != 1 {
+        return Err(invalid("go_native_pair: after must contain only action"));
+    }
+    let Some(action) = object
+        .get("action")
+        .and_then(Value::as_str)
+        .and_then(go_pair::GoPairAction::parse)
+    else {
+        return Err(invalid(
+            "go_native_pair: after must be {\"action\":\"confirm\"} or {\"action\": one of grant, revoke, grant_owner_auto, revoke_owner_auto, grant_delegate_auto, revoke_delegate_auto}",
+        ));
+    };
+    Ok(Some(action))
+}
+
 async fn propose_go_native_pair(
     context: &ToolContext,
     caller: &Caller,
@@ -2787,11 +2811,7 @@ async fn propose_go_native_pair(
         ));
     };
     let selector = go_pair::parse_selector(target)?;
-    if args.after != json!({"action": "confirm"}) {
-        return Err(invalid(
-            "go_native_pair: after must be exactly {\"action\":\"confirm\"}",
-        ));
-    }
+    let action = go_pair_after_action(&args.after)?;
     if crate::memory::secrets::scan(&args.reason).is_some() {
         return Err(invalid(
             "reason looks_like_secret; ask the owner for secrets with secret_request instead of putting them in a proposal",
@@ -2813,6 +2833,10 @@ async fn propose_go_native_pair(
         return Err(go_pair::capability_missing());
     }
     let op_key = operation_key(args.operation_key.as_deref(), caller)?;
+    let intent_after = match action {
+        Some(action) => json!({"action": action.as_str()}),
+        None => json!({"action": "confirm"}),
+    };
     let intent = intent_hash(
         "go_native_pair",
         json!({
@@ -2821,7 +2845,7 @@ async fn propose_go_native_pair(
             "profile": selector.profile,
             "usage_source": selector.usage_source,
         }),
-        &json!({"action": "confirm"}),
+        &intent_after,
         &args.reason,
     );
     let access = go_pair::access_fingerprint(caller.owner_id);
@@ -2842,19 +2866,41 @@ async fn propose_go_native_pair(
     else {
         return Err(invalid("not_found"));
     };
-    if !go_pair::confirmable(&snapshot) {
-        return Err(go_pair::not_confirmable());
-    }
-    let Some(evidence) = go_pair::evidence_from_snapshot(
-        &mut conn,
-        caller.owner_id,
-        caller.conversation_id,
-        restore,
-        &snapshot,
-    )
-    .await?
-    else {
-        return Err(go_pair::not_confirmable());
+    let (evidence, after) = if let Some(action) = action {
+        go_pair::ensure_action_available(&snapshot, action)?;
+        let Some(evidence) = go_pair::action_evidence_from_snapshot(
+            &mut conn,
+            caller.owner_id,
+            caller.conversation_id,
+            restore,
+            &snapshot,
+            action,
+        )
+        .await?
+        else {
+            return Err(invalid("go_native_pair_action_unsupported"));
+        };
+        let Some(after) = go_pair::after_projection_for_action(&evidence.projection, action) else {
+            return Err(invalid("go_native_pair_action_unsupported"));
+        };
+        (evidence, after)
+    } else {
+        if !go_pair::confirmable(&snapshot) {
+            return Err(go_pair::not_confirmable());
+        }
+        let Some(evidence) = go_pair::evidence_from_snapshot(
+            &mut conn,
+            caller.owner_id,
+            caller.conversation_id,
+            restore,
+            &snapshot,
+        )
+        .await?
+        else {
+            return Err(go_pair::not_confirmable());
+        };
+        let after = go_pair::after_projection(&evidence.projection);
+        (evidence, after)
     };
     if args.base_revision != evidence.revision {
         return Err(invalid(format!(
@@ -2873,8 +2919,7 @@ async fn propose_go_native_pair(
     )
     .await?;
     drop(conn);
-    let before = evidence.projection.clone();
-    let after = go_pair::after_projection(&before);
+    let before = evidence.projection;
     let native_pair = go_pair::NativePairRuntime {
         registry: Some(&context.registry),
         gate_enabled: live.enabled && context.registry.schedule_release.go_native_execution(),
@@ -3716,7 +3761,7 @@ async fn apply_go_native_pair(
             text: outcome_text(
                 request,
                 "not applied",
-                "The Go native pair or its evidence changed while the card was open. Read it again and propose the link again.",
+                "The Go native pair or its evidence changed while the card was open. Read it again and propose the change again.",
             ),
         })
     };
@@ -3744,16 +3789,33 @@ async fn apply_go_native_pair(
         basis: stored_basis.basis.0.clone(),
         access_fingerprint: stored_basis.access_fingerprint.clone(),
     };
+    let action = match go_pair::action_from_basis(&expected.basis) {
+        Ok(action) => action,
+        Err(()) => return invalid("the proposal basis is invalid; read the setting again"),
+    };
+    let expected_after_matches = match action {
+        None => change.after == go_pair::after_projection(&change.before),
+        Some(action) => go_pair::after_projection_for_action(&change.before, action)
+            .is_some_and(|after| change.after == after),
+    };
     if change.snippet_id.is_some()
         || change.schedule_id.is_some()
         || change.base_revision != expected.visible_revision
         || change.before != expected.basis["projection"]
-        || change.after != go_pair::after_projection(&change.before)
+        || !expected_after_matches
     {
         return invalid("the proposal does not match the pinned native pair");
     }
-    let Some(pin) = go_pair::pin_from_basis(&expected.basis) else {
-        return invalid("the proposal basis is invalid; read the setting again");
+    let (pin_selector, pin_restore) = if action.is_some() {
+        let Some(pin) = go_pair::action_pin_from_basis(&expected.basis) else {
+            return invalid("the proposal basis is invalid; read the setting again");
+        };
+        (pin.selector, pin.restore_generation)
+    } else {
+        let Some(pin) = go_pair::pin_from_basis(&expected.basis) else {
+            return invalid("the proposal basis is invalid; read the setting again");
+        };
+        (pin.selector, pin.restore_generation)
     };
     let Some(registry) = native_pair.registry else {
         return stale();
@@ -3764,7 +3826,7 @@ async fn apply_go_native_pair(
     let Some(restore) = go_pair::current_restore_generation(&mut *conn).await? else {
         return stale();
     };
-    if restore != pin.restore_generation
+    if restore != pin_restore
         || native_pair
             .restore_generation
             .is_some_and(|current| current != restore)
@@ -3792,23 +3854,68 @@ async fn apply_go_native_pair(
         return stale();
     }
     let selector = crate::go_native_approval::owner::NativePairSelector {
-        machine_id: pin.selector.machine_id,
-        harness: &pin.selector.harness,
-        profile: &pin.selector.profile,
-        usage_source: &pin.selector.usage_source,
+        machine_id: pin_selector.machine_id,
+        harness: &pin_selector.harness,
+        profile: &pin_selector.profile,
+        usage_source: &pin_selector.usage_source,
     };
-    let prepared = match crate::go_native_approval::owner::prepare_confirm_in_tx(
-        &mut *conn, registry, owner, restore, limits, &selector,
-    )
-    .await
-    {
-        Ok(Some(prepared)) => prepared,
-        Ok(None) => return stale(),
-        Err(crate::go_native_approval::ApprovalError::Db(error)) => return Err(error.into()),
-    };
-    if !go_pair::verify_snapshot_binding(&prepared.snapshot, &expected, owner) {
-        return stale();
+    enum PreparedWrite {
+        Confirm(Box<crate::go_native_approval::Preview>),
+        Action(crate::go_native_approval::owner::GoNativePairDecision),
     }
+    let prepared = match action {
+        None => {
+            match crate::go_native_approval::owner::prepare_confirm_in_tx(
+                &mut *conn, registry, owner, restore, limits, &selector,
+            )
+            .await
+            {
+                Ok(Some(prepared)) => {
+                    if !go_pair::verify_snapshot_binding(&prepared.snapshot, &expected, owner) {
+                        return stale();
+                    }
+                    PreparedWrite::Confirm(Box::new(prepared.preview))
+                }
+                Ok(None) => return stale(),
+                Err(crate::go_native_approval::ApprovalError::Db(error)) => {
+                    return Err(error.into());
+                }
+            }
+        }
+        Some(action) => {
+            match crate::go_native_approval::owner::prepare_action_in_tx(
+                &mut *conn,
+                registry,
+                owner,
+                restore,
+                limits,
+                &selector,
+                action.owner_action(),
+            )
+            .await
+            {
+                Ok(Some(prepared)) => {
+                    if !go_pair::verify_action_binding(&prepared.snapshot, &expected, owner, action)
+                    {
+                        return stale();
+                    }
+                    let Some(revision) =
+                        go_pair::action_decision_revision(&prepared.snapshot, action)
+                    else {
+                        return stale();
+                    };
+                    PreparedWrite::Action(crate::go_native_approval::owner::GoNativePairDecision {
+                        action: action.owner_action(),
+                        revision,
+                    })
+                }
+                Ok(None) => return stale(),
+                Err(crate::go_native_approval::ApprovalError::Db(error)) => {
+                    return Err(error.into());
+                }
+            }
+        }
+    };
     let role_after = match owner_settings::current_role(&mut *conn, &caller).await {
         Ok(role) => role,
         Err(error) if error.code == ToolErrorCode::Internal => {
@@ -3836,23 +3943,56 @@ async fn apply_go_native_pair(
             ),
         });
     }
-    // Точка сохранения только для записи подтверждения: если срок карточки
-    // истекает, пока защищённый писатель ждёт замки и вставляет одобрение,
+    // Точка сохранения только для записи подтверждения или действия: если срок
+    // карточки истекает, пока защищённый писатель ждёт замки и вносит изменение,
     // откатываем нативное изменение и закрываем внешний запрос как просроченный.
     let mut savepoint = conn.begin().await?; // db::begin: savepoint
-    let outcome = match crate::go_native_approval::owner::confirm_prepared_in_tx(
-        &mut savepoint,
-        registry,
-        owner,
-        &prepared.preview,
-        limits,
-    )
-    .await
-    {
-        Ok(outcome) => outcome,
-        Err(crate::go_native_approval::ApprovalError::Db(error)) => {
-            savepoint.rollback().await?;
-            return Err(error.into());
+    enum WriterOutcome {
+        ConfirmApplied,
+        ConfirmRejected,
+        ActionApplied,
+        ActionRejected,
+    }
+    let outcome = match prepared {
+        PreparedWrite::Confirm(preview) => {
+            match crate::go_native_approval::owner::confirm_prepared_in_tx(
+                &mut savepoint,
+                registry,
+                owner,
+                preview.as_ref(),
+                limits,
+            )
+            .await
+            {
+                Ok(crate::go_native_approval::Outcome::Applied(_))
+                | Ok(crate::go_native_approval::Outcome::Replay(_)) => {
+                    WriterOutcome::ConfirmApplied
+                }
+                Ok(crate::go_native_approval::Outcome::Rejected) => WriterOutcome::ConfirmRejected,
+                Err(crate::go_native_approval::ApprovalError::Db(error)) => {
+                    savepoint.rollback().await?;
+                    return Err(error.into());
+                }
+            }
+        }
+        PreparedWrite::Action(decision) => {
+            match crate::go_native_approval::owner::decide_in_tx(
+                &mut savepoint,
+                registry,
+                owner,
+                restore,
+                limits,
+                &decision,
+            )
+            .await
+            {
+                Ok(true) => WriterOutcome::ActionApplied,
+                Ok(false) => WriterOutcome::ActionRejected,
+                Err(crate::go_native_approval::ApprovalError::Db(error)) => {
+                    savepoint.rollback().await?;
+                    return Err(error.into());
+                }
+            }
         }
     };
     let expired_after_write = match request_expired_in_tx(&mut savepoint, request).await {
@@ -3875,8 +4015,7 @@ async fn apply_go_native_pair(
         });
     }
     match outcome {
-        crate::go_native_approval::Outcome::Applied(_)
-        | crate::go_native_approval::Outcome::Replay(_) => {
+        WriterOutcome::ConfirmApplied => {
             savepoint.commit().await?;
             Ok(Resolution {
                 state: RequestState::DecisionApplied,
@@ -3888,7 +4027,19 @@ async fn apply_go_native_pair(
                 ),
             })
         }
-        crate::go_native_approval::Outcome::Rejected => {
+        WriterOutcome::ActionApplied => {
+            savepoint.commit().await?;
+            Ok(Resolution {
+                state: RequestState::DecisionApplied,
+                reason: "allowed",
+                text: outcome_text(
+                    request,
+                    "allowed",
+                    "the requested native Go pair permission was updated; no unrelated permissions changed, and a fresh measurement is still required before paid turns.",
+                ),
+            })
+        }
+        WriterOutcome::ConfirmRejected | WriterOutcome::ActionRejected => {
             savepoint.rollback().await?;
             stale()
         }
