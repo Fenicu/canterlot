@@ -66,6 +66,8 @@ impl StartupReconcileError {
             Self::DbError => "maintenance_startup_db_error",
             Self::InstallationMismatch => "maintenance_startup_installation_mismatch",
             Self::RestoreGenerationMismatch => "maintenance_startup_restore_generation_mismatch",
+            Self::InstallationOwnerMismatch => "maintenance_startup_installation_owner_mismatch",
+            Self::HeldFenceConflict => "maintenance_startup_held_fence_conflict",
             Self::OwnerMismatch => "maintenance_startup_owner_mismatch",
             Self::RoundMismatch => "maintenance_startup_round_mismatch",
             Self::RecordSuperseded => "maintenance_startup_record_superseded",
