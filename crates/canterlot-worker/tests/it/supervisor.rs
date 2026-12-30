@@ -3109,7 +3109,7 @@ async fn unknown_required_event_fails_with_protocol_incompatible() {
     let bodies = harness
         .wait_records("optional is only diagnosed", |b| run_finished(b, optional))
         .await;
-    assert!(bodies.iter().any(|b| matches!(b, Body::AdapterDiagnostic(f) if f.kind == "unknown_optional_event" && f.event_type == "future_optional")));
+    assert!(bodies.iter().any(|b| matches!(b, Body::AdapterDiagnostic(f) if f.kind == "unknown_optional_event" && f.event_type == "unknown_reason")));
     assert!(!bodies.iter().any(|b| state(b, "stopping")));
     harness
         .deliver(
@@ -3123,7 +3123,7 @@ async fn unknown_required_event_fails_with_protocol_incompatible() {
             b.iter().any(|x| matches!(x, Body::JournalClosed(_)))
         })
         .await;
-    assert!(bodies.iter().any(|b| matches!(b, Body::AdapterDiagnostic(f) if f.kind == "unknown_required_event" && f.event_type == "future_required")));
+    assert!(bodies.iter().any(|b| matches!(b, Body::AdapterDiagnostic(f) if f.kind == "unknown_required_event" && f.event_type == "unknown_reason")));
     assert!(bodies.iter().any(|b| matches!(b, Body::ExecutionState(f) if f.state == "failed" && f.outcome == "protocol_incompatible")));
     assert!(harness.wait_exit().await.success());
 }
@@ -4808,7 +4808,7 @@ async fn late_suggestion_of_the_previous_turn_is_not_recorded_after_the_next_inp
             first,
             1,
             &script(&format!(
-                r#"{{"after_turn":[{{"wait_file":"{}"}},{{"suggestion":"stale"}},{{"unknown":{{"event_type":"late_marker"}}}}]}}"#,
+                r#"{{"after_turn":[{{"wait_file":"{}"}},{{"suggestion":"stale"}},{{"unknown":{{"event_type":"oversized_frame"}}}}]}}"#,
                 release_late.display()
             )),
         )
@@ -4832,7 +4832,7 @@ async fn late_suggestion_of_the_previous_turn_is_not_recorded_after_the_next_inp
     let bodies = harness
         .wait_records("late marker", |b| {
             b.iter().any(
-                |body| matches!(body, Body::AdapterDiagnostic(d) if d.event_type == "late_marker"),
+                |body| matches!(body, Body::AdapterDiagnostic(d) if d.event_type == "oversized_frame"),
             )
         })
         .await;
@@ -4856,14 +4856,14 @@ async fn prompt_suggestion_is_dropped_silently_without_the_hub_or_for_a_delegate
                 id,
                 1,
                 &script(
-                    r#"{"after_turn":[{"suggestion":"add tests"},{"unknown":{"event_type":"after_marker"}}]}"#,
+                    r#"{"after_turn":[{"suggestion":"add tests"},{"unknown":{"event_type":"codex_warning"}}]}"#,
                 ),
             )
             .await;
         let bodies = harness
             .wait_records("after turn", |b| {
                 b.iter().any(|body| {
-                    matches!(body, Body::AdapterDiagnostic(d) if d.event_type == "after_marker")
+                    matches!(body, Body::AdapterDiagnostic(d) if d.event_type == "codex_warning")
                 })
             })
             .await;

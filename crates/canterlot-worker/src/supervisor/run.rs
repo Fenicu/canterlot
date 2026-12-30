@@ -546,7 +546,7 @@ fn diagnostic_fact(
     required: bool,
     field_names: &[String],
 ) -> AdapterDiagnostic {
-    AdapterDiagnostic {
+    let mut fact = AdapterDiagnostic {
         execution_id,
         kind: if required {
             "unknown_required_event"
@@ -555,8 +555,10 @@ fn diagnostic_fact(
         }
         .into(),
         event_type: diagnostic_event_type(kind, event_type),
-        field_names: frame_names::field_names(field_names.iter().map(String::as_str)),
-    }
+        field_names: field_names.to_vec(),
+    };
+    canterlot_proto::diagnostics::sanitize(&mut fact);
+    fact
 }
 
 /// Настоящее имя кадра хранится только там, где адаптер кладёт его в `event_type`.
@@ -984,7 +986,10 @@ impl Supervisor {
         })
     }
 
-    fn record(&mut self, body: Body) -> Result<u64, SupervisorError> {
+    fn record(&mut self, mut body: Body) -> Result<u64, SupervisorError> {
+        if let Body::AdapterDiagnostic(fact) = &mut body {
+            canterlot_proto::diagnostics::sanitize(fact);
+        }
         if canterlot_proto::is_stream_progress(&body) {
             self.last_progress_record = Some(Instant::now());
         }
@@ -6461,13 +6466,15 @@ mod tests {
 
     #[test]
     fn journal_fact_carries_only_bounded_names() {
-        let raw: Vec<String> = (0..50)
-            .map(|n| format!("key{n:02}"))
+        let raw: Vec<String> = canterlot_proto::diagnostics::FIELDS
+            .iter()
+            .copied()
+            .map(str::to_owned)
             .chain(["bad key!".to_owned(), "x".repeat(200)])
             .collect();
         let fact = diagnostic_fact("e".into(), "unknown_event", "future", false, &raw);
         assert_eq!(fact.kind, "unknown_optional_event");
-        assert_eq!(fact.event_type, "future");
+        assert_eq!(fact.event_type, "unknown_reason");
         assert_eq!(fact.field_names.len(), 32);
         assert!(fact.field_names.windows(2).all(|pair| pair[0] < pair[1]));
         assert!(

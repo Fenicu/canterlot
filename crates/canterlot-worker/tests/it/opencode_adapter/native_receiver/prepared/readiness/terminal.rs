@@ -4,12 +4,12 @@ const A: &str = "Fixture prompt A";
 const B: &str = "Fixture prompt B";
 const S: &str = "Fixture steer S";
 const T: &str = "Fixture steer T with lost reply";
-const AFTER_STEER: &str = "fixture_after_steer_delivery";
+const AFTER_STEER: &str = "codex_warning";
 const C: &str = "Fixture prompt C";
-const AFTER_A: &str = "fixture_after_first_recovery";
-const AFTER_B_START: &str = "fixture_after_second_recovery";
-const AFTER_DELAYED: &str = "fixture_after_delayed_terminal";
-const AFTER_B_TERMINAL: &str = "fixture_after_genuine_terminal";
+const AFTER_A: &str = "oversized_frame";
+const AFTER_B_START: &str = "todo_lane_unknown";
+const AFTER_DELAYED: &str = "unparsed_line";
+const AFTER_B_TERMINAL: &str = "notice";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum DelayedTerminal {

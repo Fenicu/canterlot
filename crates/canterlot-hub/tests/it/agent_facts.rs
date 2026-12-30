@@ -632,8 +632,8 @@ async fn review_fix_agent_metadata_is_truncated_at_char_boundaries() {
             }
         }
         if kind == "adapter_diagnostic" {
-            assert_eq!(payload["kind"], expected(128));
-            assert_eq!(payload["event_type"], expected(128));
+            assert_eq!(payload["kind"], "unknown_reason");
+            assert_eq!(payload["event_type"], "unknown_reason");
         }
     }
     let stored: (String, String, String, String) =
