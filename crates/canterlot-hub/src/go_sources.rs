@@ -1810,6 +1810,20 @@ pub async fn preview_conversion(
     preview_for_owner(pool, owner_id, body, now, limits, None).await
 }
 
+/// Тонкая обёртка для чтения через существующую транзакцию настроек: без
+/// собственной транзакции, без записи и без выдачи идентификаторов подтверждения.
+pub(crate) async fn preview_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    body: &GoConversionPreviewBody,
+    now: DateTime<Utc>,
+    limits: &LimitsConfig,
+    native: NativeCatalog<'_>,
+) -> Result<GoConversionPreviewView, GoSourcesError> {
+    let build = build_preview_in_tx(conn, owner_id, body, None, now, limits, native).await?;
+    Ok(build.view)
+}
+
 pub(crate) async fn preview_for_owner(
     pool: &PgPool,
     owner_id: Uuid,
