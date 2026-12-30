@@ -6882,6 +6882,495 @@ async fn opencode_unrelated_machine_update_keeps_proposal_valid() {
     assert_eq!(stored["only_free"], true);
 }
 
+/// Ожидание строки пресета не должно применять правку после истечения срока.
+#[tokio::test]
+async fn preset_row_wait_after_deadline_expires_without_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let preset = f.new_preset().await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose_preset",
+            json!({"id":preset.to_string(),"reason":"срок на строке","base_revision":1,"text":"новый текст"}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select id from instruction_presets where id=$1 for update")
+        .bind(preset)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    cross_deadline(&f.pool, deadline).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    let revision: i64 = sqlx::query_scalar("select revision from instruction_presets where id=$1")
+        .bind(preset)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(revision, 1);
+    let text: (String, i64) = sqlx::query_as(
+        "select text,(select count(*) from instruction_preset_revisions where preset_id=$1)
+           from instruction_preset_revisions where preset_id=$1 and revision=1",
+    )
+    .bind(preset)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(text, ("старый текст".to_owned(), 1));
+    let events: i64 =
+        sqlx::query_scalar("select count(*) from events where kind='instruction_preset_changed'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 0);
+    let closed: Vec<Option<String>> = sqlx::query_scalar(
+        "select payload->>'reason' from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, vec![Some("expired".to_owned())]);
+}
+
+/// Ожидание строки заготовки не должно применять правку после истечения срока.
+#[tokio::test]
+async fn snippet_row_wait_after_deadline_expires_without_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let (create, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"snippet","reason":"новая","base_revision":0,
+                   "after":{"title":"Проверка","body":"запусти тесты"}}),
+        )
+        .await;
+    f.allow(create).await;
+    let list = f.get("/api/v1/message-snippets").await;
+    let id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"snippet","snippet_id":id,"reason":"правка","base_revision":1,
+                   "after":{"title":"Проверка","body":"новое тело"}}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select id from message_snippets where id=$1 for update")
+        .bind(id)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    cross_deadline(&f.pool, deadline).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    let stored: (String, i64) =
+        sqlx::query_as("select body,revision from message_snippets where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, ("запусти тесты".to_owned(), 1));
+    let events: i64 =
+        sqlx::query_scalar("select count(*) from events where kind='message_snippet_changed'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 1, "only the creation event exists");
+    let closed: Vec<Option<String>> = sqlx::query_scalar(
+        "select payload->>'reason' from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, vec![Some("expired".to_owned())]);
+}
+
+/// Создание заготовки ждёт строку владельца и не пишет после истечения срока.
+#[tokio::test]
+async fn snippet_create_owner_wait_after_deadline_expires_without_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"snippet","reason":"новая","base_revision":0,
+                   "after":{"title":"Проверка","body":"запусти тесты"}}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select id from owners where id=$1 for update")
+        .bind(f.owner)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '3 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    cross_deadline(&f.pool, deadline).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    let count: i64 = sqlx::query_scalar("select count(*) from message_snippets where owner_id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let events: i64 =
+        sqlx::query_scalar("select count(*) from events where kind='message_snippet_changed'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 0);
+    let closed: Vec<Option<String>> = sqlx::query_scalar(
+        "select payload->>'reason' from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, vec![Some("expired".to_owned())]);
+}
+
+/// Правка и возврат прежнего заголовка пресета под ожиданием гасят карточку.
+#[tokio::test]
+async fn preset_change_restore_while_blocked_stays_setting_changed() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let preset = f.new_preset().await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose_preset",
+            json!({"id":preset.to_string(),"reason":"гонка","base_revision":1,"text":"новый текст"}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select id from instruction_presets where id=$1 for update")
+        .bind(preset)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    sqlx::query("update instruction_presets set title='Временное' where id=$1")
+        .bind(preset)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("update instruction_presets set title='Проект' where id=$1")
+        .bind(preset)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let revision: i64 = sqlx::query_scalar("select revision from instruction_presets where id=$1")
+        .bind(preset)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(revision, 1);
+    let text: String = sqlx::query_scalar(
+        "select text from instruction_preset_revisions where preset_id=$1 and revision=1",
+    )
+    .bind(preset)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(text, "старый текст");
+}
+
+/// Правка и возврат прежнего тела заготовки под ожиданием гасят карточку.
+#[tokio::test]
+async fn snippet_change_restore_while_blocked_stays_setting_changed() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let (create, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"snippet","reason":"новая","base_revision":0,
+                   "after":{"title":"Проверка","body":"запусти тесты"}}),
+        )
+        .await;
+    f.allow(create).await;
+    let list = f.get("/api/v1/message-snippets").await;
+    let id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"snippet","snippet_id":id,"reason":"гонка","base_revision":1,
+                   "after":{"title":"Проверка","body":"новое тело"}}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select id from message_snippets where id=$1 for update")
+        .bind(id)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    sqlx::query("update message_snippets set body='временное' where id=$1")
+        .bind(id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    sqlx::query("update message_snippets set body='запусти тесты' where id=$1")
+        .bind(id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let stored: (String, i64) =
+        sqlx::query_as("select body,revision from message_snippets where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, ("запусти тесты".to_owned(), 1));
+    let events: i64 =
+        sqlx::query_scalar("select count(*) from events where kind='message_snippet_changed'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(events, 1, "no update event from the blocked card");
+}
+
+/// Сырые зависимости словаря диктовки перепроверяются под замком после ожидания.
+#[tokio::test]
+async fn dictation_raw_change_restore_while_blocked_stays_setting_changed() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    sqlx::query(
+        "insert into dictation_terms(owner_id,position,pattern,replacement)
+         values($1,0,'мейн','main')",
+    )
+    .bind(f.owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let current = f.read_setting("dictation_terms").await;
+    let revision = current["revision"].as_i64().unwrap();
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"dictation_terms","reason":"гонка","base_revision":revision,
+                   "read_proof":proof_of(&current),
+                   "after":{"terms":[{"pattern":"мейн","replacement":"main2"}]}}),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select id from owners where id=$1 for update")
+        .bind(f.owner)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    sqlx::query(
+        "update dictation_terms set replacement='temporary' where owner_id=$1 and pattern='мейн'",
+    )
+    .bind(f.owner)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update dictation_terms set replacement='main' where owner_id=$1 and pattern='мейн'",
+    )
+    .bind(f.owner)
+    .execute(&mut *holder)
+    .await
+    .unwrap();
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let stored: Vec<(String, String)> =
+        sqlx::query_as("select pattern,replacement from dictation_terms where owner_id=$1")
+            .bind(f.owner)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored, vec![("мейн".to_owned(), "main".to_owned())]);
+}
+
+/// Действительные правки пресета, заготовки и словаря проходят с новыми замками.
+#[tokio::test]
+async fn text_locks_valid_controls_apply() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let preset = f.new_preset().await;
+    let (preset_request, _) = f
+        .proposal(
+            "settings.propose_preset",
+            json!({"id":preset.to_string(),"reason":"правка","base_revision":1,"text":"новый текст"}),
+        )
+        .await;
+    f.allow(preset_request).await;
+    assert_eq!(f.request_state(preset_request).await, "decision_applied");
+    let preset_text: String = sqlx::query_scalar(
+        "select text from instruction_preset_revisions where preset_id=$1 and revision=2",
+    )
+    .bind(preset)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(preset_text, "новый текст");
+
+    let (create, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"snippet","reason":"новая","base_revision":0,
+                   "after":{"title":"Проверка","body":"запусти тесты"}}),
+        )
+        .await;
+    f.allow(create).await;
+    let list = f.get("/api/v1/message-snippets").await;
+    let id: Uuid = serde_json::from_value(list[0]["id"].clone()).unwrap();
+    let (edit, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"snippet","snippet_id":id,"reason":"правка","base_revision":1,
+                   "after":{"title":"Проверка","body":"новое тело"}}),
+        )
+        .await;
+    f.allow(edit).await;
+    assert_eq!(f.request_state(edit).await, "decision_applied");
+    let snippet: (String, i64) =
+        sqlx::query_as("select body,revision from message_snippets where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(snippet, ("новое тело".to_owned(), 2));
+
+    let (dictation, _, _) = f
+        .propose_now(
+            "dictation_terms",
+            json!({"terms":[{"pattern":"мейн","replacement":"main"}]}),
+        )
+        .await;
+    f.allow(dictation).await;
+    assert_eq!(f.request_state(dictation).await, "decision_applied");
+    let view = f.get("/api/v1/dictation/terms").await;
+    assert_eq!(
+        view["terms"],
+        json!([{"pattern":"мейн","replacement":"main"}])
+    );
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
