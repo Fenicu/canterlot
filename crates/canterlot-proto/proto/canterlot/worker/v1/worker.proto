@@ -324,6 +324,20 @@ message OpenCodeProviderInfo {
   uint32 free = 3;
 }
 
+// Строка наличия OpenCode для агентской проекции: идентификатор модели и
+// подтверждённая бесплатность. В отличие от агрегатов providers, хаб применяет
+// стандартный сканер к id до подсчёта, чтобы скрытые строки не влияли на итоги.
+message OpenCodeCatalogModel {
+  string id = 1;
+  optional bool free = 2;
+}
+
+// Необязательное доказательство наличия для агентской сводки. Отсутствие поля
+// у старого воркера означает неизвестные агрегаты, а не пустой каталог.
+message OpenCodeAgentCatalog {
+  repeated OpenCodeCatalogModel models = 1;
+}
+
 message OpenCodeCatalogOverview {
   string request_id = 1;
   // Пусто — успех; not_configured, catalog_unavailable, invalid_filter.
@@ -334,6 +348,8 @@ message OpenCodeCatalogOverview {
   OpenCodeModelFilter local = 4;
   // Идентификаторы каталога при фильтре предпросмотра.
   repeated string models = 5;
+  // Строки наличия для агентской проекции; владельческие providers остаются сырыми.
+  OpenCodeAgentCatalog agent_catalog = 6;
 }
 
 // Начать вход в OpenCode на машине или вернуть идущую попытку: одна попытка на машину.

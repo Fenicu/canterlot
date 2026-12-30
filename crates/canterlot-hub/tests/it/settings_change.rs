@@ -2191,7 +2191,7 @@ fn opencode_args(machine: Uuid, setting: Value, base_revision: &Value) -> Value 
 async fn opencode_catalog_proposal_applies_on_allow(pool: PgPool) {
     let f = Fx::new(pool).await;
     let machine = f.add_machine(false).await;
-    let _worker = opencode::answering(&f.context.registry, machine);
+    let _worker = opencode::answering_with_agent_catalog(&f.context.registry, machine);
     let read = f
         .call("settings.opencode", json!({"machine_id": machine}))
         .await
@@ -2225,6 +2225,37 @@ async fn opencode_catalog_proposal_applies_on_allow(pool: PgPool) {
     let stored = stored_opencode(&f, machine).await.expect("setting saved");
     assert_eq!(stored["only_free"], true);
     assert_eq!(stored["providers"], json!(["openrouter"]));
+
+    let filtered = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    assert_eq!(filtered["models"], 1);
+    assert_eq!(
+        filtered["providers"],
+        json!([
+            {"id": "opencode-go", "models": 2, "free": 0},
+            {"id": "openrouter", "models": 3, "free": 1}
+        ])
+    );
+}
+
+async fn opencode_v1_read_keeps_provider_totals_unknown(pool: PgPool) {
+    let f = Fx::new(pool).await;
+    let machine = f.add_machine(false).await;
+    let _worker = opencode::answering(&f.context.registry, machine);
+    let read = f
+        .call("settings.opencode", json!({"machine_id": machine}))
+        .await
+        .unwrap();
+    assert_eq!(read["models"], 5);
+    assert_eq!(
+        read["providers"],
+        json!([
+            {"id": "opencode-go", "models": null, "free": null},
+            {"id": "openrouter", "models": null, "free": null}
+        ])
+    );
 }
 
 async fn declined_and_expired_opencode_proposals_change_nothing(pool: PgPool) {
@@ -2996,6 +3027,7 @@ async fn settings_change_cases() {
         cloud_block_clears_only_when_blocked,
         cloud_settings_are_refused_when_not_configured,
         opencode_catalog_proposal_applies_on_allow,
+        opencode_v1_read_keeps_provider_totals_unknown,
         declined_and_expired_opencode_proposals_change_nothing,
         opencode_proposals_are_checked_before_the_card,
         owner_change_closes_the_opencode_card,
