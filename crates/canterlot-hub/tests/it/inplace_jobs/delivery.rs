@@ -1,0 +1,191 @@
+//! Граница выбора доставки: повтор распознаётся по ключу, а не по тому,
+//! успел ли заказчик получить ответ первого вызова.
+
+use canterlot_hub::db;
+use sqlx::{Postgres, Transaction};
+
+use super::*;
+use crate::support::locks;
+
+fn request() -> Value {
+    json!({"workdir": "/tmp/w", "shell": "echo result", "idempotency_key": "one"})
+}
+
+/// Команда и задача созданы вместе. Первая новая версия строки — уточнение
+/// срока после фиксации. Ждём её, чтобы остановить именно выбор доставки,
+/// а не запись срока, от которой ещё не начался отсчёт.
+async fn block_waiter(fx: &Fx, elapsed: Duration) -> (Uuid, Transaction<'static, Postgres>) {
+    let id = fx.only_job().await;
+    until("the waiter to refresh its deadline", || async {
+        sqlx::query_scalar(
+            "select j.xmin <> c.xmin from jobs j join commands c on c.payload->>'job_id'=j.id::text
+             where j.id=$1 and c.kind='start_inplace_job'",
+        )
+        .bind(id)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap()
+    })
+    .await;
+    let mut finish = db::begin(&fx.pool).await.unwrap();
+    inplace_jobs::lock_machine(&mut finish, fx.a).await.unwrap();
+    let job = inplace_jobs::lock_row(&mut finish, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.delivery, None);
+    let pid = locks::pid(&mut finish).await;
+    locks::waiting_behind(&fx.pool, pid, 1).await;
+    // Двигаем только часы вызова, пока он ждёт строку. Срок подбора в БД
+    // независим от них. С остановленными часами не делаем запросов к пулу.
+    if !elapsed.is_zero() {
+        tokio::time::pause();
+        tokio::time::advance(elapsed).await;
+        tokio::time::resume();
+    }
+    (id, finish)
+}
+
+async fn record_finish(fx: &Fx, tx: &mut Transaction<'static, Postgres>, id: Uuid) {
+    let fact = JobFinished {
+        job_id: id.to_string(),
+        attempt: 1,
+        outcome: JobOutcome::Succeeded as i32,
+        exit_code: Some(0),
+        log_bytes: 6,
+        tail: b"result".to_vec(),
+        ..Default::default()
+    };
+    facts::apply_finished(tx, fx.a, &fact, Uuid::now_v7())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn waiter_crossing_the_default_deadline_under_the_row_lock_sends_one_message() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let finish = async {
+        let (id, mut tx) = block_waiter(&fx, Duration::from_secs(20)).await;
+        record_finish(&fx, &mut tx, id).await;
+        tx.commit().await.unwrap();
+        id
+    };
+    let (reply, id) = tokio::join!(fx.call("job.run", request()), finish);
+    let reply = reply.unwrap();
+    assert_eq!(job_id(&reply), id);
+    assert_eq!(fx.job(id).await.delivery.as_deref(), Some("message"));
+    assert!(reply.get("output_tail").is_none(), "{reply}");
+    assert_eq!(fx.messages(id).await, 1);
+}
+
+/// Потеря до фиксации выбора оставляет стража. После неё прерываем вызов
+/// на чтении имени машины: результат ещё не собран и не передан в транспорт.
+async fn lose_call(fx: &Fx, caller: Caller, args: Value, after_commit: bool) -> Uuid {
+    let interrupt = async {
+        // Те же 20 с под замком при максимальном ожидании ещё не исчерпывают срок.
+        let elapsed = if after_commit {
+            Duration::from_secs(20)
+        } else {
+            Duration::ZERO
+        };
+        let (id, mut tx) = block_waiter(fx, elapsed).await;
+        record_finish(fx, &mut tx, id).await;
+        if !after_commit {
+            return (id, tx);
+        }
+        // Транзакция итога ещё читает machines. Встаём за ней до того,
+        // как ждущий сможет увидеть итог и обратиться за именем машины.
+        let mut gate = db::begin(&fx.pool).await.unwrap();
+        let finish_pid = locks::pid(&mut tx).await;
+        let lock = sqlx::query("lock table machines in access exclusive mode").execute(&mut *gate);
+        let release = async {
+            locks::waiting_behind(&fx.pool, finish_pid, 2).await;
+            tx.commit().await.unwrap();
+        };
+        let (locked, ()) = tokio::join!(lock, release);
+        locked.unwrap();
+        let gate_pid = locks::pid(&mut gate).await;
+        locks::waiting_behind(&fx.pool, gate_pid, 1).await;
+        (id, gate)
+    };
+    let (id, gate) = tokio::select! {
+        reply = session_tools::call(&fx.context, &caller, "job.run", args) => {
+            panic!("the call escaped the barrier: {reply:?}")
+        }
+        blocked = interrupt => blocked,
+    };
+    // Вызов уже сброшен; проверяем видимую другой транзакции сторону границы.
+    let expected = after_commit.then_some("inline");
+    assert_eq!(fx.job(id).await.delivery.as_deref(), expected);
+    gate.commit().await.unwrap();
+    fx.delivery_chosen(id).await;
+    id
+}
+
+async fn replay(fx: &Fx, original: Caller, args: Value, id: Uuid, delivery: &str) {
+    let retry = fx.caller();
+    assert_ne!(retry.call_id, original.call_id);
+    let reply = session_tools::call(&fx.context, &retry, "job.run", args)
+        .await
+        .unwrap();
+    assert_eq!(job_id(&reply), id);
+    assert_eq!(reply["state"], "succeeded");
+    assert_eq!(reply["output_tail"], "result");
+    assert_eq!(sweep::on_start(&fx.pool).await.unwrap(), 0);
+    let job = fx.job(id).await;
+    assert_eq!(job.call_id, Some(original.call_id));
+    assert_eq!(job.delivery.as_deref(), Some(delivery));
+    assert_eq!(fx.commands(fx.a, "start_inplace_job").await, 1);
+    assert_eq!(fx.messages(id).await, i64::from(delivery == "message"));
+}
+
+#[tokio::test]
+async fn lost_inline_reply_is_read_by_key_without_message_or_restart() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let caller = fx.caller();
+    let mut args = request();
+    args["wait_seconds"] = json!(60);
+    let id = lose_call(&fx, caller, args.clone(), true).await;
+    replay(&fx, caller, args, id, "inline").await;
+}
+
+#[tokio::test]
+async fn loss_before_the_decision_and_terminal_replay_keep_one_message() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let caller = fx.caller();
+    let id = lose_call(&fx, caller, request(), false).await;
+    replay(&fx, caller, request(), id, "message").await;
+    deliver_job_result(&fx, id).await;
+    replay(&fx, caller, request(), id, "message").await;
+    deliver_job_result(&fx, id).await;
+    assert_eq!(input_texts(&fx).await.len(), 1);
+}
+
+#[tokio::test]
+async fn a_key_cannot_replay_a_different_command_or_disclose_the_old_output() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let caller = fx.caller();
+    let mut args = request();
+    args["wait_seconds"] = json!(0);
+    let pending = session_tools::call(&fx.context, &caller, "job.run", args.clone())
+        .await
+        .unwrap();
+    let id = job_id(&pending);
+    assert_eq!(fx.job(id).await.delivery.as_deref(), Some("message"));
+    let mut tx = db::begin(&fx.pool).await.unwrap();
+    record_finish(&fx, &mut tx, id).await;
+    tx.commit().await.unwrap();
+    replay(&fx, caller, args.clone(), id, "message").await;
+    args["shell"] = json!("echo different");
+    let conflict = fx.call("job.run", args).await;
+    assert_eq!(fx.commands(fx.a, "start_inplace_job").await, 1);
+    assert_eq!(fx.messages(id).await, 1);
+    assert!(
+        conflict.is_err(),
+        "changed intent was accepted: {conflict:?}"
+    );
+}

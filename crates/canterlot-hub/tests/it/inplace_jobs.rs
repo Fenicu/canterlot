@@ -26,6 +26,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+#[path = "inplace_jobs/delivery.rs"]
+mod delivery;
 #[path = "inplace_jobs/reconnect.rs"]
 mod reconnect;
 
