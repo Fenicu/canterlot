@@ -1559,7 +1559,9 @@ async fn go_native_pair_actions_reject_forged_cross_action_and_untrusted() {
 
     let read_grant = go_action_read_ok(&f, execution, generation, "grant").await;
     assert_no_markers(&read_grant.to_string(), &markers);
-    let cross = go_action_args(&f, "grant_owner_auto", &read_grant, "cross-action");
+    let read_owner_auto = go_action_read_ok(&f, execution, generation, "grant_owner_auto").await;
+    let mut cross = go_action_args(&f, "grant_owner_auto", &read_owner_auto, "cross-action");
+    cross["read_proof"] = read_grant["read_proof"].clone();
     let response = go_action_propose(&f, execution, generation, &cross).await;
     assert_eq!(response.error_code, "invalid_arguments");
     assert!(
