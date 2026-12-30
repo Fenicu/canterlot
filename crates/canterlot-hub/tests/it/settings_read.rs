@@ -1347,3 +1347,401 @@ async fn reads_do_not_open_cards_and_an_old_propose_flow_still_works() {
             .unwrap();
     assert_eq!(cards, 1);
 }
+
+fn empty_schedule_patch(base_revision: i64) -> canterlot_hub::schedules::PatchSchedule {
+    canterlot_hub::schedules::PatchSchedule {
+        base_revision,
+        name: None,
+        cron: None,
+        timezone: None,
+        target: None,
+        prompt: None,
+        precheck: None,
+        precheck_timeout_seconds: None,
+        catch_up_minutes: None,
+        overlap: None,
+        title_template: None,
+        native_auto_revision: None,
+        go_intent: None,
+    }
+}
+
+async fn patch_schedule(
+    f: &Fixture,
+    id: Uuid,
+    key: &str,
+    edit: impl FnOnce(&mut canterlot_hub::schedules::PatchSchedule),
+) {
+    let mut conn = f.pool.acquire().await.unwrap();
+    let current = canterlot_hub::schedules::get(&mut *conn, f.owner, id)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(conn);
+    let mut patch = empty_schedule_patch(current.revision);
+    edit(&mut patch);
+    canterlot_hub::schedules::update(
+        &f.pool,
+        f.owner,
+        id,
+        key,
+        patch,
+        chrono::Utc::now(),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn raw_schedule_revision(f: &Fixture, id: Uuid) -> (i64, Option<String>) {
+    sqlx::query_as("select revision, precheck from schedules where id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+async fn visible_schedule_revision_detail_and_list(f: &Fixture, id: Uuid) -> i64 {
+    let detail = f
+        .read(f.root, json!({"setting": "schedule", "schedule_id": id}))
+        .await;
+    assert!(
+        detail["value"].get("precheck").is_none(),
+        "precheck leaked: {detail}"
+    );
+    assert!(
+        !detail.to_string().contains("echo hidden"),
+        "hidden precheck leaked: {detail}"
+    );
+    let revision = detail["revision"].as_i64().unwrap();
+    assert!(
+        revision >= 1,
+        "visible revision must stay positive: {detail}"
+    );
+    let list = f
+        .read(f.root, json!({"setting": "schedule", "limit": 50}))
+        .await;
+    let item = list["schedules"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == json!(id))
+        .unwrap_or_else(|| panic!("schedule missing from list: {list}"));
+    assert_eq!(
+        item["revision"], detail["revision"],
+        "list and detail disagree for {id}"
+    );
+    for field in [
+        "name",
+        "enabled",
+        "cron",
+        "timezone",
+        "go_intent",
+        "go_account",
+    ] {
+        assert_eq!(
+            item[field], detail["value"][field],
+            "list field {field} differs from detail"
+        );
+    }
+    revision
+}
+
+async fn resume_schedule_list(f: &Fixture, cursor: &str, expected: &Value) {
+    let resumed = f
+        .read(f.root, json!({"setting": "schedule", "cursor": cursor}))
+        .await;
+    assert_eq!(
+        resumed["schedules"], *expected,
+        "visible schedule continuation changed after a hidden edit"
+    );
+}
+
+#[tokio::test]
+async fn schedule_visible_revision_survives_hidden_changes_and_event_pruning() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let id = Uuid::now_v7();
+    let other = Uuid::now_v7();
+    f.seed_schedules(&[id, other], "work", "Видимое", "Безопасный текст", None)
+        .await;
+
+    let (raw, precheck) = raw_schedule_revision(&f, id).await;
+    assert_eq!((raw, precheck.as_deref()), (1, None));
+    let baseline = visible_schedule_revision_detail_and_list(&f, id).await;
+    assert_eq!(baseline, 1);
+
+    let first_page = f
+        .read(f.root, json!({"setting": "schedule", "limit": 1}))
+        .await;
+    let cursor = first_page["next_cursor"]
+        .as_str()
+        .expect("schedule list continuation")
+        .to_owned();
+    let baseline_second = f
+        .read(
+            f.root,
+            json!({"setting": "schedule", "limit": 1, "cursor": cursor.clone()}),
+        )
+        .await;
+    let expected_second = baseline_second["schedules"].clone();
+
+    // Последовательные скрытые правки, включая очистку предпроверки.
+    for (index, next) in [Some("echo hidden one"), Some("echo hidden two"), None]
+        .into_iter()
+        .enumerate()
+    {
+        patch_schedule(&f, id, &format!("hidden-{index}"), |patch| {
+            patch.precheck = Some(next.map(str::to_owned));
+        })
+        .await;
+        let (raw, stored) = raw_schedule_revision(&f, id).await;
+        assert_eq!(raw, 2 + index as i64, "raw PWA revision moved");
+        assert_eq!(stored.as_deref(), next);
+        assert_eq!(
+            visible_schedule_revision_detail_and_list(&f, id).await,
+            baseline
+        );
+        resume_schedule_list(&f, &cursor, &expected_second).await;
+    }
+
+    // Частичная и полная очистка журнала не должна возвращать сырую ревизию.
+    let events: i64 = sqlx::query_scalar(
+        "select count(*) from events where kind='schedule_changed' and payload->>'id'=$1",
+    )
+    .bind(id.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 3);
+    sqlx::query(
+        "delete from events where id = (
+           select id from events where kind='schedule_changed' and payload->>'id'=$1
+            order by scope_seq limit 1)",
+    )
+    .bind(id.to_string())
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        visible_schedule_revision_detail_and_list(&f, id).await,
+        baseline
+    );
+    resume_schedule_list(&f, &cursor, &expected_second).await;
+
+    sqlx::query("delete from events where kind='schedule_changed' and payload->>'id'=$1")
+        .bind(id.to_string())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        visible_schedule_revision_detail_and_list(&f, id).await,
+        baseline
+    );
+    resume_schedule_list(&f, &cursor, &expected_second).await;
+
+    for (index, next) in [Some("echo after prune"), None].into_iter().enumerate() {
+        patch_schedule(&f, id, &format!("after-prune-{index}"), |patch| {
+            patch.precheck = Some(next.map(str::to_owned));
+        })
+        .await;
+        let (raw, stored) = raw_schedule_revision(&f, id).await;
+        assert_eq!(raw, 5 + index as i64);
+        assert_eq!(stored.as_deref(), next);
+        assert_eq!(
+            visible_schedule_revision_detail_and_list(&f, id).await,
+            baseline
+        );
+        resume_schedule_list(&f, &cursor, &expected_second).await;
+    }
+
+    // Видимая правка при непустой предпроверке двигает ровно одну видимую ревизию.
+    patch_schedule(&f, id, "keep-precheck", |patch| {
+        patch.precheck = Some(Some("echo kept while visible".into()));
+    })
+    .await;
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 7);
+    assert_eq!(
+        visible_schedule_revision_detail_and_list(&f, id).await,
+        baseline
+    );
+
+    patch_schedule(&f, id, "visible-edit", |patch| {
+        patch.prompt = Some("Видимый текст после скрытых правок".into());
+    })
+    .await;
+    let (raw, stored) = raw_schedule_revision(&f, id).await;
+    assert_eq!(raw, 8);
+    assert_eq!(stored.as_deref(), Some("echo kept while visible"));
+    assert_eq!(
+        visible_schedule_revision_detail_and_list(&f, id).await,
+        baseline + 1
+    );
+    let detail = f
+        .read(f.root, json!({"setting": "schedule", "schedule_id": id}))
+        .await;
+    assert_eq!(
+        detail["value"]["prompt"],
+        "Видимый текст после скрытых правок"
+    );
+    let stale = f
+        .call_as(
+            f.root,
+            "settings.read",
+            json!({"setting": "schedule", "cursor": cursor}),
+        )
+        .await
+        .unwrap_err();
+    assert!(refresh_error(stale), "{stale:?}");
+
+    // Новое продолжение после видимой правки переживает следующую скрытую очистку.
+    let next_page = f
+        .read(f.root, json!({"setting": "schedule", "limit": 1}))
+        .await;
+    let next_cursor = next_page["next_cursor"]
+        .as_str()
+        .expect("fresh schedule continuation")
+        .to_owned();
+    let next_second = f
+        .read(
+            f.root,
+            json!({"setting": "schedule", "limit": 1, "cursor": next_cursor.clone()}),
+        )
+        .await;
+    let expected_next_second = next_second["schedules"].clone();
+    patch_schedule(&f, id, "clear-after-visible", |patch| {
+        patch.precheck = Some(None);
+    })
+    .await;
+    let (raw, stored) = raw_schedule_revision(&f, id).await;
+    assert_eq!((raw, stored.as_deref()), (9, None));
+    assert_eq!(
+        visible_schedule_revision_detail_and_list(&f, id).await,
+        baseline + 1
+    );
+    resume_schedule_list(&f, &next_cursor, &expected_next_second).await;
+}
+
+#[tokio::test]
+async fn schedule_visible_revision_tracks_visible_writes_and_ignores_runtime_fields() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let id = Uuid::now_v7();
+    f.seed_schedules(&[id], "work", "Видимое", "Текст", None)
+        .await;
+
+    // Служебные поля не меняют видимую ревизию.
+    sqlx::query(
+        "update schedules set next_fire_at=next_fire_at + interval '5 minutes',
+                updated_at=clock_timestamp(), last_failure_push_at=clock_timestamp(),
+                agent_origin=true, agent_origin_harness='claude_code',
+                agent_origin_mode='ask', agent_origin_machine_id=$2
+          where id=$1",
+    )
+    .bind(id)
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 1);
+    assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 1);
+
+    // Скрытая правка меняет сырую ревизию, но не видимую; журнал затем очищается.
+    patch_schedule(&f, id, "hidden-before-writes", |patch| {
+        patch.precheck = Some(Some("echo hidden write".into()));
+    })
+    .await;
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 2);
+    assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 1);
+    sqlx::query("delete from events where kind='schedule_changed' and payload->>'id'=$1")
+        .bind(id.to_string())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 1);
+
+    // Пауза и возобновление штатным путём двигают видимую ревизию на единицу.
+    let paused = canterlot_hub::schedules::set_enabled(
+        &f.pool,
+        f.owner,
+        id,
+        "pause-visible",
+        false,
+        2,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((paused.revision, paused.enabled), (3, false));
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 3);
+    assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 2);
+    let resumed = canterlot_hub::schedules::set_enabled(
+        &f.pool,
+        f.owner,
+        id,
+        "resume-visible",
+        true,
+        3,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    assert_eq!((resumed.revision, resumed.enabled), (4, true));
+    assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 3);
+    sqlx::query("delete from events where kind='schedule_changed' and payload->>'id'=$1")
+        .bind(id.to_string())
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    // Тот же SQL, что у приостановки из quota_lifecycle.
+    sqlx::query(
+        "update schedules set enabled=false, revision=revision+1, updated_at=clock_timestamp()
+          where id=$1",
+    )
+    .bind(id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 5);
+    assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 4);
+
+    sqlx::query(
+        "update schedules set go_intent='auto', go_account=null, revision=revision+1 where id=$1",
+    )
+    .bind(id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 6);
+    assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 5);
+    let detail = f
+        .read(f.root, json!({"setting": "schedule", "schedule_id": id}))
+        .await;
+    assert_eq!(detail["value"]["go_intent"], json!({"kind": "auto"}));
+
+    // После видимого расхождения служебные и скрытые поля не двигают видимую ревизию.
+    sqlx::query(
+        "update schedules set next_fire_at=next_fire_at + interval '5 minutes',
+                updated_at=clock_timestamp(), last_failure_push_at=clock_timestamp(),
+                agent_origin=false, agent_origin_harness=null, agent_origin_mode=null,
+                agent_origin_machine_id=null
+          where id=$1",
+    )
+    .bind(id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 6);
+    assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 5);
+
+    sqlx::query(
+        "update schedules set precheck='echo hidden late', revision=revision+1 where id=$1",
+    )
+    .bind(id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(raw_schedule_revision(&f, id).await.0, 7);
+    assert_eq!(visible_schedule_revision_detail_and_list(&f, id).await, 5);
+}
