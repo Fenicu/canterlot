@@ -2516,6 +2516,9 @@ async fn propose_setting_with_go_live(
     go_live: Option<owner_settings::GoLiveReadContext>,
 ) -> Result<Value, ToolError> {
     let args: SettingProposeArgs = super::parse_arguments("settings.propose", arguments)?;
+    if args.setting == owner_settings::go_conversion::SETTING_ID {
+        return Err(invalid("go_conversion is read-only and cannot be proposed"));
+    }
     if args.setting == go_pair::SETTING_ID {
         return propose_go_native_pair(context, caller, args, go_live).await;
     }

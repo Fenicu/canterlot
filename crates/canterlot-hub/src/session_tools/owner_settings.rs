@@ -20,6 +20,7 @@ use super::{
     settings_evidence::EvidenceBinding,
 };
 
+pub(crate) mod go_conversion;
 pub(crate) mod go_native_pair;
 mod go_profiles;
 
@@ -136,6 +137,9 @@ pub fn title_of(setting: &str) -> Option<&'static str> {
     }
     if setting == go_native_pair::SETTING_ID {
         return Some("Связка профиля Go");
+    }
+    if setting == go_conversion::SETTING_ID {
+        return Some(go_conversion::TITLE);
     }
     SettingId::parse(setting).map(SettingId::title)
 }
@@ -1669,6 +1673,14 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_tool": "settings_propose",
             "actions": ["read", "propose"],
             "note": "Явное подтверждение или одно из шести действий разрешений нативной пары через необязательный go_action; без обходных прав, платной готовности и изменений вне пары.",
+        }));
+        references.push(json!({
+            "id": "go_conversion",
+            "title": go_conversion::TITLE,
+            "read_tool": "canterlot_settings",
+            "read_rpc": "settings.read",
+            "actions": ["read"],
+            "note": "Только безопасный предпросмотр fresh, conversion или recovery по селектору kind, account, polling_machine_id; без подтверждения, доказательства, записи и без legacy_scopes/expected.",
         }));
     }
     json!(references)
@@ -4325,6 +4337,7 @@ struct SettingReadArgs {
     go_account: Option<String>,
     go_pair: Option<go_native_pair::GoPairSelectorArgs>,
     go_action: Option<go_native_pair::GoPairAction>,
+    go_conversion: Option<go_conversion::GoConversionSelectorArgs>,
     limit: Option<i64>,
     cursor: Option<String>,
 }
@@ -4372,19 +4385,35 @@ async fn read_setting_in_tx(
         if args.go_action.is_some() {
             return Err(invalid("go_action needs setting 'go_native_pair'"));
         }
+        if args.go_conversion.is_some() {
+            return Err(invalid("go_conversion needs setting 'go_conversion'"));
+        }
         if args.limit.is_some() || args.cursor.is_some() {
             return Err(invalid("limit and cursor need a setting"));
         }
         return read_catalog(caller, conn).await;
     };
     if raw == go_native_pair::SETTING_ID {
+        if args.go_conversion.is_some() {
+            return Err(invalid(
+                "go_conversion is only for the go_conversion setting",
+            ));
+        }
         return go_native_pair::read_go_native_pair(context, caller, args, conn, go_live).await;
+    }
+    if raw == go_conversion::SETTING_ID {
+        return go_conversion::read_go_conversion(context, caller, args, conn, go_live).await;
     }
     if args.go_pair.is_some() {
         return Err(invalid("go_pair is only for the go_native_pair setting"));
     }
     if args.go_action.is_some() {
         return Err(invalid("go_action is only for the go_native_pair setting"));
+    }
+    if args.go_conversion.is_some() {
+        return Err(invalid(
+            "go_conversion is only for the go_conversion setting",
+        ));
     }
     if raw == "go_profiles" {
         return go_profiles::read_go_profiles(context, caller, args, conn, go_live).await;
