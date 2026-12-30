@@ -9,7 +9,9 @@ use canterlot_hub::{
     session_tools::{self, Caller, ToolContext, ToolError, settle::SettleConfig},
     testkit::{self, Method, Seed, TestClient},
 };
-use canterlot_proto::worker::v1::{DiagnosticBatch, MachineMetrics};
+use canterlot_proto::worker::v1::{
+    ControlUp, DiagnosticBatch, Heartbeat, MachineMetrics, control_down, control_up,
+};
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 use sqlx::PgPool;
@@ -123,6 +125,33 @@ async fn new_owned_machine(pool: &PgPool, owner: Uuid) -> Seed {
         machine_id,
         conversation_id,
     }
+}
+
+async fn send_heartbeat(peer: &mut wire::Client, seq: u64) {
+    peer.tx
+        .send(ControlUp {
+            msg: Some(control_up::Msg::Heartbeat(Heartbeat { seq })),
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(wire::WAIT, async {
+        loop {
+            let message = peer
+                .stream
+                .message()
+                .await
+                .expect("heartbeat stream transport")
+                .expect("heartbeat stream still open");
+            if matches!(
+                message.msg,
+                Some(control_down::Msg::HeartbeatAck(ack)) if ack.seq == seq
+            ) {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("heartbeat acknowledged");
 }
 
 async fn sample(pool: &PgPool, seed: &Seed, time_ms: u64) -> machine_info::MetricsOutcome {
@@ -395,7 +424,7 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
     let client = TestClient::in_process(http::router(hub.app().clone())).as_owner();
     let context = tool_context(&pool, &hub.registry);
     let journal = Uuid::now_v7();
-    let peer = wire::connect_with(&hub, &seed, journal, &["diagnostic_batches_v1"], 1000).await;
+    let mut peer = wire::connect_with(&hub, &seed, journal, &["diagnostic_batches_v1"], 1000).await;
 
     let source = Source::fixture(
         seed.machine_id,
@@ -414,6 +443,24 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
         observed_at_ms: i64::try_from(Utc::now().timestamp_millis()).unwrap() as u64,
     };
     assert!(source.ingest(&pool, &batch).await.unwrap().accepted);
+    // Регистрация даёт живой канал и согласованные возможности, но ещё не heartbeat.
+    let before_heartbeat = diagnostics(&client, seed.machine_id, "?limit=50").await;
+    assert_eq!(before_heartbeat["connection"]["live_presence"], "present");
+    assert_eq!(
+        before_heartbeat["capabilities"]["source"],
+        "live_connection"
+    );
+    assert!(before_heartbeat["heartbeat"]["age_ms"].is_null());
+    assert_eq!(before_heartbeat["heartbeat"]["certainty"], "unknown");
+    assert_eq!(before_heartbeat["heartbeat"]["source"], "none");
+    send_heartbeat(&mut peer, 11).await;
+    let after_heartbeat = diagnostics(&client, seed.machine_id, "?limit=50").await;
+    assert!(after_heartbeat["heartbeat"]["age_ms"].is_number());
+    assert_eq!(after_heartbeat["heartbeat"]["certainty"], "observed");
+    assert_eq!(after_heartbeat["heartbeat"]["source"], "hub_registry");
+    let heartbeat_age_before_metrics = after_heartbeat["heartbeat"]["age_ms"]
+        .as_u64()
+        .expect("heartbeat age");
     let tick: i64 =
         sqlx::query_scalar("select floor(extract(epoch from clock_timestamp()) * 1000)::bigint")
             .fetch_one(&pool)
@@ -433,6 +480,12 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
     )
     .await
     .unwrap();
+    assert!(
+        http_online["heartbeat"]["age_ms"]
+            .as_u64()
+            .is_some_and(|age| age >= heartbeat_age_before_metrics),
+        "metrics must not reset heartbeat age"
+    );
     assert_eq!(http_online["capabilities"], mcp_online["capabilities"]);
     assert_eq!(http_online["versions"], mcp_online["versions"]);
     assert_eq!(
@@ -465,8 +518,6 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
         http_online["capabilities"]["items"],
         json!(["diagnostic_batches_v1"])
     );
-    assert!(http_online["heartbeat"]["age_ms"].is_number());
-    assert_eq!(http_online["heartbeat"]["certainty"], "observed");
     let config_http = http_online["configuration"].clone();
     let config_mcp = mcp_call(&context, &seed, "machines.config_preflight", json!({}))
         .await
@@ -626,7 +677,7 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
     );
     // Восстановление: новая связь и свежий замер снова дают наблюдаемое состояние.
     let recovered_journal = Uuid::now_v7();
-    let recovered_peer = wire::connect_with(
+    let mut recovered_peer = wire::connect_with(
         &restarted,
         &seed,
         recovered_journal,
@@ -643,10 +694,27 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
         sample(&pool, &seed, u64::try_from(fresh_tick).unwrap()).await,
         machine_info::MetricsOutcome::Stored
     );
+    let recovered_before_heartbeat =
+        diagnostics(&restarted_client, seed.machine_id, "?limit=50").await;
+    assert_eq!(
+        recovered_before_heartbeat["connection"]["live_presence"],
+        "present"
+    );
+    assert_eq!(
+        recovered_before_heartbeat["capabilities"]["source"],
+        "live_connection"
+    );
+    assert!(recovered_before_heartbeat["heartbeat"]["age_ms"].is_null());
+    assert_eq!(
+        recovered_before_heartbeat["heartbeat"]["certainty"],
+        "unknown"
+    );
+    send_heartbeat(&mut recovered_peer, 21).await;
     let recovered = diagnostics(&restarted_client, seed.machine_id, "?limit=50").await;
     assert_eq!(recovered["connection"]["live_presence"], "present");
     assert_eq!(recovered["capabilities"]["source"], "live_connection");
     assert!(recovered["heartbeat"]["age_ms"].is_number());
+    assert_eq!(recovered["heartbeat"]["certainty"], "observed");
     assert_eq!(recovered["metrics"]["state"], "fresh");
     assert_eq!(recovered["metrics"]["stale"], false);
     disconnect(recovered_peer).await;
@@ -675,7 +743,13 @@ async fn reader_mcp_permissions_role_scope_and_preflight_unknown_evidence() {
             .as_array()
             .unwrap()
             .iter()
-            .all(|check| check["status"] == "unknown")
+            .all(|check| {
+                if check["check"] == "remote_work" {
+                    check["status"] == "does_not_apply" && check["reason"] == "owner_disabled"
+                } else {
+                    check["status"] == "unknown"
+                }
+            })
     );
     assert!(unknown["versions"]["worker"]["value"].is_null());
     assert_eq!(unknown["versions"]["worker"]["source"], "none");
@@ -963,6 +1037,209 @@ async fn reader_keeps_observed_and_received_and_delayed_excerpts_unambiguous() {
     let gap = items.iter().find(|item| item["code"] == "gap").unwrap();
     assert!(gap["observed_at"].is_null());
     assert_eq!(gap["inference"], "observation_time_missing");
+    hub.shutdown.send(()).unwrap();
+    hub.join.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reader_uses_configured_threshold_consistently_and_exposes_it() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut machines = canterlot_hub::config::MachinesConfig::default();
+    machines.metrics_stale_after = Duration::from_secs(7);
+    let hub = testkit::spawn_test_hub_with(
+        pool.clone(),
+        testkit::TestHubOptions {
+            http: Some(testkit::test_http_config()),
+            machines,
+            ..Default::default()
+        },
+    )
+    .await;
+    let seed = wire::installed_wire_seed(&pool, &hub).await;
+    let client = TestClient::in_process(http::router(hub.app().clone())).as_owner();
+    let context = tool_context(&pool, &hub.registry);
+    let now_ms: i64 =
+        sqlx::query_scalar("select floor(extract(epoch from clock_timestamp()) * 1000)::bigint")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        sample(&pool, &seed, u64::try_from(now_ms - 5_000).unwrap()).await,
+        machine_info::MetricsOutcome::Stored
+    );
+    let fresh_http = diagnostics(&client, seed.machine_id, "").await;
+    let fresh_mcp = mcp_call(&context, &seed, "machines.diagnostics", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(fresh_http["metrics"]["stale_after_ms"], 7_000);
+    assert_eq!(fresh_mcp["metrics"]["stale_after_ms"], 7_000);
+    assert_eq!(fresh_http["metrics"]["state"], "fresh");
+    assert_eq!(fresh_mcp["metrics"]["state"], "fresh");
+    assert_eq!(fresh_http["metrics"]["stale"], false);
+    assert_eq!(fresh_mcp["metrics"]["stale"], false);
+    sqlx::query(
+        "update machine_metrics set observed_at=clock_timestamp()-interval '8 seconds' where machine_id=$1",
+    )
+    .bind(seed.machine_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let stale_http = diagnostics(&client, seed.machine_id, "").await;
+    let stale_mcp = mcp_call(&context, &seed, "machines.diagnostics", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(stale_http["metrics"]["stale_after_ms"], 7_000);
+    assert_eq!(stale_mcp["metrics"]["stale_after_ms"], 7_000);
+    assert_eq!(stale_http["metrics"]["state"], "stale");
+    assert_eq!(stale_mcp["metrics"]["state"], "stale");
+    assert_eq!(stale_http["metrics"]["stale"], true);
+    assert_eq!(stale_mcp["metrics"]["stale"], true);
+    hub.shutdown.send(()).unwrap();
+    hub.join.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn reader_keeps_filtered_capabilities_distinct_and_rejects_marker_versions() {
+    let pool = canterlot_hub::testkit::db().await;
+    let hub = testkit::spawn_test_hub_http(
+        pool.clone(),
+        Default::default(),
+        testkit::test_http_config(),
+    )
+    .await;
+    let seed = wire::installed_wire_seed(&pool, &hub).await;
+    let client = TestClient::in_process(http::router(hub.app().clone())).as_owner();
+    let machine = seed.machine_id;
+    sqlx::query(
+        "update machines set reported_at=clock_timestamp(),worker_version=$2,
+           capabilities=array[$3] where id=$1",
+    )
+    .bind(machine)
+    .bind("fixture_worker_marker")
+    .bind("fixture_capability_marker")
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,installed_version,min_version,latest_version)
+         values($1,'claude_code','claude','Claude','1.0.0','1.0.0','1.0.0')
+         on conflict(machine_id,harness) do update set
+           installed_version=excluded.installed_version,
+           min_version=excluded.min_version,
+           latest_version=excluded.latest_version",
+    )
+    .bind(machine)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let unknown_only = diagnostics(&client, machine, "").await;
+    assert_eq!(unknown_only["capabilities"]["source"], "worker_report");
+    assert_eq!(unknown_only["capabilities"]["items"], json!([]));
+    assert_eq!(unknown_only["capabilities"]["explicit_empty"], false);
+    assert_eq!(unknown_only["capabilities"]["filtered"], true);
+    assert!(!unknown_only.to_string().contains("fixture_worker_marker"));
+    assert!(
+        !unknown_only
+            .to_string()
+            .contains("fixture_capability_marker")
+    );
+
+    sqlx::query("update machines set capabilities=array['diagnostic_batches_v1',$2] where id=$1")
+        .bind(machine)
+        .bind("fixture_capability_marker")
+        .execute(&pool)
+        .await
+        .unwrap();
+    let mixed = diagnostics(&client, machine, "").await;
+    assert_eq!(
+        mixed["capabilities"]["items"],
+        json!(["diagnostic_batches_v1"])
+    );
+    assert_eq!(mixed["capabilities"]["explicit_empty"], false);
+    assert_eq!(mixed["capabilities"]["filtered"], true);
+
+    sqlx::query("update machines set capabilities='{}' where id=$1")
+        .bind(machine)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let empty = diagnostics(&client, machine, "").await;
+    assert_eq!(empty["capabilities"]["items"], json!([]));
+    assert_eq!(empty["capabilities"]["explicit_empty"], true);
+    assert_eq!(empty["capabilities"]["filtered"], false);
+
+    for kept in ["1.2.3", "2.1.311-rc.1", "0.177.4", "1.83.0-beta.2"] {
+        sqlx::query(
+            "update machines set worker_version=$2 where id=$1;
+             update machine_harnesses set installed_version=$2,min_version=$2,latest_version=$2
+             where machine_id=$1 and harness='claude_code'",
+        )
+        .bind(machine)
+        .bind(kept)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let view = diagnostics(&client, machine, "").await;
+        assert_eq!(view["versions"]["worker"]["value"], kept, "{kept}");
+        let component = view["versions"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "claude_code")
+            .unwrap();
+        assert_eq!(component["installed_version"], kept, "{kept}");
+        assert_eq!(component["min_version"], kept, "{kept}");
+        assert_eq!(component["latest_version"], kept, "{kept}");
+        let harness = view["configuration"]["harnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["harness"] == "claude_code")
+            .unwrap();
+        assert_eq!(harness["installed_version"], kept, "{kept}");
+    }
+    for rejected in [
+        "test",
+        "marker",
+        "fixture",
+        "1.2",
+        "1.2.3.4",
+        "1.2.3-private-marker",
+        "1.2.3-queued",
+        "1.2.3+build.1",
+        "v1.2.3",
+        "1.2.3_fixture",
+    ] {
+        sqlx::query(
+            "update machines set worker_version=$2 where id=$1;
+             update machine_harnesses set installed_version=$2,min_version=$2,latest_version=$2
+             where machine_id=$1 and harness='claude_code'",
+        )
+        .bind(machine)
+        .bind(rejected)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let view = diagnostics(&client, machine, "").await;
+        assert!(view["versions"]["worker"]["value"].is_null(), "{rejected}");
+        let component = view["versions"]["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == "claude_code")
+            .unwrap();
+        assert!(component["installed_version"].is_null(), "{rejected}");
+        assert!(component["min_version"].is_null(), "{rejected}");
+        assert!(component["latest_version"].is_null(), "{rejected}");
+        let harness = view["configuration"]["harnesses"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["harness"] == "claude_code")
+            .unwrap();
+        assert!(harness["installed_version"].is_null(), "{rejected}");
+        assert!(!view.to_string().contains(rejected), "leaked {rejected}");
+    }
     hub.shutdown.send(()).unwrap();
     hub.join.await.unwrap().unwrap();
 }
