@@ -7,7 +7,7 @@ use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use chrono::{DateTime, Duration as TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -22,6 +22,7 @@ use crate::{
     scheduler::ClaimedJob,
 };
 
+use super::owner_settings::go_native_pair as go_pair;
 use super::{
     Caller, ToolContext, ToolError, ToolErrorCode, origin, owner_settings, routing, send,
     settings_evidence::{self, EvidenceBinding, ProofArg},
@@ -72,6 +73,7 @@ pub enum SettingsProposal {
     Schedule(owner_settings::SettingChange),
     CloudBudget(owner_settings::SettingChange),
     CloudBlock(owner_settings::SettingChange),
+    GoNativePair(owner_settings::SettingChange),
     OpencodeCatalog {
         machine_id: Uuid,
         machine_name: String,
@@ -159,7 +161,8 @@ impl SettingsProposal {
             | Self::Snippet(change)
             | Self::Schedule(change)
             | Self::CloudBudget(change)
-            | Self::CloudBlock(change) => change.base_revision,
+            | Self::CloudBlock(change)
+            | Self::GoNativePair(change) => change.base_revision,
         }
     }
 }
@@ -349,6 +352,7 @@ async fn live_access_fingerprint(
                     .map_err(|_| settings_evidence::refresh_error())?;
             Ok(evidence.access_fingerprint)
         }
+        "go_native_pair" => Ok(go_pair::access_fingerprint(caller.owner_id)),
         "routing" => Ok(settings_evidence::access_hash(
             json!({"owner": caller.owner_id, "setting": "routing"}),
         )),
@@ -405,24 +409,38 @@ enum Revalidation {
     Stale,
 }
 
+/// Общие параметры проверки привязки настройки, уже собранные вызывающим.
+#[derive(Clone, Copy)]
+pub(crate) struct BindingRuntime<'a> {
+    limits: &'a crate::config::LimitsConfig,
+    cloud_configured: bool,
+    config: &'a SessionToolsConfig,
+}
+
+impl<'a> BindingRuntime<'a> {
+    pub(crate) fn new(
+        limits: &'a crate::config::LimitsConfig,
+        cloud_configured: bool,
+        config: &'a SessionToolsConfig,
+    ) -> Self {
+        Self {
+            limits,
+            cloud_configured,
+            config,
+        }
+    }
+}
+
 async fn revalidate_live_binding(
     context: &ToolContext,
     caller: &Caller,
     role: &owner_settings::RoleProjection,
     conn: &mut PgConnection,
     expected: &EvidenceBinding,
+    native_pair: go_pair::NativePairRuntime<'_>,
 ) -> Result<(), ToolError> {
-    match revalidate_live_binding_live(
-        conn,
-        caller,
-        role,
-        expected,
-        &context.limits,
-        context.cloud.is_some(),
-        &context.config,
-    )
-    .await?
-    {
+    let runtime = BindingRuntime::new(&context.limits, context.cloud.is_some(), &context.config);
+    match revalidate_live_binding_live(conn, caller, role, expected, runtime, native_pair).await? {
         Revalidation::Fresh => Ok(()),
         Revalidation::ScheduleDependenciesChanged | Revalidation::Stale => {
             Err(settings_evidence::refresh_error())
@@ -435,12 +453,22 @@ async fn revalidate_live_binding_live(
     caller: &Caller,
     role: &owner_settings::RoleProjection,
     expected: &EvidenceBinding,
-    limits: &crate::config::LimitsConfig,
-    cloud_configured: bool,
-    config: &SessionToolsConfig,
+    runtime: BindingRuntime<'_>,
+    native_pair: go_pair::NativePairRuntime<'_>,
 ) -> Result<Revalidation, sqlx::Error> {
+    let BindingRuntime {
+        limits,
+        cloud_configured,
+        config,
+    } = runtime;
     let stale = || Ok(Revalidation::Stale);
     let live = match expected.kind.as_str() {
+        "go_native_pair" => {
+            if go_pair::revalidate(conn, caller, role, expected, native_pair, limits).await? {
+                return Ok(Revalidation::Fresh);
+            }
+            return stale();
+        }
         "snippet" | "schedule" => {
             let id = if expected.kind == "snippet" {
                 owner_settings::SettingId::Snippet
@@ -631,6 +659,7 @@ async fn open_proposal(
     caller: &Caller,
     proposal: SettingsProposal,
     basis: ProposalBasis,
+    native_pair: go_pair::NativePairRuntime<'_>,
 ) -> Result<Value, ToolError> {
     let mut tx = crate::db::begin(&context.pool).await?;
     send::lock_queue(&mut tx, caller.conversation_id).await?;
@@ -691,7 +720,15 @@ async fn open_proposal(
         tx.commit().await?;
         return Ok(operation_answer(existing.request_id, &state));
     }
-    revalidate_live_binding(context, caller, &live_role, &mut tx, &basis.binding).await?;
+    revalidate_live_binding(
+        context,
+        caller,
+        &live_role,
+        &mut tx,
+        &basis.binding,
+        native_pair,
+    )
+    .await?;
     let id = Uuid::now_v7();
     let deadline: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp() + $1::interval")
         .bind(format!("{} seconds", EXPIRY.num_seconds()))
@@ -1211,6 +1248,7 @@ pub async fn propose_routing(
             operation_key: op_key,
             intent_hash: intent,
         },
+        go_pair::NativePairRuntime::unavailable(),
     )
     .await
 }
@@ -1302,6 +1340,7 @@ pub async fn propose_whitelist(
             operation_key: op_key,
             intent_hash: intent,
         },
+        go_pair::NativePairRuntime::unavailable(),
     )
     .await
 }
@@ -1419,6 +1458,7 @@ pub async fn propose_preset(
             operation_key: op_key,
             intent_hash: intent,
         },
+        go_pair::NativePairRuntime::unavailable(),
     )
     .await
 }
@@ -2323,6 +2363,7 @@ pub async fn propose_opencode(
             operation_key: op_key,
             intent_hash: intent,
         },
+        go_pair::NativePairRuntime::unavailable(),
     )
     .await
 }
@@ -2336,6 +2377,7 @@ struct SettingProposeArgs {
     base_revision: i64,
     snippet_id: Option<String>,
     schedule_id: Option<String>,
+    go_pair: Option<go_pair::GoPairSelectorArgs>,
     #[serde(
         default,
         deserialize_with = "settings_evidence::deserialize_read_proof"
@@ -2455,7 +2497,31 @@ pub async fn propose_setting(
     caller: &Caller,
     arguments: Value,
 ) -> Result<Value, ToolError> {
+    propose_setting_with_go_live(context, caller, arguments, None).await
+}
+
+pub(crate) async fn propose_setting_authenticated(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+    go_live: owner_settings::GoLiveReadContext,
+) -> Result<Value, ToolError> {
+    propose_setting_with_go_live(context, caller, arguments, Some(go_live)).await
+}
+
+async fn propose_setting_with_go_live(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+    go_live: Option<owner_settings::GoLiveReadContext>,
+) -> Result<Value, ToolError> {
     let args: SettingProposeArgs = super::parse_arguments("settings.propose", arguments)?;
+    if args.setting == go_pair::SETTING_ID {
+        return propose_go_native_pair(context, caller, args, go_live).await;
+    }
+    if args.go_pair.is_some() {
+        return Err(invalid("go_pair is only for the go_native_pair setting"));
+    }
     let id = setting_id(&args.setting)?;
     let snippet = snippet_id(id, args.snippet_id.as_deref())?;
     let schedule = schedule_id(id, args.schedule_id.as_deref())?;
@@ -2698,9 +2764,145 @@ pub async fn propose_setting(
             operation_key: op_key,
             intent_hash: intent,
         },
+        go_pair::NativePairRuntime::unavailable(),
     )
     .await
 }
+
+async fn propose_go_native_pair(
+    context: &ToolContext,
+    caller: &Caller,
+    args: SettingProposeArgs,
+    go_live: Option<owner_settings::GoLiveReadContext>,
+) -> Result<Value, ToolError> {
+    if args.snippet_id.is_some() {
+        return Err(invalid("snippet_id is only for the snippet setting"));
+    }
+    if args.schedule_id.is_some() {
+        return Err(invalid("schedule_id is only for the schedule setting"));
+    }
+    let Some(target) = args.go_pair.as_ref() else {
+        return Err(invalid(
+            "go_pair is required for the go_native_pair setting",
+        ));
+    };
+    let selector = go_pair::parse_selector(target)?;
+    if args.after != json!({"action": "confirm"}) {
+        return Err(invalid(
+            "go_native_pair: after must be exactly {\"action\":\"confirm\"}",
+        ));
+    }
+    if crate::memory::secrets::scan(&args.reason).is_some() {
+        return Err(invalid(
+            "reason looks_like_secret; ask the owner for secrets with secret_request instead of putting them in a proposal",
+        ));
+    }
+    let Some(live) = go_live else {
+        return Err(go_pair::capability_missing());
+    };
+    if !live.enabled || !context.registry.schedule_release.go_native_execution() {
+        return Err(go_pair::capability_missing());
+    }
+    let mut conn = context.pool.acquire().await?;
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    ensure_can_propose(&role)?;
+    let Some(restore) = go_pair::current_restore_generation(&mut conn).await? else {
+        return Err(go_pair::capability_missing());
+    };
+    if live.restore_generation != restore {
+        return Err(go_pair::capability_missing());
+    }
+    let op_key = operation_key(args.operation_key.as_deref(), caller)?;
+    let intent = intent_hash(
+        "go_native_pair",
+        json!({
+            "machine_id": selector.machine_id.to_string(),
+            "harness": selector.harness,
+            "profile": selector.profile,
+            "usage_source": selector.usage_source,
+        }),
+        &json!({"action": "confirm"}),
+        &args.reason,
+    );
+    let access = go_pair::access_fingerprint(caller.owner_id);
+    if let Some(answer) =
+        replay_operation(&mut conn, caller, &role, &op_key, &intent, &access).await?
+    {
+        return Ok(answer);
+    }
+    let Some(snapshot) = go_pair::snapshot_in_tx(
+        &mut conn,
+        &context.registry,
+        caller.owner_id,
+        restore,
+        &context.limits,
+        &selector,
+    )
+    .await?
+    else {
+        return Err(invalid("not_found"));
+    };
+    if !go_pair::confirmable(&snapshot) {
+        return Err(go_pair::not_confirmable());
+    }
+    let Some(evidence) = go_pair::evidence_from_snapshot(
+        &mut conn,
+        caller.owner_id,
+        caller.conversation_id,
+        restore,
+        &snapshot,
+    )
+    .await?
+    else {
+        return Err(go_pair::not_confirmable());
+    };
+    if args.base_revision != evidence.revision {
+        return Err(invalid(format!(
+            "the setting changed (base revision {}, current {}); read canterlot_settings again",
+            args.base_revision, evidence.revision
+        )));
+    }
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let proof_token = settings_evidence::authorize_replacement(
+        &mut conn,
+        caller,
+        &role_fingerprint,
+        &args.read_proof,
+        &evidence.binding,
+        false,
+    )
+    .await?;
+    drop(conn);
+    let before = evidence.projection.clone();
+    let after = go_pair::after_projection(&before);
+    let native_pair = go_pair::NativePairRuntime {
+        registry: Some(&context.registry),
+        gate_enabled: live.enabled && context.registry.schedule_release.go_native_execution(),
+        restore_generation: Some(live.restore_generation),
+    };
+    open_proposal(
+        context,
+        caller,
+        SettingsProposal::GoNativePair(owner_settings::SettingChange {
+            before,
+            after,
+            reason: args.reason,
+            base_revision: args.base_revision,
+            snippet_id: None,
+            schedule_id: None,
+        }),
+        ProposalBasis {
+            binding: evidence.binding,
+            role_fingerprint,
+            proof_token,
+            operation_key: op_key,
+            intent_hash: intent,
+        },
+        native_pair,
+    )
+    .await
+}
+
 pub(crate) enum ConsentVerdict {
     Allow,
     Stale,
@@ -2717,9 +2919,8 @@ pub(crate) async fn consent_check_in_tx(
     owner: Uuid,
     conversation: Uuid,
     request: Uuid,
-    limits: &crate::config::LimitsConfig,
-    cloud_configured: bool,
-    config: &SessionToolsConfig,
+    runtime: BindingRuntime<'_>,
+    native_pair: go_pair::NativePairRuntime<'_>,
 ) -> Result<ConsentVerdict, sqlx::Error> {
     let row: Option<(Uuid, String, String, Value)> = sqlx::query_as(
         "select c.owner_id, r.kind, r.state, r.request_payload
@@ -2786,9 +2987,8 @@ pub(crate) async fn consent_check_in_tx(
         &caller,
         &role,
         &expected_binding,
-        limits,
-        cloud_configured,
-        config,
+        runtime,
+        native_pair,
     )
     .await?;
     if cloud_row && request_expired_in_tx(conn, request).await? {
@@ -2969,6 +3169,7 @@ async fn apply(
     cloud_configured: bool,
     config: &SessionToolsConfig,
     registry: Option<&crate::session::Registry>,
+    native_pair: go_pair::NativePairRuntime<'_>,
 ) -> Result<Resolution, SubmitError> {
     let base = proposal.base_revision();
     let changed = |current: i64| Resolution {
@@ -2996,6 +3197,7 @@ async fn apply(
             "The setting, its rights or its scope changed while the card was open. Read it again and propose the change again.",
         ),
     };
+    let binding_runtime = BindingRuntime::new(limits, cloud_configured, config);
     let Some(stored_basis) = settings_evidence::load_proposal_basis(&mut *conn, request).await?
     else {
         return Ok(invalid(
@@ -3046,9 +3248,8 @@ async fn apply(
         &caller,
         &role,
         &expected_binding,
-        limits,
-        cloud_configured,
-        config,
+        binding_runtime,
+        native_pair,
     )
     .await?;
     if matches!(revalidation, Revalidation::Stale) {
@@ -3082,9 +3283,8 @@ async fn apply(
                     &caller,
                     &role,
                     &expected_binding,
-                    limits,
-                    cloud_configured,
-                    config,
+                    binding_runtime,
+                    native_pair,
                 )
                 .await?,
                 Revalidation::Fresh
@@ -3126,9 +3326,8 @@ async fn apply(
                     &caller,
                     &role,
                     &expected_binding,
-                    limits,
-                    cloud_configured,
-                    config,
+                    binding_runtime,
+                    native_pair,
                 )
                 .await?,
                 Revalidation::Fresh
@@ -3168,9 +3367,8 @@ async fn apply(
                         &caller,
                         &role,
                         &expected_binding,
-                        limits,
-                        cloud_configured,
-                        config,
+                        binding_runtime,
+                        native_pair,
                     )
                     .await?,
                     Revalidation::Fresh
@@ -3440,9 +3638,8 @@ async fn apply(
                     &caller,
                     &role,
                     &expected_binding,
-                    limits,
-                    cloud_configured,
-                    config,
+                    binding_runtime,
+                    native_pair,
                 )
                 .await?,
                 Revalidation::Fresh
@@ -3491,12 +3688,211 @@ async fn apply(
             )
             .await;
         }
+        SettingsProposal::GoNativePair(change) => {
+            return apply_go_native_pair(conn, owner, parent, request, change, native_pair, limits)
+                .await;
+        }
     };
     Ok(Resolution {
         state: RequestState::DecisionApplied,
         reason: "allowed",
         text: outcome_text(request, "allowed", applied),
     })
+}
+
+async fn apply_go_native_pair(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    parent: Uuid,
+    request: Uuid,
+    change: owner_settings::SettingChange,
+    native_pair: go_pair::NativePairRuntime<'_>,
+    limits: &crate::config::LimitsConfig,
+) -> Result<Resolution, SubmitError> {
+    let stale = || {
+        Ok(Resolution {
+            state: RequestState::SettingChanged,
+            reason: "setting_changed",
+            text: outcome_text(
+                request,
+                "not applied",
+                "The Go native pair or its evidence changed while the card was open. Read it again and propose the link again.",
+            ),
+        })
+    };
+    let invalid = |message: &str| {
+        Ok(Resolution {
+            state: RequestState::DecisionNotApplied,
+            reason: "invalid_value",
+            text: outcome_text(request, "not applied", message),
+        })
+    };
+    let Some(stored_basis) = settings_evidence::load_proposal_basis(&mut *conn, request).await?
+    else {
+        return invalid("the proposal basis is unavailable; read the setting again");
+    };
+    if stored_basis.basis_hash != settings_evidence::hash_json(&stored_basis.basis.0)
+        || stored_basis.setting_kind != go_pair::KIND
+    {
+        return invalid("the proposal basis is invalid; read the setting again");
+    }
+    let expected = EvidenceBinding {
+        kind: stored_basis.setting_kind.clone(),
+        resource_id: stored_basis.resource_id,
+        projection_hash: stored_basis.projection_hash.clone(),
+        visible_revision: stored_basis.visible_revision,
+        basis: stored_basis.basis.0.clone(),
+        access_fingerprint: stored_basis.access_fingerprint.clone(),
+    };
+    if change.snippet_id.is_some()
+        || change.schedule_id.is_some()
+        || change.base_revision != expected.visible_revision
+        || change.before != expected.basis["projection"]
+        || change.after != go_pair::after_projection(&change.before)
+    {
+        return invalid("the proposal does not match the pinned native pair");
+    }
+    let Some(pin) = go_pair::pin_from_basis(&expected.basis) else {
+        return invalid("the proposal basis is invalid; read the setting again");
+    };
+    let Some(registry) = native_pair.registry else {
+        return stale();
+    };
+    if !native_pair.gate_enabled || !registry.schedule_release.go_native_execution() {
+        return stale();
+    }
+    let Some(restore) = go_pair::current_restore_generation(&mut *conn).await? else {
+        return stale();
+    };
+    if restore != pin.restore_generation
+        || native_pair
+            .restore_generation
+            .is_some_and(|current| current != restore)
+    {
+        return stale();
+    }
+    let caller = Caller {
+        owner_id: owner,
+        conversation_id: parent,
+        execution_id: Uuid::nil(),
+        machine_id: Uuid::nil(),
+        call_id: Uuid::now_v7(),
+    };
+    let role = match owner_settings::current_role(&mut *conn, &caller).await {
+        Ok(role) => role,
+        Err(error) if error.code == ToolErrorCode::Internal => {
+            return Err(sqlx::Error::Protocol(error.message).into());
+        }
+        Err(_) => return stale(),
+    };
+    if !role.can_propose
+        || role.rights_fingerprint(owner, parent) != stored_basis.role_fingerprint
+        || !settings_evidence::dependencies_live_match(&mut *conn, &expected.basis).await?
+    {
+        return stale();
+    }
+    let selector = crate::go_native_approval::owner::NativePairSelector {
+        machine_id: pin.selector.machine_id,
+        harness: &pin.selector.harness,
+        profile: &pin.selector.profile,
+        usage_source: &pin.selector.usage_source,
+    };
+    let prepared = match crate::go_native_approval::owner::prepare_confirm_in_tx(
+        &mut *conn, registry, owner, restore, limits, &selector,
+    )
+    .await
+    {
+        Ok(Some(prepared)) => prepared,
+        Ok(None) => return stale(),
+        Err(crate::go_native_approval::ApprovalError::Db(error)) => return Err(error.into()),
+    };
+    if !go_pair::verify_snapshot_binding(&prepared.snapshot, &expected, owner) {
+        return stale();
+    }
+    let role_after = match owner_settings::current_role(&mut *conn, &caller).await {
+        Ok(role) => role,
+        Err(error) if error.code == ToolErrorCode::Internal => {
+            return Err(sqlx::Error::Protocol(error.message).into());
+        }
+        Err(_) => return stale(),
+    };
+    if !role_after.can_propose
+        || role_after.rights_fingerprint(owner, parent) != stored_basis.role_fingerprint
+        || !settings_evidence::dependencies_live_match(&mut *conn, &expected.basis).await?
+        || go_pair::current_restore_generation(&mut *conn).await? != Some(restore)
+        || !native_pair.gate_enabled
+        || !registry.schedule_release.go_native_execution()
+    {
+        return stale();
+    }
+    if request_expired_in_tx(conn, request).await? {
+        return Ok(Resolution {
+            state: RequestState::Expired,
+            reason: "expired",
+            text: outcome_text(
+                request,
+                "expired",
+                "The 24-hour deadline passed before the change could be applied; nothing was changed.",
+            ),
+        });
+    }
+    // Точка сохранения только для записи подтверждения: если срок карточки
+    // истекает, пока защищённый писатель ждёт замки и вставляет одобрение,
+    // откатываем нативное изменение и закрываем внешний запрос как просроченный.
+    let mut savepoint = conn.begin().await?; // db::begin: savepoint
+    let outcome = match crate::go_native_approval::owner::confirm_prepared_in_tx(
+        &mut savepoint,
+        registry,
+        owner,
+        &prepared.preview,
+        limits,
+    )
+    .await
+    {
+        Ok(outcome) => outcome,
+        Err(crate::go_native_approval::ApprovalError::Db(error)) => {
+            savepoint.rollback().await?;
+            return Err(error.into());
+        }
+    };
+    let expired_after_write = match request_expired_in_tx(&mut savepoint, request).await {
+        Ok(expired) => expired,
+        Err(error) => {
+            savepoint.rollback().await?;
+            return Err(error.into());
+        }
+    };
+    if expired_after_write {
+        savepoint.rollback().await?;
+        return Ok(Resolution {
+            state: RequestState::Expired,
+            reason: "expired",
+            text: outcome_text(
+                request,
+                "expired",
+                "The 24-hour deadline passed before the change could be applied; nothing was changed.",
+            ),
+        });
+    }
+    match outcome {
+        crate::go_native_approval::Outcome::Applied(_)
+        | crate::go_native_approval::Outcome::Replay(_) => {
+            savepoint.commit().await?;
+            Ok(Resolution {
+                state: RequestState::DecisionApplied,
+                reason: "allowed",
+                text: outcome_text(
+                    request,
+                    "allowed",
+                    "the native Go pair was linked for the owner's chats; no Auto or delegate grants were added, and a fresh measurement is still required before paid turns.",
+                ),
+            })
+        }
+        crate::go_native_approval::Outcome::Rejected => {
+            savepoint.rollback().await?;
+            stale()
+        }
+    }
 }
 
 /// Общий исход простой настройки: применение, устаревшая ревизия или отказ проверки.
@@ -3794,32 +4190,41 @@ pub(crate) async fn run_job(
             Some(DecisionPayload::Permission {
                 behavior: PermissionBehavior::Allow,
                 ..
-            }) => match apply(
-                conn,
-                job.owner_id,
-                parent,
-                request_id,
-                proposal,
-                correlation,
-                limits,
-                cloud_configured,
-                config,
-                registry,
-            )
-            .await
-            {
-                Ok(resolution) => resolution,
-                Err(SubmitError::Db(sqlx::Error::Protocol(message)))
-                    if message.as_str() == crate::limit_settings::RESERVE_LOCK_BUSY =>
+            }) => {
+                let native_pair = go_pair::NativePairRuntime {
+                    registry,
+                    gate_enabled: registry
+                        .is_some_and(|registry| registry.schedule_release.go_native_execution()),
+                    restore_generation: None,
+                };
+                match apply(
+                    conn,
+                    job.owner_id,
+                    parent,
+                    request_id,
+                    proposal,
+                    correlation,
+                    limits,
+                    cloud_configured,
+                    config,
+                    registry,
+                    native_pair,
+                )
+                .await
                 {
-                    // Настройка откатилась внутри savepoint, запрос остался decision_saved.
-                    return Ok(JobOutcome::Retry {
-                        at: now,
-                        poll: false,
-                    });
+                    Ok(resolution) => resolution,
+                    Err(SubmitError::Db(sqlx::Error::Protocol(message)))
+                        if message.as_str() == crate::limit_settings::RESERVE_LOCK_BUSY =>
+                    {
+                        // Настройка откатилась внутри savepoint, запрос остался decision_saved.
+                        return Ok(JobOutcome::Retry {
+                            at: now,
+                            poll: false,
+                        });
+                    }
+                    Err(error) => return Err(error),
                 }
-                Err(error) => return Err(error),
-            },
+            }
             _ => Resolution {
                 state: RequestState::DecisionNotApplied,
                 reason: "invalid_payload",

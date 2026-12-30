@@ -960,7 +960,7 @@ pub async fn confirm(
 }
 
 async fn confirm_in_tx(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    conn: &mut PgConnection,
     registry: &Registry,
     owner: Uuid,
     preview: &Preview,
@@ -974,19 +974,19 @@ async fn confirm_in_tx(
     {
         return Ok(Outcome::Rejected);
     }
-    crate::conversations::lock_owner(tx, owner).await?;
-    if let Some(existing) = load_approval_by_request(tx, request_id).await? {
+    crate::conversations::lock_owner(conn, owner).await?;
+    if let Some(existing) = load_approval_by_request(conn, request_id).await? {
         if existing.matches_binding(&preview.binding) {
             let receipt = existing.receipt()?;
             return Ok(Outcome::Replay(receipt));
         }
         return Ok(Outcome::Rejected);
     }
-    if !lock_machine_in_tx(tx, owner, preview.binding.machine).await? {
+    if !lock_machine_in_tx(conn, owner, preview.binding.machine).await? {
         return Ok(Outcome::Rejected);
     }
     let Some(row) = load_generation(
-        tx,
+        conn,
         owner,
         preview.binding.machine,
         &preview.binding.harness,
@@ -1000,25 +1000,28 @@ async fn confirm_in_tx(
     if row.generation != preview.binding.pair_generation || !row.matches_binding(&preview.binding) {
         return Ok(Outcome::Rejected);
     }
-    if !validate_live_preview(tx, registry, &preview.binding).await? {
+    if !validate_live_preview(conn, registry, &preview.binding).await? {
         return Ok(Outcome::Rejected);
     }
 
-    crate::go_usage::lock_poll_pair_in_tx(tx, owner, &preview.binding.pins.usage_source).await?;
-    if !recovery_measured(tx, &preview.binding, limits).await? {
+    crate::go_usage::lock_poll_pair_in_tx(conn, owner, &preview.binding.pins.usage_source).await?;
+    if !recovery_measured(conn, &preview.binding, limits).await? {
         return Ok(Outcome::Rejected);
     }
-    let attempt_floor =
-        match crate::go_usage::load_poll_state_in_tx(tx, owner, &preview.binding.pins.usage_source)
-            .await?
-        {
-            Some(state) => state.latest_attempt,
-            None => 0,
-        };
+    let attempt_floor = match crate::go_usage::load_poll_state_in_tx(
+        conn,
+        owner,
+        &preview.binding.pins.usage_source,
+    )
+    .await?
+    {
+        Some(state) => state.latest_attempt,
+        None => 0,
+    };
     // После ожидания замка пары и чтения попытки заново сверяем живое
     // воплощение, поколение и все закрепления до первого изменения состояния.
     let Some(row_after) = load_generation(
-        tx,
+        conn,
         owner,
         preview.binding.machine,
         &preview.binding.harness,
@@ -1031,15 +1034,15 @@ async fn confirm_in_tx(
     };
     if row_after.generation != preview.binding.pair_generation
         || !row_after.matches_binding(&preview.binding)
-        || !validate_live_preview(tx, registry, &preview.binding).await?
+        || !validate_live_preview(conn, registry, &preview.binding).await?
     {
         return Ok(Outcome::Rejected);
     }
     let floor = i64::try_from(attempt_floor)
         .map_err(|_| sqlx::Error::Protocol("poll attempt out of range".to_owned()))?;
-    let now = transaction_now_in_tx(tx).await?;
+    let now = transaction_now_in_tx(conn).await?;
     revoke_active_approvals(
-        tx,
+        conn,
         owner,
         preview.binding.machine,
         &preview.binding.harness,
@@ -1071,7 +1074,7 @@ async fn confirm_in_tx(
     .bind(preview.binding.pins.account_revision)
     .bind(preview.binding.pair_generation)
     .bind(floor)
-    .execute(&mut **tx)
+    .execute(&mut *conn)
     .await?;
     Ok(Outcome::Applied(ApprovalReceipt {
         request_id,

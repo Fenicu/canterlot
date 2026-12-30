@@ -156,6 +156,45 @@ impl Snapshot {
     }
 }
 
+/// Публичные факты и приватные закрепления одной видимой пары владельца.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct OwnerNativePairSnapshot {
+    pub(crate) machine_id: Uuid,
+    pub(crate) machine_name: String,
+    pub(crate) harness: String,
+    pub(crate) profile: String,
+    pub(crate) usage_source: String,
+    pub(crate) generation: i64,
+    pub(crate) account_revision: i64,
+    pub(crate) source_profile_id: Uuid,
+    pub(crate) source_binding_revision: Uuid,
+    pub(crate) native_profile_id: Uuid,
+    pub(crate) native_revision: Uuid,
+    pub(crate) approved: bool,
+    pub(crate) delegates_allowed: bool,
+    pub(crate) owner_auto_allowed: bool,
+    pub(crate) delegate_auto_allowed: bool,
+    pub(crate) delegation_revision: i64,
+    pub(crate) auto_revision: i64,
+    pub(crate) live_revision: Option<String>,
+    pub(crate) live: LivePairStatus,
+}
+
+/// Точный выбор нативной пары для внутренних проверок и подтверждения.
+#[derive(Clone, Copy)]
+pub(crate) struct NativePairSelector<'a> {
+    pub(crate) machine_id: Uuid,
+    pub(crate) harness: &'a str,
+    pub(crate) profile: &'a str,
+    pub(crate) usage_source: &'a str,
+}
+
+/// Подготовленная под всеми замками пара; предпросмотр остаётся непрозрачным.
+pub(crate) struct PreparedNativeConfirm {
+    pub(crate) snapshot: OwnerNativePairSnapshot,
+    pub(crate) preview: Preview,
+}
+
 impl Target {
     async fn live(
         &self,
@@ -553,6 +592,175 @@ pub(crate) async fn live_pairs_in_tx(
     Ok(pairs)
 }
 
+/// Точная видимая пара владельца без блокировок: только чтение в снимке вызывающего.
+pub(crate) async fn owner_native_pair_in_tx(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    owner: Uuid,
+    restore: Uuid,
+    limits: &crate::config::LimitsConfig,
+    selector: &NativePairSelector<'_>,
+) -> Result<Option<OwnerNativePairSnapshot>, ApprovalError> {
+    let NativePairSelector {
+        machine_id,
+        harness,
+        profile,
+        usage_source,
+    } = *selector;
+    let mut found = Vec::new();
+    for target in targets(conn, owner, restore).await? {
+        let row = &target.row;
+        if target.machine_id != machine_id
+            || row.harness != harness
+            || row.profile_name != profile
+            || row.usage_source != usage_source
+        {
+            continue;
+        }
+        let snapshot = target.snapshot(conn, registry, owner, true, limits).await?;
+        let view = snapshot.view;
+        let row = &target.row;
+        found.push(OwnerNativePairSnapshot {
+            machine_id: target.machine_id,
+            machine_name: target.machine_name,
+            harness: row.harness.clone(),
+            profile: row.profile_name.clone(),
+            usage_source: row.usage_source.clone(),
+            generation: row.generation,
+            account_revision: row.account_revision,
+            source_profile_id: row.source_profile_id,
+            source_binding_revision: row.source_binding_revision,
+            native_profile_id: row.native_profile_id,
+            native_revision: row.native_revision,
+            approved: view.approved,
+            delegates_allowed: view.delegates_allowed,
+            owner_auto_allowed: view.owner_auto_allowed,
+            delegate_auto_allowed: view.delegate_auto_allowed,
+            delegation_revision: view.delegation_revision,
+            auto_revision: snapshot.auto_revision,
+            live_revision: view.live_revision,
+            live: snapshot.live,
+        });
+    }
+    if found.len() == 1 {
+        Ok(found.pop())
+    } else {
+        Ok(None)
+    }
+}
+
+/// Взять все замки прямого решения и вернуть точную текущую пару для подтверждения.
+pub(crate) async fn prepare_confirm_in_tx(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    owner: Uuid,
+    restore: Uuid,
+    limits: &crate::config::LimitsConfig,
+    selector: &NativePairSelector<'_>,
+) -> Result<Option<PreparedNativeConfirm>, ApprovalError> {
+    let NativePairSelector {
+        machine_id,
+        harness,
+        profile,
+        usage_source,
+    } = *selector;
+    crate::conversations::lock_owner(conn, owner).await?;
+    let mut selected = None;
+    for target in targets(conn, owner, restore).await? {
+        let row = &target.row;
+        if target.machine_id != machine_id
+            || row.harness != harness
+            || row.profile_name != profile
+            || row.usage_source != usage_source
+        {
+            continue;
+        }
+        if selected.is_some() {
+            return Ok(None);
+        }
+        selected = Some(target);
+    }
+    let Some(mut target) = selected else {
+        return Ok(None);
+    };
+    if !lock_machine_in_tx(conn, owner, machine_id).await? {
+        return Ok(None);
+    }
+    go_usage::legacy_drain::lock_owner_in_tx(conn, owner).await?;
+    let Some(row) = load_generation(conn, owner, machine_id, harness, profile, true).await? else {
+        return Ok(None);
+    };
+    if row.restore_generation != restore
+        || row.state != "ready"
+        || row.harness != harness
+        || row.profile_name != profile
+        || row.usage_source != usage_source
+        || row.generation != target.row.generation
+        || !row.matches_pins(&target.row.pins())
+    {
+        return Ok(None);
+    }
+    go_usage::lock_poll_pair_in_tx(conn, owner, &row.usage_source).await?;
+    target.machine_name =
+        sqlx::query_scalar("select name from machines where owner_id=$1 and id=$2")
+            .bind(owner)
+            .bind(machine_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    target.row = row;
+    let snapshot = target.snapshot(conn, registry, owner, true, limits).await?;
+    if snapshot.live != LivePairStatus::Available
+        || snapshot.view.approved
+        || snapshot.view.delegates_allowed
+        || snapshot.view.owner_auto_allowed
+        || snapshot.view.delegate_auto_allowed
+        || snapshot.view.live_revision.is_none()
+        || snapshot.change.is_some()
+    {
+        return Ok(None);
+    }
+    let Some(preview) = snapshot.preview else {
+        return Ok(None);
+    };
+    let view = snapshot.view;
+    let row = &target.row;
+    Ok(Some(PreparedNativeConfirm {
+        snapshot: OwnerNativePairSnapshot {
+            machine_id: target.machine_id,
+            machine_name: target.machine_name,
+            harness: row.harness.clone(),
+            profile: row.profile_name.clone(),
+            usage_source: row.usage_source.clone(),
+            generation: row.generation,
+            account_revision: row.account_revision,
+            source_profile_id: row.source_profile_id,
+            source_binding_revision: row.source_binding_revision,
+            native_profile_id: row.native_profile_id,
+            native_revision: row.native_revision,
+            approved: view.approved,
+            delegates_allowed: view.delegates_allowed,
+            owner_auto_allowed: view.owner_auto_allowed,
+            delegate_auto_allowed: view.delegate_auto_allowed,
+            delegation_revision: view.delegation_revision,
+            auto_revision: snapshot.auto_revision,
+            live_revision: view.live_revision,
+            live: snapshot.live,
+        },
+        preview,
+    }))
+}
+
+/// Завершить подтверждение уже подготовленной пары общим писателем решений.
+pub(crate) async fn confirm_prepared_in_tx(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    owner: Uuid,
+    preview: &Preview,
+    limits: &crate::config::LimitsConfig,
+) -> Result<Outcome, ApprovalError> {
+    confirm_in_tx(conn, registry, owner, preview, Uuid::now_v7(), limits).await
+}
+
 pub(crate) async fn decide_in_tx(
     tx: &mut Transaction<'_, Postgres>,
     registry: &Registry,
@@ -613,11 +821,28 @@ pub(crate) async fn decide_in_tx(
         if !current.matches(decision) {
             return Ok(false);
         }
-        return match (decision.action, current.preview, current.change) {
-            (Confirm, Some(preview), None) => Ok(matches!(
-                confirm_in_tx(tx, registry, owner, &preview, Uuid::now_v7(), limits).await?,
+        if matches!(decision.action, Confirm) {
+            let selector = NativePairSelector {
+                machine_id: machine,
+                harness: &target.row.harness,
+                profile: &target.row.profile_name,
+                usage_source: &target.row.usage_source,
+            };
+            let Some(prepared) =
+                prepare_confirm_in_tx(tx, registry, owner, restore, limits, &selector).await?
+            else {
+                return Ok(false);
+            };
+            if prepared.snapshot.live_revision.as_deref() != Some(decision.revision.as_str()) {
+                return Ok(false);
+            }
+            return Ok(matches!(
+                confirm_prepared_in_tx(tx, registry, owner, &prepared.preview, limits).await?,
                 Outcome::Applied(_)
-            )),
+            ));
+        }
+        return match (decision.action, current.preview, current.change) {
+            (Confirm, _, _) => Ok(false),
             (Disable, _, Some(_)) => disable_locked(tx, owner, machine, &target.row).await,
             (Grant, Some(preview), Some(change)) => {
                 Ok(authority::grant_in_tx(tx, registry, &preview, change)

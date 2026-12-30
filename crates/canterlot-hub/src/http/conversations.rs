@@ -910,6 +910,10 @@ async fn decision(
     let consent_limits = s.limits.clone();
     let consent_cloud = s.cloud.is_some();
     let consent_config = s.session_tools.clone();
+    let consent_registry = s.registry.clone();
+    let consent_gate =
+        s.release.go_native_execution() && consent_registry.schedule_release.go_native_execution();
+    let consent_restore = s.installation.restore_generation;
     let settings_allow = matches!(
         &body,
         DecisionBody::Permission {
@@ -1014,14 +1018,22 @@ async fn decision(
                     }
                 )
             {
+                let runtime = crate::session_tools::settings_change::BindingRuntime::new(
+                    &consent_limits,
+                    consent_cloud,
+                    &consent_config,
+                );
                 match crate::session_tools::settings_change::consent_check_in_tx(
                     conn,
                     o.owner_id,
                     id,
                     request_id,
-                    &consent_limits,
-                    consent_cloud,
-                    &consent_config,
+                    runtime,
+                    crate::session_tools::owner_settings::go_native_pair::NativePairRuntime {
+                        registry: Some(&consent_registry),
+                        gate_enabled: consent_gate,
+                        restore_generation: Some(consent_restore),
+                    },
                 )
                 .await?
                 {

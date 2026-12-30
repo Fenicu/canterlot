@@ -58,6 +58,65 @@ async fn reader(f: &Fixture, owner: Uuid, mode: &str, parent: Option<Uuid>) -> (
     (conversation, execution.execution_id, execution.generation)
 }
 
+async fn observe_started_delegated_execution(
+    f: &mut Fixture,
+    conversation: Uuid,
+    execution: Uuid,
+    generation: i64,
+) -> pb::StartExecution {
+    let machine = f.scope().machine;
+    assert!(
+        f.hub
+            .registry
+            .has_capability(machine, canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1),
+        "fixture must negotiate instructions_v1"
+    );
+    assert!(
+        f.hub
+            .registry
+            .has_capability(machine, canterlot_hub::session::CAPABILITY_SESSION_TOOLS_V1),
+        "delegated execution requires negotiated session_tools_v1"
+    );
+    let expected_conversation = conversation.to_string();
+    let expected_execution = execution.to_string();
+    let expected_generation = u64::try_from(generation).unwrap();
+    let start = tokio::time::timeout(WAIT, async {
+        loop {
+            let frame = f
+                .peer
+                .down
+                .message()
+                .await
+                .expect("Control stream error")
+                .expect("Control stream closed");
+            let Some(pb::control_down::Msg::Command(command)) = frame.msg else {
+                continue;
+            };
+            if command.execution_id != expected_execution
+                || command.execution_generation != expected_generation
+            {
+                continue;
+            }
+            let Some(pb::command::Kind::StartExecution(start)) = command.kind else {
+                continue;
+            };
+            return start;
+        }
+    })
+    .await
+    .expect("expected delegated StartExecution on authenticated Control");
+    assert_eq!(start.conversation_id, expected_conversation);
+    assert!(start.isolate_mcp);
+    assert!(
+        start
+            .capabilities
+            .iter()
+            .any(|cap| cap == canterlot_hub::session::CAPABILITY_SESSION_TOOLS_V1),
+        "StartExecution must offer session_tools_v1 to the worker"
+    );
+    start
+}
+
 async fn call_tool(
     f: &Fixture,
     execution: Uuid,
@@ -187,7 +246,8 @@ fn generic_caller(f: &Fixture, conversation: Uuid, execution: Uuid) -> Caller {
 #[tokio::test]
 async fn go_profiles_live_authenticated_read_reports_preview_choices_and_privacy() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down) = Fixture::with_start_data(pool, live_catalog()).await;
+    let (mut f, _data_tx, _data_down) =
+        Fixture::with_start_data_session_tools(pool, live_catalog()).await;
     activate(&f).await;
     let (root_conversation, root_execution, root_generation) =
         reader(&f, f.scope().owner, "ask", None).await;
@@ -315,8 +375,15 @@ async fn go_profiles_live_authenticated_read_reports_preview_choices_and_privacy
         json!({"known": false, "reason": "paid_readiness_not_established"})
     );
 
-    let (_, delegate_execution, delegate_generation) =
+    let (delegate_conversation, delegate_execution, delegate_generation) =
         reader(&f, f.scope().owner, "ask", Some(root_conversation)).await;
+    let _ = observe_started_delegated_execution(
+        &mut f,
+        delegate_conversation,
+        delegate_execution,
+        delegate_generation,
+    )
+    .await;
     let delegate = call_tool(
         &f,
         delegate_execution,
