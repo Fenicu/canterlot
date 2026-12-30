@@ -463,7 +463,6 @@ pub(super) fn build_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::admission::{FenceIdentity, FenceState};
 
     #[tokio::test]
     async fn quiet_gate_refuses_overlap_and_busy_does_not_mutate_fence() {
