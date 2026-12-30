@@ -34,8 +34,17 @@ struct Seeded {
     stored_command: Uuid,
     attachments: Vec<Uuid>,
     media: Uuid,
+    /// Задача на месте переживает удалённый разговор; это не id из `scheduled_jobs`.
+    in_place_job: Uuid,
     /// Всё, по чему строку можно связать с разговором.
     needles: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WithdrawnStart {
+    job: Uuid,
+    command: Uuid,
+    round: i64,
 }
 
 async fn exec(pool: &PgPool, sql: &'static str, ids: &[Uuid]) {
@@ -730,12 +739,13 @@ async fn seed_everything(
     )
     .await;
     // Задача на месте переживает заказчика: строка остаётся владельцу без ссылки на разговор.
+    let in_place_job = Uuid::now_v7();
     exec(
         pool,
         "insert into jobs(id,owner_id,conversation_id,domain,machine_id,workdir,shell,
                           timeout_seconds,state)
          values($1,$2,$3,'personal',$4,'/tmp/w','true',1800,'succeeded')",
-        &[Uuid::now_v7(), owner, conversation, machine],
+        &[in_place_job, owner, conversation, machine],
     )
     .await;
     exec(
@@ -1033,8 +1043,218 @@ async fn seed_everything(
         stored_command,
         attachments: vec![linked, scheduled],
         media,
+        in_place_job,
         needles,
     }
+}
+
+/// Синтетический прежний отозванный старт для уже завершённой задачи на месте:
+/// отменённый запрет, состав, захваченная попытка, терминальная команда без разговора
+/// и точное свидетельство отзыва.
+async fn seed_withdrawn_start(f: &Fixture, job: Uuid, round: i64) -> WithdrawnStart {
+    let installation_id = f.state.installation.installation_id;
+    let restore_generation = f.state.installation.restore_generation;
+    let command = Uuid::now_v7();
+    let operation = Uuid::now_v7();
+    let coordinator = Uuid::now_v7();
+    let coordinator_generation = Uuid::now_v7();
+    let payload = json!({
+        "job_id": job.to_string(),
+        "attempt": 1,
+        "workdir": "/tmp/w",
+        "shell": "true",
+        "env": json!([]),
+        "timeout_seconds": 1800,
+        "lease": "none",
+    });
+    sqlx::query(
+        "insert into commands
+           (id,machine_id,conversation_id,execution_id,execution_generation,kind,payload,
+            delivery_state,dispatch_attempt,proven_unsent_through,dispatch_claimed_at,
+            stored_at,machine_stored_at_ms,completed_at,last_status,last_status_rank,result)
+         values ($1,$2,null,null,null,'start_inplace_job',$3,'completed',0,0,null,null,null,
+                 clock_timestamp(),'withdrawn_before_delivery',3,
+                 jsonb_build_object('status','withdrawn_before_delivery'))",
+    )
+    .bind(command)
+    .bind(f.machine)
+    .bind(payload)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into maintenance_fences
+           (installation_id,round,operation_id,coordinator_id,coordinator_generation,
+            restore_generation,carrier_id,scope_digest,state,handoff,reason,abort_reason,
+            aborted_at)
+         values ($1,$2,$3,$4,$5,$6,$7,$8,'aborted','none',
+                 'seeded prior withdrawal','seeded before handoff',clock_timestamp())",
+    )
+    .bind(installation_id)
+    .bind(round)
+    .bind(operation)
+    .bind(coordinator)
+    .bind(coordinator_generation)
+    .bind(restore_generation)
+    .bind(f.machine)
+    .bind(vec![0u8; 32])
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into maintenance_fence_members
+           (installation_id,round,machine_id,role,admission_generation)
+         values ($1,$2,$3,'carrier',0)",
+    )
+    .bind(installation_id)
+    .bind(round)
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into maintenance_fence_attempts
+           (installation_id,round,job_id,attempt,machine_id,carrier_id,job_state_snapshot,
+            issue_kind,command_id,command_dispatch_attempt,command_kind,
+            command_delivery_state,command_claimed_at)
+         values ($1,$2,$3,1,$4,null,'dispatched','pending_undelivered_start',$5,0,
+                 'start_inplace_job','pending',null)",
+    )
+    .bind(installation_id)
+    .bind(round)
+    .bind(job)
+    .bind(f.machine)
+    .bind(command)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into maintenance_fence_withdrawals
+           (command_id,installation_id,round,operation_id,coordinator_id,
+            coordinator_generation,job_id,attempt,machine_id,command_dispatch_attempt,
+            reason,withdrawn_at)
+         values ($1,$2,$3,$4,$5,$6,$7,1,$8,0,'proven unsent',clock_timestamp())",
+    )
+    .bind(command)
+    .bind(installation_id)
+    .bind(round)
+    .bind(operation)
+    .bind(coordinator)
+    .bind(coordinator_generation)
+    .bind(job)
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    WithdrawnStart {
+        job,
+        command,
+        round,
+    }
+}
+
+async fn withdrawn_start_mentions(pool: &PgPool, command: Uuid) -> BTreeMap<String, Vec<String>> {
+    let rows = mentions(pool, &[command.to_string()]).await;
+    let keys: Vec<&str> = rows.keys().map(String::as_str).collect();
+    assert_eq!(
+        keys,
+        vec![
+            "commands",
+            "maintenance_fence_attempts",
+            "maintenance_fence_withdrawals"
+        ],
+        "exact withdrawn start rows: {rows:?}"
+    );
+    for table in [
+        "commands",
+        "maintenance_fence_attempts",
+        "maintenance_fence_withdrawals",
+    ] {
+        assert_eq!(rows[table].len(), 1, "{table}: {rows:?}");
+    }
+    rows
+}
+
+async fn assert_withdrawn_start_links(
+    f: &Fixture,
+    withdrawal: &WithdrawnStart,
+    expected_conversation: Option<Uuid>,
+    expected_job: Uuid,
+) {
+    assert_eq!(withdrawal.job, expected_job);
+    let (conversation_id, state, owner, machine, attempt): (Option<Uuid>, String, Uuid, Uuid, i32) =
+        sqlx::query_as(
+            "select conversation_id, state, owner_id, machine_id, attempt
+           from jobs where id=$1",
+        )
+        .bind(withdrawal.job)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(conversation_id, expected_conversation);
+    assert_eq!(state, "succeeded");
+    assert_eq!(owner, f.owner);
+    assert_eq!(machine, f.machine);
+    assert_eq!(attempt, 1);
+
+    let payload: Value = sqlx::query_scalar("select payload from commands where id=$1")
+        .bind(withdrawal.command)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        payload,
+        json!({
+            "job_id": withdrawal.job.to_string(),
+            "attempt": 1,
+            "workdir": "/tmp/w",
+            "shell": "true",
+            "env": json!([]),
+            "timeout_seconds": 1800,
+            "lease": "none",
+        })
+    );
+    let linked: i64 = sqlx::query_scalar(
+        "select count(*)
+           from maintenance_fence_withdrawals w
+           join maintenance_fences f
+             on f.installation_id=w.installation_id and f.round=w.round
+           join maintenance_fence_members m
+             on m.installation_id=w.installation_id and m.round=w.round
+            and m.machine_id=w.machine_id
+           join maintenance_fence_attempts a
+             on a.installation_id=w.installation_id and a.round=w.round
+            and a.job_id=w.job_id and a.attempt=w.attempt
+           join commands c on c.id=w.command_id
+          where w.command_id=$1 and w.job_id=$2 and w.attempt=1
+            and w.machine_id=$3 and w.round=$4 and w.command_dispatch_attempt=0
+            and f.state='aborted' and f.handoff='none'
+            and m.role='carrier' and m.admission_generation=0
+            and a.command_id=w.command_id
+            and a.issue_kind='pending_undelivered_start'
+            and a.job_state_snapshot='dispatched'
+            and a.command_dispatch_attempt=0
+            and a.command_kind='start_inplace_job'
+            and a.command_delivery_state='pending'
+            and a.command_claimed_at is null
+            and c.machine_id=w.machine_id and c.kind='start_inplace_job'
+            and c.delivery_state='completed'
+            and c.last_status='withdrawn_before_delivery'
+            and c.last_status_rank=3
+            and c.result->>'status'='withdrawn_before_delivery'
+            and c.payload->>'job_id'=w.job_id::text
+            and c.payload->>'attempt'='1'
+            and c.conversation_id is null and c.execution_id is null
+            and c.execution_generation is null and c.target_command_id is null",
+    )
+    .bind(withdrawal.command)
+    .bind(withdrawal.job)
+    .bind(f.machine)
+    .bind(withdrawal.round)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(linked, 1, "{withdrawal:?}");
 }
 
 async fn tables(pool: &PgPool) -> Vec<String> {
@@ -1156,8 +1376,29 @@ async fn delete_leaves_no_row_in_any_table_that_references_the_conversation(pool
     let victim = seed_everything(&f, f.conversation, f.machine, groups, true).await;
     let other = f.conversation().await;
     let bystander = seed_everything(&f, other, f.machine, groups, true).await;
+    let victim_withdrawn = seed_withdrawn_start(&f, victim.in_place_job, 10_001).await;
+    let bystander_withdrawn = seed_withdrawn_start(&f, bystander.in_place_job, 10_002).await;
+    let victim_withdrawn_before = withdrawn_start_mentions(&f.pool, victim_withdrawn.command).await;
+    let bystander_withdrawn_before =
+        withdrawn_start_mentions(&f.pool, bystander_withdrawn.command).await;
+    assert_withdrawn_start_links(
+        &f,
+        &victim_withdrawn,
+        Some(victim.conversation),
+        victim.in_place_job,
+    )
+    .await;
+    assert_withdrawn_start_links(
+        &f,
+        &bystander_withdrawn,
+        Some(bystander.conversation),
+        bystander.in_place_job,
+    )
+    .await;
 
-    let seeded = mentions(&f.pool, &victim.needles).await;
+    let mut coverage_needles = victim.needles.clone();
+    coverage_needles.push(victim_withdrawn.command.to_string());
+    let seeded = mentions(&f.pool, &coverage_needles).await;
     for table in fk_chain(&f.pool).await {
         if matches!(table.as_str(), "instruction_preset_revisions") {
             continue;
@@ -1228,6 +1469,24 @@ async fn delete_leaves_no_row_in_any_table_that_references_the_conversation(pool
         untouched,
         "the neighbour must not change at all"
     );
+    assert_eq!(
+        withdrawn_start_mentions(&f.pool, victim_withdrawn.command).await,
+        victim_withdrawn_before,
+        "retained withdrawn command, attempt and evidence for the victim stay exact"
+    );
+    assert_eq!(
+        withdrawn_start_mentions(&f.pool, bystander_withdrawn.command).await,
+        bystander_withdrawn_before,
+        "the bystander withdrawn start is untouched"
+    );
+    assert_withdrawn_start_links(&f, &victim_withdrawn, None, victim.in_place_job).await;
+    assert_withdrawn_start_links(
+        &f,
+        &bystander_withdrawn,
+        Some(bystander.conversation),
+        bystander.in_place_job,
+    )
+    .await;
     let snapshots: i64 = sqlx::query_scalar("select count(*) from limit_snapshots")
         .fetch_one(&f.pool)
         .await
