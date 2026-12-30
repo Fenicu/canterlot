@@ -292,7 +292,10 @@ impl JobManager {
         let spec_for_claim = spec.clone();
         let fence = self.rt.fence.clone();
         let claimed = tokio::task::spawn_blocking(move || -> Result<bool, JobError> {
-            let guard = fence.lock_admission();
+            let guard = match fence.lock_admission() {
+                Ok(guard) => guard,
+                Err(_) => return Err(JobError::AdmissionClosed),
+            };
             match guard.job_start(issued.as_ref()) {
                 Ok(crate::admission::JobAdmission::Open) => {
                     fs::create_dir_all(claim_dir.parent().expect("attempt has a job directory"))

@@ -290,6 +290,10 @@ fn spawn_failure(program: &OsString, error: &io::Error) -> ExitCode {
 }
 
 fn unwrapped(command: &[OsString], reason: &str) -> ExitCode {
+    if let Err(error) = crate::admission::register_fallback_self() {
+        note(error);
+        return ExitCode::from(STRICT_REFUSED_EXIT);
+    }
     note(format!("{reason}, running without lease"));
     exec_direct(command, Some(UNLEASED))
 }

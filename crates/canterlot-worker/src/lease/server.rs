@@ -143,6 +143,8 @@ struct Shared {
 pub struct LeaseServer {
     snapshot: watch::Receiver<Snapshot>,
     task: JoinHandle<()>,
+    fence: AdmissionFence,
+    observer: uuid::Uuid,
 }
 
 impl LeaseServer {
@@ -169,12 +171,12 @@ impl LeaseServer {
             worker_status: config.worker_status.clone(),
             fence: config.fence.clone(),
         });
-        {
+        let observer = {
             let weak = Arc::downgrade(&shared);
             config.fence.attach_lease_observer(Arc::new(move || {
                 weak.upgrade().map(|shared| shared.fence_leases())
-            }));
-        }
+            }))
+        };
         {
             let state = shared.state.lock().expect("lease state");
             shared.publish(&state);
@@ -183,7 +185,12 @@ impl LeaseServer {
         let initial = restored.file.then_some(restored.waiters);
         let snapshot = shared.changes.subscribe();
         let task = tokio::spawn(serve(shared, config.socket, shutdown, grace, initial));
-        Self { snapshot, task }
+        Self {
+            snapshot,
+            task,
+            fence: config.fence,
+            observer,
+        }
     }
 
     pub fn snapshot(&self) -> watch::Receiver<Snapshot> {
@@ -194,12 +201,14 @@ impl LeaseServer {
         let task = std::mem::replace(&mut self.task, tokio::spawn(async {}));
         task.abort();
         let _ = task.await;
+        self.fence.detach_lease_observer(self.observer);
     }
 }
 
 impl Drop for LeaseServer {
     fn drop(&mut self) {
         self.task.abort();
+        self.fence.detach_lease_observer(self.observer);
     }
 }
 
@@ -865,19 +874,21 @@ async fn connection(shared: Arc<Shared>, stream: UnixStream, uid: u32) -> io::Re
                 kind: kind.as_str().to_owned(),
                 requested_at_ms,
             };
-            let denied = {
-                let guard = shared.fence.lock_admission();
-                if guard.admit_lease_request(&request).is_err() {
-                    true
-                } else {
-                    let mut state = shared.state.lock().expect("lease state");
-                    let now = super::now_ms();
-                    release_phantom(&mut state.scheduler, pid, start_ticks, now);
-                    state
-                        .scheduler
-                        .request(id.clone(), kind, requested_at_ms, now, meta);
-                    false
+            let denied = match shared.fence.lock_admission() {
+                Ok(guard) => {
+                    if guard.admit_lease_request(&request).is_err() {
+                        true
+                    } else {
+                        let mut state = shared.state.lock().expect("lease state");
+                        let now = super::now_ms();
+                        release_phantom(&mut state.scheduler, pid, start_ticks, now);
+                        state
+                            .scheduler
+                            .request(id.clone(), kind, requested_at_ms, now, meta);
+                        false
+                    }
                 }
+                Err(_) => true,
             };
             if denied {
                 send(
