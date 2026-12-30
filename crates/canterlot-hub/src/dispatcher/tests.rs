@@ -96,7 +96,9 @@ fn arrival_labels(observation: &Observation) -> bool {
 }
 
 fn wait_continues(first: &QueueWait, second: &Observation) -> bool {
-    arrival_labels(second) && second.request == *first
+    // Метки wait_event могут кратковременно пропадать у того же запроса;
+    // непрерывность держится на точной идентичности живой заявки на замок.
+    second.request == *first
 }
 
 async fn observe_wait(
