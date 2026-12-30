@@ -580,10 +580,19 @@ pub async fn apply_report_with_origin(
         .filter(|(_, marks)| !marks.0.is_empty())
         .map(|(harness, _)| harness)
         .collect();
-    sqlx::query("delete from machine_harnesses where machine_id=$1")
-        .bind(machine_id)
-        .execute(&mut *conn)
-        .await?;
+    let reported_harnesses: Vec<String> = report
+        .harnesses
+        .iter()
+        .map(|harness| harness.harness.clone())
+        .collect();
+    sqlx::query(
+        "delete from machine_harnesses
+          where machine_id=$1 and not (harness = any($2))",
+    )
+    .bind(machine_id)
+    .bind(&reported_harnesses)
+    .execute(&mut *conn)
+    .await?;
 
     // Принятый каталог OpenCode: пустой список и отчёт без OpenCode состояние не меняют.
     let opencode_models: Option<Vec<String>> = report
@@ -635,7 +644,7 @@ pub async fn apply_report_with_origin(
                 mark.reason.clone(),
             ));
         }
-        sqlx::query("insert into machine_harnesses(machine_id,harness,provider,title,images,settings_midsession,permission_modes,models,settings_midsession_effort,installed_version,latest_version,min_version,update_command,catalog,goals,account,sandbox_unavailable,auth_required) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18)")
+        sqlx::query("insert into machine_harnesses(machine_id,harness,provider,title,images,settings_midsession,permission_modes,models,settings_midsession_effort,installed_version,latest_version,min_version,update_command,catalog,goals,account,sandbox_unavailable,auth_required) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) on conflict (machine_id,harness) do update set provider=excluded.provider,title=excluded.title,images=excluded.images,settings_midsession=excluded.settings_midsession,permission_modes=excluded.permission_modes,models=excluded.models,settings_midsession_effort=excluded.settings_midsession_effort,installed_version=excluded.installed_version,latest_version=excluded.latest_version,min_version=excluded.min_version,update_command=excluded.update_command,catalog=excluded.catalog,goals=excluded.goals,account=excluded.account,sandbox_unavailable=excluded.sandbox_unavailable,auth_required=excluded.auth_required")
   .bind(machine_id).bind(&h.harness).bind(&h.provider).bind(&h.title).bind(h.images).bind(h.settings_midsession).bind(json!(h.permission_modes)).bind(json!(models)).bind(h.settings_midsession_effort.unwrap_or(true)).bind(&h.installed_version).bind(&h.latest_version).bind(&h.min_version).bind(&h.update_command).bind(json!(catalog)).bind(h.goals).bind(account).bind(&h.sandbox_unavailable).bind(sqlx::types::Json(&marks)).execute(&mut *conn).await?;
     }
     // Пометка появилась — новый эпизод и один пуш; снята — эпизод закрыт, и только

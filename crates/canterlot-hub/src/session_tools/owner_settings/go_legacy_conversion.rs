@@ -919,20 +919,57 @@ async fn dependency_keys(
     keys.insert(role_dependency_key(caller.conversation_id));
     keys.insert(machine_dependency_key(view.polling_machine_id));
     keys.insert(format!("value:routing:{}", caller.owner_id));
+    keys.insert(format!(
+        "value:go_legacy_scopes:{}:{}",
+        caller.owner_id, view.account
+    ));
+    keys.insert(format!(
+        "value:go_legacy_rules:{}:{}",
+        caller.owner_id, view.account
+    ));
+    let mut scopes: BTreeSet<ScopeTuple> = BTreeSet::new();
     for scope in &view.legacy_scopes {
-        keys.insert(machine_dependency_key(scope.machine_id));
-        keys.insert(format!(
-            "value:go_scope:{}:{}",
-            scope.machine_id, scope.harness
-        ));
         keys.insert(format!(
             "value:go_legacy_free:{}:{}:{}",
             scope.machine_id, scope.harness, GO_SUBSCRIPTION
+        ));
+        scopes.insert((scope.machine_id, scope.harness.clone()));
+    }
+    let manual_scopes: Vec<ScopeTuple> = sqlx::query_as(
+        "select distinct machine_id,harness from quota_binding_overrides
+          where owner_id=$1 and target_kind='pair' and target_subscription=$2
+            and target_account=$3
+          order by machine_id,harness",
+    )
+    .bind(caller.owner_id)
+    .bind(GO_SUBSCRIPTION)
+    .bind(&view.account)
+    .fetch_all(&mut *conn)
+    .await?;
+    scopes.extend(manual_scopes);
+    for (machine_id, harness) in &scopes {
+        keys.insert(machine_dependency_key(*machine_id));
+        keys.insert(format!("value:go_scope:{}:{}", machine_id, harness));
+        keys.insert(format!(
+            "value:go_legacy_rules_scope:{}:{}:{}",
+            caller.owner_id, machine_id, harness
+        ));
+        keys.insert(format!(
+            "value:go_legacy_chats:{}:{}:{}",
+            caller.owner_id, machine_id, harness
+        ));
+        keys.insert(format!(
+            "value:go_legacy_schedules_machine:{}:{}",
+            caller.owner_id, machine_id
         ));
     }
     for chat in &view.affected.chats {
         keys.insert(role_dependency_key(chat.conversation_id));
         keys.insert(machine_dependency_key(chat.machine_id));
+        keys.insert(format!(
+            "value:go_legacy_schedules_chat:{}:{}",
+            caller.owner_id, chat.conversation_id
+        ));
     }
     for rule in &view.affected.rules {
         keys.insert(machine_dependency_key(rule.machine_id));
