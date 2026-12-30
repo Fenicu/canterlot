@@ -4,6 +4,7 @@ import type { DelegationNode } from '../../src/lib/stores/delegation';
 import type { WindowForecast } from '../../src/lib/stores/limits';
 import type { ListRow } from '../../src/lib/stores/list.svelte';
 import type { MachineRecord } from '../../src/lib/stores/machines.svelte';
+import type { MachineDiagnosticsView } from '../../src/lib/screens/machines/diagnostics.js';
 import { FakeHubApi, type FakePreset } from './api';
 
 const idle = { state: 'idle' as const, evidence: {}, since: '2026-10-28T12:00:00.000Z' };
@@ -166,6 +167,24 @@ export function seedMachine(api: FakeHubApi, patch: Partial<MachineRecord> = {})
 	};
 	api.machines.set(machine.id, machine);
 	return machine;
+}
+
+/** Явная диагностика машины для сценария; незаданные поля берутся из безопасной заглушки хаба. */
+export function seedMachineDiagnostics(
+	api: FakeHubApi,
+	machineId: string,
+	patch: Partial<MachineDiagnosticsView> = {}
+): MachineDiagnosticsView {
+	const base = api.diagnosticsFor(machineId);
+	const view: MachineDiagnosticsView = {
+		...base,
+		...patch,
+		machine: { ...base.machine, ...patch.machine },
+		chronology: { ...base.chronology, ...patch.chronology },
+		configuration: { ...base.configuration, ...patch.configuration }
+	};
+	api.diagnostics.set(machineId, view);
+	return view;
 }
 
 type CatalogModels = MachineRecord['harnesses'][number]['models'];

@@ -366,7 +366,7 @@ const CHECK_SPECS: &[(&str, &[&str])] = &[
         "go_native_execution",
         &[
             crate::session::CAPABILITY_GO_NATIVE_EXECUTION_V1,
-            crate::session::CAPABILITY_DATA_INCARNATION_V1,
+            canterlot_proto::go_native_execution::CAPABILITY_DATA_INCARNATION_V1,
         ],
     ),
     ("goals", &[crate::session::CAPABILITY_GOALS_V1]),
