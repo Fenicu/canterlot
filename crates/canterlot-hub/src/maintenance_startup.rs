@@ -102,14 +102,6 @@ struct FenceRow {
     handoff: String,
 }
 
-#[derive(sqlx::FromRow)]
-struct MemberRow {
-    round: i64,
-    machine_id: Uuid,
-    role: String,
-    admission_generation: i64,
-}
-
 struct StartupFence {
     installation_id: Uuid,
     round: i64,
@@ -280,7 +272,7 @@ async fn load_snapshot_in_tx(
     .await
     .map_err(|_| StartupReconcileError::DbError)?;
     let latest_members = match &latest_row {
-        Some(row) => load_members(&mut **tx, installation_id, row.round).await?,
+        Some(row) => load_members(tx, installation_id, row.round).await?,
         None => Vec::new(),
     };
     let aborted_members = match &latest_aborted_row {
@@ -291,13 +283,13 @@ async fn load_snapshot_in_tx(
         {
             latest_members.clone()
         }
-        Some(row) => load_members(&mut **tx, installation_id, row.round).await?,
+        Some(row) => load_members(tx, installation_id, row.round).await?,
         None => Vec::new(),
     };
     let latest = latest_row.map(|row| startup_fence(row, latest_members));
     let latest_aborted = latest_aborted_row.map(|row| startup_fence(row, aborted_members));
     let current_members = if let Some(latest) = latest.as_ref() {
-        let mut current = maintenance::membership_in_tx(&mut **tx, latest.carrier_id)
+        let mut current = maintenance::membership_in_tx(tx, latest.carrier_id)
             .await
             .map_err(|_| StartupReconcileError::DbError)?;
         current.sort_by_key(|member| (member.machine_id, member.role.clone()));
@@ -347,23 +339,15 @@ async fn load_members(
     installation_id: Uuid,
     round: i64,
 ) -> Result<Vec<BoundMember>, StartupReconcileError> {
-    let rows: Vec<MemberRow> = sqlx::query_as(
-        "select round, machine_id, role, admission_generation
-           from maintenance_fence_members
-          where installation_id=$1 and round=$2
-          order by machine_id, role",
-    )
-    .bind(installation_id)
-    .bind(round)
-    .fetch_all(conn)
-    .await
-    .map_err(|_| StartupReconcileError::DbError)?;
+    let rows = maintenance::member_rows_in_tx(conn, installation_id, round)
+        .await
+        .map_err(|_| StartupReconcileError::DbError)?;
     Ok(rows
         .into_iter()
-        .map(|row| BoundMember {
-            machine_id: row.machine_id,
-            role: row.role,
-            admission_generation: row.admission_generation,
+        .map(|member| BoundMember {
+            machine_id: member.machine_id,
+            role: member.role,
+            admission_generation: member.admission_generation,
         })
         .collect())
 }
@@ -399,7 +383,7 @@ fn reconcile_view(
                 StartupReconcileError::RecordOrphan
             });
         }
-        if snapshot.local_held_rounds != vec![binding.round] {
+        if snapshot.local_held_rounds.len() != 1 || snapshot.local_held_rounds[0] != binding.round {
             return Err(StartupReconcileError::HeldFenceConflict);
         }
         validate_fence_binding(latest, binding, snapshot, true)?;
