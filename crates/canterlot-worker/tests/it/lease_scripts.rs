@@ -416,3 +416,50 @@ fn standalone_lease_wrapper_is_reported_as_worker_activity() {
         "{output}"
     );
 }
+
+fn alive_with_args(root: &Path, args: &[&str]) -> ChildGuard {
+    let argv0 = root.join("opt/canterlot/releases/test/bin/canterlot-worker");
+    let mut command = Command::new("yes");
+    command
+        .arg0(argv0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    for arg in args {
+        command.arg(arg);
+    }
+    ChildGuard(command.spawn().unwrap())
+}
+
+/// Фактический синтаксис обёртки `canterlot-worker lease run ...` под корнем воркера — занятость.
+#[test]
+fn lease_run_wrapper_under_root_is_reported_as_worker_activity() {
+    let root = tempfile::tempdir().unwrap();
+    let lease = alive_with_args(
+        root.path(),
+        &["lease", "run", "--kind", "build", "--", "true"],
+    );
+    let (code, output) = worker_activity(root.path());
+    assert_eq!(
+        code,
+        Some(0),
+        "lease run wrapper was not reported: {output}"
+    );
+    assert!(
+        output.contains(&lease.pid().to_string()) && output.contains("lease"),
+        "{output}"
+    );
+}
+
+/// Чужая корневая копия и похожие подкоманды не считаются локальной обёрткой этого воркера.
+#[test]
+fn lease_wrapper_elsewhere_and_decoys_are_not_worker_activity() {
+    let root = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let _foreign = alive_with_args(other.path(), &["lease", "run", "--kind", "build"]);
+    let _status = alive_with_args(root.path(), &["lease", "status"]);
+    let _decoy = alive_with_args(root.path(), &["run", "--label", "lease"]);
+    let (code, output) = worker_activity(root.path());
+    assert_eq!(code, Some(1), "unexpected activity: {output}");
+    assert!(output.is_empty(), "{output}");
+}
