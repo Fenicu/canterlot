@@ -151,6 +151,7 @@ pub struct DiagnosticsJournalsView {
 pub struct DiagnosticsJournalView {
     pub state: String,
     pub committed_seq: Option<i64>,
+    pub lag: Option<i64>,
     pub updated_at: Option<String>,
     pub source: String,
     pub explanation: String,
@@ -202,6 +203,8 @@ pub struct DiagnosticsSyncView {
     pub sources_truncated: bool,
     pub lost_total: i64,
     pub lost_current: i64,
+    pub gap_occurrences: i64,
+    pub lag: Option<i64>,
     pub explanation: String,
 }
 
@@ -925,9 +928,12 @@ async fn journals(
         cj: DiagnosticsJournalView {
             state,
             committed_seq,
+            lag: None,
             updated_at,
             source: "hub_database".into(),
-            explanation: explanation.into(),
+            explanation: format!(
+                "{explanation} Lag from the worker's local journal head is unknown because it is not persisted."
+            ),
         },
         sessions: session_journals,
         stops,
@@ -1077,7 +1083,9 @@ async fn sync(
         sources_truncated,
         lost_total,
         lost_current,
-        explanation: "Durable diagnostic cursors preserve accounted losses independently of the retained fact history.".into(),
+        gap_occurrences: 0,
+        lag: None,
+        explanation: "Durable diagnostic cursors preserve accounted losses independently of the retained fact history; gap occurrences are counted from retained facts and retransmission lag beyond the last stored cursor is unknown.".into(),
     })
 }
 
@@ -1479,7 +1487,11 @@ pub async fn machine_diagnostics(
     )
     .await?;
     let heartbeat = heartbeat(input.registry, input.machine_id);
-    let sync = sync(&mut tx, input.machine_id).await?;
+    let mut sync = sync(&mut tx, input.machine_id).await?;
+    sync.gap_occurrences = facts
+        .iter()
+        .filter(|fact| fact.code == "gap")
+        .fold(0_i64, |total, fact| total.saturating_add(fact.occurrences));
     let excerpts = excerpts(&facts);
     let chronology = chronology(input.machine_id, &facts, &episodes, cursor, input.limit)?;
     let configuration = preflight(&row, &capabilities, &versions, input.now);

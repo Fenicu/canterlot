@@ -127,9 +127,9 @@
 		<div class="facts" data-diagnostics-connection>
 			<p>Наблюдалось подключений: {view.connection.observed_opens} · закрытий: {view.connection.observed_closes} · потеряно покрытие: {view.connection.coverage_lost}</p>
 			<p>Последний наблюдавшийся обрыв: {when(view.connection.last_observed_disconnect_at)}</p>
-			<p>Журнал команд: {journalStateLabel(view.journals.cj.state)} · подтверждено записей: {view.journals.cj.committed_seq ?? 'неизвестно'}</p>
+			<p>Журнал команд: {journalStateLabel(view.journals.cj.state)} · подтверждено записей: {view.journals.cj.committed_seq ?? 'неизвестно'} · задержка: неизвестно</p>
 			<p>Журналы сессий: открыто {view.journals.sessions.open} · закрыто {view.journals.sessions.closed} · отброшено {view.journals.sessions.discarded}</p>
-			<p>Потеряно наблюдений: всего {view.sync.lost_total} · в текущем поколении {view.sync.lost_current}</p>
+			<p>Потеряно наблюдений: всего {view.sync.lost_total} · в текущем поколении {view.sync.lost_current} · пропусков: {view.sync.gap_occurrences ?? 0}</p>
 			{#if view.journals.stops.length}
 				<ul class="plain" aria-label="Остановы журналов">
 					{#each view.journals.stops as stop, index (index)}

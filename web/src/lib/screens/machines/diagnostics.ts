@@ -53,6 +53,7 @@ export interface DiagnosticsConnection {
 export interface DiagnosticsJournal {
 	state: string;
 	committed_seq: number | null;
+	lag?: number | null;
 	updated_at: string | null;
 	source: string;
 	explanation: string;
@@ -103,6 +104,8 @@ export interface DiagnosticsSync {
 	sources_truncated: boolean;
 	lost_total: number;
 	lost_current: number;
+	gap_occurrences?: number;
+	lag?: number | null;
 	explanation: string;
 }
 

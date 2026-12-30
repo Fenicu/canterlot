@@ -624,6 +624,32 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
         http_restart["configuration"]["checks"],
         mcp_restart["configuration"]["checks"]
     );
+    // Восстановление: новая связь и свежий замер снова дают наблюдаемое состояние.
+    let recovered_journal = Uuid::now_v7();
+    let recovered_peer = wire::connect_with(
+        &restarted,
+        &seed,
+        recovered_journal,
+        &["diagnostic_batches_v1"],
+        1000,
+    )
+    .await;
+    let fresh_tick: i64 =
+        sqlx::query_scalar("select floor(extract(epoch from clock_timestamp()) * 1000)::bigint")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        sample(&pool, &seed, u64::try_from(fresh_tick).unwrap()).await,
+        machine_info::MetricsOutcome::Stored
+    );
+    let recovered = diagnostics(&restarted_client, seed.machine_id, "?limit=50").await;
+    assert_eq!(recovered["connection"]["live_presence"], "present");
+    assert_eq!(recovered["capabilities"]["source"], "live_connection");
+    assert!(recovered["heartbeat"]["age_ms"].is_number());
+    assert_eq!(recovered["metrics"]["state"], "fresh");
+    assert_eq!(recovered["metrics"]["stale"], false);
+    disconnect(recovered_peer).await;
     restarted.shutdown.send(()).unwrap();
     restarted.join.await.unwrap().unwrap();
 }
