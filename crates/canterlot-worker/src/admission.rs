@@ -1330,6 +1330,49 @@ fn spec_matches_directory(dir: &Path, job_id: Uuid, attempt: u32) -> bool {
     )
 }
 
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CaptureIoFault {
+    JobEntry,
+    JobFileType,
+    AttemptEntry,
+    AttemptFileType,
+}
+
+#[cfg(test)]
+thread_local! {
+    static CAPTURE_IO_FAULT: std::cell::RefCell<Option<CaptureIoFault>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn arm_capture_io_fault(site: CaptureIoFault) {
+    CAPTURE_IO_FAULT.with(|slot| *slot.borrow_mut() = Some(site));
+}
+
+#[cfg(test)]
+fn clear_capture_io_fault() {
+    CAPTURE_IO_FAULT.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(test)]
+fn faulted_capture_io<T>(site: CaptureIoFault, result: io::Result<T>) -> io::Result<T> {
+    let armed = CAPTURE_IO_FAULT.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if *slot == Some(site) {
+            *slot = None;
+            true
+        } else {
+            false
+        }
+    });
+    if armed {
+        Err(io::Error::other("injected capture io fault"))
+    } else {
+        result
+    }
+}
+
 fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknown>), FenceError> {
     let root = state::jobs_root(data_dir);
     let mut issued = Vec::new();
@@ -1350,6 +1393,8 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
         if entries_seen > MAX_EVIDENCE_ENTRIES {
             return Err(FenceError::Corrupt);
         }
+        #[cfg(test)]
+        let entry = faulted_capture_io(CaptureIoFault::JobEntry, entry);
         let Ok(entry) = entry else {
             continue;
         };
@@ -1362,7 +1407,17 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
         if name != job_id {
             continue;
         }
-        let Ok(kind) = entry.file_type() else {
+        let kind = {
+            #[cfg(test)]
+            {
+                faulted_capture_io(CaptureIoFault::JobFileType, entry.file_type())
+            }
+            #[cfg(not(test))]
+            {
+                entry.file_type()
+            }
+        };
+        let Ok(kind) = kind else {
             continue;
         };
         if !kind.is_dir() {
@@ -1375,13 +1430,25 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
             if entries_seen > MAX_EVIDENCE_ENTRIES {
                 return Err(FenceError::Corrupt);
             }
+            #[cfg(test)]
+            let attempt = faulted_capture_io(CaptureIoFault::AttemptEntry, attempt);
             let Ok(attempt) = attempt else {
                 continue;
             };
             let Some(name) = attempt.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let Ok(kind) = attempt.file_type() else {
+            let kind = {
+                #[cfg(test)]
+                {
+                    faulted_capture_io(CaptureIoFault::AttemptFileType, attempt.file_type())
+                }
+                #[cfg(not(test))]
+                {
+                    attempt.file_type()
+                }
+            };
+            let Ok(kind) = kind else {
                 continue;
             };
             if !kind.is_dir() {
@@ -1944,5 +2011,214 @@ mod tests {
             1,
         );
         assert!(matches!(fence.begin(&identity), Err(FenceError::Corrupt)));
+    }
+
+    fn test_identity(round: u64) -> FenceIdentity {
+        let (installation, participant) = ids();
+        FenceIdentity::new(
+            installation,
+            participant,
+            Uuid::from_u128(0x1830_0000_0000_7000_8000_0000_0000_1000 + round as u128),
+            round,
+        )
+    }
+
+    fn test_binding(byte: u8) -> FenceBinding {
+        FenceBinding {
+            restore_generation: Uuid::now_v7(),
+            admission_generation: 3,
+            scope_digest: canterlot_proto::job_quiet::scope_digest_hex(&[byte; 32]),
+        }
+    }
+
+    fn managed_at(data: &Path) -> AdmissionFence {
+        let (installation, participant) = ids();
+        let fence = AdmissionFence::managed(data, installation, participant);
+        fence.initialize().unwrap();
+        fence
+    }
+
+    fn write_pending_attempt(
+        data: &Path,
+        job_id: Uuid,
+        attempt: u32,
+        command_id: Uuid,
+        dispatch_attempt: u32,
+    ) {
+        let work = data.parent().unwrap().join("work");
+        fs::create_dir_all(&work).unwrap();
+        let dir = state::attempt_dir(data, &job_id.to_string(), attempt);
+        fs::create_dir_all(&dir).unwrap();
+        let spec = Spec {
+            job_id: job_id.to_string(),
+            attempt,
+            command_id: command_id.to_string(),
+            dispatch_attempt,
+            workdir: work.display().to_string(),
+            allowed_roots: vec![work],
+            shell: "true".into(),
+            env: Vec::new(),
+            timeout_seconds: 60,
+            lease: "none".into(),
+            lease_socket: None,
+            log_max_bytes: 1024,
+            label: "issued".into(),
+        };
+        state::write_json(&dir.join(state::SPEC), &spec).unwrap();
+    }
+
+    const CAPTURE_IO_SITES: [CaptureIoFault; 4] = [
+        CaptureIoFault::JobEntry,
+        CaptureIoFault::JobFileType,
+        CaptureIoFault::AttemptEntry,
+        CaptureIoFault::AttemptFileType,
+    ];
+
+    #[test]
+    fn capture_begin_propagates_directory_io_errors_and_recovers() {
+        for site in CAPTURE_IO_SITES {
+            clear_capture_io_fault();
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            fs::create_dir(&data).unwrap();
+            let fence = managed_at(&data);
+            let before = fs::read(fence.path()).unwrap();
+            let job_id = Uuid::now_v7();
+            let command_id = Uuid::now_v7();
+            write_pending_attempt(&data, job_id, 1, command_id, 2);
+            let identity = test_identity(1);
+            let binding = test_binding(0x11);
+
+            arm_capture_io_fault(site);
+            let error = fence.begin_with_binding(&identity, &binding).unwrap_err();
+            assert!(
+                matches!(&error, FenceError::Io(_)),
+                "site {site:?} must fail with Io, got {error:?}"
+            );
+            clear_capture_io_fault();
+            assert_eq!(fs::read(fence.path()).unwrap(), before);
+            let failed = fence.status();
+            assert_eq!(failed.state, FenceState::Open, "site {site:?}");
+            assert!(failed.binding.is_none(), "site {site:?}");
+            assert_eq!(failed.last_round, 0, "site {site:?}");
+
+            let retried = fence.begin_with_binding(&identity, &binding).unwrap();
+            assert_eq!(retried.state, FenceState::Closed, "site {site:?}");
+            assert_eq!(retried.drain, DrainState::Pending, "site {site:?}");
+            assert!(
+                retried.pending_jobs.iter().any(|attempt| {
+                    attempt.job_id == job_id
+                        && attempt.attempt == 1
+                        && attempt.command_id == command_id
+                        && attempt.dispatch_attempt == 2
+                }),
+                "site {site:?} retry must capture valid pending attempt: {:?}",
+                retried.pending_jobs
+            );
+        }
+        clear_capture_io_fault();
+    }
+
+    #[test]
+    fn capture_round_io_error_preserves_active_fence_and_retries_independent_job() {
+        for site in CAPTURE_IO_SITES {
+            clear_capture_io_fault();
+            let dir = tempfile::tempdir().unwrap();
+            let data = dir.path().join("data");
+            fs::create_dir(&data).unwrap();
+            let fence = managed_at(&data);
+            let job_a = Uuid::now_v7();
+            let command_a = Uuid::now_v7();
+            write_pending_attempt(&data, job_a, 1, command_a, 1);
+            let round_one = test_identity(1);
+            let binding_one = test_binding(0x21);
+            let first = fence.begin_with_binding(&round_one, &binding_one).unwrap();
+            assert_eq!(first.pending_jobs.len(), 1, "site {site:?}");
+
+            let job_b = Uuid::now_v7();
+            let command_b = Uuid::now_v7();
+            write_pending_attempt(&data, job_b, 1, command_b, 2);
+            let round_two = test_identity(2);
+            let binding_two = test_binding(0x22);
+            let before = fs::read(fence.path()).unwrap();
+
+            arm_capture_io_fault(site);
+            let error = fence
+                .begin_with_binding(&round_two, &binding_two)
+                .unwrap_err();
+            assert!(
+                matches!(&error, FenceError::Io(_)),
+                "site {site:?} must fail with Io, got {error:?}"
+            );
+            clear_capture_io_fault();
+            assert_eq!(fs::read(fence.path()).unwrap(), before, "site {site:?}");
+
+            let reopened = managed_at(&data);
+            let status = reopened.status();
+            assert_eq!(status.state, FenceState::Closed, "site {site:?}");
+            assert_eq!(status.last_round, 1, "site {site:?}");
+            assert_eq!(status.binding.as_ref(), Some(&binding_one), "site {site:?}");
+            assert_eq!(status.drain, DrainState::Pending, "site {site:?}");
+            assert!(
+                status.pending_jobs.iter().any(|attempt| {
+                    attempt.job_id == job_a
+                        && attempt.attempt == 1
+                        && attempt.command_id == command_a
+                        && attempt.dispatch_attempt == 1
+                }),
+                "site {site:?} original evidence must survive: {:?}",
+                status.pending_jobs
+            );
+            assert!(
+                status
+                    .pending_jobs
+                    .iter()
+                    .all(|attempt| attempt.job_id != job_b),
+                "site {site:?} failed round must not authorize new job: {:?}",
+                status.pending_jobs
+            );
+            let proof_two = canterlot_proto::job_quiet::release_proof(&[0x22; 32]);
+            assert!(
+                reopened
+                    .release_bound(
+                        &release(&reopened, round_two.clone()),
+                        &binding_two,
+                        &proof_two
+                    )
+                    .is_err(),
+                "site {site:?} failed round must not be releasable"
+            );
+
+            let retried = reopened
+                .begin_with_binding(&round_two, &binding_two)
+                .unwrap();
+            assert_eq!(retried.state, FenceState::Closed, "site {site:?}");
+            assert_eq!(retried.last_round, 2, "site {site:?}");
+            assert_eq!(
+                retried.binding.as_ref(),
+                Some(&binding_two),
+                "site {site:?}"
+            );
+            assert_eq!(retried.drain, DrainState::Pending, "site {site:?}");
+            assert!(
+                retried
+                    .pending_jobs
+                    .iter()
+                    .any(|attempt| { attempt.job_id == job_a && attempt.command_id == command_a }),
+                "site {site:?} original job must remain captured: {:?}",
+                retried.pending_jobs
+            );
+            assert!(
+                retried.pending_jobs.iter().any(|attempt| {
+                    attempt.job_id == job_b
+                        && attempt.attempt == 1
+                        && attempt.command_id == command_b
+                        && attempt.dispatch_attempt == 2
+                }),
+                "site {site:?} independent pending job must be captured on retry: {:?}",
+                retried.pending_jobs
+            );
+        }
+        clear_capture_io_fault();
     }
 }
