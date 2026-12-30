@@ -1489,11 +1489,27 @@ async fn project(
                         .await?;
                 }
                 if !is_runner {
+                    let mut payload = json!({"machine_id":id,"availability":new});
+                    if invalidated {
+                        payload["metrics_invalidated"] = json!(true);
+                    } else if new == "unavailable" {
+                        // Без поля клиент считает прежний замер устаревшим. Исключение —
+                        // замер нового сеанса, уже принятый после отложенного обрыва.
+                        let survived: bool = sqlx::query_scalar(
+                            "select exists(select 1 from machine_metrics where machine_id=$1 and not invalidated)",
+                        )
+                        .bind(id)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                        if survived {
+                            payload["metrics_invalidated"] = json!(false);
+                        }
+                    }
                     emit(
                         &mut *conn,
                         owner,
                         "machine_availability_changed",
-                        json!({"machine_id":id,"availability":new,"metrics_invalidated":invalidated}),
+                        payload,
                         correlation_id,
                     )
                     .await?;

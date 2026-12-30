@@ -295,6 +295,86 @@ async fn projection_uses_actual_negotiated_capabilities_including_empty() {
 }
 
 #[tokio::test]
+async fn availability_payload_tracks_only_the_sample_affected_by_a_disconnect() {
+    let pool = canterlot_hub::testkit::db().await;
+    use canterlot_hub::{session::Registry, snapshot};
+    use serde_json::json;
+
+    async fn project(pool: &PgPool, registry: &Registry) -> Vec<Value> {
+        let correlation = Uuid::now_v7();
+        machine_info::project_availability(pool, registry, correlation)
+            .await
+            .unwrap();
+        sqlx::query_scalar("select payload from events where kind='machine_availability_changed' and correlation_id=$1 order by scope_seq")
+            .bind(correlation).fetch_all(pool).await.unwrap()
+    }
+    async fn snapshot_stale(pool: &PgPool, owner: Uuid) -> bool {
+        let snapshot = snapshot::machines(pool, owner).await.unwrap();
+        stale(&serde_json::to_value(&snapshot.data.items[0]).unwrap())
+    }
+
+    let seed = testkit::seed(&pool).await;
+    let id = seed.machine_id;
+    let registry = Registry::new(Default::default());
+    let control = registry.connect_for_tests(id, &[]);
+    assert_eq!(
+        project(&pool, &registry).await,
+        [json!({"machine_id":id,"availability":"degraded"})]
+    );
+    drop(control);
+    assert_eq!(
+        project(&pool, &registry).await,
+        [json!({"machine_id":id,"availability":"unavailable"})]
+    );
+
+    let connect = || registry.connect_for_tests_with_credential(id, &[], seed.credential_digest());
+    let first = connect();
+    assert_eq!(
+        project(&pool, &registry).await,
+        [json!({"machine_id":id,"availability":"available"})]
+    );
+    sample(&pool, &seed, 123).await;
+    assert!(!snapshot_stale(&pool, seed.owner_id).await);
+
+    // Между проходами машина успела вернуться, но замер остался от старого сеанса.
+    drop(first);
+    let second = connect();
+    assert_eq!(
+        project(&pool, &registry).await,
+        [json!({"machine_id":id,"availability":"available","metrics_invalidated":true})]
+    );
+    assert!(snapshot_stale(&pool, seed.owner_id).await);
+    assert!(project(&pool, &registry).await.is_empty());
+
+    // Если новый замер опередил проекцию, обрыв не должен его затереть.
+    drop(second);
+    let third = connect();
+    sample(&pool, &seed, 456).await;
+    assert!(project(&pool, &registry).await.is_empty());
+    assert!(!snapshot_stale(&pool, seed.owner_id).await);
+
+    // У нового сеанса истёк heartbeat до обработки предыдущего обрыва.
+    // Без явного false клиент пометит свежий замер устаревшим.
+    drop(third);
+    let fourth = connect();
+    sample(&pool, &seed, 789).await;
+    registry.expire_control_for_tests(id);
+    assert_eq!(
+        project(&pool, &registry).await,
+        [json!({"machine_id":id,"availability":"unavailable","metrics_invalidated":false})]
+    );
+    assert!(!snapshot_stale(&pool, seed.owner_id).await);
+
+    // Обрыв самого нового сеанса всё-таки отменяет этот замер.
+    drop(fourth);
+    assert_eq!(
+        project(&pool, &registry).await,
+        [json!({"machine_id":id,"availability":"unavailable","metrics_invalidated":true})]
+    );
+    assert!(snapshot_stale(&pool, seed.owner_id).await);
+}
+
+#[tokio::test]
 async fn reconnect_recalibrates_clock_without_refreshing_delayed_sample() {
     use canterlot_proto::worker::v1::{ControlUp, control_down, control_up};
     let pool = canterlot_hub::testkit::db().await;

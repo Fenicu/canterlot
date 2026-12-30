@@ -149,6 +149,17 @@ it('an immediate reconnect invalidates pre-disconnect metrics even at unchanged 
   store.applier.applyEvents([{ event: { kind: 'machine_availability_changed', committed_at, payload: { machine_id: id, availability: 'available', metrics_invalidated: true } } }] as never);
   expect(store.metricsStale(id)).toBe(true);
 });
+it.each([
+  { signal: {}, stale: true },
+  { signal: { metrics_invalidated: false }, stale: false }
+])('unavailable respects the legacy default and a surviving new sample: $signal', ({ signal, stale }) => {
+  const id = 'machine';
+  const committed_at = '2026-01-01T01:00:00Z';
+  const store = new MachinesStore({ api: { snapshot: vi.fn(), events: vi.fn() }, connection: {} as never, clock: { now: () => Date.parse(committed_at) } });
+  store.applier.applySnapshot({ items: [{ id, name: 'Машина', os: null, availability: 'available', warnings: [], metrics: { observed_at: committed_at }, harnesses: [] }] }, '0');
+  store.applier.applyEvents([{ event: { kind: 'machine_availability_changed', committed_at, payload: { machine_id: id, availability: 'unavailable', ...signal } } }] as never);
+  expect(store.metricsStale(id)).toBe(stale);
+});
 it('lease_event_replaces_the_queue_and_unavailability_drops_it', () => {
   const id = '00000000-0000-4000-8000-000000000001';
   const store = new MachinesStore({ api: { snapshot: vi.fn(), events: vi.fn() }, connection: {} as never, clock: { now: () => 0 } });
