@@ -723,6 +723,9 @@ async fn serve(
             "no tls_ca configured: join codes are unavailable"
         );
     }
+    let transport_layout =
+        canterlot_hub::maintenance_transport::TransportLayout::from_hub_config(&config)
+            .map_err(|error| error.code().to_owned())?;
     let mut sigterm = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
         .map_err(|_| "signal_error".to_owned())?;
     let HubConfig {
@@ -890,6 +893,15 @@ async fn serve(
     // До фоновых задач и отметки о старте: занятый порт и негодный TLS — отказ запуска.
     let grpc_bound =
         grpc::bind(state, grpc_listen, &cert, &key).map_err(|_| "grpc_server_error".to_owned())?;
+    let maintenance_transport = match transport_layout {
+        Some(layout) => Some(
+            layout
+                .bind_server(pool.clone(), registry.clone(), installation)
+                .await
+                .map_err(|error| error.code().to_owned())?,
+        ),
+        None => None,
+    };
     let background = Background::start(BackgroundDeps {
         pool: pool.clone(),
         registry: registry.clone(),
@@ -929,7 +941,20 @@ async fn serve(
         shutdown_registry.begin_shutdown();
         trigger.cancel();
     });
-    // Любой из серверов, завершившись, останавливает второй.
+    // Любой из серверов, завершившись, останавливает остальные.
+    let transport_root = root.clone();
+    let transport_registry = registry.clone();
+    let transport_serving = async move {
+        let Some(server) = maintenance_transport else {
+            return Ok(());
+        };
+        let result = server.serve(transport_root.clone().cancelled_owned()).await;
+        if result.is_err() {
+            transport_registry.begin_shutdown();
+            transport_root.cancel();
+        }
+        result.map_err(|error| error.code().to_owned())
+    };
     let grpc_root = root.clone();
     let grpc_stop = registry.clone();
     let grpc_serving = async {
@@ -993,11 +1018,13 @@ async fn serve(
             .map_err(|error| format!("started_file_error: {error}"))?;
         tracing::info!(kind = "start_recorded", schema, "successful start recorded");
     }
-    let (grpc_result, http_result) = tokio::join!(grpc_serving, http_serving);
+    let (transport_result, grpc_result, http_result) =
+        tokio::join!(transport_serving, grpc_serving, http_serving);
     background
         .stop()
         .await
         .map_err(|failed| failed.0.to_owned())?;
+    transport_result?;
     http_result?;
     grpc_result
 }
