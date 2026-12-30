@@ -1540,6 +1540,10 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
     if (route.request().method() !== 'GET') return route.fallback();
     const url = new URL(route.request().url());
     const machineId = url.pathname.split('/')[4] ?? '';
+    const rawLimit = Number(url.searchParams.get('limit') ?? 20);
+    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.trunc(rawLimit))) : 20;
+    const cursor = url.searchParams.get('cursor');
+    api.diagnosticsCalls.push({ machine: machineId, limit, cursor });
     if (api.diagnosticsFailure) {
       return route.fulfill({
         status: 500,
@@ -1547,9 +1551,6 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
         json: errorBody(api.diagnosticsFailure, api.diagnosticsFailure)
       });
     }
-    const rawLimit = Number(url.searchParams.get('limit') ?? 20);
-    const limit = Number.isFinite(rawLimit) ? Math.max(1, Math.min(50, Math.trunc(rawLimit))) : 20;
-    const cursor = url.searchParams.get('cursor');
     const offset = cursor && /^fake-(\d+)$/.test(cursor) ? Number(cursor.slice(5)) : 0;
     const view = api.diagnosticsFor(machineId);
     const items = view.chronology.items.slice(offset, offset + limit);

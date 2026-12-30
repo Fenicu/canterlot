@@ -76,6 +76,7 @@ export interface DiagnosticsJournals {
 export interface DiagnosticsMetrics {
 	state: string;
 	source: string;
+	stale_after_ms: number;
 	observed_at: string | null;
 	received_at: string | null;
 	observed_age_ms: number | null;
@@ -439,6 +440,39 @@ export function livePresenceLabel(value: string): string {
 		default:
 			return 'неизвестно';
 	}
+}
+
+export interface MetricsLiveState {
+	state: string;
+	stale: boolean;
+	observedAgeMs: number | null;
+	receivedAgeMs: number | null;
+}
+
+/** Живое состояние метрик на открытом экране: порог с сервера и новые события карточки. */
+export function metricsLive(
+	metrics: Pick<
+		DiagnosticsMetrics,
+		'state' | 'observed_at' | 'received_at' | 'observed_age_ms' | 'received_age_ms' | 'invalidated' | 'stale' | 'stale_after_ms'
+	>,
+	generatedAt: string,
+	now: number,
+	storeInvalidated = false
+): MetricsLiveState {
+	const observedAgeMs = liveAge(metrics.observed_age_ms, generatedAt, now);
+	const receivedAgeMs = liveAge(metrics.received_age_ms, generatedAt, now);
+	let state = metrics.state;
+	if (storeInvalidated || metrics.invalidated) {
+		state = 'invalidated';
+	} else if (metrics.state === 'missing') {
+		state = 'missing';
+	} else if (metrics.observed_at === null || metrics.observed_age_ms === null || observedAgeMs === null) {
+		state = 'unknown_time';
+	} else {
+		const threshold = Number.isFinite(metrics.stale_after_ms) ? Math.max(0, metrics.stale_after_ms) : 90_000;
+		state = observedAgeMs >= threshold ? 'stale' : 'fresh';
+	}
+	return { state, stale: state !== 'fresh', observedAgeMs, receivedAgeMs };
 }
 
 export function ageLabel(ms: number | null | undefined): string {

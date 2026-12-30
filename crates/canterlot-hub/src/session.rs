@@ -926,7 +926,10 @@ impl Registry {
     pub fn diagnostics_evidence(&self, machine_id: Uuid) -> Option<DiagnosticsEvidence> {
         let entries = self.entries.lock().expect("session registry lock");
         let entry = entries.get(&machine_id)?;
-        if entry.revoked.load(Ordering::Acquire) || entry.cancel.is_cancelled() {
+        if entry.revoked.load(Ordering::Acquire)
+            || entry.cancel.is_cancelled()
+            || entry.info.last_heartbeat.elapsed() >= self.timers.unavailable_after
+        {
             return None;
         }
         Some(DiagnosticsEvidence {

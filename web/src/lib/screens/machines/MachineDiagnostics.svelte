@@ -1,6 +1,7 @@
 <script lang="ts">
 	import Button from '#lib/ui/Button.svelte';
 	import { fmt } from '#lib/format/ru.js';
+	import type { MachineRecord } from '#lib/stores/machines.svelte.js';
 	import {
 		ageLabel,
 		availabilityLabel,
@@ -16,20 +17,44 @@
 		liveAge,
 		livePresenceLabel,
 		loadMachineDiagnostics,
+		metricsLive,
 		metricsStateLabel,
 		sourceLabel,
 		type MachineDiagnosticsView
 	} from './diagnostics.js';
 
-	let { machineId, now }: { machineId: string; now: number } = $props();
+	let { machine, now }: { machine: MachineRecord; now: number } = $props();
 	let view = $state<MachineDiagnosticsView | null>(null);
 	let loading = $state(false);
 	let loadingMore = $state(false);
 	let error = $state('');
+	let moreError = $state('');
+	let loadedSignature = $state('');
+	let activeMachineId = '';
+	let requestedSignature = '';
 	let requestVersion = 0;
 	let controller: AbortController | null = null;
 
-	async function load(reset: boolean) {
+	function machineSignature(record: MachineRecord): string {
+		return [
+			record.id,
+			record.availability,
+			record.availability_since ?? '',
+			record.warnings.includes('metrics_stale') ? 'metrics_stale' : '',
+			record.metrics?.observed_at ?? '',
+			record.metrics?.received_at ?? ''
+		].join('|');
+	}
+
+	const currentSignature = $derived(machineSignature(machine));
+	const snapshotOutdated = $derived(Boolean(view && loadedSignature && loadedSignature !== currentSignature));
+	const snapshotStale = $derived(Boolean(view && (error || snapshotOutdated)));
+	const storeInvalidated = $derived(machine.warnings.includes('metrics_stale'));
+	const metrics = $derived(view ? metricsLive(view.metrics, view.generated_at, now, storeInvalidated) : null);
+	const heartbeatAge = $derived(view ? liveAge(view.heartbeat.age_ms, view.generated_at, now) : null);
+	const liveState = $derived(view && !snapshotStale ? view.connection.live_presence : 'unknown');
+
+	async function load(reset: boolean, signature: string, machineId: string) {
 		requestVersion += 1;
 		const version = requestVersion;
 		controller?.abort();
@@ -40,6 +65,7 @@
 			error = '';
 		} else {
 			loadingMore = true;
+			moreError = '';
 		}
 		try {
 			const cursor = reset ? undefined : (view?.chronology.next_cursor ?? undefined);
@@ -47,6 +73,7 @@
 			if (version !== requestVersion) return;
 			if (reset || !view) {
 				view = page;
+				if (reset) loadedSignature = signature;
 			} else {
 				view = {
 					...page,
@@ -58,9 +85,8 @@
 			}
 		} catch {
 			if (version !== requestVersion) return;
-			error = reset
-				? 'Не удалось загрузить диагностику. Повторите при восстановлении связи'
-				: 'Не удалось загрузить продолжение. Повторите.';
+			if (reset) error = 'Не удалось загрузить диагностику. Повторите при восстановлении связи';
+			else moreError = 'Не удалось загрузить продолжение. Повторите.';
 		} finally {
 			if (version === requestVersion) {
 				loading = false;
@@ -69,9 +95,13 @@
 		}
 	}
 
+	function refresh() {
+		void load(true, machineSignature(machine), machine.id);
+	}
+
 	function loadMore() {
 		if (loadingMore || !view?.chronology.next_cursor) return;
-		void load(false);
+		void load(false, machineSignature(machine), machine.id);
 	}
 
 	function when(value: string | null): string {
@@ -81,10 +111,20 @@
 	}
 
 	$effect(() => {
-		void machineId;
-		view = null;
-		error = '';
-		void load(true);
+		const id = machine.id;
+		const signature = machineSignature(machine);
+		if (id !== activeMachineId) {
+			activeMachineId = id;
+			requestedSignature = '';
+			view = null;
+			error = '';
+			moreError = '';
+			loadedSignature = '';
+		}
+		if (signature !== requestedSignature) {
+			requestedSignature = signature;
+			void load(true, signature, id);
+		}
 		return () => controller?.abort();
 	});
 </script>
@@ -95,21 +135,29 @@
 		{#if loading}
 			<Button disabled reason="Загружаю диагностику…">Обновить</Button>
 		{:else}
-			<Button onclick={() => void load(true)}>Обновить</Button>
+			<Button onclick={refresh}>Обновить</Button>
 		{/if}
 	</div>
 	{#if loading && !view}
 		<p class="note">Загружаю диагностику…</p>
 	{:else if !view && error}
 		<p class="error" role="alert">{error}</p>
-		<Button onclick={() => void load(true)}>Повторить</Button>
+		<Button onclick={refresh}>Повторить</Button>
 	{:else if view}
 		{#if error}
 			<p class="error" role="alert">{error}</p>
-			<Button onclick={() => void load(true)}>Повторить</Button>
+			<Button onclick={refresh}>Повторить</Button>
 		{/if}
+		<p class="meta" data-diagnostics-snapshot data-snapshot-at={view.generated_at}>Снимок на {when(view.generated_at)} (серверное время) · источник: сохранённые данные хаба</p>
 		<div class="facts" data-diagnostics-summary>
-			<p>Состояние: {availabilityLabel(view.connection.availability)} · живое соединение: {livePresenceLabel(view.connection.live_presence)}</p>
+			<p data-diagnostics-connection-state data-live-state={liveState}>
+				{#if snapshotStale}
+					Сейчас состояние неизвестно: {error ? 'обновление не удалось' : 'карточка машины получила новые данные'}. На момент снимка: {livePresenceLabel(view.connection.live_presence)} · {availabilityLabel(view.connection.availability)}.
+				{:else}
+					Соединение на момент снимка: {livePresenceLabel(view.connection.live_presence)} · доступность: {availabilityLabel(view.connection.availability)}.
+				{/if}
+			</p>
+			<p>Карточка машины сейчас: {availabilityLabel(machine.availability)}</p>
 			<p>Версия хаба {view.versions.hub} · версия воркера {view.versions.worker.value ?? 'неизвестно'} ({view.versions.worker.source === 'none' ? 'нет отчёта' : 'отчёт воркера'})</p>
 			<p data-diagnostics-capabilities>Возможности: {capabilityText(view.capabilities)}</p>
 			{#if view.versions.components.length}
@@ -119,8 +167,10 @@
 					{/each}
 				</ul>
 			{/if}
-			<p data-diagnostics-heartbeat>{view.heartbeat.age_ms === null ? 'Неизвестно: сигнал не наблюдался' : `Последний сигнал: ${ageLabel(liveAge(view.heartbeat.age_ms, view.generated_at, now))}`}</p>
-			<p data-diagnostics-metrics>Метрики: {metricsStateLabel(view.metrics.state)} · наблюдение {ageLabel(liveAge(view.metrics.observed_age_ms, view.generated_at, now))} · получение {ageLabel(liveAge(view.metrics.received_age_ms, view.generated_at, now))}</p>
+			<p data-diagnostics-heartbeat>{view.heartbeat.age_ms === null || heartbeatAge === null ? 'Неизвестно: сигнал не наблюдался' : `${snapshotStale ? 'На момент снимка' : 'Последний сигнал'}: ${ageLabel(heartbeatAge)}`}</p>
+			{#if metrics}
+				<p data-diagnostics-metrics data-metrics-state={metrics.state}>{snapshotStale ? 'По снимку. ' : ''}Метрики: {metricsStateLabel(metrics.state)} · наблюдение {ageLabel(metrics.observedAgeMs)} · получение {ageLabel(metrics.receivedAgeMs)}</p>
+			{/if}
 		</div>
 
 		<h4>Связь и журналы</h4>
@@ -161,6 +211,10 @@
 				</li>
 			{/each}
 		</ol>
+		{#if moreError}
+			<p class="error" role="alert">{moreError}</p>
+			<Button onclick={loadMore}>Повторить</Button>
+		{/if}
 		{#if view.chronology.next_cursor}
 			{#if loadingMore}
 				<Button disabled reason="Загружаю продолжение…">Показать ещё</Button>

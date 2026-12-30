@@ -273,6 +273,7 @@ export class FakeHubApi {
 	readonly diagnostics = new Map<string, MachineDiagnosticsView>();
 	/** Если задано, GET диагностики отвечает отказом с этим кодом (сырой текст не проверяется UI). */
 	diagnosticsFailure: string | null = null;
+	readonly diagnosticsCalls: { machine: string; limit: number; cursor: string | null }[] = [];
 	/** Последнее состояние входа OpenCode на машину: как `LoginView` из хаба. */
 	readonly logins = new Map<string, components['schemas']['LoginView']>();
 	/** Запросы входа: метод и переключатель продолжения, как их прислал экран. */
@@ -3240,6 +3241,7 @@ export class FakeHubApi {
 			metrics: {
 				state: 'missing',
 				source: 'hub_database',
+				stale_after_ms: 90_000,
 				observed_at: null,
 				received_at: null,
 				observed_age_ms: null,
