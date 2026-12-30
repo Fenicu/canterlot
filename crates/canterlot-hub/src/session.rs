@@ -2298,22 +2298,48 @@ impl Registry {
         }
     }
 
-    pub(crate) fn quiet_proof_matches(
+    /// Одна синхронная проверка всех участников под общим замком реестра:
+    /// текущее соединение, возможность, поколения и (для тишины) сохранённое
+    /// доказательство ещё живы. Возвращает первую машину, не прошедшую проверку.
+    pub(crate) fn quiet_members_current(
         &self,
-        machine_id: Uuid,
-        reply: &canterlot_proto::worker::v1::JobQuietReply,
-    ) -> bool {
+        checks: &[crate::maintenance_quiet::QuietMemberCheck],
+        require_proof: bool,
+    ) -> Option<Uuid> {
         use crate::maintenance_quiet::CAPABILITY;
         let entries = self.entries.lock().expect("session registry lock");
-        let Some(entry) = entries.get(&machine_id) else {
-            return false;
-        };
-        !entry.revoked.load(Ordering::Acquire)
-            && !entry.cancel.is_cancelled()
-            && entry.info.last_heartbeat.elapsed() < self.timers.unavailable_after
-            && entry.capabilities.iter().any(|cap| cap == CAPABILITY)
-            && entry.info.connection_id.to_string() == reply.connection_id
-            && entry.quiet.proof_matches(reply)
+        for check in checks {
+            let Some(entry) = entries.get(&check.machine_id) else {
+                return Some(check.machine_id);
+            };
+            if entry.revoked.load(Ordering::Acquire)
+                || entry.cancel.is_cancelled()
+                || entry.info.last_heartbeat.elapsed() >= self.timers.unavailable_after
+                || entry.info.connection_id != check.connection_id
+                || !entry.capabilities.iter().any(|cap| cap == CAPABILITY)
+            {
+                return Some(check.machine_id);
+            }
+            let Ok(peer) = entry.quiet.peer(entry.info.connection_id) else {
+                return Some(check.machine_id);
+            };
+            if peer.connection_id != check.connection_id
+                || peer.journal_id != check.journal_id
+                || peer.process_generation != check.process_generation
+                || peer.lease_generation != check.lease_generation
+            {
+                return Some(check.machine_id);
+            }
+            if require_proof
+                && !check
+                    .reply
+                    .as_ref()
+                    .is_some_and(|reply| entry.quiet.proof_matches(reply))
+            {
+                return Some(check.machine_id);
+            }
+        }
+        None
     }
 
     pub fn observe_clock(

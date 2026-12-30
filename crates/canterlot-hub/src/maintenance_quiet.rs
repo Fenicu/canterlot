@@ -52,6 +52,16 @@ pub(crate) struct QuietPeer {
     pub lease_generation: String,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct QuietMemberCheck {
+    pub machine_id: Uuid,
+    pub connection_id: Uuid,
+    pub process_generation: String,
+    pub lease_generation: String,
+    pub journal_id: Uuid,
+    pub reply: Option<JobQuietReply>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum QuietPeerError {
     NoSession,
@@ -128,6 +138,13 @@ impl QuietSessionState {
         {
             self.pending = None;
         }
+        if self
+            .proof
+            .as_ref()
+            .is_some_and(|proof| proof.request_id == request_id)
+        {
+            self.proof = None;
+        }
     }
 
     pub(crate) fn receive_reply(&mut self, reply: &JobQuietReply) -> bool {
@@ -148,6 +165,7 @@ impl QuietSessionState {
             && request.connection_id == reply.connection_id
             && request.process_generation == reply.process_generation
             && request.lease_generation == reply.lease_generation
+            && request.scope_digest == reply.scope_digest
             && self.connection_id == Some(reply.connection_id.parse().unwrap_or_default());
         if !binding_matches {
             self.proof = None;
@@ -159,12 +177,13 @@ impl QuietSessionState {
             let _ = pending.waiter.send(Ok(reply.clone()));
             return true;
         }
-        if quiet_reply_is_ready(reply) {
+        let ready = quiet_reply_is_ready(reply);
+        let delivered = pending.waiter.send(Ok(reply.clone())).is_ok();
+        if ready && delivered {
             self.proof = Some(reply.clone());
         } else {
             self.proof = None;
         }
-        let _ = pending.waiter.send(Ok(reply.clone()));
         true
     }
 
@@ -248,6 +267,15 @@ pub enum QuietBlocker {
     JournalStopped {
         machine_id: Uuid,
     },
+    JournalInvalid {
+        machine_id: Uuid,
+    },
+    JournalNotCurrent {
+        machine_id: Uuid,
+    },
+    EvidenceChanged {
+        machine_id: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -262,6 +290,7 @@ pub struct VerifiedQuietMember {
 #[derive(Clone, Debug, PartialEq)]
 pub struct VerifiedQuiet {
     owner: MaintenanceOwner,
+    restore_generation: Uuid,
     scope_digest: Vec<u8>,
     members: Vec<VerifiedQuietMember>,
 }
@@ -279,6 +308,31 @@ pub struct QuietRelease {
     pub blockers: Vec<QuietBlocker>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct QuietExpectation {
+    machine_id: Uuid,
+    connection_id: Uuid,
+    process_generation: String,
+    lease_generation: String,
+    journal_id: Uuid,
+    reply: JobQuietReply,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct QuietBoundary {
+    owner: MaintenanceOwner,
+    restore_generation: Uuid,
+    scope_digest: Vec<u8>,
+    members: Vec<(Uuid, i64)>,
+    expectations: Vec<QuietExpectation>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BoundaryPurpose {
+    HeldQuiet,
+    Release,
+}
+
 fn owner_matches(view: &maintenance::MaintenanceView, owner: &MaintenanceOwner) -> bool {
     view.owner.installation_id == owner.installation_id
         && view.owner.operation_id == owner.operation_id
@@ -288,15 +342,13 @@ fn owner_matches(view: &maintenance::MaintenanceView, owner: &MaintenanceOwner) 
         && view.owner.carrier_id == owner.carrier_id
 }
 
-async fn load_view(
-    pool: &PgPool,
-    owner: &MaintenanceOwner,
-) -> Result<Option<(maintenance::MaintenanceView, Vec<QuietBlocker>)>, MaintenanceError> {
-    let Some(view) = maintenance::inspect(pool).await? else {
-        return Ok(None);
-    };
+fn boundary_view_blockers(
+    view: &maintenance::MaintenanceView,
+    boundary: &QuietBoundary,
+    purpose: BoundaryPurpose,
+) -> Vec<QuietBlocker> {
     let mut blockers = Vec::new();
-    if !owner_matches(&view, owner) {
+    if !owner_matches(view, &boundary.owner) {
         blockers.push(QuietBlocker::ScopeChanged {
             reason: "owner_mismatch".into(),
         });
@@ -309,59 +361,23 @@ async fn load_view(
                 .unwrap_or_else(|| "membership_changed".into()),
         });
     }
-    Ok(Some((view, blockers)))
-}
-
-async fn journal_state(
-    pool: &PgPool,
-    machine_id: Uuid,
-    journal_id: Uuid,
-) -> Result<(Option<u64>, bool), sqlx::Error> {
-    let committed: Option<i64> = sqlx::query_scalar(
-        "select committed_seq from journal_cursors where machine_id=$1 and journal_id=$2",
-    )
-    .bind(machine_id)
-    .bind(journal_id)
-    .fetch_optional(pool)
-    .await?;
-    let stopped: bool = sqlx::query_scalar(
-        "select exists(select 1 from journal_stops where machine_id=$1 and journal_id=$2)",
-    )
-    .bind(machine_id)
-    .bind(journal_id)
-    .fetch_one(pool)
-    .await?;
-    Ok((
-        committed.and_then(|value| u64::try_from(value).ok()),
-        stopped,
-    ))
-}
-
-async fn probe(
-    pool: &PgPool,
-    registry: &Registry,
-    owner: &MaintenanceOwner,
-    action: JobQuietAction,
-) -> Result<QuietReadiness, MaintenanceError> {
-    let Some((view, mut blockers)) = load_view(pool, owner).await? else {
-        return Ok(QuietReadiness {
-            ready: false,
-            blockers: vec![QuietBlocker::NoActiveFence],
-            token: None,
+    if view.restore_generation != boundary.restore_generation {
+        blockers.push(QuietBlocker::ScopeChanged {
+            reason: "restore_generation_changed".into(),
         });
-    };
-    if view.handoff == HandoffState::Unknown {
-        blockers.push(QuietBlocker::HandoffUnknown);
     }
-    match action {
-        JobQuietAction::Release => {
-            if view.state != MaintenanceState::Aborted {
-                blockers.push(QuietBlocker::NotAborted);
-            }
-        }
-        _ => {
+    if view.scope_digest != boundary.scope_digest {
+        blockers.push(QuietBlocker::ScopeChanged {
+            reason: "scope_digest_changed".into(),
+        });
+    }
+    match purpose {
+        BoundaryPurpose::HeldQuiet => {
             if view.state != MaintenanceState::Held {
                 blockers.push(QuietBlocker::FenceNotHeld);
+            }
+            if view.handoff != HandoffState::None {
+                blockers.push(QuietBlocker::HandoffUnknown);
             }
             if view.unresolved_attempts > 0 {
                 blockers.push(QuietBlocker::UnresolvedAttempts {
@@ -374,7 +390,293 @@ async fn probe(
                 });
             }
         }
+        BoundaryPurpose::Release => {
+            if view.handoff != HandoffState::None {
+                blockers.push(QuietBlocker::HandoffUnknown);
+            }
+            if view.state != MaintenanceState::Aborted {
+                blockers.push(QuietBlocker::NotAborted);
+            }
+        }
     }
+    let mut members = view.members.clone();
+    members.sort_by_key(|member| member.machine_id);
+    let expected: Vec<(Uuid, i64)> = members
+        .iter()
+        .map(|member| (member.machine_id, member.admission_generation))
+        .collect();
+    if expected != boundary.members {
+        blockers.push(QuietBlocker::ScopeChanged {
+            reason: "membership_changed".into(),
+        });
+    }
+    blockers
+}
+
+fn reply_matches_boundary(
+    reply: &JobQuietReply,
+    expectation: &QuietExpectation,
+    boundary: &QuietBoundary,
+) -> bool {
+    let scope_hex = job_quiet::scope_digest_hex(&boundary.scope_digest);
+    let admission_generation = boundary
+        .members
+        .iter()
+        .find(|(machine_id, _)| *machine_id == expectation.machine_id)
+        .map(|(_, generation)| *generation);
+    admission_generation == Some(reply.admission_generation)
+        && reply.installation_id == boundary.owner.installation_id.to_string()
+        && reply.machine_id == expectation.machine_id.to_string()
+        && reply.restore_generation == boundary.restore_generation.to_string()
+        && reply.operation_id == boundary.owner.operation_id.to_string()
+        && reply.round == u64::try_from(boundary.owner.round).unwrap_or(0)
+        && reply.scope_digest == scope_hex
+        && reply.connection_id == expectation.connection_id.to_string()
+        && reply.process_generation == expectation.process_generation
+        && reply.lease_generation == expectation.lease_generation
+        && reply.cj_journal_id == expectation.journal_id.to_string()
+}
+
+async fn journal_boundary(
+    pool: &PgPool,
+    machine_id: Uuid,
+    journal_id: Uuid,
+    expected_seq: u64,
+) -> Result<Option<QuietBlocker>, sqlx::Error> {
+    let current_journal: Option<Uuid> =
+        sqlx::query_scalar("select cj_journal_id from machines where id=$1")
+            .bind(machine_id)
+            .fetch_one(pool)
+            .await?;
+    if current_journal != Some(journal_id) {
+        return Ok(Some(QuietBlocker::JournalNotCurrent { machine_id }));
+    }
+    let stopped: bool = sqlx::query_scalar(
+        "select exists(select 1 from journal_stops where machine_id=$1 and journal_id=$2)",
+    )
+    .bind(machine_id)
+    .bind(journal_id)
+    .fetch_one(pool)
+    .await?;
+    if stopped {
+        return Ok(Some(QuietBlocker::JournalStopped { machine_id }));
+    }
+    let row: Option<(String, i64, bool, bool)> = sqlx::query_as(
+        "select kind, committed_seq, discarded, closed
+           from journal_cursors
+          where machine_id=$1 and journal_id=$2",
+    )
+    .bind(machine_id)
+    .bind(journal_id)
+    .fetch_optional(pool)
+    .await?;
+    let committed = match row {
+        Some((kind, seq, discarded, closed)) => {
+            if kind != "cj" || discarded || closed || seq < 0 {
+                return Ok(Some(QuietBlocker::JournalInvalid { machine_id }));
+            }
+            let Ok(seq) = u64::try_from(seq) else {
+                return Ok(Some(QuietBlocker::JournalInvalid { machine_id }));
+            };
+            Some(seq)
+        }
+        None => (expected_seq == 0).then_some(0),
+    };
+    if committed != Some(expected_seq) {
+        return Ok(Some(QuietBlocker::JournalNotCommitted {
+            machine_id,
+            local: expected_seq,
+            committed,
+        }));
+    }
+    Ok(None)
+}
+
+async fn load_view(
+    pool: &PgPool,
+) -> Result<Option<maintenance::MaintenanceView>, MaintenanceError> {
+    maintenance::inspect(pool).await
+}
+
+async fn validate_boundary(
+    pool: &PgPool,
+    registry: &Registry,
+    boundary: &QuietBoundary,
+    purpose: BoundaryPurpose,
+) -> Result<Vec<QuietBlocker>, MaintenanceError> {
+    let Some(view) = maintenance::inspect(pool).await? else {
+        return Ok(vec![QuietBlocker::NoActiveFence]);
+    };
+    let mut blockers = boundary_view_blockers(&view, boundary, purpose);
+    if !blockers.is_empty() {
+        return Ok(blockers);
+    }
+    for expectation in &boundary.expectations {
+        let reply = &expectation.reply;
+        if !reply_matches_boundary(reply, expectation, boundary) {
+            blockers.push(QuietBlocker::EvidenceChanged {
+                machine_id: expectation.machine_id,
+            });
+            continue;
+        }
+        if purpose == BoundaryPurpose::HeldQuiet {
+            if reply.fence_process_generation != reply.process_generation
+                || reply.fence_lease_generation != reply.lease_generation
+            {
+                blockers.push(QuietBlocker::GenerationMismatch {
+                    machine_id: expectation.machine_id,
+                });
+                continue;
+            }
+            if reply.code != CODE_OK {
+                blockers.push(QuietBlocker::WorkerNotQuiet {
+                    machine_id: expectation.machine_id,
+                    reason: "error_code",
+                });
+                continue;
+            }
+            if reply.state != JobQuietFenceState::Closed as i32 {
+                blockers.push(QuietBlocker::WorkerNotQuiet {
+                    machine_id: expectation.machine_id,
+                    reason: "not_closed",
+                });
+                continue;
+            }
+            if reply.drain != JobQuietDrainState::Drained as i32 {
+                blockers.push(QuietBlocker::WorkerNotQuiet {
+                    machine_id: expectation.machine_id,
+                    reason: "not_drained",
+                });
+                continue;
+            }
+            if !quiet_reply_is_ready(reply) {
+                blockers.push(QuietBlocker::WorkerNotQuiet {
+                    machine_id: expectation.machine_id,
+                    reason: "pending_evidence",
+                });
+                continue;
+            }
+            if let Some(blocker) = journal_boundary(
+                pool,
+                expectation.machine_id,
+                expectation.journal_id,
+                reply.cj_last_seq,
+            )
+            .await?
+            {
+                blockers.push(blocker);
+            }
+        } else if reply.code != CODE_OK || reply.state != JobQuietFenceState::Open as i32 {
+            blockers.push(QuietBlocker::WorkerNotQuiet {
+                machine_id: expectation.machine_id,
+                reason: "not_released",
+            });
+        }
+    }
+    if !blockers.is_empty() {
+        return Ok(blockers);
+    }
+    // Повторная сверка постоянного состава/раунда/поколения после чтения журналов.
+    let Some(view) = maintenance::inspect(pool).await? else {
+        return Ok(vec![QuietBlocker::NoActiveFence]);
+    };
+    let blockers = boundary_view_blockers(&view, boundary, purpose);
+    if !blockers.is_empty() {
+        return Ok(blockers);
+    }
+    let checks: Vec<QuietMemberCheck> = boundary
+        .expectations
+        .iter()
+        .map(|expectation| QuietMemberCheck {
+            machine_id: expectation.machine_id,
+            connection_id: expectation.connection_id,
+            process_generation: expectation.process_generation.clone(),
+            lease_generation: expectation.lease_generation.clone(),
+            journal_id: expectation.journal_id,
+            reply: (purpose == BoundaryPurpose::HeldQuiet).then(|| expectation.reply.clone()),
+        })
+        .collect();
+    // Последняя проверка всех участников — один синхронный захват реестра без
+    // последующих await: обрыв, замена или новая попытка уже не проскочат.
+    if let Some(machine_id) =
+        registry.quiet_members_current(&checks, purpose == BoundaryPurpose::HeldQuiet)
+    {
+        return Ok(vec![QuietBlocker::EvidenceChanged { machine_id }]);
+    }
+    Ok(Vec::new())
+}
+
+struct ProbeGuard {
+    registry: Registry,
+    touched: Vec<(Uuid, Uuid, String)>,
+    armed: bool,
+}
+
+impl ProbeGuard {
+    fn new(registry: &Registry) -> Self {
+        Self {
+            registry: registry.clone(),
+            touched: Vec::new(),
+            armed: true,
+        }
+    }
+
+    fn track(&mut self, machine_id: Uuid, connection_id: Uuid, request_id: String) {
+        self.touched.push((machine_id, connection_id, request_id));
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+        self.touched.clear();
+    }
+}
+
+impl Drop for ProbeGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        for (machine_id, connection_id, request_id) in &self.touched {
+            self.registry
+                .cancel_quiet_request(*machine_id, *connection_id, request_id);
+        }
+    }
+}
+
+async fn probe(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+    action: JobQuietAction,
+) -> Result<QuietReadiness, MaintenanceError> {
+    let Some(view) = load_view(pool).await? else {
+        return Ok(QuietReadiness {
+            ready: false,
+            blockers: vec![QuietBlocker::NoActiveFence],
+            token: None,
+        });
+    };
+    let purpose = if action == JobQuietAction::Release {
+        BoundaryPurpose::Release
+    } else {
+        BoundaryPurpose::HeldQuiet
+    };
+    let members: Vec<(Uuid, i64)> = {
+        let mut sorted = view.members.clone();
+        sorted.sort_by_key(|member| member.machine_id);
+        sorted
+            .iter()
+            .map(|member| (member.machine_id, member.admission_generation))
+            .collect()
+    };
+    let initial_boundary = QuietBoundary {
+        owner: (*owner).clone(),
+        restore_generation: view.restore_generation,
+        scope_digest: view.scope_digest.clone(),
+        members: members.clone(),
+        expectations: Vec::new(),
+    };
+    let mut blockers = boundary_view_blockers(&view, &initial_boundary, purpose);
     if !blockers.is_empty() {
         return Ok(QuietReadiness {
             ready: false,
@@ -382,10 +684,12 @@ async fn probe(
             token: None,
         });
     }
-    let mut members = view.members.clone();
-    members.sort_by_key(|member| member.machine_id);
+    let scope_hex = job_quiet::scope_digest_hex(&view.scope_digest);
+    let mut members_sorted = view.members.clone();
+    members_sorted.sort_by_key(|member| member.machine_id);
     let mut evidence = Vec::new();
-    for member in &members {
+    let mut guard = ProbeGuard::new(registry);
+    for member in &members_sorted {
         let peer = match registry.quiet_peer(member.machine_id) {
             Ok(peer) => peer,
             Err(QuietPeerError::NoSession) => {
@@ -425,6 +729,7 @@ async fn probe(
             } else {
                 String::new()
             },
+            scope_digest: scope_hex.clone(),
         };
         let receiver = match registry.send_quiet_request(
             member.machine_id,
@@ -458,6 +763,11 @@ async fn probe(
                 continue;
             }
         };
+        guard.track(
+            member.machine_id,
+            peer.connection_id,
+            request.request_id.clone(),
+        );
         let reply = tokio::time::timeout(REPLY_TIMEOUT, receiver).await;
         let reply = match reply {
             Ok(Ok(Ok(reply))) => reply,
@@ -506,6 +816,7 @@ async fn probe(
             && reply.connection_id == request.connection_id
             && reply.process_generation == request.process_generation
             && reply.lease_generation == request.lease_generation
+            && reply.scope_digest == request.scope_digest
             && reply.cj_journal_id == peer.journal_id.to_string();
         if !binding {
             blockers.push(QuietBlocker::WorkerReplyRejected {
@@ -514,139 +825,64 @@ async fn probe(
             });
             continue;
         }
-        if action == JobQuietAction::Release {
-            let released = reply.code == CODE_OK && reply.state == JobQuietFenceState::Open as i32;
-            if !released {
-                blockers.push(QuietBlocker::WorkerNotQuiet {
-                    machine_id: member.machine_id,
-                    reason: "not_released",
-                });
-                continue;
-            }
-            evidence.push((member.machine_id, reply));
-            continue;
-        }
-        if reply.fence_process_generation != reply.process_generation
-            || reply.fence_lease_generation != reply.lease_generation
-        {
-            blockers.push(QuietBlocker::GenerationMismatch {
-                machine_id: member.machine_id,
-            });
-            continue;
-        }
-        if reply.code != CODE_OK {
-            blockers.push(QuietBlocker::WorkerNotQuiet {
-                machine_id: member.machine_id,
-                reason: "error_code",
-            });
-            continue;
-        }
-        if reply.state != JobQuietFenceState::Closed as i32 {
-            blockers.push(QuietBlocker::WorkerNotQuiet {
-                machine_id: member.machine_id,
-                reason: "not_closed",
-            });
-            continue;
-        }
-        if reply.drain != JobQuietDrainState::Drained as i32 {
-            blockers.push(QuietBlocker::WorkerNotQuiet {
-                machine_id: member.machine_id,
-                reason: "not_drained",
-            });
-            continue;
-        }
-        if !quiet_reply_is_ready(&reply) {
-            blockers.push(QuietBlocker::WorkerNotQuiet {
-                machine_id: member.machine_id,
-                reason: "pending_evidence",
-            });
-            continue;
-        }
-        let (committed, stopped) = journal_state(pool, member.machine_id, peer.journal_id).await?;
-        if stopped {
-            blockers.push(QuietBlocker::JournalStopped {
-                machine_id: member.machine_id,
-            });
-            continue;
-        }
-        let committed = committed.or((reply.cj_last_seq == 0).then_some(0));
-        if committed != Some(reply.cj_last_seq) {
-            blockers.push(QuietBlocker::JournalNotCommitted {
-                machine_id: member.machine_id,
-                local: reply.cj_last_seq,
-                committed,
-            });
-            continue;
-        }
-        evidence.push((member.machine_id, reply));
+        evidence.push(QuietExpectation {
+            machine_id: member.machine_id,
+            connection_id: peer.connection_id,
+            process_generation: peer.process_generation.clone(),
+            lease_generation: peer.lease_generation.clone(),
+            journal_id: peer.journal_id,
+            reply,
+        });
     }
-    if blockers.is_empty() {
-        let Some((after, after_blockers)) = load_view(pool, owner).await? else {
-            return Ok(QuietReadiness {
-                ready: false,
-                blockers: vec![QuietBlocker::NoActiveFence],
-                token: None,
-            });
-        };
-        if !after_blockers.is_empty() {
-            blockers.extend(after_blockers);
-        } else if action == JobQuietAction::Release {
-            if after.handoff != HandoffState::None {
-                blockers.push(QuietBlocker::HandoffUnknown);
-            } else if after.state != MaintenanceState::Aborted {
-                blockers.push(QuietBlocker::NotAborted);
-            } else if after.scope_digest != view.scope_digest {
-                blockers.push(QuietBlocker::ScopeChanged {
-                    reason: "changed_during_probe".into(),
-                });
-            }
-        } else if after.state != MaintenanceState::Held
-            || after.handoff != HandoffState::None
-            || after.unresolved_attempts > 0
-            || after.pending_undelivered_starts > 0
-            || after.scope_digest != view.scope_digest
-        {
-            blockers.push(QuietBlocker::ScopeChanged {
-                reason: "changed_during_probe".into(),
-            });
-        }
-    }
-    if action == JobQuietAction::Release {
+    if !blockers.is_empty() {
         return Ok(QuietReadiness {
-            ready: blockers.is_empty(),
+            ready: false,
             blockers,
             token: None,
         });
     }
-    if blockers.is_empty() && evidence.len() == members.len() {
-        let verified_members = members
-            .iter()
-            .map(|member| {
-                let (_, reply) = evidence
-                    .iter()
-                    .find(|(machine, _)| *machine == member.machine_id)
-                    .expect("member evidence");
-                VerifiedQuietMember {
-                    machine_id: member.machine_id,
-                    admission_generation: member.admission_generation,
-                    reply: reply.clone(),
-                }
-            })
-            .collect();
+    let boundary = QuietBoundary {
+        owner: (*owner).clone(),
+        restore_generation: view.restore_generation,
+        scope_digest: view.scope_digest.clone(),
+        members,
+        expectations: evidence,
+    };
+    blockers = validate_boundary(pool, registry, &boundary, purpose).await?;
+    if !blockers.is_empty() {
+        return Ok(QuietReadiness {
+            ready: false,
+            blockers,
+            token: None,
+        });
+    }
+    if action == JobQuietAction::Release {
+        guard.disarm();
         return Ok(QuietReadiness {
             ready: true,
             blockers: Vec::new(),
-            token: Some(VerifiedQuiet {
-                owner: (*owner).clone(),
-                scope_digest: view.scope_digest,
-                members: verified_members,
-            }),
+            token: None,
         });
     }
+    let token = VerifiedQuiet {
+        owner: (*owner).clone(),
+        restore_generation: view.restore_generation,
+        scope_digest: view.scope_digest,
+        members: boundary
+            .expectations
+            .iter()
+            .map(|expectation| VerifiedQuietMember {
+                machine_id: expectation.machine_id,
+                admission_generation: expectation.reply.admission_generation,
+                reply: expectation.reply.clone(),
+            })
+            .collect(),
+    };
+    guard.disarm();
     Ok(QuietReadiness {
-        ready: false,
-        blockers,
-        token: None,
+        ready: true,
+        blockers: Vec::new(),
+        token: Some(token),
     })
 }
 
@@ -689,39 +925,31 @@ pub async fn verify_quiet_token(
     registry: &Registry,
     token: &VerifiedQuiet,
 ) -> Result<bool, MaintenanceError> {
-    let Some(view) = maintenance::inspect(pool).await? else {
-        return Ok(false);
+    let members = {
+        let mut members = token.members.clone();
+        members.sort_by_key(|member| member.machine_id);
+        members
     };
-    if !owner_matches(&view, &token.owner)
-        || view.state != MaintenanceState::Held
-        || view.handoff != HandoffState::None
-        || view.scope_changed
-        || view.unresolved_attempts > 0
-        || view.pending_undelivered_starts > 0
-        || view.scope_digest != token.scope_digest
-        || view.members.len() != token.members.len()
-    {
-        return Ok(false);
-    }
-    let mut members = view.members.clone();
-    members.sort_by_key(|member| member.machine_id);
-    for (member, proof) in members.iter().zip(token.members.iter()) {
-        if member.machine_id != proof.machine_id
-            || member.admission_generation != proof.admission_generation
-        {
-            return Ok(false);
-        }
-        if !registry.quiet_proof_matches(member.machine_id, &proof.reply) {
-            return Ok(false);
-        }
-        let journal = match Uuid::parse_str(&proof.reply.cj_journal_id) {
-            Ok(id) => id,
-            Err(_) => return Ok(false),
-        };
-        let (committed, stopped) = journal_state(pool, member.machine_id, journal).await?;
-        if stopped || committed != Some(proof.reply.cj_last_seq) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    let boundary = QuietBoundary {
+        owner: token.owner.clone(),
+        restore_generation: token.restore_generation,
+        scope_digest: token.scope_digest.clone(),
+        members: members
+            .iter()
+            .map(|member| (member.machine_id, member.admission_generation))
+            .collect(),
+        expectations: members
+            .iter()
+            .map(|member| QuietExpectation {
+                machine_id: member.machine_id,
+                connection_id: Uuid::parse_str(&member.reply.connection_id).unwrap_or_default(),
+                process_generation: member.reply.process_generation.clone(),
+                lease_generation: member.reply.lease_generation.clone(),
+                journal_id: Uuid::parse_str(&member.reply.cj_journal_id).unwrap_or_default(),
+                reply: member.reply.clone(),
+            })
+            .collect(),
+    };
+    let blockers = validate_boundary(pool, registry, &boundary, BoundaryPurpose::HeldQuiet).await?;
+    Ok(blockers.is_empty())
 }
