@@ -5,6 +5,8 @@
 //! для обеих сторон: ни одна сторона не доверяет чужим идентификаторам вместо
 //! привязки канала и точного раунда обслуживания.
 
+use std::fmt::Write as _;
+
 use crate::go_declarations::canonical_uuid;
 use crate::worker::v1::{
     JobQuietAction, JobQuietAnnouncement, JobQuietDrainState, JobQuietFenceState,
@@ -54,7 +56,6 @@ pub fn release_proof(scope_digest: &[u8]) -> String {
     let mut proof = String::with_capacity(RELEASE_PROOF_PREFIX.len() + scope_digest.len() * 2);
     proof.push_str(RELEASE_PROOF_PREFIX);
     for byte in scope_digest {
-        use std::fmt::Write as _;
         let _ = write!(&mut proof, "{byte:02x}");
     }
     proof
