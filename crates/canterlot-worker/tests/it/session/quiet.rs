@@ -936,7 +936,7 @@ async fn quiet_rejects_oversized_result_and_emitted_trailing_whitespace_and_reco
             })
             .unwrap()
         };
-        let mut oversized = base;
+        let mut oversized = base.clone();
         oversized.extend(std::iter::repeat_n(
             b' ',
             if overlay_result { 96 * 1024 } else { 8 * 1024 },
@@ -951,29 +951,7 @@ async fn quiet_rejects_oversized_result_and_emitted_trailing_whitespace_and_reco
         assert_ne!(failed.code, "ok", "oversized valid JSON must fail closed");
         assert!(quiet_fence_is_closed(&hub.config.data_dir, &hello));
 
-        state::write_json(
-            &path,
-            if overlay_result {
-                serde_json::to_value(Finished {
-                    outcome: "succeeded".into(),
-                    exit_code: Some(0),
-                    duration_ms: 1,
-                    log_bytes: 0,
-                    truncated: false,
-                    finished_at_ms: 2,
-                })
-                .unwrap()
-            } else {
-                serde_json::to_value(Emitted {
-                    dispatched: true,
-                    waiting_lease: false,
-                    started: true,
-                    finished: true,
-                })
-                .unwrap()
-            },
-        )
-        .unwrap();
+        state::write_atomic(&path, &base).unwrap();
         let status = request(&hello, JobQuietAction::Status, round);
         hub.send(ControlDown {
             msg: Some(Down::JobQuietRequest(status.clone())),
