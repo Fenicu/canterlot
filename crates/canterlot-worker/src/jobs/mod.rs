@@ -592,26 +592,6 @@ pub struct QuietScan {
 const MAX_QUIET_SCAN_ATTEMPTS: usize = 4096;
 const MAX_QUIET_SCAN_ENTRIES: usize = 8192;
 
-struct StrictScanError;
-
-fn strict_json<T: for<'de> serde::Deserialize<'de>>(
-    path: &Path,
-) -> Result<Option<T>, StrictScanError> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
-                return Err(StrictScanError);
-            }
-            let bytes = fs::read(path).map_err(|_| StrictScanError)?;
-            serde_json::from_slice(&bytes)
-                .map(Some)
-                .map_err(|_| StrictScanError)
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-        Err(_) => Err(StrictScanError),
-    }
-}
-
 fn scan_attempts_strict(data_dir: &Path) -> QuietScan {
     let mut scan = QuietScan {
         scanned_ok: true,
@@ -665,6 +645,10 @@ fn scan_attempts_strict(data_dir: &Path) -> QuietScan {
             scan.scanned_ok = false;
             return scan;
         }
+        let Ok(dir_job) = Uuid::parse_str(&name) else {
+            scan.scanned_ok = false;
+            return scan;
+        };
         let mut job_entries = 0usize;
         let attempts = match fs::read_dir(job.path()) {
             Ok(attempts) => attempts,
@@ -710,11 +694,11 @@ fn scan_attempts_strict(data_dir: &Path) -> QuietScan {
                 }
                 continue;
             }
-            if name
-                .parse::<u32>()
-                .ok()
-                .is_none_or(|number| number == 0 || number.to_string() != name)
-            {
+            let Ok(attempt_number) = name.parse::<u32>() else {
+                scan.scanned_ok = false;
+                return scan;
+            };
+            if attempt_number == 0 || attempt_number.to_string() != name {
                 scan.scanned_ok = false;
                 return scan;
             }
@@ -724,18 +708,28 @@ fn scan_attempts_strict(data_dir: &Path) -> QuietScan {
                 return scan;
             }
             let dir = attempt.path();
-            let spec = match strict_json::<Spec>(&dir.join(state::SPEC)) {
+            let spec = match state::read_json_bounded::<Spec>(
+                &dir.join(state::SPEC),
+                state::MAX_SPEC_EVIDENCE_BYTES,
+            ) {
                 Ok(Some(spec)) => spec,
                 _ => {
                     scan.scanned_ok = false;
                     return scan;
                 }
             };
-            if crate::admission::issued_from_spec(&spec).is_none() {
+            let Some(issued) = crate::admission::issued_from_spec(&spec) else {
+                scan.scanned_ok = false;
+                return scan;
+            };
+            if issued.job_id != dir_job || issued.attempt != attempt_number {
                 scan.scanned_ok = false;
                 return scan;
             }
-            let finished = match strict_json::<Finished>(&dir.join(state::RESULT)) {
+            let finished = match state::read_json_bounded::<Finished>(
+                &dir.join(state::RESULT),
+                state::MAX_RESULT_EVIDENCE_BYTES,
+            ) {
                 Ok(finished) => finished,
                 Err(_) => {
                     scan.scanned_ok = false;
@@ -746,7 +740,10 @@ fn scan_attempts_strict(data_dir: &Path) -> QuietScan {
                 scan.pending_results = scan.pending_results.saturating_add(1);
                 continue;
             }
-            match strict_json::<Emitted>(&dir.join(state::EMITTED)) {
+            match state::read_json_bounded::<Emitted>(
+                &dir.join(state::EMITTED),
+                state::MAX_EMITTED_EVIDENCE_BYTES,
+            ) {
                 Ok(Some(emitted)) if emitted.finished => {}
                 Ok(_) => {
                     scan.pending_fact_writes = scan.pending_fact_writes.saturating_add(1);

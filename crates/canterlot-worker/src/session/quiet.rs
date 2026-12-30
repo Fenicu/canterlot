@@ -336,7 +336,7 @@ pub(super) fn build_reply(
     if !scan.scanned_ok && code == CODE_OK {
         code = CODE_IO;
     }
-    let (state, drain, pending_jobs, unknown_jobs, pending_leases, pending_fallbacks) =
+    let (state, mut drain, pending_jobs, unknown_jobs, pending_leases, pending_fallbacks) =
         match &status {
             Some(status) => (
                 fence_state(status.state),
@@ -363,6 +363,9 @@ pub(super) fn build_reply(
                 0,
             ),
         };
+    if !scan.scanned_ok && drain == JobQuietDrainState::Drained {
+        drain = JobQuietDrainState::Unknown;
+    }
     let mut outstanding = Vec::new();
     if let Some(status) = &status {
         if status.pending_jobs.len() > MAX_OUTSTANDING && code == CODE_OK {

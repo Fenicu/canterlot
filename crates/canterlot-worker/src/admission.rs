@@ -25,6 +25,8 @@ pub const FENCE_FILE: &str = "admission-fence.json";
 pub const FENCE_ENV: &str = "CANTERLOT_ADMISSION_FENCE";
 const FENCE_VERSION: u32 = 1;
 const MAX_ISSUED: usize = 4096;
+const MAX_EVIDENCE_ENTRIES: usize = 8192;
+const MAX_EVIDENCE_ATTEMPTS: usize = MAX_ISSUED;
 
 pub fn fence_path(data_dir: &Path) -> PathBuf {
     data_dir.join(FENCE_FILE)
@@ -1019,7 +1021,7 @@ impl AdmissionFence {
                         &attempt.job_id.to_string(),
                         attempt.attempt,
                     );
-                    if let Some(leader) = state::read_leader(&dir) {
+                    if let Ok(Some(leader)) = state::read_leader_bounded(&dir) {
                         done_lease_pids.insert((leader.pid, leader.start_ticks));
                     }
                 }
@@ -1030,7 +1032,13 @@ impl AdmissionFence {
         for item in &file.unknown_jobs {
             let dir =
                 state::attempt_dir(&self.inner.data_dir, &item.job_id.to_string(), item.attempt);
-            if state::read_json::<state::Finished>(&dir.join(state::RESULT)).is_none() {
+            if !matches!(
+                state::read_json_bounded::<state::Finished>(
+                    &dir.join(state::RESULT),
+                    state::MAX_RESULT_EVIDENCE_BYTES,
+                ),
+                Ok(Some(_))
+            ) {
                 unknown += 1;
             }
         }
@@ -1174,13 +1182,16 @@ impl FenceGuard<'_> {
                         &attempt.job_id.to_string(),
                         attempt.attempt,
                     );
-                    let Some(spec) = state::read_json::<Spec>(&dir.join(state::SPEC)) else {
+                    let Ok(Some(spec)) = state::read_json_bounded::<Spec>(
+                        &dir.join(state::SPEC),
+                        state::MAX_SPEC_EVIDENCE_BYTES,
+                    ) else {
                         continue;
                     };
                     if issued_from_spec(&spec).as_ref() != Some(attempt) {
                         continue;
                     }
-                    if let Some(leader) = state::read_leader(&dir)
+                    if let Ok(Some(leader)) = state::read_leader_bounded(&dir)
                         && leader.pid == request.wrapper_pid
                         && leader.start_ticks == request.start_ticks
                     {
@@ -1316,44 +1327,68 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
     let mut unknown = Vec::new();
     let mut issued_keys = HashSet::new();
     let mut unknown_keys = HashSet::new();
-    let entries = match fs::read_dir(&root) {
-        Ok(entries) => entries,
+    match fs::symlink_metadata(&root) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((issued, unknown)),
         Err(error) => return Err(FenceError::Io(error)),
-    };
+        Ok(meta) if !meta.file_type().is_dir() => {
+            return Err(FenceError::Corrupt);
+        }
+        Ok(_) => {}
+    }
+    let entries = fs::read_dir(&root).map_err(FenceError::Io)?;
+    let mut entries_seen = 0usize;
+    let mut attempts_seen = 0usize;
     for entry in entries {
+        entries_seen += 1;
+        if entries_seen > MAX_EVIDENCE_ENTRIES {
+            return Err(FenceError::Corrupt);
+        }
         let entry = entry.map_err(FenceError::Io)?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
+            return Err(FenceError::Corrupt);
         };
         let Some(job_id) = state::canonical_job_id(&name) else {
-            continue;
+            return Err(FenceError::Corrupt);
         };
-        if name != job_id || !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
-            continue;
+        if name != job_id {
+            return Err(FenceError::Corrupt);
+        }
+        let kind = entry.file_type().map_err(FenceError::Io)?;
+        if !kind.is_dir() {
+            return Err(FenceError::Corrupt);
         }
         let parsed_job = Uuid::parse_str(&job_id).map_err(|_| FenceError::Corrupt)?;
-        let attempts = match fs::read_dir(entry.path()) {
-            Ok(attempts) => attempts,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(FenceError::Io(error)),
-        };
+        let attempts = fs::read_dir(entry.path()).map_err(FenceError::Io)?;
         for attempt in attempts {
+            entries_seen += 1;
+            if entries_seen > MAX_EVIDENCE_ENTRIES {
+                return Err(FenceError::Corrupt);
+            }
             let attempt = attempt.map_err(FenceError::Io)?;
-            let Some(number) = attempt
-                .file_name()
-                .to_str()
-                .and_then(|value| value.parse::<u32>().ok())
-                .filter(|value| *value > 0)
-            else {
-                continue;
+            let Some(name) = attempt.file_name().to_str().map(str::to_owned) else {
+                return Err(FenceError::Corrupt);
             };
-            if !attempt
-                .file_type()
-                .map(|kind| kind.is_dir())
-                .unwrap_or(false)
-            {
-                continue;
+            let kind = attempt.file_type().map_err(FenceError::Io)?;
+            if !kind.is_dir() {
+                let allowed_cancel = kind.is_file()
+                    && name
+                        .strip_prefix("cancel.")
+                        .and_then(|raw| raw.parse::<u32>().ok())
+                        .is_some_and(|number| number > 0 && format!("cancel.{number}") == name);
+                if allowed_cancel {
+                    continue;
+                }
+                return Err(FenceError::Corrupt);
+            }
+            let Ok(number) = name.parse::<u32>() else {
+                return Err(FenceError::Corrupt);
+            };
+            if number == 0 || number.to_string() != name {
+                return Err(FenceError::Corrupt);
+            }
+            attempts_seen += 1;
+            if attempts_seen > MAX_EVIDENCE_ATTEMPTS {
+                return Err(FenceError::Corrupt);
             }
             let dir = attempt.path();
             let result = dir.join(state::RESULT);
@@ -1362,15 +1397,23 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
                 Err(error) if error.kind() == io::ErrorKind::NotFound => None,
                 Err(_) => return Err(FenceError::Corrupt),
             };
-            if let Some(meta) = &result_present
-                && meta.file_type().is_file()
-                && !meta.file_type().is_symlink()
-                && state::read_json::<state::Finished>(&result).is_some()
-            {
+            let completed = result_present.as_ref().is_some_and(|meta| {
+                meta.file_type().is_file()
+                    && !meta.file_type().is_symlink()
+                    && matches!(
+                        state::read_json_bounded::<state::Finished>(
+                            &result,
+                            state::MAX_RESULT_EVIDENCE_BYTES,
+                        ),
+                        Ok(Some(_))
+                    )
+            });
+            if completed {
                 continue;
             }
+            let key = (parsed_job, number);
             if result_present.is_some() {
-                if unknown_keys.insert((parsed_job, number)) {
+                if unknown_keys.insert(key) {
                     if unknown.len() >= MAX_ISSUED {
                         return Err(FenceError::Corrupt);
                     }
@@ -1381,21 +1424,21 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
                 }
                 continue;
             }
-            match state::read_json::<Spec>(&dir.join(state::SPEC)) {
-                Some(spec) => match issued_from_spec(&spec) {
-                    Some(item)
-                        if item.job_id == parsed_job
-                            && item.attempt == number
-                            && issued_keys.insert((parsed_job, number)) =>
-                    {
-                        if issued.len() >= MAX_ISSUED {
-                            return Err(FenceError::Corrupt);
+            match state::read_json_bounded::<Spec>(
+                &dir.join(state::SPEC),
+                state::MAX_SPEC_EVIDENCE_BYTES,
+            ) {
+                Ok(Some(spec)) => match issued_from_spec(&spec) {
+                    Some(item) if item.job_id == parsed_job && item.attempt == number => {
+                        if issued_keys.insert(key) {
+                            if issued.len() >= MAX_ISSUED {
+                                return Err(FenceError::Corrupt);
+                            }
+                            issued.push(item);
                         }
-                        issued.push(item);
                     }
-                    Some(_) if issued_keys.contains(&(parsed_job, number)) => {}
                     _ => {
-                        if unknown_keys.insert((parsed_job, number)) {
+                        if unknown_keys.insert(key) {
                             if unknown.len() >= MAX_ISSUED {
                                 return Err(FenceError::Corrupt);
                             }
@@ -1406,8 +1449,8 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
                         }
                     }
                 },
-                None => {
-                    if unknown_keys.insert((parsed_job, number)) {
+                _ => {
+                    if unknown_keys.insert(key) {
                         if unknown.len() >= MAX_ISSUED {
                             return Err(FenceError::Corrupt);
                         }
@@ -1424,7 +1467,6 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
     unknown.sort_by_key(|item| (item.job_id, item.attempt));
     Ok((issued, unknown))
 }
-
 fn merge_previous_evidence(
     data_dir: &Path,
     previous: &FenceFile,
@@ -1466,8 +1508,13 @@ fn merge_previous_evidence(
     }
     for item in &previous.unknown_jobs {
         let dir = state::attempt_dir(data_dir, &item.job_id.to_string(), item.attempt);
-        if state::read_json::<state::Finished>(&dir.join(state::RESULT)).is_none()
-            && unknown_keys.insert((item.job_id, item.attempt))
+        if !matches!(
+            state::read_json_bounded::<state::Finished>(
+                &dir.join(state::RESULT),
+                state::MAX_RESULT_EVIDENCE_BYTES,
+            ),
+            Ok(Some(_))
+        ) && unknown_keys.insert((item.job_id, item.attempt))
         {
             if unknown.len() >= MAX_ISSUED {
                 return Err(FenceError::Corrupt);
@@ -1542,22 +1589,42 @@ enum AttemptStatus {
     Unknown,
 }
 
+fn spec_matches_attempt(dir: &Path, attempt: &IssuedAttempt) -> bool {
+    matches!(
+        state::read_json_bounded::<Spec>(
+            &dir.join(state::SPEC),
+            state::MAX_SPEC_EVIDENCE_BYTES,
+        ),
+        Ok(Some(spec)) if issued_from_spec(&spec).as_ref() == Some(attempt)
+    )
+}
+
 fn attempt_status(data_dir: &Path, attempt: &IssuedAttempt) -> AttemptStatus {
     let dir = state::attempt_dir(data_dir, &attempt.job_id.to_string(), attempt.attempt);
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if meta.file_type().is_dir() && !meta.file_type().is_symlink() => {}
+        _ => return AttemptStatus::Unknown,
+    }
     let result = dir.join(state::RESULT);
-    if result.is_file() {
-        return if state::read_json::<state::Finished>(&result).is_some() {
+    let result_present = match state::read_json_bounded::<state::Finished>(
+        &result,
+        state::MAX_RESULT_EVIDENCE_BYTES,
+    ) {
+        Ok(Some(_)) => true,
+        Ok(None) => false,
+        Err(_) => return AttemptStatus::Unknown,
+    };
+    if result_present {
+        return if spec_matches_attempt(&dir, attempt) {
             AttemptStatus::Done
         } else {
             AttemptStatus::Unknown
         };
     }
-    if !dir.is_dir() {
-        return AttemptStatus::Unknown;
-    }
-    match state::read_json::<Spec>(&dir.join(state::SPEC)) {
-        Some(spec) if issued_from_spec(&spec).as_ref() == Some(attempt) => AttemptStatus::Pending,
-        _ => AttemptStatus::Unknown,
+    if spec_matches_attempt(&dir, attempt) {
+        AttemptStatus::Pending
+    } else {
+        AttemptStatus::Unknown
     }
 }
 
@@ -1634,16 +1701,25 @@ fn prior_work_evidence(path: &Path, file: &FenceFile, pid: u32) -> bool {
     };
     for attempt in &file.issued {
         let dir = state::attempt_dir(data_dir, &attempt.job_id.to_string(), attempt.attempt);
-        if state::read_json::<state::Finished>(&dir.join(state::RESULT)).is_some() {
+        if matches!(
+            state::read_json_bounded::<state::Finished>(
+                &dir.join(state::RESULT),
+                state::MAX_RESULT_EVIDENCE_BYTES,
+            ),
+            Ok(Some(_))
+        ) {
             continue;
         }
-        let Some(spec) = state::read_json::<Spec>(&dir.join(state::SPEC)) else {
+        let Ok(Some(spec)) = state::read_json_bounded::<Spec>(
+            &dir.join(state::SPEC),
+            state::MAX_SPEC_EVIDENCE_BYTES,
+        ) else {
             continue;
         };
         if issued_from_spec(&spec).as_ref() != Some(attempt) {
             continue;
         }
-        let Some(leader) = state::read_leader(&dir) else {
+        let Ok(Some(leader)) = state::read_leader_bounded(&dir) else {
             continue;
         };
         if holds(leader.pid, leader.start_ticks) {
