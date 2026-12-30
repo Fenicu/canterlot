@@ -1395,10 +1395,7 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
         }
         #[cfg(test)]
         let entry = faulted_capture_io(CaptureIoFault::JobEntry, entry);
-        let entry = match entry {
-            Ok(entry) => entry,
-            Err(error) => return Err(FenceError::Io(error)),
-        };
+        let entry = entry?;
         let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
             continue;
         };
@@ -1408,20 +1405,10 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
         if name != job_id {
             continue;
         }
-        let kind = {
-            #[cfg(test)]
-            {
-                faulted_capture_io(CaptureIoFault::JobFileType, entry.file_type())
-            }
-            #[cfg(not(test))]
-            {
-                entry.file_type()
-            }
-        };
-        let kind = match kind {
-            Ok(kind) => kind,
-            Err(error) => return Err(FenceError::Io(error)),
-        };
+        let kind = entry.file_type();
+        #[cfg(test)]
+        let kind = faulted_capture_io(CaptureIoFault::JobFileType, kind);
+        let kind = kind?;
         if !kind.is_dir() {
             continue;
         }
@@ -1434,27 +1421,14 @@ fn capture_jobs(data_dir: &Path) -> Result<(Vec<IssuedAttempt>, Vec<IssuedUnknow
             }
             #[cfg(test)]
             let attempt = faulted_capture_io(CaptureIoFault::AttemptEntry, attempt);
-            let attempt = match attempt {
-                Ok(attempt) => attempt,
-                Err(error) => return Err(FenceError::Io(error)),
-            };
+            let attempt = attempt?;
             let Some(name) = attempt.file_name().to_str().map(str::to_owned) else {
                 continue;
             };
-            let kind = {
-                #[cfg(test)]
-                {
-                    faulted_capture_io(CaptureIoFault::AttemptFileType, attempt.file_type())
-                }
-                #[cfg(not(test))]
-                {
-                    attempt.file_type()
-                }
-            };
-            let kind = match kind {
-                Ok(kind) => kind,
-                Err(error) => return Err(FenceError::Io(error)),
-            };
+            let kind = attempt.file_type();
+            #[cfg(test)]
+            let kind = faulted_capture_io(CaptureIoFault::AttemptFileType, kind);
+            let kind = kind?;
             if !kind.is_dir() {
                 continue;
             }
