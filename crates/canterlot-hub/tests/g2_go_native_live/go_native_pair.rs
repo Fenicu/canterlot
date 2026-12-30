@@ -942,6 +942,12 @@ async fn go_native_pair_deadline_passing_during_write_expires_without_mutation()
         .execute(&f.pool)
         .await
         .unwrap();
+    let before_sequence: (i64, bool) =
+        sqlx::query_as("select last_value, is_called from go_native_pair_deadline_hits")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(before_sequence, (1, false));
     let function = format!(
         "create or replace function go_native_pair_deadline_probe() returns trigger
           language plpgsql as $probe$
@@ -954,7 +960,10 @@ async fn go_native_pair_deadline_passing_during_write_expires_without_mutation()
          end
          $probe$",
     );
-    sqlx::query(&function).execute(&f.pool).await.unwrap();
+    sqlx::query(sqlx::AssertSqlSafe(function))
+        .execute(&f.pool)
+        .await
+        .unwrap();
     sqlx::query(
         "create trigger go_native_pair_deadline_trigger
            before insert on go_native_owner_approvals
@@ -965,11 +974,16 @@ async fn go_native_pair_deadline_passing_during_write_expires_without_mutation()
     .unwrap();
 
     run_settings_change_job(&f, conversation).await;
-    let hits: i64 = sqlx::query_scalar("select last_value from go_native_pair_deadline_hits")
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-    assert_eq!(hits, 1, "writer must reach the guarded approval insert");
+    let after_sequence: (i64, bool) =
+        sqlx::query_as("select last_value, is_called from go_native_pair_deadline_hits")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        after_sequence,
+        (1, true),
+        "writer must reach the guarded approval insert"
+    );
     assert_eq!(request_state(&f, request).await, "expired");
     let total_approvals: i64 = sqlx::query_scalar(
         "select count(*) from go_native_owner_approvals where owner_id=$1 and profile_name=$2",
@@ -989,12 +1003,12 @@ async fn go_native_pair_deadline_passing_during_write_expires_without_mutation()
     let replay: Value = serde_json::from_str(&replay.result_json).unwrap();
     assert_eq!(replay["state"], "expired");
     assert_eq!(replay["replayed"], true);
-    let hits_after_replay: i64 =
-        sqlx::query_scalar("select last_value from go_native_pair_deadline_hits")
+    let sequence_after_replay: (i64, bool) =
+        sqlx::query_as("select last_value, is_called from go_native_pair_deadline_hits")
             .fetch_one(&f.pool)
             .await
             .unwrap();
-    assert_eq!(hits_after_replay, hits);
+    assert_eq!(sequence_after_replay, after_sequence);
     let total_requests: i64 = sqlx::query_scalar("select count(*) from requests")
         .fetch_one(&f.pool)
         .await
