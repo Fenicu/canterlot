@@ -487,9 +487,13 @@ async fn run(args: Args) -> Result<(), String> {
             let installation = installation::check(&pool, &config.manifest)
                 .await
                 .map_err(|error| error.to_string())?;
-            canterlot_hub::maintenance_startup::reconcile_installer_startup(&pool, &config)
-                .await
-                .map_err(|error| error.code().to_owned())?;
+            canterlot_hub::maintenance_startup::reconcile_installer_startup(
+                &pool,
+                &config,
+                &installation,
+            )
+            .await
+            .map_err(|error| error.code().to_owned())?;
             presets::seed_all_missing(&pool)
                 .await
                 .map_err(|_| "presets_seed_error".to_owned())?;

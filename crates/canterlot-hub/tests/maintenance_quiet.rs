@@ -4547,7 +4547,9 @@ async fn startup_reconcile_admits_clean_preintent_and_handoff_intent() {
     );
     let store = ExternalStore::open(dir.path()).await.unwrap();
 
-    reconcile_installer_startup(&pool, &config).await.unwrap();
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
     assert!(store.inspect().await.unwrap().is_none());
 
     let owner = owner_for(&hub, machine.machine_id, 1).await;
@@ -4556,7 +4558,9 @@ async fn startup_reconcile_admits_clean_preintent_and_handoff_intent() {
     store.bind_operation(&pool, &owner, &target).await.unwrap();
     let record = startup_record_bytes(&dir);
     let before = maintenance::inspect(&pool).await.unwrap().unwrap();
-    reconcile_installer_startup(&pool, &config).await.unwrap();
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
     let after = maintenance::inspect(&pool).await.unwrap().unwrap();
     assert_eq!(startup_record_bytes(&dir), record);
     assert_eq!(before, after);
@@ -4571,7 +4575,9 @@ async fn startup_reconcile_admits_clean_preintent_and_handoff_intent() {
         .unwrap();
     let record = startup_record_bytes(&dir);
     let before = maintenance::inspect(&pool).await.unwrap().unwrap();
-    reconcile_installer_startup(&pool, &config).await.unwrap();
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
     assert_eq!(startup_record_bytes(&dir), record);
     assert_eq!(maintenance::inspect(&pool).await.unwrap().unwrap(), before);
 
@@ -4581,7 +4587,9 @@ async fn startup_reconcile_admits_clean_preintent_and_handoff_intent() {
         .await
         .unwrap();
     let record = startup_record_bytes(&dir);
-    reconcile_installer_startup(&pool, &config).await.unwrap();
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
     assert_eq!(startup_record_bytes(&dir), record);
 
     let decision = store
@@ -4593,7 +4601,9 @@ async fn startup_reconcile_admits_clean_preintent_and_handoff_intent() {
     let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
     assert_eq!(fence.state, maintenance::MaintenanceState::Held);
     assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
-    reconcile_installer_startup(&pool, &config).await.unwrap();
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
     assert_eq!(startup_record_bytes(&dir), record);
     assert_eq!(maintenance::inspect(&pool).await.unwrap().unwrap(), fence);
 
@@ -4608,7 +4618,7 @@ async fn startup_reconcile_admits_clean_preintent_and_handoff_intent() {
     .execute(&pool)
     .await
     .unwrap();
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("intent with held/none must fail closed");
     assert_eq!(refused, StartupReconcileError::HandoffIntentHeldNone);
@@ -4648,7 +4658,9 @@ async fn startup_reconcile_admits_terminal_abort_after_membership_change() {
     assert_eq!(fence.handoff, maintenance::HandoffState::None);
     assert!(fence.scope_changed);
 
-    reconcile_installer_startup(&pool, &config).await.unwrap();
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
     assert_eq!(startup_record_bytes(&dir), record);
     assert_eq!(maintenance::inspect(&pool).await.unwrap().unwrap(), fence);
     let view = store.inspect().await.unwrap().unwrap();
@@ -4667,7 +4679,7 @@ async fn startup_reconcile_rejects_missing_record_and_record_without_fence() {
     let owner = owner_for(&hub, machine.machine_id, 1).await;
     maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
 
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("active fence without record must fail closed");
     assert_eq!(refused, StartupReconcileError::RecordMissing);
@@ -4682,7 +4694,7 @@ async fn startup_reconcile_rejects_missing_record_and_record_without_fence() {
         .await
         .unwrap();
     let record = startup_record_bytes(&dir);
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("record without fence must fail closed");
     assert_eq!(refused, StartupReconcileError::RecordOrphan);
@@ -4698,7 +4710,7 @@ async fn startup_reconcile_rejects_corrupt_unsafe_bad_layout_and_skips_other_kin
     let config = startup_installer_config(&dir);
 
     std::fs::write(external_record_path(&dir), b"{corrupt").unwrap();
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("corrupt record must fail closed");
     assert_eq!(refused, StartupReconcileError::RecordCorrupt);
@@ -4708,21 +4720,24 @@ async fn startup_reconcile_rejects_corrupt_unsafe_bad_layout_and_skips_other_kin
     let real = dir.path().join("real.json");
     std::fs::write(&real, b"{}").unwrap();
     std::os::unix::fs::symlink(&real, external_record_path(&dir)).unwrap();
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("symlink record must fail closed");
     assert_eq!(refused, StartupReconcileError::StoreUnsafe);
     std::fs::remove_file(external_record_path(&dir)).unwrap();
     std::fs::create_dir(external_record_path(&dir)).unwrap();
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("directory record must fail closed");
     assert_eq!(refused, StartupReconcileError::StoreUnsafe);
 
     let absent = tempfile::tempdir().unwrap();
-    let absent_config = startup_installer_config(&absent);
-    std::fs::remove_dir_all(absent.path()).unwrap();
-    let refused = reconcile_installer_startup(&pool, &absent_config)
+    let absent_config = startup_config_with_blob(
+        &absent,
+        &absent.path().join("missing/attachments"),
+        "installer",
+    );
+    let refused = reconcile_installer_startup(&pool, &absent_config, &hub.installation)
         .await
         .expect_err("missing store directory must fail closed");
     assert_eq!(refused, StartupReconcileError::StoreUnsafe);
@@ -4735,7 +4750,7 @@ async fn startup_reconcile_rejects_corrupt_unsafe_bad_layout_and_skips_other_kin
         installer_record_store_dir(&bad_config),
         Err(StartupReconcileError::LayoutInvalid)
     );
-    let refused = reconcile_installer_startup(&pool, &bad_config)
+    let refused = reconcile_installer_startup(&pool, &bad_config, &hub.installation)
         .await
         .expect_err("invalid installer layout must fail closed");
     assert_eq!(refused, StartupReconcileError::LayoutInvalid);
@@ -4751,7 +4766,9 @@ async fn startup_reconcile_rejects_corrupt_unsafe_bad_layout_and_skips_other_kin
                 DeploymentKind::Manual
             }
         );
-        reconcile_installer_startup(&pool, &config).await.unwrap();
+        reconcile_installer_startup(&pool, &config, &hub.installation)
+            .await
+            .unwrap();
     }
     finish_hub(hub).await;
 }
@@ -4775,14 +4792,16 @@ async fn startup_reconcile_rejects_busy_store() {
         async move { store.bind_operation(&pool, &owner, &target).await }
     });
     within("installer writer paused", paused).await.unwrap();
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("busy store must fail closed");
     assert_eq!(refused, StartupReconcileError::RecordBusy);
     assert_eq!(refused.code(), "maintenance_startup_record_busy");
     release.send(()).unwrap();
     task.await.unwrap().unwrap();
-    reconcile_installer_startup(&pool, &config).await.unwrap();
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
     finish_hub(hub).await;
 }
 
@@ -4798,13 +4817,15 @@ async fn startup_reconcile_rejects_mismatched_identity_and_evidence() {
     let target = external_target(EXTERNAL_BUILD_A);
     store.bind_operation(&pool, &owner, &target).await.unwrap();
     let record = startup_record_bytes(&dir);
-    reconcile_installer_startup(&pool, &config).await.unwrap();
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
 
     let mut tampered = external_read_record(&dir);
     tampered["current"]["binding"]["coordinator_id"] =
         serde_json::json!(Uuid::now_v7().to_string());
     external_write_record(&dir, &tampered);
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("wrong owner must fail closed");
     assert_eq!(refused, StartupReconcileError::OwnerMismatch);
@@ -4815,20 +4836,25 @@ async fn startup_reconcile_rejects_mismatched_identity_and_evidence() {
     tampered["installation_id"] = serde_json::json!(other_installation);
     tampered["current"]["binding"]["installation_id"] = serde_json::json!(other_installation);
     external_write_record(&dir, &tampered);
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("wrong installation must fail closed");
     assert_eq!(refused, StartupReconcileError::InstallationMismatch);
     std::fs::write(external_record_path(&dir), &record).unwrap();
 
+    let new_restore = Uuid::now_v7();
     sqlx::query("update installation set restore_generation=$1")
-        .bind(Uuid::now_v7())
+        .bind(new_restore)
         .execute(&pool)
         .await
         .unwrap();
-    let refused = reconcile_installer_startup(&pool, &config)
+    let caller_matches_db = canterlot_hub::installation::Installation {
+        restore_generation: new_restore,
+        ..hub.installation
+    };
+    let refused = reconcile_installer_startup(&pool, &config, &caller_matches_db)
         .await
-        .expect_err("restore generation change must fail closed");
+        .expect_err("file and fence drift from current restore generation must fail closed");
     assert_eq!(refused, StartupReconcileError::RestoreGenerationMismatch);
     sqlx::query("update installation set restore_generation=$1")
         .bind(hub.installation.restore_generation)
@@ -4851,7 +4877,7 @@ async fn startup_reconcile_rejects_mismatched_identity_and_evidence() {
     .execute(&pool)
     .await
     .unwrap();
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("membership change must fail closed");
     assert_eq!(refused, StartupReconcileError::MembershipMismatch);
@@ -4879,7 +4905,7 @@ async fn startup_reconcile_rejects_mismatched_identity_and_evidence() {
     .execute(&pool)
     .await
     .unwrap();
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("scope digest mismatch must fail closed");
     assert_eq!(refused, StartupReconcileError::ScopeMismatch);
@@ -4896,7 +4922,7 @@ async fn startup_reconcile_rejects_mismatched_identity_and_evidence() {
     maintenance::mark_handoff_unknown(&pool, &owner)
         .await
         .unwrap();
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("pre-intent record with unknown handoff must fail closed");
     assert_eq!(refused, StartupReconcileError::StateMismatch);
@@ -4921,7 +4947,7 @@ async fn startup_reconcile_rejects_superseded_record_and_missing_history() {
     let owner2 = owner_for(&hub, machine.machine_id, 2).await;
     maintenance::begin(&pool, &owner2, "round 2").await.unwrap();
     let record = startup_record_bytes(&dir);
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("superseded record must fail closed");
     assert_eq!(refused, StartupReconcileError::RecordSuperseded);
@@ -4954,9 +4980,255 @@ async fn startup_reconcile_rejects_missing_aborted_history() {
     assert!(!tampered["last_aborted"].is_null());
     tampered["last_aborted"] = serde_json::Value::Null;
     external_write_record(&dir, &tampered);
-    let refused = reconcile_installer_startup(&pool, &config)
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
         .await
         .expect_err("missing aborted history must fail closed");
     assert_eq!(refused, StartupReconcileError::HistoryMismatch);
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn startup_reconcile_binds_to_original_installation_identity() {
+    let pool = testkit::db().await;
+    let (hub, _machine, _journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = startup_installer_config(&dir);
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
+
+    let new_restore = Uuid::now_v7();
+    sqlx::query("update installation set restore_generation=$1")
+        .bind(new_restore)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .expect_err("changed restore generation with no history must fail closed");
+    assert_eq!(refused, StartupReconcileError::RestoreGenerationMismatch);
+    assert_eq!(
+        refused.code(),
+        "maintenance_startup_restore_generation_mismatch"
+    );
+    sqlx::query("update installation set restore_generation=$1")
+        .bind(hub.installation.restore_generation)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let new_installation = Uuid::now_v7();
+    sqlx::query("update installation set installation_id=$1")
+        .bind(new_installation)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .expect_err("changed installation with no history must fail closed");
+    assert_eq!(refused, StartupReconcileError::InstallationMismatch);
+    sqlx::query("update installation set installation_id=$1")
+        .bind(hub.installation.installation_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    let other_owner = Uuid::now_v7();
+    sqlx::query("insert into owners(id) values($1)")
+        .bind(other_owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update installation set owner_id=$1")
+        .bind(other_owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .expect_err("changed installation owner with no history must fail closed");
+    assert_eq!(refused, StartupReconcileError::InstallationOwnerMismatch);
+    assert_eq!(
+        refused.code(),
+        "maintenance_startup_installation_owner_mismatch"
+    );
+    sqlx::query("update installation set owner_id=$1")
+        .bind(hub.installation.owner_id)
+        .execute(&pool)
+        .await
+        .unwrap();
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn startup_reconcile_binds_original_installation_even_with_coherent_new_db_and_file() {
+    let pool = testkit::db().await;
+    let (hub, machine, _journal) = setup(&pool).await;
+    let original = hub.installation;
+    let dir = tempfile::tempdir().unwrap();
+    let config = startup_installer_config(&dir);
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+
+    let new_owner = Uuid::now_v7();
+    sqlx::query("insert into owners(id) values($1)")
+        .bind(new_owner)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let new_installation = Uuid::now_v7();
+    let new_restore = Uuid::now_v7();
+    sqlx::query(
+        "update installation
+            set installation_id=$1, restore_generation=$2, owner_id=$3",
+    )
+    .bind(new_installation)
+    .bind(new_restore)
+    .bind(new_owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let new_owner_tuple = MaintenanceOwner {
+        installation_id: new_installation,
+        operation_id: Uuid::from_u128(0x9600),
+        round: 1,
+        coordinator_id: Uuid::from_u128(0x9700),
+        coordinator_generation: Uuid::from_u128(0x9701),
+        carrier_id: machine.machine_id,
+    };
+    maintenance::begin(&pool, &new_owner_tuple, "new installation")
+        .await
+        .unwrap();
+    let target = external_target(EXTERNAL_BUILD_A);
+    store
+        .bind_operation(&pool, &new_owner_tuple, &target)
+        .await
+        .unwrap();
+    let record = startup_record_bytes(&dir);
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+
+    let refused = reconcile_installer_startup(&pool, &config, &original)
+        .await
+        .expect_err("coherent new file and database still do not bind to original installation");
+    assert_eq!(refused, StartupReconcileError::InstallationMismatch);
+    assert_eq!(startup_record_bytes(&dir), record);
+    assert_eq!(maintenance::inspect(&pool).await.unwrap().unwrap(), fence);
+
+    let new_installation_identity = canterlot_hub::installation::Installation {
+        installation_id: new_installation,
+        restore_generation: new_restore,
+        owner_id: new_owner,
+    };
+    reconcile_installer_startup(&pool, &config, &new_installation_identity)
+        .await
+        .unwrap();
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn startup_reconcile_rejects_foreign_held_fence_even_on_clean_history() {
+    let pool = testkit::db().await;
+    let (hub, machine, _journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = startup_installer_config(&dir);
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
+    let foreign_installation = Uuid::now_v7();
+    sqlx::query(
+        "insert into maintenance_fences
+           (installation_id, round, operation_id, coordinator_id,
+            coordinator_generation, restore_generation, carrier_id, scope_digest,
+            state, handoff, reason)
+         values ($1, 1, $2, $3, $4, $5, $6, $7, 'held', 'none', 'foreign')",
+    )
+    .bind(foreign_installation)
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(machine.machine_id)
+    .bind(vec![0u8; 32])
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .expect_err("foreign held fence must fail closed");
+    assert_eq!(refused, StartupReconcileError::HeldFenceConflict);
+    assert_eq!(refused.code(), "maintenance_startup_held_fence_conflict");
+    assert!(!external_record_path(&dir).exists());
+    let local_fences: i64 =
+        sqlx::query_scalar("select count(*) from maintenance_fences where installation_id=$1")
+            .bind(hub.installation.installation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(local_fences, 0);
+    let foreign_fences: i64 = sqlx::query_scalar(
+        "select count(*) from maintenance_fences where installation_id=$1 and state='held'",
+    )
+    .bind(foreign_installation)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(foreign_fences, 1);
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn startup_reconcile_rejects_older_held_round_behind_terminal_abort() {
+    let pool = testkit::db().await;
+    let (hub, machine, _journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config = startup_installer_config(&dir);
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target(EXTERNAL_BUILD_A);
+    let owner1 = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner1, "round 1").await.unwrap();
+    store.bind_operation(&pool, &owner1, &target).await.unwrap();
+    store
+        .abort_operation(&pool, &owner1, "cancel round 1")
+        .await
+        .unwrap();
+    let owner2 = owner_for(&hub, machine.machine_id, 2).await;
+    maintenance::begin(&pool, &owner2, "round 2").await.unwrap();
+    store.bind_operation(&pool, &owner2, &target).await.unwrap();
+    let binding2 = store
+        .abort_operation(&pool, &owner2, "cancel round 2")
+        .await
+        .unwrap();
+    let record = startup_record_bytes(&dir);
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.last_aborted.as_ref(), Some(&binding2));
+
+    sqlx::query(
+        "update maintenance_fences
+            set state='held', aborted_at=null, abort_reason=null
+          where installation_id=$1 and round=1",
+    )
+    .bind(hub.installation.installation_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .expect_err("older held round behind terminal abort must fail closed");
+    assert_eq!(refused, StartupReconcileError::HeldFenceConflict);
+    assert_eq!(startup_record_bytes(&dir), record);
+    let states: Vec<(i64, String)> = sqlx::query_as(
+        "select round, state from maintenance_fences
+          where installation_id=$1 order by round",
+    )
+    .bind(hub.installation.installation_id)
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(states, vec![(1, "held".into()), (2, "aborted".into())]);
     finish_hub(hub).await;
 }

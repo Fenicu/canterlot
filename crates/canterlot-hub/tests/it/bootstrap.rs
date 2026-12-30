@@ -2183,6 +2183,7 @@ async fn installer_serve_reconciles_external_record_before_seeding() -> TestResu
             .args(["serve", "--config"])
             .arg(&config)
             .env_clear()
+            .kill_on_drop(true)
             .output(),
     )
     .await??;

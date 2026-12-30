@@ -20,6 +20,7 @@ use uuid::Uuid;
 use crate::{
     config::{DeploymentKind, HubConfig},
     db,
+    installation::Installation,
     maintenance::{self, MaintenanceMember, MaintenanceOwner},
     maintenance_external::{
         BoundMember, ExternalError, ExternalOperationView, ExternalPhase, ExternalStore,
@@ -41,6 +42,8 @@ pub enum StartupReconcileError {
     DbError,
     InstallationMismatch,
     RestoreGenerationMismatch,
+    InstallationOwnerMismatch,
+    HeldFenceConflict,
     OwnerMismatch,
     RoundMismatch,
     RecordSuperseded,
