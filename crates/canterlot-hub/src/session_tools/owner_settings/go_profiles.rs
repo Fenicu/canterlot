@@ -2,8 +2,6 @@
 //! владельцу аккаунты, источники, потребители, окна, сохранённые права и
 //! сохранённые нативные разрешения. Только чтение в снимке вызывающего.
 
-use std::time::Duration as StdDuration;
-
 use canterlot_proto::limits::valid_account;
 use chrono::SecondsFormat;
 use serde_json::Map;
@@ -39,10 +37,20 @@ fn native_live() -> Value {
     json!({"known": false, "reason": "release_gate_unavailable"})
 }
 
+fn path_like(value: &str) -> bool {
+    value.contains('/')
+        || value.contains('\\')
+        || value == "."
+        || value == ".."
+        || value.contains("..")
+        || value.starts_with('~')
+}
+
 fn safe_name(value: &str) -> Option<String> {
     if !value.is_empty()
         && value.chars().count() <= MAX_MACHINE_NAME_CHARS
         && !value.chars().any(char::is_control)
+        && !path_like(value)
         && crate::memory::secrets::scan(value).is_none()
     {
         Some(value.to_owned())
@@ -57,6 +65,7 @@ fn safe_label(value: &str, max_chars: usize) -> Option<String> {
         && !value
             .chars()
             .any(|ch| ch.is_control() || ch.is_whitespace())
+        && !path_like(value)
         && crate::memory::secrets::scan(value).is_none()
     {
         Some(value.to_owned())
@@ -148,13 +157,27 @@ fn blocker_code(code: &str) -> String {
 }
 
 fn next_steps(blockers: &[GoAccountBlockerView], evidence: &str) -> Vec<String> {
+    let needs_resolution = blockers.iter().any(|blocker| {
+        matches!(
+            blocker.code.as_str(),
+            "legacy_source_conflict"
+                | "legacy_scope_conflict"
+                | "source_conflict"
+                | "source_mismatch"
+                | "source_not_ready"
+                | "source_missing"
+                | "polling_machine_conflict"
+                | "polling_machine_missing"
+        )
+    });
     let mut steps = std::collections::BTreeSet::new();
-    if evidence == "trial" {
+    if evidence == "trial" && !needs_resolution {
         steps.insert("register_named_pair");
     }
     for blocker in blockers {
         let step = match blocker.code.as_str() {
-            "pair_not_named" => "register_named_pair",
+            "pair_not_named" if !needs_resolution => "register_named_pair",
+            "pair_not_named" => continue,
             "snapshot_missing" | "snapshot_stale" => "wait_for_fresh_measurement",
             "source_missing" | "source_not_ready" | "source_conflict" | "source_mismatch" => {
                 "fix_source_declaration"
@@ -171,12 +194,9 @@ fn next_steps(blockers: &[GoAccountBlockerView], evidence: &str) -> Vec<String> 
     steps.into_iter().map(str::to_owned).collect()
 }
 
-fn window_view(window: &GoWindowView, now: DateTime<Utc>, stale_after: StdDuration) -> Value {
-    let observed = parse_time(&window.observed_at);
+fn window_view(window: &GoWindowView, now: DateTime<Utc>, fresh: bool) -> Value {
     let resets = window.resets_at.as_deref().and_then(parse_time);
-    let historical = observed
-        .is_none_or(|at| go_sources::subscription_readings::reading_is_stale(at, now, stale_after))
-        || resets.is_none_or(|at| at <= now);
+    let historical = !fresh || resets.is_none_or(|at| at <= now);
     json!({
         "used_permille": window.used_permille,
         "resets_at": window.resets_at,
@@ -190,16 +210,12 @@ fn window_view(window: &GoWindowView, now: DateTime<Utc>, stale_after: StdDurati
     })
 }
 
-fn windows_view(
-    windows: Option<&GoAccountWindowsView>,
-    now: DateTime<Utc>,
-    limits: &LimitsConfig,
-) -> Value {
+fn windows_view(windows: Option<&GoAccountWindowsView>, now: DateTime<Utc>, fresh: bool) -> Value {
     match windows {
         Some(windows) => json!({
-            "five_hour": windows.five_hour.as_ref().map(|window| window_view(window, now, limits.stale_after)),
-            "weekly": windows.weekly.as_ref().map(|window| window_view(window, now, limits.stale_after)),
-            "monthly": windows.monthly.as_ref().map(|window| window_view(window, now, limits.stale_after)),
+            "five_hour": windows.five_hour.as_ref().map(|window| window_view(window, now, fresh)),
+            "weekly": windows.weekly.as_ref().map(|window| window_view(window, now, fresh)),
+            "monthly": windows.monthly.as_ref().map(|window| window_view(window, now, fresh)),
         }),
         None => Value::Null,
     }
@@ -210,12 +226,16 @@ fn profile_for(
     account: &str,
     machine_id: Uuid,
     source_profile_id: Uuid,
+    source_binding_revision: Uuid,
+    account_revision: i64,
     harness: Option<&str>,
 ) -> Option<String> {
     let mut matches = native.iter().filter(|profile| {
         profile.usage_source.as_str() == account
             && profile.machine_id == machine_id
             && profile.source_profile_id == source_profile_id
+            && profile.source_binding_revision == source_binding_revision
+            && profile.account_revision == account_revision
             && harness.is_none_or(|harness| profile.harness.as_str() == harness)
     });
     let first = matches.next()?;
@@ -233,12 +253,22 @@ fn project_account(
     limits: &LimitsConfig,
 ) -> Value {
     let evidence = evidence_name(account.evidence);
-    let windows = windows_view(account.windows.as_ref(), now, limits);
-    let snapshot_failed = account
-        .blockers
-        .iter()
-        .any(|blocker| matches!(blocker.code.as_str(), "snapshot_missing" | "snapshot_stale"));
-    let fresh = account.windows.is_some() && !snapshot_failed;
+    let poll = &account.poll;
+    let observed = poll.started_at.as_deref().and_then(parse_time);
+    let future = observed.is_some_and(|at| at > now);
+    let max_age = crate::quota_lifecycle::snapshot_max_age(limits);
+    let age_fresh = observed.is_some_and(|at| {
+        !future && !go_sources::subscription_readings::reading_is_stale(at, now, max_age)
+    });
+    let fresh = age_fresh && !poll.last_good_retained;
+    let age_seconds = observed.and_then(|at| {
+        if at <= now {
+            Some(now.signed_duration_since(at).num_seconds().max(0))
+        } else {
+            None
+        }
+    });
+    let windows = windows_view(account.windows.as_ref(), now, fresh);
 
     let sources: Vec<Value> = account
         .sources
@@ -252,6 +282,8 @@ fn project_account(
                     &account.account,
                     source.machine_id,
                     source.profile_id,
+                    source.binding_revision,
+                    source.account_revision,
                     None,
                 ),
                 "source_state": source_state(&source.source_state),
@@ -273,12 +305,18 @@ fn project_account(
                     &account.account,
                     consumer.machine_id,
                     consumer.profile_id,
+                    consumer.binding_revision,
+                    consumer.account_revision,
                     Some(&consumer.harness),
                 ),
                 "catalog_state": catalog_state(&consumer.catalog_state),
                 "catalog_generation": consumer.catalog_generation,
                 "account_revision": consumer.account_revision,
-                "models_count": consumer.models.len(),
+                "models_count": if consumer.catalog_state == "ready" {
+                    Some(consumer.models.len())
+                } else {
+                    None
+                },
             })
         })
         .collect();
@@ -345,7 +383,6 @@ fn project_account(
         "blockers": blockers.len(),
     });
 
-    let poll = &account.poll;
     json!({
         "account": account.account,
         "status": status_name(account.status),
@@ -353,7 +390,7 @@ fn project_account(
         "measurement": {
             "fresh": fresh,
             "observed_at": poll.started_at,
-            "age_seconds": poll.age_seconds,
+            "age_seconds": age_seconds,
         },
         "paid_readiness": native_live(),
         "managed_permissions": {
@@ -385,7 +422,7 @@ fn project_account(
             "started_at": poll.started_at,
             "fetched_at": poll.fetched_at,
             "received_at": poll.received_at,
-            "age_seconds": poll.age_seconds,
+            "age_seconds": age_seconds,
             "last_failure_at": poll.last_failure_at,
             "last_failure": failure_name(poll.last_failure.as_ref()),
             "retry_after_seconds": poll.retry_after_seconds,
@@ -402,16 +439,24 @@ fn project_account(
 /// Отпечаток видимого состояния без выводимых из времени возраста и свежести.
 fn stable_account(mut detail: Value) -> Value {
     if let Some(object) = detail.as_object_mut() {
+        let stable_blockers: Vec<Value> = object
+            .get("blockers")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter(|blocker| blocker["code"] != "snapshot_stale")
+            .cloned()
+            .collect();
         for key in [
             "status",
             "measurement",
-            "blockers",
             "next_steps",
             "incomplete",
             "totals",
         ] {
             object.remove(key);
         }
+        object.insert("blockers".to_owned(), Value::Array(stable_blockers));
         if let Some(poll) = object.get_mut("poll").and_then(Value::as_object_mut) {
             poll.remove("age_seconds");
         }
@@ -501,7 +546,60 @@ fn cap_array(value: &mut Value, key: &str, cap: usize, flag: &str, flags: &mut V
     }
 }
 
-fn render_detail(full: &Value) -> Result<Value, ToolError> {
+fn capped_detail(full: &Value, caps: Caps) -> Value {
+    let mut out = full.clone();
+    let mut flags = Vec::new();
+    cap_array(
+        &mut out,
+        "sources",
+        caps.sources,
+        "sources_truncated",
+        &mut flags,
+    );
+    cap_array(
+        &mut out,
+        "consumers",
+        caps.consumers,
+        "consumers_truncated",
+        &mut flags,
+    );
+    cap_array(
+        &mut out,
+        "profiles",
+        caps.profiles,
+        "profiles_truncated",
+        &mut flags,
+    );
+    cap_array(
+        &mut out,
+        "legacy_scopes",
+        caps.legacy_scopes,
+        "legacy_scopes_truncated",
+        &mut flags,
+    );
+    cap_array(
+        &mut out,
+        "blockers",
+        caps.blockers,
+        "blockers_truncated",
+        &mut flags,
+    );
+    out["incomplete"] = json!(flags);
+    out
+}
+
+fn detail_answer(now: DateTime<Utc>, detail: Value) -> Value {
+    let complete = detail["incomplete"].as_array().is_some_and(Vec::is_empty);
+    let mut answer = base_response(now);
+    answer["value"] = json!({
+        "account": detail,
+        "native_live": native_live(),
+    });
+    answer["value_complete"] = json!(complete);
+    answer
+}
+
+fn render_detail_answer(now: DateTime<Utc>, full: &Value) -> Result<Value, ToolError> {
     let mut caps = Caps {
         sources: 16,
         consumers: 32,
@@ -510,46 +608,10 @@ fn render_detail(full: &Value) -> Result<Value, ToolError> {
         blockers: 32,
     };
     loop {
-        let mut out = full.clone();
-        let mut flags = Vec::new();
-        cap_array(
-            &mut out,
-            "sources",
-            caps.sources,
-            "sources_truncated",
-            &mut flags,
-        );
-        cap_array(
-            &mut out,
-            "consumers",
-            caps.consumers,
-            "consumers_truncated",
-            &mut flags,
-        );
-        cap_array(
-            &mut out,
-            "profiles",
-            caps.profiles,
-            "profiles_truncated",
-            &mut flags,
-        );
-        cap_array(
-            &mut out,
-            "legacy_scopes",
-            caps.legacy_scopes,
-            "legacy_scopes_truncated",
-            &mut flags,
-        );
-        cap_array(
-            &mut out,
-            "blockers",
-            caps.blockers,
-            "blockers_truncated",
-            &mut flags,
-        );
-        out["incomplete"] = json!(flags);
-        if wire_len(&out)? <= MAX_SETTINGS_PAGE_BYTES {
-            return Ok(out);
+        let detail = capped_detail(full, caps);
+        let answer = detail_answer(now, detail);
+        if wire_len(&answer)? <= MAX_SETTINGS_PAGE_BYTES {
+            return Ok(answer);
         }
         if caps.sources == 1
             && caps.consumers == 1
@@ -557,21 +619,7 @@ fn render_detail(full: &Value) -> Result<Value, ToolError> {
             && caps.legacy_scopes == 1
             && caps.blockers == 1
         {
-            let mut fallback = full.clone();
-            for key in [
-                "sources",
-                "consumers",
-                "profiles",
-                "legacy_scopes",
-                "blockers",
-            ] {
-                fallback[key] = json!([]);
-            }
-            flags.push("detail_too_large".to_owned());
-            flags.sort();
-            flags.dedup();
-            fallback["incomplete"] = json!(flags);
-            return Ok(fallback);
+            break;
         }
         caps.sources = (caps.sources / 2).max(1);
         caps.consumers = (caps.consumers / 2).max(1);
@@ -579,8 +627,61 @@ fn render_detail(full: &Value) -> Result<Value, ToolError> {
         caps.legacy_scopes = (caps.legacy_scopes / 2).max(1);
         caps.blockers = (caps.blockers / 2).max(1);
     }
+    let mut fallback = full.clone();
+    let mut flags = Vec::new();
+    for (key, flag) in [
+        ("sources", "sources_truncated"),
+        ("consumers", "consumers_truncated"),
+        ("profiles", "profiles_truncated"),
+        ("legacy_scopes", "legacy_scopes_truncated"),
+        ("blockers", "blockers_truncated"),
+    ] {
+        if full[key].as_array().is_some_and(|items| !items.is_empty()) {
+            flags.push(flag.to_owned());
+        }
+        fallback[key] = json!([]);
+    }
+    flags.push("detail_too_large".to_owned());
+    flags.sort();
+    flags.dedup();
+    fallback["incomplete"] = json!(flags);
+    let answer = detail_answer(now, fallback);
+    if wire_len(&answer)? <= MAX_SETTINGS_PAGE_BYTES {
+        return Ok(answer);
+    }
+    let compact = json!({
+        "account": full["account"],
+        "status": full["status"],
+        "evidence": full["evidence"],
+        "paid_readiness": full["paid_readiness"],
+        "managed_permissions": full["managed_permissions"],
+        "sources": [],
+        "consumers": [],
+        "profiles": [],
+        "legacy_scopes": [],
+        "blockers": [],
+        "next_steps": [],
+        "incomplete": ["detail_too_large"],
+        "totals": full["totals"],
+    });
+    let answer = detail_answer(now, compact);
+    if wire_len(&answer)? <= MAX_SETTINGS_PAGE_BYTES {
+        return Ok(answer);
+    }
+    let minimal = json!({
+        "account": full["account"],
+        "incomplete": ["detail_too_large"],
+    });
+    let answer = detail_answer(now, minimal);
+    if wire_len(&answer)? <= MAX_SETTINGS_PAGE_BYTES {
+        Ok(answer)
+    } else {
+        Err(ToolError::with_message(
+            ToolErrorCode::Internal,
+            "go_profiles_detail_unavailable",
+        ))
+    }
 }
-
 fn base_response(now: DateTime<Utc>) -> Value {
     let observed = wire_time(now);
     json!({
@@ -741,15 +842,7 @@ pub(super) async fn read_go_profiles(
         else {
             return Err(not_found());
         };
-        let detail = render_detail(full)?;
-        let complete = detail["incomplete"].as_array().is_some_and(Vec::is_empty);
-        let mut answer = base_response(now);
-        answer["value"] = json!({
-            "account": detail,
-            "native_live": native_live(),
-        });
-        answer["value_complete"] = json!(complete);
-        return Ok(answer);
+        return render_detail_answer(now, full);
     }
 
     let summaries: Vec<Value> = projected

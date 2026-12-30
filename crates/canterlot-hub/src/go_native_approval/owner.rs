@@ -348,6 +348,7 @@ pub(crate) struct StoredNativeProfile {
     pub(crate) state: String,
     pub(crate) account_revision: i64,
     pub(crate) source_profile_id: Uuid,
+    pub(crate) source_binding_revision: Uuid,
     pub(crate) approved: bool,
     pub(crate) delegates_allowed: bool,
     pub(crate) owner_auto_allowed: bool,
@@ -421,6 +422,7 @@ pub(crate) async fn stored_profiles_in_tx(
             state: row.state,
             account_revision: row.account_revision,
             source_profile_id: row.source_profile_id,
+            source_binding_revision: row.source_binding_revision,
             approved,
             delegates_allowed: auto
                 .as_ref()
