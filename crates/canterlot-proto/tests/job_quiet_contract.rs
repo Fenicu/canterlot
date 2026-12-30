@@ -37,6 +37,7 @@ fn request(action: JobQuietAction) -> JobQuietRequest {
         process_generation: id(0x306),
         lease_generation: id(0x307),
         release_proof: String::new(),
+        scope_digest: job_quiet::scope_digest_hex(&[0x55; 32]),
     }
 }
 
@@ -75,6 +76,7 @@ fn reply() -> JobQuietReply {
         tracked_jobs: 0,
         uploading_jobs: 0,
         code: "ok".into(),
+        scope_digest: job_quiet::scope_digest_hex(&[0x55; 32]),
     }
 }
 
@@ -198,11 +200,20 @@ fn validation_rejects_malformed_bindings_and_requires_exact_release_proof() {
     let mut malformed = begin.clone();
     malformed.admission_generation = -1;
     assert!(!valid_request(&malformed));
-    let mut malformed = begin;
+    let mut malformed = begin.clone();
     malformed.release_proof = release_proof(&[7; 32]);
     assert!(
         !valid_request(&malformed),
         "proof is forbidden outside RELEASE"
+    );
+    let mut malformed = begin.clone();
+    malformed.scope_digest = "00".repeat(31);
+    assert!(!valid_request(&malformed), "scope digest must be 32 bytes");
+    let mut malformed = begin.clone();
+    malformed.scope_digest = "AA".repeat(32);
+    assert!(
+        !valid_request(&malformed),
+        "scope digest must be lowercase hex"
     );
 
     let mut release = request(JobQuietAction::Release);
@@ -232,6 +243,9 @@ fn validation_rejects_malformed_bindings_and_requires_exact_release_proof() {
     malformed.code = "unexpected_code".into();
     assert!(!valid_reply(&malformed));
     let mut malformed = good.clone();
+    malformed.scope_digest = "not-hex".into();
+    assert!(!valid_reply(&malformed));
+    let mut malformed = good.clone();
     malformed.outstanding.push(JobQuietOutstandingAttempt {
         job_id: id(0x501),
         attempt: 1,
@@ -256,4 +270,17 @@ fn validation_rejects_malformed_bindings_and_requires_exact_release_proof() {
             lease: "build".into(),
         });
     assert!(valid_reply(&with_outstanding));
+}
+
+#[test]
+fn scope_digest_hex_is_canonical_and_release_proof_binds_it() {
+    let digest = [0xab; 32];
+    let hex = job_quiet::scope_digest_hex(&digest);
+    assert_eq!(hex.len(), 64);
+    assert!(job_quiet::valid_scope_digest(&hex));
+    assert_eq!(release_proof(&digest), format!("pre_handoff_abort:{hex}"));
+    let mut release = request(JobQuietAction::Release);
+    release.scope_digest = hex;
+    release.release_proof = release_proof(&digest);
+    assert!(valid_request(&release));
 }

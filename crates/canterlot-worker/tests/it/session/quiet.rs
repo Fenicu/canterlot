@@ -5,13 +5,16 @@
 use super::*;
 use crate::support::{Behavior, Observed, ProtocolHub};
 use canterlot_proto::{
-    job_quiet::{CAPABILITY_JOB_QUIET_V1, release_proof},
+    job_quiet::{CAPABILITY_JOB_QUIET_V1, release_proof, scope_digest_hex},
     worker::v1::{
         ControlDown, Hello, JobQuietAction, JobQuietDrainState, JobQuietFenceState, JobQuietReply,
-        JobQuietRequest, control_down::Msg as Down, control_up::Msg as Up,
+        JobQuietRequest, StreamKind, control_down::Msg as Down, control_up::Msg as Up,
     },
 };
-use canterlot_worker::jobs::state::{self, Emitted, Finished, Spec};
+use canterlot_worker::{
+    admission::{AdmissionFence, FenceIdentity, FenceState},
+    jobs::state::{self, Emitted, Finished, Spec},
+};
 
 async fn quiet_connected() -> (
     ProtocolHub,
@@ -45,7 +48,23 @@ async fn quiet_connected() -> (
     (hub, control, stop, state, join)
 }
 
-fn request(hello: &Hello, action: JobQuietAction, round: u64) -> JobQuietRequest {
+fn scope_hex(byte: u8) -> String {
+    scope_digest_hex(&[byte; 32])
+}
+
+fn operation(offset: u128) -> Uuid {
+    Uuid::from_u128(0x7000 + offset)
+}
+
+fn request_for(
+    hello: &Hello,
+    action: JobQuietAction,
+    operation_id: Uuid,
+    round: u64,
+    admission_generation: i64,
+    scope: &str,
+    scope_byte: u8,
+) -> JobQuietRequest {
     let announce = hello.job_quiet.as_ref().expect("quiet announcement");
     JobQuietRequest {
         request_id: Uuid::now_v7().to_string(),
@@ -54,14 +73,31 @@ fn request(hello: &Hello, action: JobQuietAction, round: u64) -> JobQuietRequest
         installation_id: hello.installation_id.clone(),
         machine_id: hello.machine_id.clone(),
         restore_generation: hello.restore_generation.clone(),
-        operation_id: Uuid::from_u128(0x7000).to_string(),
+        operation_id: operation_id.to_string(),
         round,
-        admission_generation: 0,
+        admission_generation,
         connection_id: hello.connection_id.clone(),
         process_generation: announce.process_generation.clone(),
         lease_generation: announce.lease_generation.clone(),
-        release_proof: String::new(),
+        release_proof: if action == JobQuietAction::Release {
+            release_proof(&[scope_byte; 32])
+        } else {
+            String::new()
+        },
+        scope_digest: scope.to_owned(),
     }
+}
+
+fn request(hello: &Hello, action: JobQuietAction, round: u64) -> JobQuietRequest {
+    request_for(
+        hello,
+        action,
+        operation(0),
+        round,
+        3,
+        &scope_hex(0x11),
+        0x11,
+    )
 }
 
 async fn reply(hub: &mut ProtocolHub, request_id: &str) -> JobQuietReply {
@@ -145,6 +181,9 @@ async fn quiet_begin_closes_busy_worker_and_drains_after_durable_facts() {
     assert_eq!(begun.connection_id, hello.connection_id);
     assert_eq!(begun.operation_id, begin.operation_id);
     assert_eq!(begun.round, 1);
+    assert_eq!(begun.admission_generation, begin.admission_generation);
+    assert_eq!(begun.restore_generation, begin.restore_generation);
+    assert_eq!(begun.scope_digest, begin.scope_digest);
     assert_eq!(begun.challenge, begin.challenge);
 
     // Повтор точного BEGIN идемпотентен и не меняет раунд.
@@ -278,7 +317,7 @@ async fn quiet_failed_fact_write_and_bad_release_proof_stay_closed() {
     );
 
     let mut release = request(&hello, JobQuietAction::Release, 2);
-    release.release_proof = release_proof(&[0x55; 32]);
+    release.release_proof = release_proof(&[0x11; 32]);
     hub.send(ControlDown {
         msg: Some(Down::JobQuietRequest(release.clone())),
     })
@@ -345,5 +384,292 @@ async fn quiet_request_burst_keeps_heartbeat_moving_and_replies_bounded() {
     .await
     .expect("heartbeat ack under quiet requests");
     assert!(replies <= 8);
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn quiet_rejects_wrong_identity_generation_scope_and_duplicate_release() {
+    let (mut hub, hello, stop, _state, join) = quiet_connected().await;
+    let op = operation(0x10);
+    let scope = scope_hex(0x11);
+    let other_scope = scope_hex(0x22);
+    let begin = request_for(&hello, JobQuietAction::Begin, op, 4, 3, &scope, 0x11);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(begin.clone())),
+    })
+    .await;
+    let begun = reply(&mut hub, &begin.request_id).await;
+    assert_eq!(begun.code, "ok", "{begun:?}");
+    assert_eq!(begun.operation_id, op.to_string());
+    assert_eq!(begun.round, 4);
+    assert_eq!(begun.admission_generation, 3);
+    assert_eq!(begun.scope_digest, scope);
+
+    for wrong in [
+        request_for(
+            &hello,
+            JobQuietAction::Status,
+            operation(0x11),
+            4,
+            3,
+            &scope,
+            0x11,
+        ),
+        request_for(&hello, JobQuietAction::Status, op, 5, 3, &scope, 0x11),
+        request_for(&hello, JobQuietAction::Status, op, 4, 4, &scope, 0x11),
+        request_for(&hello, JobQuietAction::Status, op, 4, 3, &other_scope, 0x22),
+        request_for(&hello, JobQuietAction::Begin, op, 4, 4, &scope, 0x11),
+        request_for(&hello, JobQuietAction::Begin, op, 4, 3, &other_scope, 0x22),
+    ] {
+        hub.send(ControlDown {
+            msg: Some(Down::JobQuietRequest(wrong.clone())),
+        })
+        .await;
+        let refused = reply(&mut hub, &wrong.request_id).await;
+        assert_ne!(refused.code, "ok", "{refused:?}");
+    }
+
+    let good = request_for(&hello, JobQuietAction::Status, op, 4, 3, &scope, 0x11);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(good.clone())),
+    })
+    .await;
+    let status = reply(&mut hub, &good.request_id).await;
+    assert_eq!(status.code, "ok", "{status:?}");
+    assert_eq!(status.state, JobQuietFenceState::Closed as i32);
+    assert_eq!(status.drain, JobQuietDrainState::Drained as i32);
+
+    // Действительно валидная форма доказательства от другого отпечатка не снимает запрет.
+    for wrong_release in [
+        request_for(
+            &hello,
+            JobQuietAction::Release,
+            op,
+            4,
+            3,
+            &other_scope,
+            0x22,
+        ),
+        {
+            let mut request = request_for(&hello, JobQuietAction::Release, op, 4, 3, &scope, 0x11);
+            request.release_proof = release_proof(&[0x22; 32]);
+            request
+        },
+    ] {
+        hub.send(ControlDown {
+            msg: Some(Down::JobQuietRequest(wrong_release.clone())),
+        })
+        .await;
+        let refused = reply(&mut hub, &wrong_release.request_id).await;
+        assert_ne!(refused.code, "ok", "{refused:?}");
+    }
+    let still = request_for(&hello, JobQuietAction::Status, op, 4, 3, &scope, 0x11);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(still.clone())),
+    })
+    .await;
+    assert_eq!(
+        reply(&mut hub, &still.request_id).await.state,
+        JobQuietFenceState::Closed as i32
+    );
+
+    let release = request_for(&hello, JobQuietAction::Release, op, 4, 3, &scope, 0x11);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(release.clone())),
+    })
+    .await;
+    let released = reply(&mut hub, &release.request_id).await;
+    assert_eq!(released.code, "ok", "{released:?}");
+    assert_eq!(released.state, JobQuietFenceState::Open as i32);
+    assert_eq!(released.scope_digest, scope);
+
+    let repeated = JobQuietRequest {
+        request_id: Uuid::now_v7().to_string(),
+        challenge: Uuid::now_v7().to_string(),
+        ..release.clone()
+    };
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(repeated.clone())),
+    })
+    .await;
+    let again = reply(&mut hub, &repeated.request_id).await;
+    assert_eq!(again.code, "ok", "{again:?}");
+    assert_eq!(again.state, JobQuietFenceState::Open as i32);
+
+    let wrong_after_open = request_for(
+        &hello,
+        JobQuietAction::Release,
+        op,
+        4,
+        3,
+        &other_scope,
+        0x22,
+    );
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(wrong_after_open.clone())),
+    })
+    .await;
+    let refused = reply(&mut hub, &wrong_after_open.request_id).await;
+    assert_ne!(refused.code, "ok", "{refused:?}");
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn quiet_legacy_unbound_and_persisted_restore_mismatch_are_rejected() {
+    let (mut hub, hello, stop, _state, join) = quiet_connected().await;
+    let installation = Uuid::parse_str(&hello.installation_id).unwrap();
+    let machine = Uuid::parse_str(&hello.machine_id).unwrap();
+    let op = operation(0x20);
+    let legacy = AdmissionFence::managed(&hub.config.data_dir, installation, machine);
+    legacy.initialize().unwrap();
+    legacy
+        .begin(&FenceIdentity::new(installation, machine, op, 7))
+        .unwrap();
+    let status = request_for(
+        &hello,
+        JobQuietAction::Status,
+        op,
+        7,
+        3,
+        &scope_hex(0x11),
+        0x11,
+    );
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(status.clone())),
+    })
+    .await;
+    let refused = reply(&mut hub, &status.request_id).await;
+    assert_ne!(refused.code, "ok", "{refused:?}");
+    stop_worker(stop, join).await;
+
+    let (mut hub, hello, stop, _state, join) = quiet_connected().await;
+    let begin = request(&hello, JobQuietAction::Begin, 8);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(begin.clone())),
+    })
+    .await;
+    assert_eq!(reply(&mut hub, &begin.request_id).await.code, "ok");
+    let path = hub.config.data_dir.join("admission-fence.json");
+    let mut fence: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    fence["binding"]["restore_generation"] = serde_json::Value::String(Uuid::now_v7().to_string());
+    std::fs::write(&path, serde_json::to_vec_pretty(&fence).unwrap()).unwrap();
+    let status = request(&hello, JobQuietAction::Status, 8);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(status.clone())),
+    })
+    .await;
+    let refused = reply(&mut hub, &status.request_id).await;
+    assert_ne!(refused.code, "ok", "{refused:?}");
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn quiet_reconnect_revalidates_durable_binding_and_release() {
+    let (mut hub, hello, stop, mut state, join) = quiet_connected().await;
+    let begin = request(&hello, JobQuietAction::Begin, 9);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(begin.clone())),
+    })
+    .await;
+    assert_eq!(reply(&mut hub, &begin.request_id).await.code, "ok");
+
+    hub.fail(tonic::Status::unavailable("quiet_reconnect"))
+        .await;
+    let mut next: Option<Hello> = None;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match hub.event().await {
+                Observed::Hello(candidate, _)
+                    if candidate.stream_kind == StreamKind::Control as i32
+                        && candidate.connection_id != hello.connection_id =>
+                {
+                    next = Some(candidate);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("reconnected control hello");
+    let next = next.unwrap();
+    let next_connection = next.connection_id.clone();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if let Observed::Hello(data, _) = hub.event().await
+                && data.stream_kind == StreamKind::Data as i32
+                && data.connection_id == next_connection
+            {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("reconnected data hello");
+    wait_state(&mut state, SessionState::Live).await;
+
+    let status = request(&next, JobQuietAction::Status, 9);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(status.clone())),
+    })
+    .await;
+    let status_reply = reply(&mut hub, &status.request_id).await;
+    assert_eq!(status_reply.code, "ok", "{status_reply:?}");
+    assert_eq!(status_reply.state, JobQuietFenceState::Closed as i32);
+    assert_eq!(status_reply.drain, JobQuietDrainState::Drained as i32);
+
+    let release = request(&next, JobQuietAction::Release, 9);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(release.clone())),
+    })
+    .await;
+    let released = reply(&mut hub, &release.request_id).await;
+    assert_eq!(released.code, "ok", "{released:?}");
+    assert_eq!(released.state, JobQuietFenceState::Open as i32);
+    let repeated = JobQuietRequest {
+        request_id: Uuid::now_v7().to_string(),
+        challenge: Uuid::now_v7().to_string(),
+        ..release
+    };
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(repeated.clone())),
+    })
+    .await;
+    let again = reply(&mut hub, &repeated.request_id).await;
+    assert_eq!(again.code, "ok", "{again:?}");
+    assert_eq!(again.state, JobQuietFenceState::Open as i32);
+    stop_worker(stop, join).await;
+}
+
+#[tokio::test]
+async fn quiet_failed_scan_closes_durably_and_retries_after_cleanup() {
+    let (mut hub, hello, stop, _state, join) = quiet_connected().await;
+    let jobs_root = hub.config.data_dir.join("jobs");
+    let malformed = jobs_root.join("not-a-uuid");
+    std::fs::create_dir_all(&malformed).unwrap();
+    let begin = request(&hello, JobQuietAction::Begin, 10);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(begin.clone())),
+    })
+    .await;
+    let failed = reply(&mut hub, &begin.request_id).await;
+    assert_eq!(failed.code, "io", "{failed:?}");
+    assert_eq!(failed.state, JobQuietFenceState::Closed as i32);
+    let installation = Uuid::parse_str(&hello.installation_id).unwrap();
+    let machine = Uuid::parse_str(&hello.machine_id).unwrap();
+    let fence = AdmissionFence::managed(&hub.config.data_dir, installation, machine);
+    assert_eq!(fence.status().state, FenceState::Closed);
+
+    std::fs::remove_dir(&malformed).unwrap();
+    let status = request(&hello, JobQuietAction::Status, 10);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(status.clone())),
+    })
+    .await;
+    let clean = reply(&mut hub, &status.request_id).await;
+    assert_eq!(clean.code, "ok", "{clean:?}");
+    assert_eq!(clean.state, JobQuietFenceState::Closed as i32);
+    assert_eq!(clean.drain, JobQuietDrainState::Drained as i32);
     stop_worker(stop, join).await;
 }

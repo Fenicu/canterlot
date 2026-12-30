@@ -308,3 +308,68 @@ pub(super) fn build_reply(
         code: code.to_owned(),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::admission::{FenceIdentity, FenceState};
+
+    #[tokio::test]
+    async fn quiet_gate_refuses_overlap_and_busy_does_not_mutate_fence() {
+        let dir = tempfile::tempdir().unwrap();
+        let installation = uuid::Uuid::now_v7();
+        let machine = uuid::Uuid::now_v7();
+        let fence = AdmissionFence::managed(dir.path(), installation, machine);
+        fence.initialize().unwrap();
+        let connection = uuid::Uuid::now_v7();
+        let operation = uuid::Uuid::now_v7();
+        let local = QuietLocal {
+            connection_id: connection.to_string(),
+            installation_id: installation.to_string(),
+            machine_id: machine.to_string(),
+            restore_generation: uuid::Uuid::now_v7().to_string(),
+            process_generation: fence.process_generation().to_string(),
+            lease_generation: fence.lease_generation().to_string(),
+            journal_id: uuid::Uuid::now_v7().to_string(),
+        };
+        let request = JobQuietRequest {
+            request_id: uuid::Uuid::now_v7().to_string(),
+            challenge: uuid::Uuid::now_v7().to_string(),
+            action: JobQuietAction::Begin as i32,
+            installation_id: local.installation_id.clone(),
+            machine_id: local.machine_id.clone(),
+            restore_generation: local.restore_generation.clone(),
+            operation_id: operation.to_string(),
+            round: 1,
+            admission_generation: 3,
+            connection_id: local.connection_id.clone(),
+            process_generation: local.process_generation.clone(),
+            lease_generation: local.lease_generation.clone(),
+            release_proof: String::new(),
+            scope_digest: job_quiet::scope_digest_hex(&[0x11; 32]),
+        };
+        let gate = Arc::new(QuietGate::new());
+        assert!(gate.try_enter());
+        let busy = evaluate(
+            request.clone(),
+            local.clone(),
+            fence.clone(),
+            None,
+            gate.clone(),
+        )
+        .await;
+        assert_eq!(busy.code, job_quiet::CODE_BUSY);
+        assert_eq!(fence.status().state, FenceState::Open);
+        gate.leave();
+
+        let begun = evaluate(request, local, fence.clone(), None, gate).await;
+        assert_eq!(begun.code, CODE_OK);
+        assert_eq!(fence.status().state, FenceState::Closed);
+        assert!(fence.status().binding.is_some());
+        let legacy = fence.begin(&FenceIdentity::new(installation, machine, operation, 1));
+        assert!(matches!(
+            legacy,
+            Err(crate::admission::FenceError::BindingMismatch)
+        ));
+    }
+}
