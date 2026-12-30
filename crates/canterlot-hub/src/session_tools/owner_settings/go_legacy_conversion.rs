@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
 
+use super::go_conversion::{SavedLifecycleFacts, SavedLifecycleMode};
 use super::*;
 use crate::go_sources::{
     self, GoAccountStatus, GoConversionAffectedView, GoConversionConfirmBody,
@@ -34,6 +35,15 @@ const NOT_PERFORMED: [&str; 7] = [
     "subscription_continuity_confirmation",
     "paid_readiness",
 ];
+type FreeBlockRow = (String, String, DateTime<Utc>, DateTime<Utc>);
+type ConversationVisibilityRow = (Uuid, Option<String>, Option<Uuid>, Option<DateTime<Utc>>);
+type MachineNameRow = (Uuid, String);
+type ScheduleVisibilityRow = (Uuid, Option<String>, Value);
+type ScopeTuple = (Uuid, String);
+type LegacyChatTuple = (Uuid, String, Uuid, String, String);
+type LifecycleRow = (String, String, Option<Uuid>, Option<Uuid>);
+type PreviewOutcome = Option<(GoConversionPreviewView, SavedLifecycleFacts, ImpactFacts)>;
+
 const PENDING_CODES: [&str; 5] = [
     "poll_in_flight",
     "turn_in_flight",
@@ -135,7 +145,7 @@ async fn free_blocks_in_tx(
         .collect();
     let mut out = Vec::new();
     for (machine_id, harness) in unique {
-        let rows: Vec<(String, String, DateTime<Utc>, DateTime<Utc>)> = sqlx::query_as(
+        let rows: Vec<FreeBlockRow> = sqlx::query_as(
             "select provider,model,resets_at,observed_at
                from free_tier_exhaustions
               where machine_id=$1 and harness=$2 and account='' and provider=$3
@@ -183,7 +193,7 @@ async fn visible_conversations_in_tx(
     role: &RoleProjection,
     ids: &[Uuid],
 ) -> Result<BTreeMap<Uuid, bool>, sqlx::Error> {
-    let rows: Vec<(Uuid, Option<String>, Option<Uuid>, Option<DateTime<Utc>>)> = sqlx::query_as(
+    let rows: Vec<ConversationVisibilityRow> = sqlx::query_as(
         "select id,memory_domain,side_of,trashed_at
            from conversations where owner_id=$1 and id=any($2)",
     )
@@ -227,7 +237,7 @@ async fn impact_facts_in_tx(
     for rule in &view.affected.rules {
         machine_ids.insert(rule.machine_id);
     }
-    let machine_rows: Vec<(Uuid, String)> =
+    let machine_rows: Vec<MachineNameRow> =
         sqlx::query_as("select id,name from machines where owner_id=$1 and id=any($2)")
             .bind(caller.owner_id)
             .bind(machine_ids.iter().copied().collect::<Vec<_>>())
@@ -268,7 +278,7 @@ async fn impact_facts_in_tx(
         .iter()
         .map(|schedule| schedule.schedule_id)
         .collect();
-    let schedule_rows: Vec<(Uuid, Option<String>, Value)> = sqlx::query_as(
+    let schedule_rows: Vec<ScheduleVisibilityRow> = sqlx::query_as(
         "select id,memory_domain,target from schedules
           where owner_id=$1 and id=any($2)",
     )
@@ -829,7 +839,7 @@ pub(crate) async fn build_preview(
     confirmation_id: Option<Uuid>,
     limits: &LimitsConfig,
     runtime: PreviewRuntime<'_>,
-) -> Result<Option<(GoConversionPreviewView, SavedLifecycleFacts, ImpactFacts)>, sqlx::Error> {
+) -> Result<PreviewOutcome, sqlx::Error> {
     let now = Utc::now();
     let saved =
         go_conversion::saved_lifecycle_in_tx(conn, caller.owner_id, &selector.account).await?;
@@ -1096,8 +1106,8 @@ pub(crate) async fn revalidate(
     settings_evidence::dependencies_live_match(conn, &expected.basis).await
 }
 
-fn sorted_scope_tuples(scopes: &[crate::go_sources::GoLegacyScopeView]) -> Vec<(Uuid, String)> {
-    let mut out: Vec<(Uuid, String)> = scopes
+fn sorted_scope_tuples(scopes: &[crate::go_sources::GoLegacyScopeView]) -> Vec<ScopeTuple> {
+    let mut out: Vec<ScopeTuple> = scopes
         .iter()
         .map(|scope| (scope.machine_id, scope.harness.clone()))
         .collect();
@@ -1160,9 +1170,9 @@ pub(crate) async fn verify_applied_in_tx(
     }
     let scopes =
         quota_lifecycle::legacy_go_scopes_in_tx(&mut *conn, owner, &pin.selector.account).await?;
-    let expected_scopes: Vec<(Uuid, String)> = sorted_scope_tuples(&pin.expected.legacy_scopes);
-    let current_scopes: Vec<(Uuid, String)> = {
-        let mut out: Vec<(Uuid, String)> = scopes
+    let expected_scopes: Vec<ScopeTuple> = sorted_scope_tuples(&pin.expected.legacy_scopes);
+    let current_scopes: Vec<ScopeTuple> = {
+        let mut out: Vec<ScopeTuple> = scopes
             .iter()
             .map(|scope| (scope.machine_id, scope.harness.clone()))
             .collect();
@@ -1173,7 +1183,7 @@ pub(crate) async fn verify_applied_in_tx(
     if current_scopes != expected_scopes {
         return Ok(false);
     }
-    let lifecycle: Option<(String, String, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+    let lifecycle: Option<LifecycleRow> = sqlx::query_as(
         "select mode,origin,confirmation_id,polling_machine_id
            from quota_pair_lifecycle
           where owner_id=$1 and provider='opencode' and account=$2",
@@ -1192,7 +1202,7 @@ pub(crate) async fn verify_applied_in_tx(
     ) {
         return Ok(false);
     }
-    let mapped: Vec<(Uuid, String)> = sqlx::query_as(
+    let mapped: Vec<ScopeTuple> = sqlx::query_as(
         "select machine_id,harness from quota_pair_legacy_scopes
           where owner_id=$1 and provider='opencode' and account=$2
           order by machine_id,harness",
@@ -1219,9 +1229,9 @@ pub(crate) async fn verify_applied_in_tx(
     let chats =
         quota_lifecycle::legacy_go_affected_chats_in_tx(&mut *conn, owner, &pair, &free_scopes)
             .await?;
-    let mut current_chats = chats;
+    let mut current_chats: Vec<LegacyChatTuple> = chats;
     current_chats.sort_by_key(|chat| chat.0);
-    let mut pinned_chats: Vec<(Uuid, String, Uuid, String, String)> = pin
+    let mut pinned_chats: Vec<LegacyChatTuple> = pin
         .affected
         .chats
         .iter()
