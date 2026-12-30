@@ -389,7 +389,17 @@ async fn reader_explains_diagnostics_incident_filters_markers_and_paginates() {
     assert_eq!(missing["reason"], "missing");
 
     // Хронология листается без повторов и по неподделываемому продолжению.
-    let mut seen = Vec::new();
+    let first_cursor = first["chronology"]["next_cursor"]
+        .as_str()
+        .expect("multi-page fixture has a continuation")
+        .to_owned();
+    let mut seen: Vec<Value> = first["chronology"]["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| json!([item["code"], item["observed_at"], item["received_at"]]))
+        .collect();
+    let page_one = seen.len();
     let mut page = first;
     let mut guard = 0;
     while let Some(cursor) = page["chronology"]["next_cursor"].as_str() {
@@ -406,21 +416,24 @@ async fn reader_explains_diagnostics_incident_filters_markers_and_paginates() {
         }
         page = next;
     }
-    assert!(seen.len() >= 5, "missing chronology history");
+    assert!(
+        seen.len() >= page_one + 5,
+        "missing chronology history after page one"
+    );
 
     // Курсор привязан к машине; чужой или неверный — статическая ошибка без метки.
-    let cursor = first["chronology"]["next_cursor"].as_str();
-    if let Some(cursor) = cursor {
-        let other = new_owned_machine(&pool, seed.owner_id).await;
-        let foreign_cursor =
-            diagnostics_response(&client, other.machine_id, &format!("?cursor={cursor}")).await;
-        assert_eq!(foreign_cursor.status.as_u16(), 400);
-        assert!(!String::from_utf8_lossy(&foreign_cursor.body).contains(MARKER));
-        let tampered =
-            diagnostics_response(&client, machine, &format!("?cursor={OTHER_MARKER}")).await;
-        assert_eq!(tampered.status.as_u16(), 400);
-        assert!(!String::from_utf8_lossy(&tampered.body).contains(OTHER_MARKER));
-    }
+    let other = new_owned_machine(&pool, seed.owner_id).await;
+    let foreign_cursor = diagnostics_response(
+        &client,
+        other.machine_id,
+        &format!("?cursor={first_cursor}"),
+    )
+    .await;
+    assert_eq!(foreign_cursor.status.as_u16(), 400);
+    assert!(!String::from_utf8_lossy(&foreign_cursor.body).contains(MARKER));
+    let tampered = diagnostics_response(&client, machine, &format!("?cursor={OTHER_MARKER}")).await;
+    assert_eq!(tampered.status.as_u16(), 400);
+    assert!(!String::from_utf8_lossy(&tampered.body).contains(OTHER_MARKER));
     for query in ["?limit=0", "?limit=51", "?unknown=1"] {
         let response = diagnostics_response(&client, machine, query).await;
         assert_eq!(response.status.as_u16(), 400, "{query}");
