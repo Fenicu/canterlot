@@ -3140,12 +3140,75 @@ async fn retired_command_restored_pending_or_malformed_duplicate_fails_closed() 
             .await
             .unwrap();
     }
-    for start in [&start_malformed, &start_huge] {
-        let parked =
-            maintenance::park_undelivered_start(&fx_malformed.pool, &request, start, "clean")
-                .await
-                .unwrap();
-        assert_eq!(parked.unresolved_attempts, 1, "{parked:?}");
+    let after_first = maintenance::park_undelivered_start(
+        &fx_malformed.pool,
+        &request,
+        &start_malformed,
+        "clean first",
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_first.attempts.len(), 2, "{after_first:?}");
+    assert_eq!(after_first.unresolved_attempts, 1, "{after_first:?}");
+    assert_eq!(after_first.pending_undelivered_starts, 1, "{after_first:?}");
+    let first_attempt = after_first
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == malformed_job)
+        .unwrap();
+    assert!(first_attempt.resolved, "{first_attempt:?}");
+    assert_eq!(first_attempt.current_job_state.as_deref(), Some("queued"));
+    assert_eq!(first_attempt.command_id, Some(start_malformed.command_id));
+    assert_eq!(first_attempt.attempt, start_malformed.attempt);
+    assert_eq!(
+        first_attempt.command_dispatch_attempt,
+        Some(start_malformed.dispatch_attempt)
+    );
+    let second_attempt = after_first
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == huge_job)
+        .unwrap();
+    assert!(!second_attempt.resolved, "{second_attempt:?}");
+    assert_eq!(
+        second_attempt.current_job_state.as_deref(),
+        Some("dispatched")
+    );
+    assert_eq!(second_attempt.command_id, Some(start_huge.command_id));
+    assert_eq!(second_attempt.attempt, start_huge.attempt);
+    assert_eq!(
+        second_attempt.command_dispatch_attempt,
+        Some(start_huge.dispatch_attempt)
+    );
+
+    let after_second = maintenance::park_undelivered_start(
+        &fx_malformed.pool,
+        &request,
+        &start_huge,
+        "clean second",
+    )
+    .await
+    .unwrap();
+    assert_eq!(after_second.attempts.len(), 2, "{after_second:?}");
+    assert_eq!(after_second.unresolved_attempts, 0, "{after_second:?}");
+    assert_eq!(
+        after_second.pending_undelivered_starts, 0,
+        "{after_second:?}"
+    );
+    for (job, start) in [(malformed_job, &start_malformed), (huge_job, &start_huge)] {
+        let attempt = after_second
+            .attempts
+            .iter()
+            .find(|attempt| attempt.job_id == job)
+            .unwrap();
+        assert!(attempt.resolved, "{attempt:?}");
+        assert_eq!(attempt.current_job_state.as_deref(), Some("queued"));
+        assert_eq!(attempt.command_id, Some(start.command_id));
+        assert_eq!(attempt.attempt, start.attempt);
+        assert_eq!(
+            attempt.command_dispatch_attempt,
+            Some(start.dispatch_attempt)
+        );
     }
     let done = maintenance::inspect(&fx_malformed.pool)
         .await
