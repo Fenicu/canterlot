@@ -2131,6 +2131,78 @@ async fn serve_records_successful_start() -> TestResult {
     Ok(())
 }
 
+#[tokio::test]
+async fn installer_serve_reconciles_external_record_before_seeding() -> TestResult {
+    let (pool, fx) = installed().await;
+    let owner: Uuid = sqlx::query_scalar("select owner_id from installation")
+        .fetch_one(&pool)
+        .await?;
+    sqlx::query("update owners set presets_seeded_at=null where id=$1")
+        .bind(owner)
+        .execute(&pool)
+        .await?;
+    let root = fx._dir.path();
+    let hub_dir = root.join("hub");
+    fs::create_dir_all(hub_dir.join("attachments"))?;
+    fs::write(
+        hub_dir.join("maintenance-external-operation.json"),
+        b"{corrupt",
+    )?;
+    let original = fs::read_to_string(fx.paths.hub_toml())?;
+    let old_blob = format!(
+        "blob_dir = {}",
+        toml::Value::String(
+            fx.paths
+                .data
+                .join("attachments")
+                .to_string_lossy()
+                .into_owned()
+        )
+    );
+    let new_blob = format!(
+        "blob_dir = {}",
+        toml::Value::String(hub_dir.join("attachments").to_string_lossy().into_owned())
+    );
+    let text = original
+        .replace(&old_blob, &new_blob)
+        .replace("\"0.0.0.0:7443\"", "\"127.0.0.1:0\"")
+        .replace("\"0.0.0.0:8080\"", "\"127.0.0.1:0\"");
+    assert!(text.contains(&new_blob), "{text}");
+    let deployment = text.find("[deployment]").expect("deployment table");
+    let mut installer = text[..deployment].to_owned();
+    installer.push_str("[deployment]\nkind = \"installer\"\n");
+    let config = root.join("installer-serving.toml");
+    fs::write(&config, installer)?;
+    let parsed = HubConfig::load(&config)?;
+    assert_eq!(parsed.deployment.kind, DeploymentKind::Installer);
+    assert_eq!(parsed.deployment.started_file, None);
+
+    let output = tokio::time::timeout(
+        Duration::from_secs(30),
+        tokio::process::Command::new(env!("CARGO_BIN_EXE_canterlot-hub"))
+            .args(["serve", "--config"])
+            .arg(&config)
+            .env_clear()
+            .output(),
+    )
+    .await??;
+    assert!(!output.status.success());
+    let stderr = String::from_utf8(output.stderr)?;
+    assert_eq!(
+        stderr.lines().last(),
+        Some("maintenance_startup_record_corrupt"),
+        "{stderr}"
+    );
+    let seeded: bool =
+        sqlx::query_scalar("select presets_seeded_at is not null from owners where id=$1")
+            .bind(owner)
+            .fetch_one(&pool)
+            .await?;
+    assert!(!seeded, "startup seeded presets before reconciliation");
+    assert!(!fx.paths.started_marker().exists());
+    Ok(())
+}
+
 /// Занятый порт gRPC или негодный TLS роняют `serve` уже после настройки HTTP. Отметка,
 /// записанная раньше, дала бы следующему `bootstrap` закрыть попытку и убрать дампы, хотя
 /// хаб ни разу не обслуживал.
