@@ -1631,34 +1631,76 @@ async fn cloud_placement_jobs_are_admitted_when_cloud_is_configured() -> TestRes
     .execute(&rig.pool)
     .await?;
 
-    let answer = canterlot_hub::session_tools::call(
-        &context,
-        &caller,
-        "job.run",
-        json!({
-            "machine": "auto", "shell": "true", "wait_seconds": 0,
-            "source": {"repo": "/srv/src/app", "rev": "0123456789abcdef0123456789abcdef01234567"},
-            "placement": ["cloud"], "expected_minutes": 60,
-        }),
-    )
-    .await
-    .expect("cloud-only work waits for the configured profile");
+    let first_args = json!({
+        "machine": "auto", "shell": "true", "wait_seconds": 0,
+        "source": {"repo": "/srv/src/app", "rev": "0123456789abcdef0123456789abcdef01234567"},
+        "placement": ["cloud"], "expected_minutes": 60,
+    });
+    let answer = canterlot_hub::session_tools::call(&context, &caller, "job.run", first_args)
+        .await
+        .expect("cloud-only work waits for the configured profile");
     assert_eq!(answer["state"], "waiting_runner", "{answer}");
+    let first_id = Uuid::parse_str(answer["job_id"].as_str().expect("job id"))?;
+
+    // Другое намерение под тем же вызовом — конфликт, а не тихий повтор первой задачи.
+    let second_args = json!({
+        "machine": "auto", "shell": "true", "wait_seconds": 0,
+        "source": {"repo": "/srv/src/app", "rev": "0123456789abcdef0123456789abcdef01234567"},
+        "labels": ["cloud", "kernel-6.12"], "expected_minutes": 30,
+    });
+    let conflict =
+        canterlot_hub::session_tools::call(&context, &caller, "job.run", second_args.clone())
+            .await
+            .expect_err("changed execution arguments under the same call_id conflict");
+    assert_eq!(conflict.code, ToolErrorCode::InvalidArguments);
+    let before: Vec<(Uuid, String)> =
+        sqlx::query_as("select id, state from jobs order by created_at, id")
+            .fetch_all(&rig.pool)
+            .await?;
+    assert_eq!(before.len(), 1, "a conflict creates no job");
+    assert_eq!(before[0].0, first_id);
+    assert_eq!(before[0].1, "waiting_runner");
 
     // Метки, которые есть только у облачного профиля, тоже дают ожидание, а не отказ.
-    let answer = canterlot_hub::session_tools::call(
-        &context,
-        &caller,
-        "job.run",
-        json!({
-            "machine": "auto", "shell": "true", "wait_seconds": 0,
-            "source": {"repo": "/srv/src/app", "rev": "0123456789abcdef0123456789abcdef01234567"},
-            "labels": ["cloud", "kernel-6.12"], "expected_minutes": 30,
-        }),
-    )
-    .await
-    .expect("cloud-profile labels are satisfiable");
+    // Это отдельная заявка того же разговора и исполнения с новым идентификатором вызова.
+    let second_caller = Caller {
+        owner_id: caller.owner_id,
+        conversation_id: caller.conversation_id,
+        execution_id: caller.execution_id,
+        machine_id: caller.machine_id,
+        call_id: Uuid::now_v7(),
+    };
+    let answer =
+        canterlot_hub::session_tools::call(&context, &second_caller, "job.run", second_args)
+            .await
+            .expect("cloud-profile labels are satisfiable");
     assert_eq!(answer["state"], "waiting_runner", "{answer}");
+    let second_id = Uuid::parse_str(answer["job_id"].as_str().expect("job id"))?;
+    assert_ne!(second_id, first_id);
+
+    let stored: Vec<(Uuid, Vec<String>, Vec<String>, i32)> = sqlx::query_as(
+        "select id, placement, labels, expected_minutes from jobs order by created_at, id",
+    )
+    .fetch_all(&rig.pool)
+    .await?;
+    assert_eq!(stored.len(), 2, "both distinct submissions are stored");
+    let first = stored
+        .iter()
+        .find(|row| row.0 == first_id)
+        .expect("first job row");
+    assert_eq!(first.1, vec!["cloud".to_owned()]);
+    assert!(first.2.is_empty());
+    assert_eq!(first.3, 60);
+    let second = stored
+        .iter()
+        .find(|row| row.0 == second_id)
+        .expect("second job row");
+    assert_eq!(
+        second.1,
+        vec!["local".to_owned(), "runner".to_owned(), "cloud".to_owned()]
+    );
+    assert_eq!(second.2, vec!["cloud".to_owned(), "kernel-6.12".to_owned()]);
+    assert_eq!(second.3, 30);
     Ok(())
 }
 
