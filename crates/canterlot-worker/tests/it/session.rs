@@ -1859,6 +1859,7 @@ async fn accepted_commands_are_routed_to_execution_manager() {
 }
 
 mod inbound;
+mod quiet;
 
 #[path = "support/task8.rs"]
 mod task8;

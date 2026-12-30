@@ -188,6 +188,7 @@ unnegotiated! {
     no_native_probe => GoNativeInputProbe,
     no_native_delivery => GoNativeInputDelivery,
     no_native_reconcile => GoNativeInputReconcileRequest,
+    no_job_quiet => JobQuietRequest,
 }
 
 #[tokio::test]
