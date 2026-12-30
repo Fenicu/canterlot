@@ -975,7 +975,7 @@ async fn decision(
                 )
             {
                 match crate::session_tools::settings_change::consent_check_in_tx(
-                    &mut conn,
+                    conn,
                     o.owner_id,
                     id,
                     request_id,
