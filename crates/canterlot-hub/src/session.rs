@@ -2195,9 +2195,8 @@ impl Registry {
                 && !entry.revoked.load(Ordering::Acquire)
                 && !entry.cancel.is_cancelled()
         }) {
-            entry
-                .quiet
-                .install(announcement, journal_id, entry.info.connection_id);
+            let connection_id = entry.info.connection_id;
+            entry.quiet.install(announcement, journal_id, connection_id);
         }
     }
 

@@ -106,13 +106,19 @@ impl QuietPeer {
             boot_id: Uuid::now_v7().to_string(),
             protocol_version: PROTOCOL_VERSION,
             stream_kind: pb::StreamKind::Control as i32,
-            optional_capabilities: offer_quiet
-                .then(|| vec![CAPABILITY_JOB_QUIET_V1.into()])
-                .unwrap_or_default(),
-            job_quiet: offer_quiet.then(|| pb::JobQuietAnnouncement {
-                process_generation: process_generation.to_string(),
-                lease_generation: lease_generation.to_string(),
-            }),
+            optional_capabilities: if offer_quiet {
+                vec![CAPABILITY_JOB_QUIET_V1.into()]
+            } else {
+                Vec::new()
+            },
+            job_quiet: if offer_quiet {
+                Some(pb::JobQuietAnnouncement {
+                    process_generation: process_generation.to_string(),
+                    lease_generation: lease_generation.to_string(),
+                })
+            } else {
+                None
+            },
             ..Default::default()
         };
         let channel = within(
