@@ -8265,7 +8265,7 @@ async fn settings_job(
         &context.settle,
         &Thresholds::from(&canterlot_hub::config::ActivityConfig::default()),
         None,
-        None,
+        context.cloud.as_ref(),
         None,
         &LimitsConfig::default(),
         std::time::Duration::from_secs(60),
