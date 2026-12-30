@@ -3260,3 +3260,834 @@ async fn consume_handoff_succeeds_on_two_members_after_withdrawal_and_runner_fin
     peer_b.close(&hub, runner.machine_id).await;
     finish_hub(hub).await;
 }
+
+use canterlot_hub::maintenance_external::{
+    DeploymentTarget, ExternalError, ExternalPhase, ExternalStore, PbsSnapshotReceipt,
+    SnapshotAttempt, SnapshotIdentity,
+};
+
+fn external_target(build_identity: &str) -> DeploymentTarget {
+    DeploymentTarget {
+        version: "1.2.3".into(),
+        build_identity: build_identity.into(),
+    }
+}
+
+fn external_receipt(attempt: &SnapshotAttempt, target: &DeploymentTarget) -> PbsSnapshotReceipt {
+    PbsSnapshotReceipt {
+        attempt_id: attempt.attempt_id,
+        snapshot_record_sha256: "a".repeat(64),
+        identity: SnapshotIdentity {
+            volid: "backup/ct/101/2026-12-30T12:00:00Z".into(),
+            notes: format!("pre-{}-20261230T120000Z", target.build_identity),
+            started_unix: attempt.issued_unix,
+            verified_unix: attempt.issued_unix + 5,
+        },
+    }
+}
+
+#[tokio::test]
+async fn external_handoff_success_binds_prepares_receipt_and_consumes() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let reopened = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target("0123456789ab");
+
+    let binding = store.bind_operation(&pool, &owner, &target).await.unwrap();
+    assert!(binding.matches_owner(&owner));
+    assert_eq!(
+        binding.restore_generation,
+        hub.installation.restore_generation
+    );
+    assert_eq!(binding.target, target);
+    assert_eq!(binding.members.len(), 1);
+    assert_eq!(binding.members[0].machine_id, machine.machine_id);
+    let view = reopened.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::Bound));
+    assert_eq!(view.binding.as_ref(), Some(&binding));
+    assert!(view.attempt_id.is_none());
+    assert!(view.receipt.is_none());
+    assert!(view.last_aborted.is_none());
+
+    let attempt = reopened
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .await
+        .unwrap();
+    assert!(!attempt.attempt_id.is_nil());
+    assert!(attempt.issued_unix > 0);
+    assert_eq!(attempt.binding, binding);
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsPending));
+    assert_eq!(view.attempt_id, Some(attempt.attempt_id));
+
+    let receipt = external_receipt(&attempt, &target);
+    let pinned = reopened
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token)
+        .await
+        .unwrap();
+    assert_eq!(pinned.binding, binding);
+    assert_eq!(pinned.attempt_id, attempt.attempt_id);
+    assert_eq!(pinned.receipt, receipt);
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsVerified));
+    assert_eq!(view.receipt.as_ref(), Some(&receipt));
+
+    let decision = store
+        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .await
+        .unwrap();
+    assert_eq!(decision.owner(), &owner);
+    let view = reopened.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::HandoffIntent));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_competing_attempts_and_consumption_have_single_winner() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store_a = ExternalStore::open(dir.path()).await.unwrap();
+    let store_b = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target("0123456789ab");
+    let binding = store_a
+        .bind_operation(&pool, &owner, &target)
+        .await
+        .unwrap();
+
+    let prepare_a = tokio::spawn({
+        let store = store_a.clone();
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let token = token.clone();
+        async move {
+            store
+                .prepare_pbs_snapshot(&pool, &registry, &owner, &token)
+                .await
+        }
+    });
+    let prepare_b = tokio::spawn({
+        let store = store_b.clone();
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let token = token.clone();
+        async move {
+            store
+                .prepare_pbs_snapshot(&pool, &registry, &owner, &token)
+                .await
+        }
+    });
+    let prepare_a = within("prepare a", prepare_a).await.unwrap();
+    let prepare_b = within("prepare b", prepare_b).await.unwrap();
+    let attempt = match (prepare_a, prepare_b) {
+        (Ok(attempt), Err(ExternalError::PendingAttempt(id)))
+        | (Err(ExternalError::PendingAttempt(id)), Ok(attempt)) => {
+            assert_eq!(attempt.attempt_id, id);
+            attempt
+        }
+        other => panic!("expected one prepare winner and one pending reconciliation: {other:?}"),
+    };
+    assert_eq!(attempt.binding, binding);
+    let again = store_a
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("pending attempt must not authorize another backup");
+    assert!(matches!(
+        again,
+        ExternalError::PendingAttempt(id) if id == attempt.attempt_id
+    ));
+    let view = store_b.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsPending));
+    assert_eq!(view.attempt_id, Some(attempt.attempt_id));
+
+    let receipt = external_receipt(&attempt, &target);
+    store_b
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token)
+        .await
+        .unwrap();
+    let consume_a = tokio::spawn({
+        let store = store_a.clone();
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let token = token.clone();
+        async move {
+            store
+                .consume_handoff(&pool, &registry, &owner, &token)
+                .await
+        }
+    });
+    let consume_b = tokio::spawn({
+        let store = store_b.clone();
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let token = token.clone();
+        async move {
+            store
+                .consume_handoff(&pool, &registry, &owner, &token)
+                .await
+        }
+    });
+    let consume_a = within("consume a", consume_a).await.unwrap();
+    let consume_b = within("consume b", consume_b).await.unwrap();
+    let mut winners = 0;
+    let mut intents = 0;
+    for outcome in [consume_a, consume_b] {
+        match outcome {
+            Ok(decision) => {
+                winners += 1;
+                assert_eq!(decision.owner(), &owner);
+            }
+            Err(ExternalError::HandoffIntentRecorded) => intents += 1,
+            Err(other) => panic!("unexpected consumption refusal: {other:?}"),
+        }
+    }
+    assert_eq!(winners, 1);
+    assert_eq!(intents, 1);
+    let view = store_a.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::HandoffIntent));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_rejects_old_forged_receipts_and_stale_proof() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target("0123456789ab");
+    let other_target = external_target("abcdef012345");
+    store.bind_operation(&pool, &owner, &target).await.unwrap();
+    let attempt = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .await
+        .unwrap();
+    let good = external_receipt(&attempt, &target);
+
+    for (label, forged) in [
+        (
+            "malformed digest",
+            PbsSnapshotReceipt {
+                snapshot_record_sha256: "not-a-sha".into(),
+                ..good.clone()
+            },
+        ),
+        (
+            "wrong attempt",
+            PbsSnapshotReceipt {
+                attempt_id: Uuid::now_v7(),
+                ..good.clone()
+            },
+        ),
+        (
+            "wrong build notes",
+            PbsSnapshotReceipt {
+                identity: SnapshotIdentity {
+                    notes: format!("pre-{}-20261230T120000Z", other_target.build_identity),
+                    ..good.identity.clone()
+                },
+                ..good.clone()
+            },
+        ),
+    ] {
+        let refused = store
+            .record_pbs_receipt(&pool, &hub.registry, &owner, &forged, &token)
+            .await
+            .expect_err(label);
+        assert!(
+            matches!(&refused, ExternalError::ReceiptRejected(_)),
+            "{label}: {refused:?}"
+        );
+        let view = store.inspect().await.unwrap().unwrap();
+        assert_eq!(view.phase, Some(ExternalPhase::PbsPending), "{label}");
+        assert_eq!(view.attempt_id, Some(attempt.attempt_id), "{label}");
+        assert!(view.receipt.is_none(), "{label}");
+    }
+    let refused = store
+        .bind_operation(&pool, &owner, &other_target)
+        .await
+        .expect_err("different build target must conflict with existing binding");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(
+        view.binding.as_ref().map(|binding| &binding.target),
+        Some(&target)
+    );
+    assert_eq!(view.phase, Some(ExternalPhase::PbsPending));
+
+    store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &good, &token)
+        .await
+        .unwrap();
+    let conflicting = PbsSnapshotReceipt {
+        snapshot_record_sha256: "c".repeat(64),
+        ..good.clone()
+    };
+    let refused = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &conflicting, &token)
+        .await
+        .expect_err("conflicting receipt for same attempt must be rejected");
+    assert!(matches!(refused, ExternalError::ReceiptRejected(_)));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsVerified));
+    assert_eq!(view.receipt.as_ref(), Some(&good));
+    let newer = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let stale = store
+        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("older proof cannot consume after newer Status");
+    assert!(matches!(stale, ExternalError::QuietBlocked(_)));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsVerified));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+
+    let decision = store
+        .consume_handoff(&pool, &hub.registry, &owner, &newer)
+        .await
+        .unwrap();
+    assert_eq!(decision.owner(), &owner);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_abort_after_pbs_then_new_round_needs_new_snapshot() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target("0123456789ab");
+    let binding = store.bind_operation(&pool, &owner, &target).await.unwrap();
+    let attempt1 = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .await
+        .unwrap();
+    let receipt1 = external_receipt(&attempt1, &target);
+    store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt1, &token)
+        .await
+        .unwrap();
+
+    let aborted = store
+        .abort_operation(&pool, &owner, "cancel after PBS")
+        .await
+        .unwrap();
+    assert_eq!(aborted, binding);
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Aborted);
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    let view = store.inspect().await.unwrap().unwrap();
+    assert!(view.phase.is_none());
+    assert!(view.binding.is_none());
+    assert!(view.attempt_id.is_none());
+    assert!(view.receipt.is_none());
+    assert_eq!(view.last_aborted.as_ref(), Some(&binding));
+    let released = maintenance_quiet::release_worker_after_abort(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(released.released, "{:?}", released.blockers);
+
+    let owner2 = owner_for(&hub, machine.machine_id, 2).await;
+    maintenance::begin(&pool, &owner2, "round 2").await.unwrap();
+    let token2 = ready_zero_token(&pool, &hub.registry, &owner2).await;
+    let binding2 = store.bind_operation(&pool, &owner2, &target).await.unwrap();
+    assert!(binding2.matches_owner(&owner2));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::Bound));
+    assert_eq!(view.binding.as_ref(), Some(&binding2));
+    assert!(view.attempt_id.is_none());
+    assert!(view.receipt.is_none());
+    assert_eq!(view.last_aborted.as_ref(), Some(&binding));
+
+    let refused = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner2, &receipt1, &token2)
+        .await
+        .expect_err("new round cannot inherit old receipt before its own attempt");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+
+    let attempt2 = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner2, &token2)
+        .await
+        .unwrap();
+    assert_ne!(attempt2.attempt_id, attempt1.attempt_id);
+    let refused = store
+        .record_pbs_receipt(&pool, &hub.registry, &owner2, &receipt1, &token2)
+        .await
+        .expect_err("new round cannot use old attempt receipt");
+    assert!(matches!(refused, ExternalError::ReceiptRejected(_)));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsPending));
+    assert_eq!(view.attempt_id, Some(attempt2.attempt_id));
+
+    let mut receipt2 = external_receipt(&attempt2, &target);
+    receipt2.snapshot_record_sha256 = "b".repeat(64);
+    receipt2.identity.volid = "backup/ct/101/2026-12-30T12:05:00Z".into();
+    store
+        .record_pbs_receipt(&pool, &hub.registry, &owner2, &receipt2, &token2)
+        .await
+        .unwrap();
+    let decision = store
+        .consume_handoff(&pool, &hub.registry, &owner2, &token2)
+        .await
+        .unwrap();
+    assert_eq!(decision.owner(), &owner2);
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.owner.round, 2);
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_rejects_corrupt_unsafe_and_missing_store_state() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let target = external_target("0123456789ab");
+
+    let missing_dir = tempfile::tempdir().unwrap();
+    let missing = ExternalStore::open(missing_dir.path()).await.unwrap();
+    assert!(missing.inspect().await.unwrap().is_none());
+    let refused = missing
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("missing record");
+    assert!(matches!(refused, ExternalError::MissingRecord));
+    let refused = missing
+        .abort_operation(&pool, &owner, "no record")
+        .await
+        .expect_err("missing record cannot abort");
+    assert!(matches!(refused, ExternalError::MissingRecord));
+
+    let corrupt_dir = tempfile::tempdir().unwrap();
+    let record_path = corrupt_dir
+        .path()
+        .join("maintenance-external-operation.json");
+    std::fs::write(&record_path, b"{not json").unwrap();
+    let corrupt = ExternalStore::open(corrupt_dir.path()).await.unwrap();
+    let refused = corrupt.inspect().await.expect_err("malformed record");
+    assert!(matches!(refused, ExternalError::Corrupt(_)));
+    let refused = corrupt
+        .bind_operation(&pool, &owner, &target)
+        .await
+        .expect_err("malformed record must not be overwritten");
+    assert!(matches!(refused, ExternalError::Corrupt(_)));
+    assert_eq!(std::fs::read(&record_path).unwrap(), b"{not json");
+
+    let contradictory_dir = tempfile::tempdir().unwrap();
+    let contradictory_path = contradictory_dir
+        .path()
+        .join("maintenance-external-operation.json");
+    let empty = format!(
+        r#"{{"format":1,"installation_id":"{}","current":null,"last_aborted":null}}"#,
+        hub.installation.installation_id
+    );
+    std::fs::write(&contradictory_path, empty).unwrap();
+    let contradictory = ExternalStore::open(contradictory_dir.path()).await.unwrap();
+    let refused = contradictory
+        .inspect()
+        .await
+        .expect_err("empty contradictory record");
+    assert!(matches!(refused, ExternalError::Corrupt(_)));
+
+    let unsafe_dir = tempfile::tempdir().unwrap();
+    let real = unsafe_dir.path().join("real.json");
+    std::fs::write(&real, b"{}").unwrap();
+    std::os::unix::fs::symlink(
+        &real,
+        unsafe_dir
+            .path()
+            .join("maintenance-external-operation.json"),
+    )
+    .unwrap();
+    let unsafe_store = ExternalStore::open(unsafe_dir.path()).await.unwrap();
+    let refused = unsafe_store
+        .inspect()
+        .await
+        .expect_err("symlink record must not be read");
+    assert!(matches!(refused, ExternalError::UnsafeStore(_)));
+    let refused = unsafe_store
+        .bind_operation(&pool, &owner, &target)
+        .await
+        .expect_err("symlink record must not be replaced");
+    assert!(matches!(refused, ExternalError::UnsafeStore(_)));
+    assert_eq!(std::fs::read(&real).unwrap(), b"{}");
+
+    let directory_record_dir = tempfile::tempdir().unwrap();
+    std::fs::create_dir(
+        directory_record_dir
+            .path()
+            .join("maintenance-external-operation.json"),
+    )
+    .unwrap();
+    let directory_record = ExternalStore::open(directory_record_dir.path())
+        .await
+        .unwrap();
+    let refused = directory_record
+        .inspect()
+        .await
+        .expect_err("directory record must not be read");
+    assert!(matches!(refused, ExternalError::UnsafeStore(_)));
+
+    let symlink_root = tempfile::tempdir().unwrap();
+    let link = symlink_root.path().join("store-link");
+    std::os::unix::fs::symlink(missing_dir.path(), &link).unwrap();
+    let refused = ExternalStore::open(&link)
+        .await
+        .expect_err("symlink store directory must be refused");
+    assert!(matches!(refused, ExternalError::UnsafeStore(_)));
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_write_failure_does_not_consume_and_intent_closes_old_dump() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target("0123456789ab");
+    store.bind_operation(&pool, &owner, &target).await.unwrap();
+    let attempt = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .await
+        .unwrap();
+    let receipt = external_receipt(&attempt, &target);
+    store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token)
+        .await
+        .unwrap();
+
+    store.fail_next_write();
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("failed intent write must not consume");
+    assert!(matches!(&refused, ExternalError::Io(_)), "{refused:?}");
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsVerified));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+
+    let decision = store
+        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .await
+        .unwrap();
+    assert_eq!(decision.owner(), &owner);
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+
+    // Старый дамп с удерживаемым запретом не открывает передачу при записи намерения.
+    sqlx::query(
+        "update maintenance_fences
+            set handoff='none', handoff_unknown_at=null, updated_at=clock_timestamp()
+          where installation_id=$1 and round=$2",
+    )
+    .bind(owner.installation_id)
+    .bind(owner.round)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::HandoffIntent));
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("recorded intent stays closed even with held/none database");
+    assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
+    let refused = store
+        .abort_operation(&pool, &owner, "old dump")
+        .await
+        .expect_err("recorded intent forbids coordinator abort");
+    assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    let refused = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("recorded intent forbids another PBS attempt");
+    assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
+    let refused = store
+        .bind_operation(&pool, &owner, &target)
+        .await
+        .expect_err("recorded intent is not overwritten by bind");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_cancelled_after_intent_keeps_uncertainty_closed() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target("0123456789ab");
+    store.bind_operation(&pool, &owner, &target).await.unwrap();
+    let attempt = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .await
+        .unwrap();
+    let receipt = external_receipt(&attempt, &target);
+    store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token)
+        .await
+        .unwrap();
+
+    let (mut barrier, pid) = barrier_lock(&pool, "canterlot:job-maintenance:fence").await;
+    let task = tokio::spawn({
+        let store = store.clone();
+        let pool = pool.clone();
+        let registry = hub.registry.clone();
+        let owner = owner.clone();
+        let token = token.clone();
+        async move {
+            store
+                .consume_handoff(&pool, &registry, &owner, &token)
+                .await
+        }
+    });
+    wait_for_advisory_query(&pool, pid, "%job-maintenance:fence%", 1).await;
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::HandoffIntent));
+    task.abort();
+    let _ = task.await;
+    barrier.commit().await.unwrap();
+
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("cancelled intent cannot be replayed");
+    assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
+    let refused = store
+        .abort_operation(&pool, &owner, "cancelled")
+        .await
+        .expect_err("cancelled intent forbids coordinator abort");
+    assert!(matches!(refused, ExternalError::HandoffIntentRecorded));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_requires_new_proof_after_disconnect() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer1 = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token1 = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target("0123456789ab");
+    store.bind_operation(&pool, &owner, &target).await.unwrap();
+    peer1.close(&hub, machine.machine_id).await;
+    let refused = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token1)
+        .await
+        .expect_err("disconnect invalidates proof before PBS preparation");
+    assert!(matches!(refused, ExternalError::QuietBlocked(_)));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::Bound));
+    assert!(view.attempt_id.is_none());
+
+    let peer2 = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token2 = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let attempt = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token2)
+        .await
+        .unwrap();
+    let receipt = external_receipt(&attempt, &target);
+    store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token2)
+        .await
+        .unwrap();
+    peer2.close(&hub, machine.machine_id).await;
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &owner, &token2)
+        .await
+        .expect_err("disconnect invalidates proof before consumption");
+    assert!(matches!(refused, ExternalError::QuietBlocked(_)));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsVerified));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+
+    let peer3 = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token3 = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let decision = store
+        .consume_handoff(&pool, &hub.registry, &owner, &token3)
+        .await
+        .unwrap();
+    assert_eq!(decision.owner(), &owner);
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    peer3.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn external_handoff_detects_changed_owner_target_restore_and_membership() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let token = ready_zero_token(&pool, &hub.registry, &owner).await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let target = external_target("0123456789ab");
+    let other_target = external_target("abcdef012345");
+    let binding = store.bind_operation(&pool, &owner, &target).await.unwrap();
+
+    let wrong_owner = MaintenanceOwner {
+        coordinator_generation: Uuid::now_v7(),
+        ..owner.clone()
+    };
+    let refused = store
+        .bind_operation(&pool, &wrong_owner, &target)
+        .await
+        .expect_err("wrong owner cannot bind");
+    assert!(matches!(refused, ExternalError::NotOwner));
+    let refused = store
+        .bind_operation(&pool, &owner, &other_target)
+        .await
+        .expect_err("changed target cannot replace binding");
+    assert!(matches!(refused, ExternalError::Contradiction(_)));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.binding.as_ref(), Some(&binding));
+
+    let attempt = store
+        .prepare_pbs_snapshot(&pool, &hub.registry, &owner, &token)
+        .await
+        .unwrap();
+    let receipt = external_receipt(&attempt, &target);
+    store
+        .record_pbs_receipt(&pool, &hub.registry, &owner, &receipt, &token)
+        .await
+        .unwrap();
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &wrong_owner, &token)
+        .await
+        .expect_err("wrong owner cannot consume");
+    assert!(matches!(refused, ExternalError::NotOwner));
+
+    let old_generation: i64 =
+        sqlx::query_scalar("select remote_admission_generation from machines where id=$1")
+            .bind(machine.machine_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    sqlx::query(
+        "update machines
+            set remote_admission_generation = remote_admission_generation + 1
+          where id=$1",
+    )
+    .bind(machine.machine_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("membership change invalidates binding");
+    assert!(matches!(refused, ExternalError::BindingMismatch));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsVerified));
+    assert_eq!(
+        maintenance::inspect(&pool).await.unwrap().unwrap().handoff,
+        maintenance::HandoffState::None
+    );
+    sqlx::query("update machines set remote_admission_generation=$2 where id=$1")
+        .bind(machine.machine_id)
+        .bind(old_generation)
+        .execute(&pool)
+        .await
+        .unwrap();
+
+    sqlx::query("update installation set restore_generation=$1")
+        .bind(Uuid::now_v7())
+        .execute(&pool)
+        .await
+        .unwrap();
+    let refused = store
+        .consume_handoff(&pool, &hub.registry, &owner, &token)
+        .await
+        .expect_err("restore generation change invalidates binding");
+    assert!(matches!(refused, ExternalError::BindingMismatch));
+    let view = store.inspect().await.unwrap().unwrap();
+    assert_eq!(view.phase, Some(ExternalPhase::PbsVerified));
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
