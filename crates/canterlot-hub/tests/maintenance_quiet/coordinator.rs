@@ -797,3 +797,225 @@ async fn coordinator_requires_installer_deployment_and_keeps_manual_startup() {
     assert_eq!(refused, CoordinatorError::UnsupportedDeployment);
     finish_hub(hub).await;
 }
+
+#[tokio::test]
+async fn coordinator_open_excludes_competing_handle_and_keeps_winner_target() {
+    let pool = testkit::db().await;
+    let (hub, machine, _journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let config_a = startup_installer_config(&dir);
+    let coordinator_a = MaintenanceCoordinator::new(
+        pool.clone(),
+        hub.registry.clone(),
+        &config_a,
+        hub.installation,
+    )
+    .await
+    .unwrap();
+    let config_b = startup_installer_config(&dir);
+    let coordinator_b = MaintenanceCoordinator::new(
+        pool.clone(),
+        hub.registry.clone(),
+        &config_b,
+        hub.installation,
+    )
+    .await
+    .unwrap();
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let target_a = external_target(EXTERNAL_BUILD_A);
+    let target_b = external_target(EXTERNAL_BUILD_B);
+    let request_a = operation_request(&hub, &owner, &target_a);
+    let request_b = operation_request(&hub, &owner, &target_b);
+
+    let (paused, release) = coordinator_a.pause_next_open_before_begin();
+    let task_a = tokio::spawn({
+        let coordinator = coordinator_a.clone();
+        let request = request_a.clone();
+        async move { coordinator.open(&request).await }
+    });
+    within("open A paused", paused).await.unwrap();
+    let result_b = coordinator_b.open(&request_b).await;
+    release.send(()).unwrap();
+    let result_a = within("open A completion", task_a).await.unwrap();
+
+    let refused_b = match result_b {
+        Err(error) => error,
+        Ok(opened) => panic!("competing open must be busy, not bind: {opened:?}"),
+    };
+    assert_eq!(refused_b, CoordinatorError::StoreBusy);
+    let opened = result_a.expect("A keeps the target it started");
+    assert_eq!(opened.binding.target, target_a);
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let record = store.inspect().await.unwrap().unwrap();
+    assert_eq!(
+        record.binding.as_ref().map(|binding| &binding.target),
+        Some(&target_a)
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.owner, owner);
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn coordinator_open_refuses_db_only_same_owner_hold_inserted_before_begin() {
+    let pool = testkit::db().await;
+    let (hub, machine, _journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let target = external_target(EXTERNAL_BUILD_A);
+    let request = operation_request(&hub, &owner, &target);
+
+    let (paused, release) = coordinator.pause_next_open_before_begin();
+    let task = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let request = request.clone();
+        async move { coordinator.open(&request).await }
+    });
+    within("open paused before begin", paused).await.unwrap();
+    maintenance::begin(&pool, &owner, "manual").await.unwrap();
+    let fence_before = maintenance::inspect(&pool).await.unwrap().unwrap();
+    release.send(()).unwrap();
+    let result = within("open completion", task).await.unwrap();
+
+    assert!(
+        result.is_err(),
+        "DB-only hold must not be adopted: {result:?}"
+    );
+    assert!(!external_record_path(&dir).exists());
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    assert!(store.inspect().await.unwrap().is_none());
+    assert_eq!(
+        maintenance::inspect(&pool).await.unwrap().unwrap(),
+        fence_before
+    );
+    finish_hub(hub).await;
+}
+
+async fn assert_open_refuses_installation_drift(drift: &'static str) {
+    let pool = testkit::db().await;
+    let (hub, machine, _journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let target = external_target(EXTERNAL_BUILD_A);
+    let request = operation_request(&hub, &owner, &target);
+
+    let (paused, release) = coordinator.pause_next_open_before_begin();
+    let task = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let request = request.clone();
+        async move { coordinator.open(&request).await }
+    });
+    within("drift open paused", paused).await.unwrap();
+    if drift == "restore" {
+        sqlx::query("update installation set restore_generation=$1")
+            .bind(Uuid::now_v7())
+            .execute(&pool)
+            .await
+            .unwrap();
+    } else {
+        let new_owner = Uuid::now_v7();
+        sqlx::query("insert into owners(id) values($1)")
+            .bind(new_owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+        sqlx::query("update installation set owner_id=$1")
+            .bind(new_owner)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+    release.send(()).unwrap();
+    let result = within("drift open completion", task).await.unwrap();
+    if drift == "restore" {
+        sqlx::query("update installation set restore_generation=$1")
+            .bind(hub.installation.restore_generation)
+            .execute(&pool)
+            .await
+            .unwrap();
+    } else {
+        sqlx::query("update installation set owner_id=$1")
+            .bind(hub.installation.owner_id)
+            .execute(&pool)
+            .await
+            .unwrap();
+    }
+
+    let fences: i64 =
+        sqlx::query_scalar("select count(*) from maintenance_fences where installation_id=$1")
+            .bind(hub.installation.installation_id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert!(result.is_err(), "{drift} drift must not open: {result:?}");
+    assert_eq!(fences, 0, "{drift} drift must leave no hold");
+    assert!(!external_record_path(&dir).exists(), "{drift}");
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    assert!(store.inspect().await.unwrap().is_none(), "{drift}");
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn coordinator_open_rejects_installation_drift_before_maintenance_lock() {
+    assert_open_refuses_installation_drift("restore").await;
+    assert_open_refuses_installation_drift("owner").await;
+}
+
+#[tokio::test]
+async fn coordinator_continuity_rechecks_live_peer_after_pause_without_consuming() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let target = external_target(EXTERNAL_BUILD_A);
+    let request = operation_request(&hub, &owner, &target);
+    coordinator.open(&request).await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let attempt = match coordinator.prepare_pbs_snapshot(&request).await.unwrap() {
+        PreparePbsOutcome::Prepared(attempt) => *attempt,
+        other => panic!("expected prepared attempt: {other:?}"),
+    };
+    let receipt = external_receipt(&attempt, &target);
+    let pinned = coordinator
+        .record_pbs_receipt(&request, &attempt, &receipt)
+        .await
+        .unwrap();
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let verified_bytes = std::fs::read(external_record_path(&dir)).unwrap();
+
+    let (paused, release) = coordinator.pause_next_continuity_before_final_check();
+    let task = tokio::spawn({
+        let coordinator = coordinator.clone();
+        let request = request.clone();
+        let pinned = pinned.clone();
+        async move { coordinator.verify_pbs_continuity(&request, &pinned).await }
+    });
+    within("continuity paused", paused).await.unwrap();
+    peer.close(&hub, machine.machine_id).await;
+    release.send(()).unwrap();
+    let result = within("continuity completion", task).await.unwrap();
+
+    assert!(
+        matches!(result, Err(CoordinatorError::QuietBlocked)),
+        "lost peer after pause must close continuity: {result:?}"
+    );
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        verified_bytes
+    );
+    assert_eq!(
+        store.inspect().await.unwrap().unwrap().phase,
+        Some(ExternalPhase::PbsVerified)
+    );
+    assert_eq!(
+        maintenance::inspect(&pool).await.unwrap().unwrap().handoff,
+        maintenance::HandoffState::None
+    );
+    finish_hub(hub).await;
+}

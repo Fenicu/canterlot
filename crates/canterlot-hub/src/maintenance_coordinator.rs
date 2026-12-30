@@ -37,6 +37,19 @@ const ABORT_REASON: &str = "installer_abort";
 const PARK_REASON: &str = "installer_park_undelivered";
 const MAX_WAIT_BLOCKERS: usize = 32;
 
+#[cfg(feature = "testkit")]
+struct CoordinatorPause {
+    reached: tokio::sync::oneshot::Sender<()>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(feature = "testkit")]
+#[derive(Default)]
+struct CoordinatorPauses {
+    open_before_begin: Option<CoordinatorPause>,
+    continuity_before_final_check: Option<CoordinatorPause>,
+}
+
 /// Постоянный запрос установщика на точную операцию и цель обновления.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OperationRequest {
@@ -315,6 +328,8 @@ pub struct MaintenanceCoordinator {
     store_dir: PathBuf,
     installation: Installation,
     store: ExternalStore,
+    #[cfg(feature = "testkit")]
+    pauses: std::sync::Arc<std::sync::Mutex<CoordinatorPauses>>,
 }
 
 fn owner_of(request: &OperationRequest) -> MaintenanceOwner {
@@ -416,6 +431,8 @@ impl MaintenanceCoordinator {
             store_dir,
             installation,
             store,
+            #[cfg(feature = "testkit")]
+            pauses: std::sync::Arc::new(std::sync::Mutex::new(CoordinatorPauses::default())),
         })
     }
 
@@ -432,6 +449,72 @@ impl MaintenanceCoordinator {
         std::sync::mpsc::Sender<()>,
     ) {
         self.store.pause_next_write_before_publish()
+    }
+
+    #[cfg(feature = "testkit")]
+    pub fn pause_next_open_before_begin(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.pauses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .open_before_begin = Some(CoordinatorPause {
+            reached: reached_tx,
+            release: release_rx,
+        });
+        (reached_rx, release_tx)
+    }
+
+    #[cfg(feature = "testkit")]
+    pub fn pause_next_continuity_before_final_check(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        self.pauses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .continuity_before_final_check = Some(CoordinatorPause {
+            reached: reached_tx,
+            release: release_rx,
+        });
+        (reached_rx, release_tx)
+    }
+
+    #[cfg(feature = "testkit")]
+    async fn open_before_begin_pause(&self) {
+        let pause = self
+            .pauses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .open_before_begin
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.release.await;
+        }
+    }
+
+    #[cfg(feature = "testkit")]
+    async fn continuity_before_final_check_pause(&self) {
+        let pause = self
+            .pauses
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .continuity_before_final_check
+            .take();
+        if let Some(pause) = pause {
+            let _ = pause.reached.send(());
+            let _ = pause.release.await;
+        }
     }
 
     fn validate_request(&self, request: &OperationRequest) -> Result<(), CoordinatorError> {
@@ -583,6 +666,8 @@ impl MaintenanceCoordinator {
                 }
             }
         }
+        #[cfg(feature = "testkit")]
+        self.open_before_begin_pause().await;
         let owner = owner_of(request);
         let db_view = maintenance::begin(&self.pool, &owner, OPEN_REASON).await?;
         if db_view.restore_generation != self.installation.restore_generation
@@ -780,6 +865,8 @@ impl MaintenanceCoordinator {
         self.store
             .verify_pinned_snapshot(&self.pool, &self.registry, &owner, expected_pin, &token)
             .await?;
+        #[cfg(feature = "testkit")]
+        self.continuity_before_final_check_pause().await;
         self.reconcile().await?;
         Ok(())
     }
