@@ -3070,18 +3070,9 @@ async fn consume_handoff_waits_for_runner_lock_and_rechecks_admission_generation
             .fetch_one(&pool)
             .await
             .unwrap();
-    let key = format!("canterlot:jobs:{}", runner.machine_id);
-    let (barrier, pid) = barrier_lock(&pool, &key).await;
-    let task = tokio::spawn({
-        let pool = pool.clone();
-        let registry = hub.registry.clone();
-        let owner = owner.clone();
-        let token = token.clone();
-        async move {
-            maintenance_quiet::consume_handoff_decision(&pool, &registry, &owner, &token).await
-        }
-    });
-    wait_for_advisory_query(&pool, pid, "%canterlot:jobs:%", 1).await;
+    let (mut barrier, task) =
+        start_consume_waiting_on_machine(&pool, &hub.registry, &owner, &token, runner.machine_id)
+            .await;
     sqlx::query(
         "update machines
             set remote_admission_generation = remote_admission_generation + 1
