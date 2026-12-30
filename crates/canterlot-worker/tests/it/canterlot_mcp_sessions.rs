@@ -1041,7 +1041,6 @@ async fn release_round_trip_through_broker_and_hub() {
             1 => {
                 assert_eq!(value["revision"], 2);
                 assert_eq!(value["goal"], "Импорт с проверкой");
-                updated = value;
             }
             2 => {
                 assert_eq!(value["ready"], false);
