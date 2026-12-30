@@ -577,10 +577,46 @@ async fn lock_start_command_in_tx(
     .await
 }
 
-fn parsed_start_attempt(value: Option<&Value>) -> Option<i32> {
+pub(crate) fn retired_start_sql() -> String {
+    "exists (
+       select 1
+         from maintenance_fence_withdrawals w
+         join maintenance_fences f
+           on f.installation_id = w.installation_id and f.round = w.round
+         join maintenance_fence_attempts a
+           on a.installation_id = w.installation_id and a.round = w.round
+          and a.job_id = w.job_id and a.attempt = w.attempt
+        where w.command_id = c.id
+          and w.operation_id = f.operation_id
+          and w.coordinator_id = f.coordinator_id
+          and w.coordinator_generation = f.coordinator_generation
+          and a.command_id = w.command_id
+          and a.machine_id = w.machine_id
+          and a.command_dispatch_attempt = w.command_dispatch_attempt
+          and a.issue_kind = 'pending_undelivered_start'
+          and a.job_state_snapshot = 'dispatched'
+          and c.kind = 'start_inplace_job'
+          and c.machine_id = w.machine_id
+          and c.dispatch_attempt = w.command_dispatch_attempt
+          and c.proven_unsent_through = w.command_dispatch_attempt
+          and c.delivery_state = 'completed'
+          and c.dispatch_claimed_at is null
+          and c.stored_at is null
+          and c.machine_stored_at_ms is null
+          and c.completed_at is not null
+          and c.last_status = 'withdrawn_before_delivery'
+          and c.last_status_rank = 3
+          and c.result->>'status' = 'withdrawn_before_delivery'
+          and c.payload->>'job_id' = w.job_id::text
+          and jsonb_typeof(c.payload->'attempt') = 'number'
+          and c.payload->>'attempt' = w.attempt::text
+     )"
+    .to_owned()
+}
+
+fn parsed_start_attempt(value: Option<&str>) -> Option<i32> {
     value
-        .and_then(Value::as_i64)
-        .and_then(|attempt| i32::try_from(attempt).ok())
+        .and_then(|attempt| attempt.parse::<i32>().ok())
         .filter(|attempt| *attempt > 0)
 }
 
@@ -589,26 +625,13 @@ fn payload_identity_matches(command: &StartCommandRow, job_id: Uuid, attempt: i3
         && command.payload.get("attempt").and_then(Value::as_i64) == Some(i64::from(attempt))
 }
 
-fn command_identity_matches(
-    command: &StartCommandRow,
-    job: &Job,
-    start: &MaintenanceStart,
-    capture: &AttemptRow,
-) -> bool {
-    command.id == start.command_id
-        && command.kind == "start_inplace_job"
-        && command.machine_id == start.machine_id
+fn command_matches_job(command: &StartCommandRow, job: &Job) -> bool {
+    command.kind == "start_inplace_job"
         && command.conversation_id.is_none()
         && command.execution_id.is_none()
         && command.execution_generation.is_none()
         && command.target_command_id.is_none()
-        && command.dispatch_attempt == start.dispatch_attempt
-        && command.proven_unsent_through == start.dispatch_attempt
-        && command_identity_matches_capture(capture, start)
-        && job.id == start.job_id
-        && job.attempt == start.attempt
-        && job.machine_id == Some(start.machine_id)
-        && job.carrier_id == capture.carrier_id
+        && job.machine_id == Some(command.machine_id)
         && payload_identity_matches(command, job.id, job.attempt)
         && command.payload.get("workdir").and_then(Value::as_str) == job.workdir.as_deref()
         && command.payload.get("shell").and_then(Value::as_str) == Some(job.shell.as_str())
@@ -619,6 +642,24 @@ fn command_identity_matches(
             == Some(i64::from(job.timeout_seconds))
         && command.payload.get("lease").and_then(Value::as_str) == Some(job.lease.as_str())
         && command.payload.get("env") == Some(&job.env)
+}
+
+fn command_identity_matches(
+    command: &StartCommandRow,
+    job: &Job,
+    start: &MaintenanceStart,
+    capture: &AttemptRow,
+) -> bool {
+    command.id == start.command_id
+        && command.machine_id == start.machine_id
+        && command.dispatch_attempt == start.dispatch_attempt
+        && command.proven_unsent_through == start.dispatch_attempt
+        && command_identity_matches_capture(capture, start)
+        && job.id == start.job_id
+        && job.attempt == start.attempt
+        && job.machine_id == Some(start.machine_id)
+        && job.carrier_id == capture.carrier_id
+        && command_matches_job(command, job)
 }
 
 fn command_identity_matches_capture(capture: &AttemptRow, start: &MaintenanceStart) -> bool {
@@ -722,19 +763,60 @@ fn withdrawal_matches(
 async fn active_start_rows_in_tx(
     conn: &mut PgConnection,
     job_id: Uuid,
-) -> Result<Vec<(Uuid, Uuid, Option<Value>)>, sqlx::Error> {
-    sqlx::query_as(
-        "select c.id, c.machine_id, c.payload->'attempt'
+) -> Result<Vec<(Uuid, Uuid, Option<String>)>, sqlx::Error> {
+    let retired = retired_start_sql();
+    let sql = format!(
+        "select c.id, c.machine_id, c.payload->>'attempt'
            from commands c
           where c.kind='start_inplace_job'
             and c.payload->>'job_id'=$1
-            and not exists(select 1 from maintenance_fence_withdrawals w
-                            where w.command_id=c.id)
-          order by c.id",
-    )
-    .bind(job_id.to_string())
-    .fetch_all(conn)
-    .await
+            and not {retired}
+          order by c.id"
+    );
+    sqlx::query_as(&sql)
+        .bind(job_id.to_string())
+        .fetch_all(conn)
+        .await
+}
+
+async fn unique_live_start_matches_in_tx(
+    conn: &mut PgConnection,
+    job: &Job,
+    command_id: Uuid,
+    machine_id: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let mut matched = 0usize;
+    for (id, machine, attempt) in active_start_rows_in_tx(conn, job.id).await? {
+        let Some(attempt) = parsed_start_attempt(attempt.as_deref()) else {
+            return Ok(false);
+        };
+        if attempt > job.attempt {
+            return Ok(false);
+        }
+        if attempt == job.attempt {
+            if id != command_id || machine != machine_id {
+                return Ok(false);
+            }
+            matched += 1;
+        }
+    }
+    Ok(matched == 1)
+}
+
+async fn active_starts_only_older_in_tx(
+    conn: &mut PgConnection,
+    job_id: Uuid,
+    attempt: i32,
+) -> Result<bool, sqlx::Error> {
+    for (_, _, row_attempt) in active_start_rows_in_tx(conn, job_id).await? {
+        let Some(row_attempt) = parsed_start_attempt(row_attempt.as_deref()) else {
+            return Ok(false);
+        };
+        if row_attempt >= attempt {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 async fn has_cancel_command_in_tx(
@@ -751,12 +833,17 @@ async fn has_cancel_command_in_tx(
     .await
 }
 
-async fn parked_start_resolved_in_tx(
+async fn parked_start_proof_in_tx(
     conn: &mut PgConnection,
     fence: &FenceRow,
     row: &AttemptRow,
+    job: &Job,
 ) -> Result<bool, sqlx::Error> {
-    if row.issue_kind != "pending_undelivered_start" || row.job_state_snapshot != "dispatched" {
+    if row.issue_kind != "pending_undelivered_start"
+        || row.job_state_snapshot != "dispatched"
+        || job.state != "queued"
+        || !job_has_no_worker_evidence(job)
+    {
         return Ok(false);
     }
     let Some(command_id) = row.command_id else {
@@ -765,15 +852,25 @@ async fn parked_start_resolved_in_tx(
     let Some(dispatch_attempt) = row.command_dispatch_attempt else {
         return Ok(false);
     };
-    let Some(withdrawal) = fetch_withdrawal_for_attempt_in_tx(
+    let by_key = fetch_withdrawal_for_attempt_in_tx(
         conn,
         fence.installation_id,
         fence.round,
         row.job_id,
         row.attempt,
     )
-    .await?
-    else {
+    .await?;
+    let by_command = fetch_withdrawal_by_command_in_tx(conn, command_id).await?;
+    if let (Some(a), Some(b)) = (&by_key, &by_command)
+        && (a.command_id != b.command_id
+            || a.installation_id != b.installation_id
+            || a.round != b.round
+            || a.job_id != b.job_id
+            || a.attempt != b.attempt)
+    {
+        return Ok(false);
+    }
+    let Some(withdrawal) = by_key.or(by_command) else {
         return Ok(false);
     };
     let start = MaintenanceStart {
@@ -789,23 +886,44 @@ async fn parked_start_resolved_in_tx(
     let Some(command) = fetch_start_command_in_tx(conn, command_id).await? else {
         return Ok(false);
     };
-    if command.kind != "start_inplace_job"
-        || command.machine_id != row.machine_id
-        || !payload_identity_matches(&command, row.job_id, row.attempt)
+    if !command_identity_matches(&command, job, &start, row)
         || !command_is_withdrawn_proof(&command, &start)
+        || has_cancel_command_in_tx(conn, row.job_id).await?
+        || !active_starts_only_older_in_tx(conn, row.job_id, row.attempt).await?
     {
         return Ok(false);
     }
-    let rows = active_start_rows_in_tx(conn, row.job_id).await?;
-    for (_, _, attempt) in rows {
-        let Some(attempt) = parsed_start_attempt(attempt.as_ref()) else {
-            return Ok(false);
-        };
-        if attempt >= row.attempt {
-            return Ok(false);
-        }
-    }
     Ok(true)
+}
+
+pub(crate) async fn current_live_start_command_in_tx(
+    conn: &mut PgConnection,
+    command_id: Uuid,
+    machine_id: Uuid,
+    job: &Job,
+) -> Result<bool, sqlx::Error> {
+    if job.machine_id != Some(machine_id) {
+        return Ok(false);
+    }
+    let Some(command) = lock_start_command_in_tx(conn, command_id).await? else {
+        return Ok(false);
+    };
+    if command.machine_id != machine_id
+        || command.dispatch_attempt < 0
+        || command.proven_unsent_through != command.dispatch_attempt
+        || !command_matches_job(&command, job)
+        || !matches!(
+            command.delivery_state.as_str(),
+            "pending" | "stored_on_machine"
+        )
+        || command.completed_at.is_some()
+        || command.last_status.is_some()
+        || command.last_status_rank != 0
+        || command.result.is_some()
+    {
+        return Ok(false);
+    }
+    unique_live_start_matches_in_tx(conn, job, command_id, machine_id).await
 }
 
 async fn staging_resolved(conn: &mut PgConnection, row: &AttemptRow) -> Result<bool, sqlx::Error> {
@@ -837,19 +955,20 @@ async fn staging_resolved(conn: &mut PgConnection, row: &AttemptRow) -> Result<b
     {
         return Ok(false);
     }
-    let started: bool = sqlx::query_scalar(
+    let retired = retired_start_sql();
+    let sql = format!(
         "select exists(select 1 from commands c
                         where c.kind='start_inplace_job'
                           and c.payload->>'job_id'=$1
-                          and case when c.payload->>'attempt' ~ '^[0-9]+$'
-                                   then (c.payload->>'attempt')::int end=$2
-                          and not exists(select 1 from maintenance_fence_withdrawals w
-                                          where w.command_id=c.id))",
-    )
-    .bind(row.job_id.to_string())
-    .bind(row.attempt)
-    .fetch_one(&mut *conn)
-    .await?;
+                          and jsonb_typeof(c.payload->'attempt') = 'number'
+                          and c.payload->>'attempt'=$2
+                          and not {retired})"
+    );
+    let started: bool = sqlx::query_scalar(&sql)
+        .bind(row.job_id.to_string())
+        .bind(row.attempt.to_string())
+        .fetch_one(&mut *conn)
+        .await?;
     Ok(!started)
 }
 
@@ -873,24 +992,20 @@ async fn build_view(
     .await?;
     let mut attempts = Vec::with_capacity(rows.len());
     for row in rows {
-        let current: Option<(i32, String)> =
-            sqlx::query_as("select attempt, state from jobs where id=$1")
-                .bind(row.job_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-        let current_job_state = current.as_ref().map(|(_, state)| state.clone());
+        let current = load(&mut *conn, row.job_id).await?;
+        let current_job_state = current.as_ref().map(|job| job.state.clone());
         let current_same_attempt = current
             .as_ref()
-            .is_some_and(|(attempt, _)| *attempt == row.attempt);
-        let safe_terminal = current.as_ref().is_some_and(|(attempt, state)| {
-            *attempt == row.attempt
-                && State::parse(state)
+            .is_some_and(|job| job.attempt == row.attempt);
+        let safe_terminal = current.as_ref().is_some_and(|job| {
+            job.attempt == row.attempt
+                && State::parse(&job.state)
                     .is_some_and(|state| state.is_terminal() && state != State::Lost)
         });
         let staged_parked = current_same_attempt
-            && current.as_ref().is_some_and(|(_, state)| {
-                state == "queued"
-                    || State::parse(state)
+            && current.as_ref().is_some_and(|job| {
+                job.state == "queued"
+                    || State::parse(&job.state)
                         .is_some_and(|state| state.is_terminal() && state != State::Lost)
             });
         let issue = AttemptKind::parse(&row.issue_kind);
@@ -907,9 +1022,12 @@ async fn build_view(
         } else if issue == AttemptKind::PendingUndeliveredStart
             && row.job_state_snapshot == "dispatched"
             && current_same_attempt
-            && current.as_ref().is_some_and(|(_, state)| state == "queued")
+            && current.as_ref().is_some_and(|job| job.state == "queued")
         {
-            parked_start_resolved_in_tx(&mut *conn, fence, &row).await?
+            match &current {
+                Some(job) => parked_start_proof_in_tx(&mut *conn, fence, &row, job).await?,
+                None => false,
+            }
         } else {
             safe_terminal
         };
@@ -1145,24 +1263,23 @@ async fn capture_attempts(
                 None => Vec::new(),
             }
         } else {
-            sqlx::query_as(
-                "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
+            let retired = retired_start_sql();
+            let sql = format!(
+                "select c.id, c.kind, c.dispatch_attempt, c.delivery_state, c.dispatch_claimed_at
                        from commands c
-                      where machine_id=$1 and kind='start_inplace_job'
-                        and payload->>'job_id'=$2
-                        and (payload->>'attempt')::int=$3
-                        and not exists(select 1 from maintenance_fence_withdrawals w
-                                        where w.command_id=c.id
-                                          and w.job_id::text=$2
-                                          and w.attempt=$3
-                                          and w.machine_id=$1)
-                      order by created_at desc, id desc for share",
-            )
-            .bind(machine_id)
-            .bind(job_id.to_string())
-            .bind(attempt)
-            .fetch_all(&mut *conn)
-            .await?
+                      where c.machine_id=$1 and c.kind='start_inplace_job'
+                        and c.payload->>'job_id'=$2
+                        and jsonb_typeof(c.payload->'attempt')='number'
+                        and c.payload->>'attempt'=$3
+                        and not {retired}
+                      order by c.created_at desc, c.id desc for share"
+            );
+            sqlx::query_as(&sql)
+                .bind(machine_id)
+                .bind(job_id.to_string())
+                .bind(attempt.to_string())
+                .fetch_all(&mut *conn)
+                .await?
         };
         // Пропавшая или неоднозначная команда — не доказательство; оставляем блокером.
         let command = if commands.len() == 1 {
@@ -1430,8 +1547,7 @@ pub async fn park_undelivered_start(
     crate::db::in_tx(pool, move |conn| {
         Box::pin(async move {
             lock_maintenance(conn).await?;
-            let Some((installation_id, restore_generation)) = installation_in_tx(conn).await?
-            else {
+            let Some((installation_id, _)) = installation_in_tx(conn).await? else {
                 return Err(MaintenanceError::InstallationMismatch);
             };
             if owner.installation_id != installation_id {
@@ -1442,9 +1558,6 @@ pub async fn park_undelivered_start(
                 return Err(MaintenanceError::NotFound);
             };
             verify_owner(&pre_fence, &owner)?;
-            if pre_fence.restore_generation != restore_generation {
-                return Err(MaintenanceError::GenerationChanged);
-            }
             if pre_fence.handoff == "unknown" {
                 return Err(MaintenanceError::HandoffUnknown);
             }
@@ -1462,11 +1575,52 @@ pub async fn park_undelivered_start(
             if pre_machine != Some(start.machine_id) {
                 return Err(MaintenanceError::NotWithdrawable);
             }
-            let mut machines = vec![pre_fence.carrier_id, start.machine_id];
-            machines.sort_unstable();
-            machines.dedup();
-            for machine in &machines {
+            let mut stored_members = member_rows_in_tx(conn, installation_id, owner.round).await?;
+            stored_members.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            if stored_members.is_empty()
+                || !stored_members
+                    .iter()
+                    .any(|member| member.machine_id == pre_fence.carrier_id)
+                || !stored_members
+                    .iter()
+                    .any(|member| member.machine_id == start.machine_id)
+            {
+                return Err(MaintenanceError::ScopeMismatch);
+            }
+            let mut machine_ids: Vec<Uuid> = stored_members
+                .iter()
+                .map(|member| member.machine_id)
+                .collect();
+            machine_ids.push(start.machine_id);
+            machine_ids.sort_unstable();
+            machine_ids.dedup();
+            for machine in &machine_ids {
                 lock_machine(conn, *machine).await?;
+            }
+            for machine in &machine_ids {
+                let locked: Option<Uuid> =
+                    sqlx::query_scalar("select id from machines where id=$1 for share")
+                        .bind(*machine)
+                        .fetch_optional(&mut *conn)
+                        .await?;
+                if locked.is_none() {
+                    return Err(MaintenanceError::MembershipChanged);
+                }
+            }
+            let Some((current_installation_id, current_restore_generation)): Option<(Uuid, Uuid)> =
+                sqlx::query_as(
+                    "select installation_id, restore_generation from installation
+                      where singleton for share",
+                )
+                .fetch_optional(&mut *conn)
+                .await?
+            else {
+                return Err(MaintenanceError::InstallationMismatch);
+            };
+            if current_installation_id != installation_id
+                || current_installation_id != owner.installation_id
+            {
+                return Err(MaintenanceError::InstallationMismatch);
             }
             if let Some(conversation) = pre_conversation {
                 lock_admission(conn, &[conversation]).await?;
@@ -1475,7 +1629,7 @@ pub async fn park_undelivered_start(
                 .await?
                 .ok_or(MaintenanceError::NotFound)?;
             verify_owner(&fence, &owner)?;
-            if fence.restore_generation != restore_generation {
+            if fence.restore_generation != current_restore_generation {
                 return Err(MaintenanceError::GenerationChanged);
             }
             if fence.handoff == "unknown" {
@@ -1484,15 +1638,20 @@ pub async fn park_undelivered_start(
             if fence.state != "held" {
                 return Err(MaintenanceError::StaleRound);
             }
-            let mut stored_members = member_rows_in_tx(conn, installation_id, owner.round).await?;
-            stored_members.sort_by_key(|member| (member.machine_id, member.role.clone()));
-            if let Some(reason) = scope_changed_reason_in_tx(conn, &fence).await? {
-                return Err(scope_error(&reason));
+            let Some(job) = lock_row(conn, start.job_id).await? else {
+                return Err(MaintenanceError::NotWithdrawable);
+            };
+            if job.conversation_id != pre_conversation {
+                return Err(MaintenanceError::NotWithdrawable);
             }
+            let command = lock_start_command_in_tx(conn, start.command_id).await?;
             let mut current_members = membership_in_tx(conn, fence.carrier_id).await?;
             current_members.sort_by_key(|member| (member.machine_id, member.role.clone()));
             if current_members != stored_members
                 || fence.scope_digest != scope_digest(&stored_members)
+                || !current_members
+                    .iter()
+                    .any(|member| member.machine_id == start.machine_id)
             {
                 return Err(MaintenanceError::MembershipChanged);
             }
@@ -1509,13 +1668,6 @@ pub async fn park_undelivered_start(
             .bind(start.attempt)
             .fetch_optional(&mut *conn)
             .await?;
-            let Some(job) = lock_row(conn, start.job_id).await? else {
-                return Err(MaintenanceError::NotWithdrawable);
-            };
-            if job.conversation_id != pre_conversation {
-                return Err(MaintenanceError::NotWithdrawable);
-            }
-            let command = lock_start_command_in_tx(conn, start.command_id).await?;
             let Some(capture) = capture else {
                 return Err(MaintenanceError::NotWithdrawable);
             };
@@ -1546,56 +1698,19 @@ pub async fn park_undelivered_start(
             )
             .await?;
             let by_command = fetch_withdrawal_by_command_in_tx(conn, start.command_id).await?;
-            if let (Some(a), Some(b)) = (&by_key, &by_command)
-                && (a.command_id != b.command_id
-                    || a.installation_id != b.installation_id
-                    || a.round != b.round
-                    || a.job_id != b.job_id
-                    || a.attempt != b.attempt)
-            {
+            if by_key.is_some() || by_command.is_some() {
+                if parked_start_proof_in_tx(conn, &fence, &capture, &job).await? {
+                    return Ok(build_view(conn, &fence).await?);
+                }
                 return Err(MaintenanceError::WithdrawalConflict);
-            }
-            let evidence = by_key.or(by_command);
-            if let Some(evidence) = evidence {
-                if !withdrawal_matches(&fence, &start, &evidence)
-                    || job.state != "queued"
-                    || !command_is_withdrawn_proof(&command, &start)
-                {
-                    return Err(MaintenanceError::WithdrawalConflict);
-                }
-                for (_, _, attempt) in active_start_rows_in_tx(conn, start.job_id).await? {
-                    let Some(attempt) = parsed_start_attempt(attempt.as_ref()) else {
-                        return Err(MaintenanceError::WithdrawalConflict);
-                    };
-                    if attempt >= start.attempt {
-                        return Err(MaintenanceError::WithdrawalConflict);
-                    }
-                }
-                return Ok(build_view(conn, &fence).await?);
             }
 
             if job.state != "dispatched"
                 || !command_is_pristine_unsent(&command, &start)
                 || has_cancel_command_in_tx(conn, start.job_id).await?
+                || !unique_live_start_matches_in_tx(conn, &job, start.command_id, start.machine_id)
+                    .await?
             {
-                return Err(MaintenanceError::NotWithdrawable);
-            }
-            let mut matched = 0usize;
-            for (id, machine, attempt) in active_start_rows_in_tx(conn, start.job_id).await? {
-                let Some(attempt) = parsed_start_attempt(attempt.as_ref()) else {
-                    return Err(MaintenanceError::NotWithdrawable);
-                };
-                if attempt > start.attempt {
-                    return Err(MaintenanceError::NotWithdrawable);
-                }
-                if attempt == start.attempt {
-                    if id != start.command_id || machine != start.machine_id {
-                        return Err(MaintenanceError::NotWithdrawable);
-                    }
-                    matched += 1;
-                }
-            }
-            if matched != 1 {
                 return Err(MaintenanceError::NotWithdrawable);
             }
 

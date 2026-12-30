@@ -3599,6 +3599,9 @@ async fn reject_command(
         )
         .await?;
     } else if target.kind == "start_inplace_job" || target.kind == "cancel_inplace_job" {
+        if target.kind == "start_inplace_job" && target.dispatch_attempt != dispatch_attempt {
+            return Ok(());
+        }
         crate::inplace_jobs::facts::apply_command_rejected(
             conn,
             machine_id,

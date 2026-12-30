@@ -99,17 +99,16 @@ pub async fn apply_command_rejected(
     let Some(job) = lock_row(conn, id).await? else {
         return Ok(());
     };
-    if job.machine_id != Some(machine_id) || job.is_terminal() {
+    if job.machine_id != Some(machine_id)
+        || job.state() != State::Dispatched
+        || job.is_terminal()
+        || !crate::maintenance::current_live_start_command_in_tx(conn, command_id, machine_id, &job)
+            .await?
+    {
         return Ok(());
     }
-    // Отказ команды прежней попытки не закрывает повтор.
-    let attempt = payload
-        .as_ref()
-        .and_then(|payload| payload.get("attempt"))
-        .and_then(Value::as_u64)
-        .and_then(|attempt| u32::try_from(attempt).ok())
-        .unwrap_or(0);
-    if !super::retry::accepts_fact(&job, attempt.max(1), "start_rejected") {
+    let attempt = u32::try_from(job.attempt).unwrap_or(0);
+    if !super::retry::accepts_fact(&job, attempt, "start_rejected") {
         return Ok(());
     }
     let reason: String = reason
@@ -369,7 +368,8 @@ async fn lose_unknown_in_tx(
             ))
         })
         .unzip();
-    let unknown: Vec<Uuid> = sqlx::query_scalar(
+    let retired = crate::maintenance::retired_start_sql();
+    let unknown_sql = format!(
         "select j.id from jobs j
           where j.machine_id = $1 and j.state in ('dispatched','waiting_lease','running')
             and j.finish_reported_at is null
@@ -380,19 +380,20 @@ async fn lose_unknown_in_tx(
             and exists(select 1 from commands c
                         where c.machine_id = $1 and c.kind = 'start_inplace_job'
                           and c.payload->>'job_id' = j.id::text
-                          and (c.payload->>'attempt')::int = j.attempt
+                          and jsonb_typeof(c.payload->'attempt') = 'number'
+                          and c.payload->>'attempt' = j.attempt::text
                           and c.delivery_state = 'completed'
                           and c.completed_at < clock_timestamp() - make_interval(secs => $4)
-                          and not exists(select 1 from maintenance_fence_withdrawals w
-                                          where w.command_id = c.id))
-          order by j.id",
-    )
-    .bind(machine_id)
-    .bind(&ids)
-    .bind(&attempts)
-    .bind(UNKNOWN_AFTER_SECONDS)
-    .fetch_all(&mut *conn)
-    .await?;
+                          and not {retired})
+          order by j.id"
+    );
+    let unknown: Vec<Uuid> = sqlx::query_scalar(&unknown_sql)
+        .bind(machine_id)
+        .bind(&ids)
+        .bind(&attempts)
+        .bind(UNKNOWN_AFTER_SECONDS)
+        .fetch_all(&mut *conn)
+        .await?;
     for id in unknown {
         lock_machine(conn, machine_id).await?;
         let Some(job) = lock_row(conn, id).await? else {
