@@ -1158,6 +1158,61 @@ async fn native_auto_schedule_upgrade_preserves_populated_explicit_choice(pool: 
     .await;
 }
 
+#[sqlx::test(migrations = false)]
+async fn schedule_claim_due_prepared_plan_survives_visible_revision_migration(pool: PgPool) {
+    use canterlot_hub::db::MIGRATOR;
+    use chrono::{DateTime, Utc};
+    use sqlx::migrate::Migrator;
+    let old = Migrator {
+        migrations: MIGRATOR
+            .iter()
+            .filter(|m| m.version <= 250)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..Migrator::DEFAULT
+    };
+    old.run(&pool).await.unwrap();
+    let now = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
+    let mut conn = pool.acquire().await.unwrap();
+    let pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    let before = schedules::claim_due(&mut conn, now, 32).await.unwrap();
+    assert!(before.is_empty());
+    let has_visible_revision: bool = sqlx::query_scalar(
+        "select exists(select 1 from information_schema.columns
+          where table_name='schedules' and column_name='visible_revision')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(
+        !has_visible_revision,
+        "old schema already has visible_revision"
+    );
+    MIGRATOR.run(&pool).await.unwrap();
+    let after = schedules::claim_due(&mut conn, now, 32).await.unwrap();
+    assert!(after.is_empty());
+    let same_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *conn)
+        .await
+        .unwrap();
+    assert_eq!(same_pid, pid);
+    let has_visible_revision: bool = sqlx::query_scalar(
+        "select exists(select 1 from information_schema.columns
+          where table_name='schedules' and column_name='visible_revision')",
+    )
+    .fetch_one(&mut *conn)
+    .await
+    .unwrap();
+    assert!(
+        has_visible_revision,
+        "migration 251 did not add visible_revision"
+    );
+}
+
 #[tokio::test]
 async fn native_auto_schedule_agent_rename_cannot_replace_the_approved_grant() {
     let pool = testkit::db().await;
