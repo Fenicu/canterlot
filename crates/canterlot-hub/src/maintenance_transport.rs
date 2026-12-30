@@ -41,6 +41,7 @@ use rustix::{
     process::geteuid,
 };
 use serde::{Deserialize, Deserializer, Serialize};
+use serde_json::Value;
 use sqlx::PgPool;
 use tokio::{
     io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _},
@@ -896,9 +897,9 @@ async fn handle_connection(
             Err(_) => return Err(TransportError::Io),
         },
     };
-    let wire: WireRequest = match serde_json::from_slice(&bytes) {
+    let wire = match parse_request_bytes(&bytes) {
         Ok(wire) => wire,
-        Err(_) => return Err(TransportError::ProtocolInvalid),
+        Err(()) => return Err(TransportError::ProtocolInvalid),
     };
     if wire.request_id.is_nil() {
         return Err(TransportError::ProtocolInvalid);
@@ -945,7 +946,7 @@ async fn handle_connection(
             ok: false,
             result: None,
             error: Some(WireError {
-                kind: ErrorKind::Refused,
+                kind: error_kind(error.code()).unwrap_or(ErrorKind::Uncertain),
                 code: error.code().to_owned(),
             }),
         },
@@ -1125,6 +1126,150 @@ async fn execute_command(
             })))
         }
     }
+}
+
+fn binding_shape(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.get("target").is_some_and(Value::is_object)
+        && object
+            .get("members")
+            .and_then(Value::as_array)
+            .is_some_and(|members| members.iter().all(Value::is_object))
+}
+
+fn receipt_shape(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    object.get("identity").is_some_and(Value::is_object)
+}
+
+fn validate_request_shape(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if let Some(operation) = object.get("operation") {
+        let Some(operation) = operation.as_object() else {
+            return false;
+        };
+        if !operation.get("target").is_some_and(Value::is_object) {
+            return false;
+        }
+    }
+    if let Some(attempt) = object.get("expected_attempt") {
+        let Some(attempt) = attempt.as_object() else {
+            return false;
+        };
+        if !attempt.get("binding").is_some_and(binding_shape) {
+            return false;
+        }
+    }
+    if let Some(receipt) = object.get("receipt") {
+        if !receipt_shape(receipt) {
+            return false;
+        }
+    }
+    if let Some(pin) = object.get("expected_pin") {
+        let Some(pin) = pin.as_object() else {
+            return false;
+        };
+        if !pin.get("binding").is_some_and(binding_shape)
+            || !pin.get("receipt").is_some_and(receipt_shape)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn validate_response_shape(value: &Value) -> bool {
+    let Some(object) = value.as_object() else {
+        return false;
+    };
+    if let Some(error) = object.get("error") {
+        if !error.is_object() {
+            return false;
+        }
+    }
+    let Some(result) = object.get("result") else {
+        return true;
+    };
+    let Some(result) = result.as_object() else {
+        return false;
+    };
+    let Some(payload) = result.get("payload").and_then(Value::as_object) else {
+        return false;
+    };
+    match result.get("outcome").and_then(Value::as_str) {
+        Some("status") => {
+            if let Some(active) = payload.get("active") {
+                if !active.is_null() {
+                    let Some(active) = active.as_object() else {
+                        return false;
+                    };
+                    if !active.get("binding").is_some_and(binding_shape) {
+                        return false;
+                    }
+                }
+            }
+            if let Some(last) = payload.get("last_aborted") {
+                if !last.is_null() && !binding_shape(last) {
+                    return false;
+                }
+            }
+        }
+        Some("opened") => {
+            if !payload.get("binding").is_some_and(binding_shape) {
+                return false;
+            }
+        }
+        Some("prepared") => {
+            let Some(attempt) = payload.get("attempt").and_then(Value::as_object) else {
+                return false;
+            };
+            if !attempt.get("binding").is_some_and(binding_shape) {
+                return false;
+            }
+        }
+        Some("pinned") => {
+            let Some(pin) = payload.get("pin").and_then(Value::as_object) else {
+                return false;
+            };
+            if !pin.get("binding").is_some_and(binding_shape)
+                || !pin.get("receipt").is_some_and(receipt_shape)
+            {
+                return false;
+            }
+        }
+        Some("verified" | "dispatched" | "aborted") => {
+            if !payload.get("binding").is_some_and(binding_shape) {
+                return false;
+            }
+        }
+        Some("pending" | "waiting" | "release_result") => {}
+        _ => return false,
+    }
+    true
+}
+
+fn parse_request_bytes(bytes: &[u8]) -> Result<WireRequest, ()> {
+    let wire: WireRequest = serde_json::from_slice(bytes).map_err(|_| ())?;
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| ())?;
+    if !validate_request_shape(&value) {
+        return Err(());
+    }
+    Ok(wire)
+}
+
+fn parse_response_bytes(bytes: &[u8]) -> Result<WireResponse, ()> {
+    let reply: WireResponse = serde_json::from_slice(bytes).map_err(|_| ())?;
+    let value: Value = serde_json::from_slice(bytes).map_err(|_| ())?;
+    if !validate_response_shape(&value) {
+        return Err(());
+    }
+    Ok(reply)
 }
 
 fn deserialize_present<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
@@ -1646,6 +1791,16 @@ fn validate_request(wire: &WireRequest) -> Result<ValidatedRequest, ProtocolErro
         Some(pin) => Some(pin_from_wire(pin)?),
         None => None,
     };
+    if let (Some(operation), Some(attempt)) = (&operation, &expected_attempt) {
+        if !binding_matches_request(&attempt.binding, operation) {
+            return Err(invalid_shape());
+        }
+    }
+    if let (Some(operation), Some(pin)) = (&operation, &expected_pin) {
+        if !binding_matches_request(&pin.binding, operation) {
+            return Err(invalid_shape());
+        }
+    }
     Ok(ValidatedRequest {
         request_id: wire.request_id,
         command,
@@ -1656,15 +1811,102 @@ fn validate_request(wire: &WireRequest) -> Result<ValidatedRequest, ProtocolErro
     })
 }
 
-fn is_safe_error_code(code: &str) -> bool {
-    !code.is_empty()
-        && code.len() <= 96
-        && code
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
-        && ["coordinator_", "maintenance_", "protocol_", "transport_"]
-            .iter()
-            .any(|prefix| code.starts_with(prefix))
+const UNCERTAIN_ERROR_CODES: &[&str] = &[
+    "transport_command_timeout",
+    "transport_io",
+    "transport_task_failed",
+    "coordinator_handoff_post_commit_invalidated",
+    "coordinator_invalid_state",
+    "coordinator_store_contradiction",
+    "coordinator_store_corrupt",
+    "coordinator_store_io",
+    "coordinator_store_task_failed",
+    "maintenance_database",
+    "maintenance_startup_layout_invalid",
+    "maintenance_startup_store_unsafe",
+    "maintenance_startup_store_io",
+    "maintenance_startup_record_busy",
+    "maintenance_startup_record_corrupt",
+    "maintenance_startup_record_missing",
+    "maintenance_startup_record_orphan",
+    "maintenance_startup_db_error",
+    "maintenance_startup_installation_mismatch",
+    "maintenance_startup_restore_generation_mismatch",
+    "maintenance_startup_installation_owner_mismatch",
+    "maintenance_startup_held_fence_conflict",
+    "maintenance_startup_owner_mismatch",
+    "maintenance_startup_round_mismatch",
+    "maintenance_startup_record_superseded",
+    "maintenance_startup_membership_mismatch",
+    "maintenance_startup_scope_mismatch",
+    "maintenance_startup_history_mismatch",
+    "maintenance_startup_state_mismatch",
+    "maintenance_startup_intent_held_none",
+];
+
+const REFUSED_ERROR_CODES: &[&str] = &[
+    "protocol_unsupported_version",
+    "protocol_unknown_command",
+    "protocol_unexpected_field",
+    "protocol_invalid_request",
+    "transport_unsupported_deployment",
+    "transport_layout_invalid",
+    "transport_store_unsafe",
+    "transport_dir_unsafe",
+    "transport_lock_unsafe",
+    "transport_socket_unsafe",
+    "transport_busy",
+    "transport_unavailable",
+    "transport_peer_rejected",
+    "transport_protocol_invalid",
+    "transport_protocol_too_large",
+    "transport_shutting_down",
+    "coordinator_invalid_input",
+    "coordinator_unsupported_deployment",
+    "coordinator_identity_mismatch",
+    "coordinator_restore_generation_mismatch",
+    "coordinator_target_mismatch",
+    "coordinator_binding_mismatch",
+    "coordinator_round_not_newer",
+    "coordinator_release_not_matched",
+    "coordinator_no_active_operation",
+    "coordinator_already_verified",
+    "coordinator_handoff_intent_recorded",
+    "coordinator_pending_attempt",
+    "coordinator_not_owner",
+    "coordinator_store_missing",
+    "coordinator_store_busy",
+    "coordinator_store_unsafe",
+    "coordinator_quiet_blocked",
+    "coordinator_handoff_stale_proof",
+    "coordinator_handoff_blocked",
+    "coordinator_handoff_already_consumed",
+    "coordinator_receipt_rejected",
+    "maintenance_invalid_request",
+    "maintenance_installation_mismatch",
+    "maintenance_coordinator_conflict",
+    "maintenance_stale_round",
+    "maintenance_not_owner",
+    "maintenance_scope_mismatch",
+    "maintenance_generation_changed",
+    "maintenance_membership_changed",
+    "maintenance_active_hold",
+    "maintenance_handoff_unknown",
+    "maintenance_carrier_not_carrier",
+    "maintenance_carrier_not_found",
+    "maintenance_not_found",
+    "maintenance_not_withdrawable",
+    "maintenance_withdrawal_conflict",
+];
+
+fn error_kind(code: &str) -> Option<ErrorKind> {
+    if UNCERTAIN_ERROR_CODES.contains(&code) {
+        Some(ErrorKind::Uncertain)
+    } else if REFUSED_ERROR_CODES.contains(&code) {
+        Some(ErrorKind::Refused)
+    } else {
+        None
+    }
 }
 
 fn binding_matches_request(binding: &OperationBinding, request: &OperationRequest) -> bool {
@@ -1689,15 +1931,33 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
             }
             if let Some(active) = &status.active {
                 validate_binding(&active.binding).map_err(|_| ())?;
-                if active.phase == WirePhase::Bound && active.attempt_id.is_some() {
+                if active.binding.installation_id != status.installation_id
+                    || active.binding.restore_generation != status.restore_generation
+                    || active.binding.round != status.maximum_round
+                {
                     return Err(());
                 }
-                if active.phase != WirePhase::Bound && active.attempt_id.is_none() {
-                    return Err(());
+                match active.phase {
+                    WirePhase::Bound => {
+                        if active.attempt_id.is_some() {
+                            return Err(());
+                        }
+                    }
+                    WirePhase::PbsPending | WirePhase::PbsVerified | WirePhase::HandoffIntent => {
+                        if !active.attempt_id.is_some_and(|id| !id.is_nil()) {
+                            return Err(());
+                        }
+                    }
                 }
             }
             if let Some(last) = &status.last_aborted {
                 validate_binding(last).map_err(|_| ())?;
+                if last.installation_id != status.installation_id
+                    || last.restore_generation != status.restore_generation
+                    || last.round > status.maximum_round
+                {
+                    return Err(());
+                }
             }
         }
         WireResult::Opened(opened) => {
@@ -1706,8 +1966,21 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
             if !binding_matches_request(&opened.binding, operation) {
                 return Err(());
             }
-            if opened.phase == WirePhase::Bound && opened.attempt_id.is_some() {
+            if !opened.replayed && (opened.phase != WirePhase::Bound || opened.attempt_id.is_some())
+            {
                 return Err(());
+            }
+            match opened.phase {
+                WirePhase::Bound => {
+                    if opened.attempt_id.is_some() {
+                        return Err(());
+                    }
+                }
+                WirePhase::PbsPending | WirePhase::PbsVerified | WirePhase::HandoffIntent => {
+                    if !opened.attempt_id.is_some_and(|id| !id.is_nil()) {
+                        return Err(());
+                    }
+                }
             }
         }
         WireResult::Prepared(prepared) => {
@@ -1772,7 +2045,7 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
             {
                 return Err(());
             }
-            if !aborted.released && aborted.blockers.is_empty() {
+            if aborted.released != aborted.blockers.is_empty() {
                 return Err(());
             }
         }
@@ -1780,7 +2053,7 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
             if released.blockers.len() > 32 {
                 return Err(());
             }
-            if !released.released && released.blockers.is_empty() {
+            if released.released != released.blockers.is_empty() {
                 return Err(());
             }
         }
@@ -1816,7 +2089,7 @@ fn validate_response(reply: WireResponse, request: &ValidatedRequest) -> Result<
             return Err(());
         }
         let error = reply.error.as_ref().ok_or(())?;
-        if !is_safe_error_code(&error.code) {
+        if error_kind(&error.code) != Some(error.kind) {
             return Err(());
         }
     }
@@ -1919,8 +2192,7 @@ fn read_stdin_bounded() -> Result<Vec<u8>, ClientError> {
 async fn run_client_inner(config_path: &Path) -> Result<u8, ClientError> {
     let layout = client_layout(config_path)?;
     let input = read_stdin_bounded()?;
-    let wire: WireRequest =
-        serde_json::from_slice(&input).map_err(|_| ClientError::RequestInvalid)?;
+    let wire = parse_request_bytes(&input).map_err(|()| ClientError::RequestInvalid)?;
     if wire.request_id.is_nil() {
         return Err(ClientError::RequestInvalid);
     }
@@ -1950,9 +2222,9 @@ async fn run_client_inner(config_path: &Path) -> Result<u8, ClientError> {
         Ok(bytes) => bytes,
         Err(_) => return Ok(uncertain_exit()),
     };
-    let reply: WireResponse = match serde_json::from_slice(&reply_bytes) {
+    let reply = match parse_response_bytes(&reply_bytes) {
         Ok(reply) => reply,
-        Err(_) => return Ok(uncertain_exit()),
+        Err(()) => return Ok(uncertain_exit()),
     };
     let reply = match validate_response(reply, &validated) {
         Ok(reply) => reply,
