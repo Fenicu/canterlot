@@ -341,12 +341,13 @@ pub async fn save_decision_in_tx(
         // Срок предложения проверяется под блокировкой строки: задержанное задание
         // истечения не должно открывать просроченную карточку повторным решением.
         if row.kind == RequestKind::SettingsChange {
-            let expires_at: Option<DateTime<Utc>> =
-                sqlx::query_scalar("select expires_at from requests where id=$1")
-                    .bind(request_id)
-                    .fetch_one(&mut *tx)
-                    .await?;
-            if expires_at.is_some_and(|at| at <= Utc::now()) {
+            let expired: bool = sqlx::query_scalar(
+                "select coalesce((select expires_at <= clock_timestamp() from requests where id=$1), false)",
+            )
+            .bind(request_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if expired {
                 return Ok(DecisionResult::AlreadyClosed {
                     current_state: row.state,
                     reason: "expired".into(),

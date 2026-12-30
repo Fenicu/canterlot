@@ -689,7 +689,10 @@ async fn open_proposal(
     }
     revalidate_live_binding(context, caller, &live_role, &mut *tx, &basis.binding).await?;
     let id = Uuid::now_v7();
-    let deadline = Utc::now() + EXPIRY;
+    let deadline: DateTime<Utc> = sqlx::query_scalar("select clock_timestamp() + $1::interval")
+        .bind(format!("{} seconds", EXPIRY.num_seconds()))
+        .fetch_one(&mut *tx)
+        .await?;
     let payload =
         serde_json::to_value(&proposal).map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
     // Каждая карточка — запрос, суточное задание и пуш владельцу на телефон. Агент, который
@@ -2691,8 +2694,8 @@ pub(crate) async fn consent_check_in_tx(
     cloud_configured: bool,
     config: &SessionToolsConfig,
 ) -> Result<ConsentVerdict, sqlx::Error> {
-    let row: Option<(Uuid, String, String, Value, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "select c.owner_id, r.kind, r.state, r.request_payload, r.expires_at
+    let row: Option<(Uuid, String, String, Value)> = sqlx::query_as(
+        "select c.owner_id, r.kind, r.state, r.request_payload
            from requests r
            join conversations c on c.id = r.conversation_id
           where r.id = $1 and r.conversation_id = $2",
@@ -2701,13 +2704,13 @@ pub(crate) async fn consent_check_in_tx(
     .bind(conversation)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((row_owner, kind, state, request_payload, expires_at)) = row else {
+    let Some((row_owner, kind, state, request_payload)) = row else {
         return Ok(ConsentVerdict::Stale);
     };
     if row_owner != owner || kind != "settings_change" || state != "open" {
         return Ok(ConsentVerdict::Stale);
     }
-    if expires_at.is_some_and(|at| at <= Utc::now()) {
+    if request_expired_in_tx(conn, request).await? {
         return Ok(ConsentVerdict::Expired);
     }
     let Some(stored_basis) = settings_evidence::load_proposal_basis(&mut *conn, request).await?
@@ -3664,15 +3667,15 @@ pub(crate) async fn run_job(
     }
     // Тот же порядок, что у HTTP-решения: очередь, затем строка запроса.
     send::lock_queue(conn, parent).await?;
-    let row: Option<(RequestState, Value, Option<Value>, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "select state,request_payload,decision_payload,expires_at from requests
+    let row: Option<(RequestState, Value, Option<Value>)> = sqlx::query_as(
+        "select state,request_payload,decision_payload from requests
           where id=$1 and conversation_id=$2 and kind='settings_change' for update",
     )
     .bind(request_id)
     .bind(parent)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((RequestState::DecisionSaved, payload, decision, expires_at)) = row else {
+    let Some((RequestState::DecisionSaved, payload, decision)) = row else {
         return Ok(JobOutcome::Done(json!({"skipped": true})));
     };
     let trashed: bool =
@@ -3684,7 +3687,7 @@ pub(crate) async fn run_job(
         return Ok(JobOutcome::Done(json!({"skipped": true})));
     }
     let consent_rejection = settings_evidence::consent_rejection(&mut *conn, request_id).await?;
-    let expired = expires_at.is_some_and(|at| at <= Utc::now());
+    let expired = request_expired_in_tx(conn, request_id).await?;
     let Ok(proposal) = serde_json::from_value::<SettingsProposal>(payload) else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };

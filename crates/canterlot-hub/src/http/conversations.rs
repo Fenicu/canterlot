@@ -1048,8 +1048,16 @@ async fn decision(
                         )
                         .await?;
                     }
-                    crate::session_tools::settings_change::ConsentVerdict::Allow
-                    | crate::session_tools::settings_change::ConsentVerdict::Expired => {}
+                    crate::session_tools::settings_change::ConsentVerdict::Expired => {
+                        return Err(ApiError::new(ErrorCode::RequestNotOpen).with_details(
+                            super::error::ErrorDetails {
+                                current_state: Some(RequestState::Open.as_str().into()),
+                                reason: Some("expired".into()),
+                                ..Default::default()
+                            },
+                        ));
+                    }
+                    crate::session_tools::settings_change::ConsentVerdict::Allow => {}
                 }
             }
             let outcome = requests::save_decision_in_tx(
