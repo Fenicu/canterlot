@@ -128,19 +128,15 @@ pub(crate) async fn snapshot_in_tx(
     limits: &LimitsConfig,
     selector: &GoPairSelector,
 ) -> Result<Option<OwnerNativePairSnapshot>, sqlx::Error> {
-    owner::owner_native_pair_in_tx(
-        conn,
-        registry,
-        owner,
-        restore,
-        limits,
-        selector.machine_id,
-        &selector.harness,
-        &selector.profile,
-        &selector.usage_source,
-    )
-    .await
-    .map_err(approval_db)
+    let selector = owner::NativePairSelector {
+        machine_id: selector.machine_id,
+        harness: &selector.harness,
+        profile: &selector.profile,
+        usage_source: &selector.usage_source,
+    };
+    owner::owner_native_pair_in_tx(conn, registry, owner, restore, limits, &selector)
+        .await
+        .map_err(approval_db)
 }
 
 pub(crate) fn confirmable(snapshot: &OwnerNativePairSnapshot) -> bool {
@@ -311,7 +307,7 @@ pub(crate) fn verify_snapshot_binding(
     {
         return false;
     }
-    let Some(pin) = pin_from_basis(&expected.basis.0) else {
+    let Some(pin) = pin_from_basis(&expected.basis) else {
         return false;
     };
     if !snapshot_matches_pin(snapshot, &pin) || !confirmable(snapshot) {
@@ -321,7 +317,7 @@ pub(crate) fn verify_snapshot_binding(
     let revision = revision_of(&projection);
     revision == expected.visible_revision
         && settings_evidence::projection_hash(&projection, revision) == expected.projection_hash
-        && expected.basis.0["projection"] == projection
+        && expected.basis["projection"] == projection
 }
 
 pub(crate) async fn evidence_from_snapshot(
@@ -377,7 +373,7 @@ pub(crate) async fn revalidate(
     if !runtime.gate_enabled || !registry.schedule_release.go_native_execution() {
         return Ok(false);
     }
-    let Some(pin) = pin_from_basis(&expected.basis.0) else {
+    let Some(pin) = pin_from_basis(&expected.basis) else {
         return Ok(false);
     };
     let db_restore = match restore_generation(conn).await {
@@ -409,7 +405,7 @@ pub(crate) async fn revalidate(
     if !verify_snapshot_binding(&snapshot, expected, caller.owner_id) {
         return Ok(false);
     }
-    settings_evidence::dependencies_live_match(conn, &expected.basis.0).await
+    settings_evidence::dependencies_live_match(conn, &expected.basis).await
 }
 
 fn observed_wire(now: DateTime<Utc>) -> String {

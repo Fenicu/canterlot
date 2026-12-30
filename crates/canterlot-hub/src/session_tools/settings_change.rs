@@ -409,6 +409,28 @@ enum Revalidation {
     Stale,
 }
 
+/// Общие параметры проверки привязки настройки, уже собранные вызывающим.
+#[derive(Clone, Copy)]
+pub(crate) struct BindingRuntime<'a> {
+    limits: &'a crate::config::LimitsConfig,
+    cloud_configured: bool,
+    config: &'a SessionToolsConfig,
+}
+
+impl<'a> BindingRuntime<'a> {
+    pub(crate) fn new(
+        limits: &'a crate::config::LimitsConfig,
+        cloud_configured: bool,
+        config: &'a SessionToolsConfig,
+    ) -> Self {
+        Self {
+            limits,
+            cloud_configured,
+            config,
+        }
+    }
+}
+
 async fn revalidate_live_binding(
     context: &ToolContext,
     caller: &Caller,
@@ -417,18 +439,8 @@ async fn revalidate_live_binding(
     expected: &EvidenceBinding,
     native_pair: go_pair::NativePairRuntime<'_>,
 ) -> Result<(), ToolError> {
-    match revalidate_live_binding_live(
-        conn,
-        caller,
-        role,
-        expected,
-        &context.limits,
-        context.cloud.is_some(),
-        &context.config,
-        native_pair,
-    )
-    .await?
-    {
+    let runtime = BindingRuntime::new(&context.limits, context.cloud.is_some(), &context.config);
+    match revalidate_live_binding_live(conn, caller, role, expected, runtime, native_pair).await? {
         Revalidation::Fresh => Ok(()),
         Revalidation::ScheduleDependenciesChanged | Revalidation::Stale => {
             Err(settings_evidence::refresh_error())
@@ -441,11 +453,14 @@ async fn revalidate_live_binding_live(
     caller: &Caller,
     role: &owner_settings::RoleProjection,
     expected: &EvidenceBinding,
-    limits: &crate::config::LimitsConfig,
-    cloud_configured: bool,
-    config: &SessionToolsConfig,
+    runtime: BindingRuntime<'_>,
     native_pair: go_pair::NativePairRuntime<'_>,
 ) -> Result<Revalidation, sqlx::Error> {
+    let BindingRuntime {
+        limits,
+        cloud_configured,
+        config,
+    } = runtime;
     let stale = || Ok(Revalidation::Stale);
     let live = match expected.kind.as_str() {
         "go_native_pair" => {
@@ -2904,9 +2919,7 @@ pub(crate) async fn consent_check_in_tx(
     owner: Uuid,
     conversation: Uuid,
     request: Uuid,
-    limits: &crate::config::LimitsConfig,
-    cloud_configured: bool,
-    config: &SessionToolsConfig,
+    runtime: BindingRuntime<'_>,
     native_pair: go_pair::NativePairRuntime<'_>,
 ) -> Result<ConsentVerdict, sqlx::Error> {
     let row: Option<(Uuid, String, String, Value)> = sqlx::query_as(
@@ -2974,9 +2987,7 @@ pub(crate) async fn consent_check_in_tx(
         &caller,
         &role,
         &expected_binding,
-        limits,
-        cloud_configured,
-        config,
+        runtime,
         native_pair,
     )
     .await?;
@@ -3186,6 +3197,7 @@ async fn apply(
             "The setting, its rights or its scope changed while the card was open. Read it again and propose the change again.",
         ),
     };
+    let binding_runtime = BindingRuntime::new(limits, cloud_configured, config);
     let Some(stored_basis) = settings_evidence::load_proposal_basis(&mut *conn, request).await?
     else {
         return Ok(invalid(
@@ -3236,9 +3248,7 @@ async fn apply(
         &caller,
         &role,
         &expected_binding,
-        limits,
-        cloud_configured,
-        config,
+        binding_runtime,
         native_pair,
     )
     .await?;
@@ -3273,9 +3283,7 @@ async fn apply(
                     &caller,
                     &role,
                     &expected_binding,
-                    limits,
-                    cloud_configured,
-                    config,
+                    binding_runtime,
                     native_pair,
                 )
                 .await?,
@@ -3318,9 +3326,7 @@ async fn apply(
                     &caller,
                     &role,
                     &expected_binding,
-                    limits,
-                    cloud_configured,
-                    config,
+                    binding_runtime,
                     native_pair,
                 )
                 .await?,
@@ -3361,9 +3367,7 @@ async fn apply(
                         &caller,
                         &role,
                         &expected_binding,
-                        limits,
-                        cloud_configured,
-                        config,
+                        binding_runtime,
                         native_pair,
                     )
                     .await?,
@@ -3634,9 +3638,7 @@ async fn apply(
                     &caller,
                     &role,
                     &expected_binding,
-                    limits,
-                    cloud_configured,
-                    config,
+                    binding_runtime,
                     native_pair,
                 )
                 .await?,
@@ -3789,16 +3791,14 @@ async fn apply_go_native_pair(
     {
         return stale();
     }
+    let selector = crate::go_native_approval::owner::NativePairSelector {
+        machine_id: pin.selector.machine_id,
+        harness: &pin.selector.harness,
+        profile: &pin.selector.profile,
+        usage_source: &pin.selector.usage_source,
+    };
     let prepared = match crate::go_native_approval::owner::prepare_confirm_in_tx(
-        &mut *conn,
-        registry,
-        owner,
-        restore,
-        limits,
-        pin.selector.machine_id,
-        &pin.selector.harness,
-        &pin.selector.profile,
-        &pin.selector.usage_source,
+        &mut *conn, registry, owner, restore, limits, &selector,
     )
     .await
     {

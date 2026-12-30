@@ -180,6 +180,15 @@ pub(crate) struct OwnerNativePairSnapshot {
     pub(crate) live: LivePairStatus,
 }
 
+/// Точный выбор нативной пары для внутренних проверок и подтверждения.
+#[derive(Clone, Copy)]
+pub(crate) struct NativePairSelector<'a> {
+    pub(crate) machine_id: Uuid,
+    pub(crate) harness: &'a str,
+    pub(crate) profile: &'a str,
+    pub(crate) usage_source: &'a str,
+}
+
 /// Подготовленная под всеми замками пара; предпросмотр остаётся непрозрачным.
 pub(crate) struct PreparedNativeConfirm {
     pub(crate) snapshot: OwnerNativePairSnapshot,
@@ -590,11 +599,14 @@ pub(crate) async fn owner_native_pair_in_tx(
     owner: Uuid,
     restore: Uuid,
     limits: &crate::config::LimitsConfig,
-    machine_id: Uuid,
-    harness: &str,
-    profile: &str,
-    usage_source: &str,
+    selector: &NativePairSelector<'_>,
 ) -> Result<Option<OwnerNativePairSnapshot>, ApprovalError> {
+    let NativePairSelector {
+        machine_id,
+        harness,
+        profile,
+        usage_source,
+    } = *selector;
     let mut found = Vec::new();
     for target in targets(conn, owner, restore).await? {
         let row = &target.row;
@@ -644,11 +656,14 @@ pub(crate) async fn prepare_confirm_in_tx(
     owner: Uuid,
     restore: Uuid,
     limits: &crate::config::LimitsConfig,
-    machine_id: Uuid,
-    harness: &str,
-    profile: &str,
-    usage_source: &str,
+    selector: &NativePairSelector<'_>,
 ) -> Result<Option<PreparedNativeConfirm>, ApprovalError> {
+    let NativePairSelector {
+        machine_id,
+        harness,
+        profile,
+        usage_source,
+    } = *selector;
     crate::conversations::lock_owner(conn, owner).await?;
     let mut selected = None;
     for target in targets(conn, owner, restore).await? {
@@ -806,19 +821,15 @@ pub(crate) async fn decide_in_tx(
         if !current.matches(decision) {
             return Ok(false);
         }
-        if decision.action == Confirm {
-            let Some(prepared) = prepare_confirm_in_tx(
-                tx,
-                registry,
-                owner,
-                restore,
-                limits,
-                machine,
-                &target.row.harness,
-                &target.row.profile_name,
-                &target.row.usage_source,
-            )
-            .await?
+        if matches!(decision.action, Confirm) {
+            let selector = NativePairSelector {
+                machine_id: machine,
+                harness: &target.row.harness,
+                profile: &target.row.profile_name,
+                usage_source: &target.row.usage_source,
+            };
+            let Some(prepared) =
+                prepare_confirm_in_tx(tx, registry, owner, restore, limits, &selector).await?
             else {
                 return Ok(false);
             };

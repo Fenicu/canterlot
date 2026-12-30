@@ -1018,14 +1018,17 @@ async fn decision(
                     }
                 )
             {
+                let runtime = crate::session_tools::settings_change::BindingRuntime::new(
+                    &consent_limits,
+                    consent_cloud,
+                    &consent_config,
+                );
                 match crate::session_tools::settings_change::consent_check_in_tx(
                     conn,
                     o.owner_id,
                     id,
                     request_id,
-                    &consent_limits,
-                    consent_cloud,
-                    &consent_config,
+                    runtime,
                     crate::session_tools::owner_settings::go_native_pair::NativePairRuntime {
                         registry: Some(&consent_registry),
                         gate_enabled: consent_gate,
