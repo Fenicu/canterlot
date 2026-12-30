@@ -649,12 +649,32 @@ async fn go_registration_fresh_settings_matches_direct_pwa_and_applies_only_afte
         .unwrap();
     assert_eq!(payload["setting"], "go_registration");
     assert_eq!(payload["before"], read["value"]);
+    assert_eq!(payload["before"]["saved_polling_machine_id"], Value::Null);
+    assert_eq!(
+        payload["before"]["effect"]["transition_reading"],
+        "not_published"
+    );
+    assert_eq!(payload["before"]["effect"]["limit_alarms"], "not_evaluated");
     assert_eq!(payload["after"]["registered"], true);
     assert_eq!(payload["after"]["lifecycle"], "named");
+    assert_eq!(
+        payload["after"]["saved_polling_machine_id"],
+        json!(machine.to_string())
+    );
     assert_eq!(
         payload["after"]["effect"]["registration"],
         "registered_named_fresh_pair"
     );
+    assert_eq!(
+        payload["after"]["effect"]["transition_reading"],
+        "published"
+    );
+    assert_eq!(payload["after"]["effect"]["limit_alarms"], "may_evaluate");
+    assert_eq!(
+        payload["after"]["effect"]["paid_readiness"],
+        "not_established"
+    );
+    assert_eq!(payload["after"]["paid_readiness"], "not_established");
     assert_eq!(payload["after"]["effect"]["delegates"], "unchanged");
     assert_no_markers(&payload.to_string(), &markers);
     let event_text: String = sqlx::query_scalar(
@@ -757,6 +777,33 @@ async fn go_registration_fresh_settings_matches_direct_pwa_and_applies_only_afte
         .await
         .unwrap();
     assert_eq!(request_count_after, 1);
+    let post_read = read_ok(&f, execution, generation, read_args("usage-main", machine)).await;
+    assert_eq!(post_read["value"]["registered"], true);
+    assert_eq!(post_read["value"]["lifecycle"], "named");
+    assert_eq!(
+        post_read["value"]["saved_polling_machine_id"],
+        json!(machine.to_string())
+    );
+    assert_eq!(
+        post_read["value"]["effect"]["registration"],
+        "registered_named_fresh_pair"
+    );
+    assert_eq!(
+        post_read["value"]["effect"]["paid_readiness"],
+        "not_established"
+    );
+    assert!(
+        post_read["value"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "already_named"),
+        "{post_read}"
+    );
+    assert_eq!(post_read["value_complete"], false);
+    assert!(post_read["read_proof"].is_null());
+    assert_no_markers(&post_read.to_string(), &markers);
+    assert_eq!(business_state(&f, "usage-main").await, applied_state);
 
     let pool2 = testkit::db().await;
     let (f2, _data_tx2, _data_down2, mut scheduler2) = registration_fixture(pool2, true).await;
@@ -764,7 +811,28 @@ async fn go_registration_fresh_settings_matches_direct_pwa_and_applies_only_afte
     let _ = f2.reading_at("usage-main", now2, now2).await;
     let (status, _) = direct_confirm(&f2, "usage-main", f2.scope().machine, "direct-fresh-1").await;
     assert_eq!(status, 200);
-    assert_eq!(registration_outcome(&f2, "usage-main").await, outcome);
+    let direct_outcome = registration_outcome(&f2, "usage-main").await;
+    assert_eq!(
+        outcome["lifecycle"]["polling_machine_id"],
+        json!(machine.to_string())
+    );
+    assert_eq!(outcome["pins"]["machine_id"], json!(machine.to_string()));
+    let other_machine = f2.scope().machine;
+    assert_eq!(
+        direct_outcome["lifecycle"]["polling_machine_id"],
+        json!(other_machine.to_string())
+    );
+    assert_eq!(
+        direct_outcome["pins"]["machine_id"],
+        json!(other_machine.to_string())
+    );
+    let mut normalized_outcome = outcome;
+    let mut normalized_direct = direct_outcome;
+    normalized_outcome["lifecycle"]["polling_machine_id"] = json!("<owner-machine>");
+    normalized_outcome["pins"]["machine_id"] = json!("<owner-machine>");
+    normalized_direct["lifecycle"]["polling_machine_id"] = json!("<owner-machine>");
+    normalized_direct["pins"]["machine_id"] = json!("<owner-machine>");
+    assert_eq!(normalized_direct, normalized_outcome);
     assert!(scheduler.still_held().await);
     assert!(scheduler2.still_held().await);
     scheduler.release().await;
