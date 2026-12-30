@@ -2566,10 +2566,6 @@ fn project_dictation(current: Current) -> DictationProjection {
     }
 }
 
-fn dictation_view_fingerprint(value: &Value, revision: i64) -> String {
-    items_fingerprint(&[json!({"revision": revision, "value": value})])
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn serve_list(
     context: &ToolContext,
@@ -2809,6 +2805,8 @@ async fn render_terms(
         .as_array()
         .cloned()
         .unwrap_or_default();
+    // Отпечаток видимых терминов включает их порядок и значения, а ревизия словаря —
+    // дайджест того же значения: скрытые термины его не меняют, видимые меняют.
     let fingerprint = items_fingerprint(&terms);
     let rights_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
     let (offset, limit) = if let Some(state) = cursor {
