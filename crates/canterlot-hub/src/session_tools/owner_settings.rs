@@ -872,16 +872,6 @@ pub async fn apply(
     }
     lock_setting(&mut *conn, owner, id).await?;
     let current = current(&mut *conn, owner, config, id, None, None, None).await?;
-    let expires_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "select expires_at from requests where id=$1",
-    )
-    .bind(request)
-    .fetch_optional(&mut *conn)
-    .await?
-    .flatten();
-    if expires_at.is_some_and(|at| at <= Utc::now()) {
-        return Ok(Applied::Expired);
-    }
     if current.revision != change.base_revision {
         return Ok(Applied::SettingChanged {
             current: current.revision,
@@ -915,6 +905,16 @@ pub async fn apply(
         {
             return Ok(Applied::Invalid(message));
         }
+    }
+    let expires_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
+        "select expires_at from requests where id=$1",
+    )
+    .bind(request)
+    .fetch_optional(&mut *conn)
+    .await?
+    .flatten();
+    if expires_at.is_some_and(|at| at <= Utc::now()) {
+        return Ok(Applied::Expired);
     }
     write(&mut *conn, owner, config, id, &after, correlation).await?;
     Ok(Applied::Done)
