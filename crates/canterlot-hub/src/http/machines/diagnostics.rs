@@ -48,7 +48,7 @@ async fn diagnostics(
             now: Utc::now(),
             limit: q.limit.unwrap_or(reader::DEFAULT_LIMIT),
             cursor: q.cursor.as_deref(),
-            stale_after: Some(s.machines.metrics_stale_after),
+            stale_after: None,
         },
     )
     .await

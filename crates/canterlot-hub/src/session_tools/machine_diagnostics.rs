@@ -12,7 +12,6 @@ use sqlx::PgConnection;
 use uuid::Uuid;
 
 use super::{Caller, ToolContext, ToolError, ToolErrorCode, access};
-use crate::config::MachinesConfig;
 use crate::diagnostics::reader::{self, ProjectionError, ProjectionInput};
 
 #[derive(Deserialize)]
@@ -121,7 +120,7 @@ pub async fn diagnostics(
             now: Utc::now(),
             limit,
             cursor: args.cursor.as_deref(),
-            stale_after: Some(MachinesConfig::default().metrics_stale_after),
+            stale_after: None,
         },
     )
     .await
@@ -145,7 +144,7 @@ pub async fn config_preflight(
             now: Utc::now(),
             limit: 1,
             cursor: None,
-            stale_after: Some(MachinesConfig::default().metrics_stale_after),
+            stale_after: None,
         },
     )
     .await
