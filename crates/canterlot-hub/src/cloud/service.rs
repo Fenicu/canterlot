@@ -2580,13 +2580,14 @@ impl CloudService {
         let at = absence_at(now);
         let moved = crate::db::in_tx(&self.pool, move |conn| {
             Box::pin(async move {
+                let scope = windows::lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
                 let Some(window) = windows::load_for_update(&mut *conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);
                 };
                 if !windows::SERVING.contains(&window.state.as_str()) {
                     return Ok(false);
                 }
-                windows::begin_cleanup_in_tx(
+                windows::begin_cleanup_window_locked_in_tx(
                     conn,
                     id,
                     Cleanup {
@@ -2595,6 +2596,7 @@ impl CloudService {
                         ..Cleanup::because(windows::REASON_GONE)
                     },
                     at,
+                    scope,
                 )
                 .await
             })

@@ -870,24 +870,38 @@ async fn cloud_machine_and_carrier(
     Ok(row.and_then(|(cloud, carrier)| cloud.map(|cloud| (cloud, carrier))))
 }
 
-async fn lock_cleanup_scope_before_window_in_tx(
+#[derive(Clone, Copy)]
+pub(crate) struct CleanupScope {
+    pub(crate) cloud_machine: Option<Uuid>,
+    stable: bool,
+}
+
+/// Берёт машинный допуск сноса до строки окна и возвращает уже взятый id облачной машины.
+/// Пока мы ждали, набор машин мог измениться: новую машину под замком окна не берём, снос
+/// этого окна трогает только прежнюю, уже взятую строку.
+pub(crate) async fn lock_cleanup_scope_before_window_in_tx(
     conn: &mut PgConnection,
-) -> Result<(), sqlx::Error> {
+) -> Result<CleanupScope, sqlx::Error> {
     let Some((cloud, carrier)) = cloud_machine_and_carrier(conn).await? else {
-        return Ok(());
+        return Ok(CleanupScope {
+            cloud_machine: None,
+            stable: true,
+        });
     };
-    match carrier {
+    let stable = match carrier {
         Some(carrier) => {
-            let _ = crate::inplace_jobs::place::lock_cleanup_admission_in_tx(
-                conn,
-                carrier,
-                Some(cloud),
-            )
-            .await?;
+            crate::inplace_jobs::place::lock_cleanup_admission_in_tx(conn, carrier, Some(cloud))
+                .await?
         }
-        None => crate::inplace_jobs::lock_machine(conn, cloud).await?,
-    }
-    Ok(())
+        None => {
+            crate::inplace_jobs::lock_machine(conn, cloud).await?;
+            cloud_machine_id(&mut *conn).await? == Some(cloud)
+        }
+    };
+    Ok(CleanupScope {
+        cloud_machine: Some(cloud),
+        stable,
+    })
 }
 
 /// Переход «удалить сейчас» в чужой транзакции. Переход в `deleting` сам отзывает раннера
@@ -898,7 +912,7 @@ pub async fn request_delete_in_tx(
     reason: &str,
     now: DateTime<Utc>,
 ) -> Result<DeleteRequested, sqlx::Error> {
-    lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
+    let scope = lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
     let Some(window) = load_for_update(conn, id).await? else {
         return Ok(DeleteRequested::NotFound);
     };
@@ -909,7 +923,8 @@ pub async fn request_delete_in_tx(
         }
         "create_intent" | "create_unknown" => Ok(DeleteRequested::NotYet),
         "identified" | "ready" | "draining" => {
-            begin_cleanup_window_locked_in_tx(conn, id, Cleanup::because(reason), now).await?;
+            begin_cleanup_window_locked_in_tx(conn, id, Cleanup::because(reason), now, scope)
+                .await?;
             Ok(DeleteRequested::Deleting)
         }
         // Поздний снос уже идёт: это то же удаление, только без места в правиле одного окна.
@@ -970,16 +985,25 @@ pub async fn begin_cleanup_in_tx(
     cleanup: Cleanup<'_>,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
-    lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
-    begin_cleanup_window_locked_in_tx(conn, id, cleanup, now).await
+    let scope = lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
+    begin_cleanup_window_locked_in_tx(conn, id, cleanup, now, scope).await
 }
 
-async fn begin_cleanup_window_locked_in_tx(
+/// Переход под уже взятой строкой окна. `scope` несёт прежний id облачной машины: даже если
+/// связка успела смениться, под замком окна не появляется новая машина.
+pub(crate) async fn begin_cleanup_window_locked_in_tx(
     conn: &mut PgConnection,
     id: Uuid,
     cleanup: Cleanup<'_>,
     now: DateTime<Utc>,
+    scope: CleanupScope,
 ) -> Result<bool, sqlx::Error> {
+    if !scope.stable {
+        tracing::debug!(
+            window_id = %id,
+            "cleanup scope changed while locking; using the already locked cloud machine"
+        );
+    }
     let Some(window) = load_for_update(conn, id).await? else {
         return Ok(false);
     };
@@ -1015,7 +1039,9 @@ async fn begin_cleanup_window_locked_in_tx(
         } else {
             crate::machines::RevokeJobs::Lose
         };
-        revoke_cloud_machine_in_tx(conn, jobs).await?;
+        if let Some(machine) = scope.cloud_machine {
+            crate::machines::revoke_jobs_in_tx(conn, machine, jobs).await?;
+        }
     }
     // Команда подключения, которую несущая ещё не исполнила, больше не нужна.
     sqlx::query(
@@ -1027,8 +1053,11 @@ async fn begin_cleanup_window_locked_in_tx(
     .await?;
     // Отсутствие машины уже подтверждено полным списком каталога: прежний процесс идти не
     // может, и ждущие повтора задачи можно выпускать сразу.
-    if cleanup.server_gone && cleanup.reason == REASON_PREEMPTED {
-        release_cloud_retry_pending_in_tx(conn).await?;
+    if cleanup.server_gone
+        && cleanup.reason == REASON_PREEMPTED
+        && let Some(machine) = scope.cloud_machine
+    {
+        release_cloud_retry_pending_for_in_tx(conn, machine).await?;
     }
     Ok(true)
 }
@@ -1050,6 +1079,7 @@ pub async fn apply_prepare_failed_in_tx(
     output_tail: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {
+    let scope = lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
     let Some(window) = load_for_update(conn, id).await? else {
         return Ok(false);
     };
@@ -1082,7 +1112,7 @@ pub async fn apply_prepare_failed_in_tx(
     }
     let tail = clip_tail(output_tail);
     let last_error = format!("{REASON_PREPARE_FAILED}:{exit_code}");
-    if !begin_cleanup_in_tx(
+    if !begin_cleanup_window_locked_in_tx(
         conn,
         id,
         Cleanup {
@@ -1092,6 +1122,7 @@ pub async fn apply_prepare_failed_in_tx(
             server_gone: false,
         },
         now,
+        scope,
     )
     .await?
     {
@@ -1147,7 +1178,7 @@ pub async fn confirm_server_gone_in_tx(
     id: Uuid,
     now: DateTime<Utc>,
 ) -> Result<Vec<Uuid>, sqlx::Error> {
-    lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
+    let scope = lock_cleanup_scope_before_window_in_tx(&mut *conn).await?;
     let Some(window) = load_for_update(conn, id).await? else {
         return Ok(Vec::new());
     };
@@ -1166,7 +1197,10 @@ pub async fn confirm_server_gone_in_tx(
     if marked == 0 || window.delete_reason.as_deref() != Some(REASON_PREEMPTED) {
         return Ok(Vec::new());
     }
-    release_cloud_retry_pending_in_tx(conn).await
+    match scope.cloud_machine {
+        Some(machine) => release_cloud_retry_pending_for_in_tx(conn, machine).await,
+        None => Ok(Vec::new()),
+    }
 }
 
 /// Выпуск ждущих повтора задач облачной машины. Вызывается только там, где прежний процесс
