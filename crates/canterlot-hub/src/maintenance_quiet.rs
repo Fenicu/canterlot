@@ -677,7 +677,15 @@ async fn probe(
         expectations: Vec::new(),
     };
     let mut blockers = boundary_view_blockers(&view, &initial_boundary, purpose);
-    if !blockers.is_empty() {
+    let begin_with_work_only = action == JobQuietAction::Begin
+        && !blockers.is_empty()
+        && blockers.iter().all(|blocker| {
+            matches!(
+                blocker,
+                QuietBlocker::UnresolvedAttempts { .. } | QuietBlocker::PendingStarts { .. }
+            )
+        });
+    if !blockers.is_empty() && !begin_with_work_only {
         return Ok(QuietReadiness {
             ready: false,
             blockers,
