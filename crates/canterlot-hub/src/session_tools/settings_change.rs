@@ -975,6 +975,12 @@ async fn whitelist_snapshot(
     })
 }
 
+pub(crate) fn preset_legacy_read_safe(preset: &crate::presets::Preset) -> bool {
+    serde_json::to_vec(preset).is_ok_and(|bytes| {
+        bytes.len() <= owner_settings::MAX_SETTINGS_PAGE_BYTES.saturating_sub(4096)
+    })
+}
+
 pub(crate) async fn preset_evidence_binding(
     conn: &mut PgConnection,
     owner: Uuid,
@@ -1316,6 +1322,18 @@ pub async fn propose_preset(
             presets::FIELD_LOOKS_LIKE_SECRET
         )));
     }
+    let replacement_bytes = serde_json::to_vec(&json!({
+        "id": &args.id,
+        "text": &args.text,
+        "reason": &args.reason,
+        "base_revision": args.base_revision,
+    }))
+    .map_or(usize::MAX, |bytes| bytes.len());
+    if replacement_bytes > MAX_CALL_BYTES.saturating_sub(256) {
+        return Err(invalid(
+            "preset_too_large: replacement arguments exceed the agent call limit; edit the preset in the app at /settings?c=instructions",
+        ));
+    }
     let mut conn = context.pool.acquire().await?;
     let role = owner_settings::current_role(&mut conn, caller).await?;
     let preset = presets::get_for(
@@ -1327,6 +1345,7 @@ pub async fn propose_preset(
     .await
     .map_err(|_| invalid("preset_not_found"))?;
     let revision = preset.summary.revision.unwrap_or(1);
+    let legacy_read_safe = preset_legacy_read_safe(&preset);
     let before = preset.text.unwrap_or_default();
     let binding = preset_evidence_binding(
         &mut conn,
@@ -1357,14 +1376,7 @@ pub async fn propose_preset(
     {
         return Ok(answer);
     }
-    let legacy_safe = before.len() + 2048 <= MAX_PAGE_BYTES
-        && serde_json::to_vec(&json!({
-            "id": &args.id,
-            "text": &args.text,
-            "reason": &args.reason,
-            "base_revision": args.base_revision,
-        }))
-        .is_ok_and(|bytes| bytes.len() <= MAX_CALL_BYTES.saturating_sub(256));
+    let legacy_safe = legacy_read_safe && replacement_bytes <= MAX_CALL_BYTES.saturating_sub(256);
     let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
     let proof_token = settings_evidence::authorize_replacement(
         &mut conn,

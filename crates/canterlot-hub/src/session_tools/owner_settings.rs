@@ -2049,10 +2049,45 @@ struct TextState {
 }
 
 #[derive(Clone)]
+pub(crate) struct PresetCatalogState {
+    pub(crate) owner_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) execution_id: Uuid,
+    pub(crate) machine_id: Uuid,
+    pub(crate) rights_fingerprint: String,
+    pub(crate) fingerprint: String,
+    pub(crate) offset: usize,
+    pub(crate) limit: usize,
+    pub(crate) expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
+pub(crate) struct PresetTextState {
+    pub(crate) owner_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) execution_id: Uuid,
+    pub(crate) machine_id: Uuid,
+    pub(crate) preset_id: Uuid,
+    pub(crate) rights_fingerprint: String,
+    pub(crate) binding_hash: String,
+    pub(crate) revision: i64,
+    pub(crate) content_hash: String,
+    pub(crate) restore_generation: Uuid,
+    pub(crate) part: usize,
+    pub(crate) total_parts: usize,
+    pub(crate) offset: usize,
+    pub(crate) total_bytes: usize,
+    pub(crate) budget: usize,
+    pub(crate) expires_at: DateTime<Utc>,
+}
+
+#[derive(Clone)]
 enum Continuation {
     List(ListState),
     NamedList(NamedListState),
     Text(TextState),
+    PresetCatalog(PresetCatalogState),
+    PresetText(PresetTextState),
 }
 
 impl Continuation {
@@ -2061,6 +2096,8 @@ impl Continuation {
             Self::List(state) => state.expires_at,
             Self::NamedList(state) => state.expires_at,
             Self::Text(state) => state.expires_at,
+            Self::PresetCatalog(state) => state.expires_at,
+            Self::PresetText(state) => state.expires_at,
         }
     }
 }
@@ -2129,6 +2166,30 @@ pub(crate) fn make_named_list_cursor(state: NamedListState) -> String {
 pub(crate) fn load_named_list_cursor(token: &str) -> Option<NamedListState> {
     match load_continuation(token)? {
         Continuation::NamedList(state) => Some(state),
+        _ => None,
+    }
+}
+
+pub(crate) fn store_preset_catalog_cursor(mut state: PresetCatalogState) -> String {
+    state.expires_at = expiry();
+    store_continuation(Continuation::PresetCatalog(state))
+}
+
+pub(crate) fn load_preset_catalog_cursor(token: &str) -> Option<PresetCatalogState> {
+    match load_continuation(token)? {
+        Continuation::PresetCatalog(state) => Some(state),
+        _ => None,
+    }
+}
+
+pub(crate) fn store_preset_text_cursor(mut state: PresetTextState) -> String {
+    state.expires_at = expiry();
+    store_continuation(Continuation::PresetText(state))
+}
+
+pub(crate) fn load_preset_text_cursor(token: &str) -> Option<PresetTextState> {
+    match load_continuation(token)? {
+        Continuation::PresetText(state) => Some(state),
         _ => None,
     }
 }
