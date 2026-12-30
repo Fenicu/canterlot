@@ -1,0 +1,2 @@
+create index settings_read_states_conversation on settings_read_states (conversation_id);
+create index settings_proposal_operations_conversation on settings_proposal_operations (conversation_id);
