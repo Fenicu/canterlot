@@ -567,9 +567,9 @@ pub(crate) async fn decide_in_tx(
         Confirm | Grant | GrantOwnerAuto | GrantDelegateAuto
     );
     crate::conversations::lock_owner(tx, owner).await?;
-    for mut target in targets(&mut **tx, owner, restore).await? {
+    for mut target in targets(tx, owner, restore).await? {
         if !target
-            .snapshot(&mut **tx, registry, owner, enabling, limits)
+            .snapshot(tx, registry, owner, enabling, limits)
             .await?
             .matches(decision)
         {
@@ -608,7 +608,7 @@ pub(crate) async fn decide_in_tx(
                 .await?;
         target.row = row;
         let current = target
-            .snapshot(&mut **tx, registry, owner, enabling, limits)
+            .snapshot(tx, registry, owner, enabling, limits)
             .await?;
         if !current.matches(decision) {
             return Ok(false);

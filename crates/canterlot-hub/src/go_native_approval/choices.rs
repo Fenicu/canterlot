@@ -181,6 +181,70 @@ pub(super) async fn named_reading(
     .await
 }
 
+/// Факты живой машины для доверенного счёта вариантов выбора. Учитывают
+/// ровно те же условия, при которых обзор выбирает машину: соединение,
+/// проверенный снимок каталога, воплощение и действующая учётная запись.
+pub(crate) struct ChoiceMachineFacts {
+    pub(crate) connection: Option<Uuid>,
+    pub(crate) catalog: Option<NativeCatalogRead>,
+    pub(crate) supported: bool,
+    pub(crate) start_data: Option<Uuid>,
+    pub(crate) credential_eligible: bool,
+}
+
+pub(crate) async fn machine_choice_facts_in_tx(
+    conn: &mut PgConnection,
+    registry: &Registry,
+    owner: Uuid,
+    restore: Uuid,
+    machine_id: Uuid,
+) -> Result<ChoiceMachineFacts, sqlx::Error> {
+    let Some(control) = registry.connection_id(machine_id) else {
+        return Ok(ChoiceMachineFacts {
+            connection: None,
+            catalog: None,
+            supported: false,
+            start_data: None,
+            credential_eligible: false,
+        });
+    };
+    let Some(live) = registry.native_catalog_snapshot(owner, machine_id, control, restore) else {
+        return Ok(ChoiceMachineFacts {
+            connection: Some(control),
+            catalog: None,
+            supported: false,
+            start_data: None,
+            credential_eligible: false,
+        });
+    };
+    let credential_eligible =
+        match registry.control_credential_for_incarnation(machine_id, control, live.incarnation) {
+            Some(credential) => {
+                crate::machines::credential_active(conn, machine_id, &credential).await?
+            }
+            None => false,
+        };
+    let supported = registry
+        .capabilities_for_connection(machine_id, control)
+        .is_some_and(|caps| offers_data_incarnation(&caps));
+    let command_scope = NativeCommandScope {
+        owner,
+        machine: machine_id,
+        connection: control,
+        restore,
+        incarnation: live.incarnation,
+        report_generation: live.report_generation,
+    };
+    let start_data = registry.go_native_start_data(command_scope);
+    Ok(ChoiceMachineFacts {
+        connection: Some(control),
+        catalog: Some(live),
+        supported,
+        start_data,
+        credential_eligible,
+    })
+}
+
 /// Читаем один снимок обзора. Проверка пары выполняется один раз на профиль
 /// независимо от числа моделей и усилий. Все замеры уже прочитаны обзором.
 pub(crate) async fn inventory_in_tx(
@@ -194,22 +258,13 @@ pub(crate) async fn inventory_in_tx(
     let mut machines = registry.machines_with_capability(CAPABILITY_GO_NATIVE_CATALOG_V1);
     machines.sort_unstable();
     for machine in machines {
-        let Some(control) = registry.connection_id(machine) else {
-            continue;
-        };
-        let snapshot = || registry.native_catalog_snapshot(owner, machine, control, restore);
-        let Some(live) = snapshot() else { continue };
-        let Some(credential) =
-            registry.control_credential_for_incarnation(machine, control, live.incarnation)
+        let facts = machine_choice_facts_in_tx(conn, registry, owner, restore, machine).await?;
+        let (Some(control), Some(live), true) =
+            (facts.connection, facts.catalog, facts.credential_eligible)
         else {
             continue;
         };
-        if !crate::machines::credential_active(conn, machine, &credential).await? {
-            continue;
-        }
-        let supported = registry
-            .capabilities_for_connection(machine, control)
-            .is_some_and(|caps| offers_data_incarnation(&caps));
+        let supported = facts.supported;
         let scope = Scope {
             owner,
             machine,
@@ -224,7 +279,7 @@ pub(crate) async fn inventory_in_tx(
             incarnation: live.incarnation,
             report_generation: live.report_generation,
         };
-        let start_data = registry.go_native_start_data(command_scope);
+        let start_data = facts.start_data;
         let mut choices = Vec::new();
         for entry in &live.catalog.entries {
             // Отсутствующие и незавершённые профили не задают точной цели.
@@ -271,10 +326,13 @@ pub(crate) async fn inventory_in_tx(
             }
         }
         // Замена отчёта во время SQL-проверок отменяет весь список этой машины.
-        if snapshot().is_some_and(|after| {
-            live.incarnation == after.incarnation
-                && live.report_generation == after.report_generation
-        }) {
+        if registry
+            .native_catalog_snapshot(owner, machine, control, restore)
+            .is_some_and(|after| {
+                live.incarnation == after.incarnation
+                    && live.report_generation == after.report_generation
+            })
+        {
             if start_data.is_some() && registry.go_native_start_data(command_scope) != start_data {
                 for choice in &mut choices {
                     if choice.revision.is_some() {

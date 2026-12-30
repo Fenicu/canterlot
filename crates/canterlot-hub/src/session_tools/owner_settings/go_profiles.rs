@@ -76,17 +76,25 @@ fn choice_status_key(status: GoNativeChoiceStatus) -> &'static str {
     }
 }
 
-struct LiveContextSnapshot {
-    digest: String,
-    machines: BTreeMap<Uuid, bool>,
+#[derive(Clone)]
+struct LiveMachineFacts {
+    catalog_ready: bool,
+    choice_eligible: bool,
+    choice_labels: BTreeSet<String>,
 }
 
-fn live_context_snapshot(
+struct LiveContextSnapshot {
+    digest: String,
+    machines: BTreeMap<Uuid, LiveMachineFacts>,
+}
+
+async fn live_context_snapshot(
+    conn: &mut PgConnection,
     context: &ToolContext,
     owner_machines: &BTreeSet<Uuid>,
     owner: Uuid,
     restore: Uuid,
-) -> LiveContextSnapshot {
+) -> Result<LiveContextSnapshot, sqlx::Error> {
     let mut machines: Vec<Uuid> = context
         .registry
         .machines_with_capability(CAPABILITY_GO_NATIVE_CATALOG_V1)
@@ -97,33 +105,58 @@ fn live_context_snapshot(
     let mut details = Vec::with_capacity(machines.len());
     let mut live_machines = BTreeMap::new();
     for machine in machines {
-        let connection = context.registry.connection_id(machine);
-        let snapshot = connection.and_then(|control| {
-            context
-                .registry
-                .native_catalog_snapshot(owner, machine, control, restore)
-                .map(|snapshot| (control, snapshot))
-        });
-        match snapshot {
-            Some((control, snapshot)) => {
-                details.push(json!({
-                    "machine": machine,
-                    "connection": control,
-                    "incarnation": snapshot.incarnation,
-                    "report_generation": snapshot.report_generation,
-                }));
-                live_machines.insert(machine, true);
-            }
-            None => {
-                details.push(json!({"machine": machine, "connection": connection}));
-                live_machines.insert(machine, false);
-            }
+        let facts = crate::go_native_approval::choices::machine_choice_facts_in_tx(
+            conn,
+            &context.registry,
+            owner,
+            restore,
+            machine,
+        )
+        .await?;
+        if let Some(catalog) = facts.catalog.as_ref() {
+            let choice_labels: BTreeSet<String> = catalog
+                .catalog
+                .entries
+                .iter()
+                .map(|entry| entry.usage_source.clone())
+                .collect();
+            details.push(json!({
+                "machine": machine,
+                "connection": facts.connection,
+                "incarnation": catalog.incarnation,
+                "report_generation": catalog.report_generation,
+                "start_data": facts.start_data,
+                "credential_eligible": facts.credential_eligible,
+                "supported": facts.supported,
+                "choice_labels": &choice_labels,
+            }));
+            live_machines.insert(
+                machine,
+                LiveMachineFacts {
+                    catalog_ready: true,
+                    choice_eligible: facts.credential_eligible,
+                    choice_labels,
+                },
+            );
+        } else {
+            details.push(json!({
+                "machine": machine,
+                "connection": facts.connection,
+            }));
+            live_machines.insert(
+                machine,
+                LiveMachineFacts {
+                    catalog_ready: false,
+                    choice_eligible: false,
+                    choice_labels: BTreeSet::new(),
+                },
+            );
         }
     }
-    LiveContextSnapshot {
+    Ok(LiveContextSnapshot {
         digest: items_fingerprint(&[Value::Array(details)]),
         machines: live_machines,
-    }
+    })
 }
 
 #[derive(Clone, Copy)]
@@ -141,7 +174,7 @@ struct LiveProjection<'a> {
     reason: Option<&'static str>,
     pairs: &'a [LiveNativePair],
     choices: &'a [GoNativeChoice],
-    machines: Option<&'a BTreeMap<Uuid, bool>>,
+    machines: Option<&'a BTreeMap<Uuid, LiveMachineFacts>>,
 }
 
 fn profile_live(profile: &StoredNativeProfile, live: &LiveProjection<'_>) -> Value {
@@ -209,11 +242,28 @@ fn choice_status_value(
     let Some(live_machines) = live.machines else {
         return json!({"known": false, "reason": "live_catalog_unavailable"});
     };
-    if machines
-        .iter()
-        .any(|machine| !live_machines.get(machine).copied().unwrap_or(false))
-    {
-        return json!({"known": false, "reason": "live_catalog_unavailable"});
+    let mut relevant = machines.clone();
+    for choice in live.choices.iter().filter(|choice| choice.label == account) {
+        relevant.insert(choice.machine_id);
+    }
+    for (machine, facts) in live_machines {
+        if facts.choice_labels.contains(account) {
+            relevant.insert(*machine);
+        }
+    }
+    if relevant.is_empty() {
+        return json!({"known": false, "reason": "choice_evidence_unavailable"});
+    }
+    for machine in &relevant {
+        let Some(facts) = live_machines.get(machine) else {
+            return json!({"known": false, "reason": "live_catalog_unavailable"});
+        };
+        if !facts.catalog_ready {
+            return json!({"known": false, "reason": "live_catalog_unavailable"});
+        }
+        if !facts.choice_eligible {
+            return json!({"known": false, "reason": "choice_inventory_unavailable"});
+        }
     }
     let mut entries: BTreeMap<&'static str, u64> =
         CHOICE_STATUS_KEYS.iter().map(|key| (*key, 0)).collect();
@@ -1113,12 +1163,16 @@ pub(super) async fn read_go_profiles(
     let before = match live_mode {
         LiveMode::Live {
             restore: live_restore,
-        } => Some(live_context_snapshot(
-            context,
-            &owner_machines,
-            caller.owner_id,
-            live_restore,
-        )),
+        } => Some(
+            live_context_snapshot(
+                conn,
+                context,
+                &owner_machines,
+                caller.owner_id,
+                live_restore,
+            )
+            .await?,
+        ),
         LiveMode::Unknown { .. } => None,
     };
     let native_arg = match live_mode {
@@ -1159,12 +1213,16 @@ pub(super) async fn read_go_profiles(
     let after = match live_mode {
         LiveMode::Live {
             restore: live_restore,
-        } => Some(live_context_snapshot(
-            context,
-            &owner_machines,
-            caller.owner_id,
-            live_restore,
-        )),
+        } => Some(
+            live_context_snapshot(
+                conn,
+                context,
+                &owner_machines,
+                caller.owner_id,
+                live_restore,
+            )
+            .await?,
+        ),
         LiveMode::Unknown { .. } => None,
     };
     let (live_reason, live_pairs, choices, machines, live_context) = match live_mode {
@@ -1189,22 +1247,15 @@ pub(super) async fn read_go_profiles(
             let before = before.expect("live probe before reads");
             let after = after.expect("live probe after reads");
             if before.digest != after.digest {
-                (
-                    Some("live_context_changed"),
-                    Vec::new(),
-                    Vec::new(),
-                    None,
-                    format!("unknown:live_context_changed:{live_restore}:{restore}"),
-                )
-            } else {
-                (
-                    None,
-                    live_pairs.unwrap_or_default(),
-                    inventory_choices.unwrap_or_default(),
-                    Some(after.machines),
-                    format!("live:{live_restore}:{restore}:{}", after.digest),
-                )
+                return Err(refresh());
             }
+            (
+                None,
+                live_pairs.unwrap_or_default(),
+                inventory_choices.unwrap_or_default(),
+                Some(after.machines),
+                format!("live:{live_restore}:{restore}:{}", after.digest),
+            )
         }
     };
     let live_projection = LiveProjection {
@@ -1422,5 +1473,50 @@ mod tests {
             "harness": "opencode"
         })]));
         assert_ne!(base, conflict);
+    }
+
+    #[test]
+    fn choice_status_requires_trustworthy_machine_evidence_for_verified_zero() {
+        let machine = Uuid::from_u128(7);
+        let mut machines = BTreeMap::new();
+        machines.insert(
+            machine,
+            LiveMachineFacts {
+                catalog_ready: true,
+                choice_eligible: true,
+                choice_labels: BTreeSet::new(),
+            },
+        );
+        let linked = BTreeSet::from([machine]);
+        {
+            let live = LiveProjection {
+                reason: None,
+                pairs: &[],
+                choices: &[],
+                machines: Some(&machines),
+            };
+            let zero = choice_status_value("go-test", &linked, &live);
+            assert_eq!(zero["known"], json!(true));
+            assert_eq!(zero["entries_total"], 0);
+            assert_eq!(zero["models_total"], 0);
+
+            let missing = BTreeSet::new();
+            assert_eq!(
+                choice_status_value("go-test", &missing, &live),
+                json!({"known": false, "reason": "choice_evidence_unavailable"})
+            );
+        }
+
+        machines.get_mut(&machine).unwrap().choice_eligible = false;
+        let live = LiveProjection {
+            reason: None,
+            pairs: &[],
+            choices: &[],
+            machines: Some(&machines),
+        };
+        assert_eq!(
+            choice_status_value("go-test", &linked, &live),
+            json!({"known": false, "reason": "choice_inventory_unavailable"})
+        );
     }
 }

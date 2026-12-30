@@ -1114,7 +1114,7 @@ pub(crate) async fn owner_inventory_in_tx(
     let mut view = inventory_in_tx(tx, native, owner_id, now, limits).await?;
     if let Some((registry, restore)) = native {
         view.native_pairs = Some(
-            owner::inventory_in_tx(&mut **tx, registry, owner_id, restore, limits)
+            owner::inventory_in_tx(tx, registry, owner_id, restore, limits)
                 .await
                 .map_err(|ApprovalError::Db(error)| error)?,
         );
