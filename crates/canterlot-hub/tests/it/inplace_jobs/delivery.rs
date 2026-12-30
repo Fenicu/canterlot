@@ -339,3 +339,47 @@ async fn legacy_job_without_intent_hash_replays_and_rejects_changes() {
     );
     assert_eq!(fx.commands(fx.a, "start_inplace_job").await, 1);
 }
+
+/// Если id вызова указывает на одну задачу, а ключ — на другую, повтор не выбирает
+/// молча старую из них, а отклоняет неоднозначность как конфликт.
+#[tokio::test]
+async fn call_and_key_matches_must_agree_on_one_job() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let first_caller = fx.caller();
+    let first_args = json!({"workdir": "/tmp/w", "shell": "echo first", "wait_seconds": 0});
+    let first = job_id(
+        &session_tools::call(&fx.context, &first_caller, "job.run", first_args.clone())
+            .await
+            .unwrap(),
+    );
+    let second_caller = fx.caller();
+    let second_args = json!({
+        "workdir": "/tmp/w", "shell": "echo second", "wait_seconds": 0,
+        "idempotency_key": "shared-key",
+    });
+    let second = job_id(
+        &session_tools::call(&fx.context, &second_caller, "job.run", second_args.clone())
+            .await
+            .unwrap(),
+    );
+    let mut tx = db::begin(&fx.pool).await.unwrap();
+    record_finish(&fx, &mut tx, first).await;
+    tx.commit().await.unwrap();
+    let mixed = Caller {
+        owner_id: first_caller.owner_id,
+        conversation_id: first_caller.conversation_id,
+        execution_id: first_caller.execution_id,
+        machine_id: first_caller.machine_id,
+        call_id: first_caller.call_id,
+    };
+    let mut mixed_args = first_args;
+    mixed_args["idempotency_key"] = json!("shared-key");
+    let conflict = session_tools::call(&fx.context, &mixed, "job.run", mixed_args).await;
+    assert!(conflict.is_err(), "ambiguous call and key were accepted");
+    assert_eq!(fx.commands(fx.a, "start_inplace_job").await, 2);
+    assert_eq!(
+        fx.job(second).await.idempotency_key.as_deref(),
+        Some("shared-key")
+    );
+}
