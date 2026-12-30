@@ -1287,3 +1287,6 @@ async fn reservation_schema_isolates_native_command_from_ordinary_pending() {
 
 #[path = "manual_choices.rs"]
 mod manual_choices;
+
+#[path = "go_profiles_live.rs"]
+mod go_profiles_live;

@@ -2399,6 +2399,16 @@ pub async fn read_setting(
     owner_settings::read_settings_tool(context, caller, arguments).await
 }
 
+/// Чтение настроек в аутентифицированном вызове с доверенным контекстом Go.
+pub(crate) async fn read_setting_authenticated(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+    go_live: owner_settings::GoLiveReadContext,
+) -> Result<Value, ToolError> {
+    owner_settings::read_settings_tool_with_go_live(context, caller, arguments, Some(go_live)).await
+}
+
 fn legacy_setting_safe(
     id: owner_settings::SettingId,
     snippet: Option<Uuid>,

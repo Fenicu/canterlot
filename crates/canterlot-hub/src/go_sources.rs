@@ -541,7 +541,7 @@ fn parse_scopes(scopes: &[GoLegacyScopeView]) -> Result<Vec<LegacyFreeScope>, Go
     Ok(out)
 }
 
-type NativeCatalog<'a> = Option<(&'a crate::session::Registry, Uuid)>;
+pub(crate) type NativeCatalog<'a> = Option<(&'a crate::session::Registry, Uuid)>;
 
 type LifecycleRow = (
     String,
@@ -561,7 +561,7 @@ type RuleRow = (
     i64,
 );
 
-async fn inventory_in_tx(
+pub(crate) async fn inventory_in_tx(
     conn: &mut PgConnection,
     native: NativeCatalog<'_>,
     owner_id: Uuid,

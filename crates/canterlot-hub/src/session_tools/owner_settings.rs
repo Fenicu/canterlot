@@ -20,6 +20,8 @@ use super::{
     settings_evidence::EvidenceBinding,
 };
 
+mod go_profiles;
+
 use crate::{
     billing,
     cloud::{budget, windows},
@@ -1611,14 +1613,14 @@ fn catalog_references(role: &RoleProjection) -> Value {
         }
         entry
     };
-    json!([
+    let mut references = vec![
         item(
             "routing_policy",
             "Политика маршрутизации",
             "canterlot_routing_policy",
             "settings.routing",
             Some(("settings.propose_routing", "settings_propose_routing")),
-            "Весь аккаунт; недоступные пути скрыты."
+            "Весь аккаунт; недоступные пути скрыты.",
         ),
         item(
             "spawn_whitelist",
@@ -1626,7 +1628,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "canterlot_spawn_whitelist",
             "settings.whitelist",
             Some(("settings.propose_whitelist", "settings_propose_whitelist")),
-            "Весь аккаунт; страницы записей."
+            "Весь аккаунт; страницы записей.",
         ),
         item(
             "instruction_presets",
@@ -1634,7 +1636,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "canterlot_presets_list",
             "presets.list",
             Some(("settings.propose_preset", "settings_propose_preset")),
-            "Пользовательский пресет; встроенные только для чтения."
+            "Пользовательский пресет; встроенные только для чтения.",
         ),
         item(
             "opencode_catalog",
@@ -1642,9 +1644,20 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "canterlot_opencode_catalog",
             "settings.opencode",
             Some(("settings.propose_opencode", "settings_propose_opencode")),
-            "Каталог машины; счётчики только по видимым строкам, без входа и операций Go."
+            "Каталог машины; счётчики только по видимым строкам, без входа и операций Go.",
         ),
-    ])
+    ];
+    if can_propose {
+        references.push(json!({
+            "id": "go_profiles",
+            "title": "Профили и выбор Go",
+            "read_tool": "canterlot_settings",
+            "read_rpc": "settings.read",
+            "actions": ["read"],
+            "note": "Только чтение в живой корневой сессии с правом предложения настроек; без записи, запуска и предложений.",
+        }));
+    }
+    json!(references)
 }
 
 fn catalog_exclusions() -> Value {
@@ -1652,7 +1665,6 @@ fn catalog_exclusions() -> Value {
         {"id": "prompt_suggestion_consent", "title": "Личное согласие на подсказки Pi, Codex и OpenCode", "reason": "Личное согласие CLI; только владелец в PWA."},
         {"id": "continuation_settings", "title": "Продолжение после временной ошибки API", "reason": "Только владелец в PWA."},
         {"id": "limit_sources", "title": "Источники лимитов", "reason": "Правила источников и пар — только владелец в PWA."},
-        {"id": "go_profiles", "title": "Профили и выбор Go", "reason": "Отдельные поверхности; новых операций чтения и записи нет."},
         {"id": "device_login", "title": "Устройство, вход и ключи", "reason": "Только владелец в PWA; секреты и вход не читаются."},
         {"id": "local_preferences", "title": "Внешний вид, Enter и рассуждения", "reason": "Хранятся в браузере на устройстве, не на хабе."},
         {"id": "machine_app", "title": "Машины, установка, обновления и история лимитов", "reason": "Собственные разделы вне каталога."}
@@ -2079,11 +2091,35 @@ pub(crate) struct PresetTextState {
     pub(crate) expires_at: DateTime<Utc>,
 }
 
+/// Доверенный живой контекст Go из аутентифицированного вызова AgentCall.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct GoLiveReadContext {
+    pub(crate) enabled: bool,
+    pub(crate) restore_generation: Uuid,
+}
+
+#[derive(Clone)]
+struct GoProfilesState {
+    owner_id: Uuid,
+    conversation_id: Uuid,
+    execution_id: Uuid,
+    machine_id: Uuid,
+    rights_fingerprint: String,
+    restore_generation: Uuid,
+    live_context: String,
+    selection: Option<String>,
+    fingerprint: String,
+    offset: usize,
+    limit: usize,
+    expires_at: DateTime<Utc>,
+}
+
 #[derive(Clone)]
 enum Continuation {
     List(ListState),
     NamedList(NamedListState),
     Text(TextState),
+    GoProfiles(GoProfilesState),
     PresetCatalog(PresetCatalogState),
     PresetText(PresetTextState),
 }
@@ -2094,6 +2130,7 @@ impl Continuation {
             Self::List(state) => state.expires_at,
             Self::NamedList(state) => state.expires_at,
             Self::Text(state) => state.expires_at,
+            Self::GoProfiles(state) => state.expires_at,
             Self::PresetCatalog(state) => state.expires_at,
             Self::PresetText(state) => state.expires_at,
         }
@@ -4226,6 +4263,7 @@ async fn resume_cursor(
             finish_dictation_answer(conn, caller, &role, &evidence, answer).await
         }
         Continuation::Text(state) => resume_text(context, caller, selection, state, conn).await,
+        Continuation::GoProfiles(_) => Err(refresh()),
         Continuation::PresetCatalog(_) | Continuation::PresetText(_) => Err(refresh()),
     }
 }
@@ -4270,6 +4308,7 @@ struct SettingReadArgs {
     setting: Option<String>,
     snippet_id: Option<String>,
     schedule_id: Option<String>,
+    go_account: Option<String>,
     limit: Option<i64>,
     cursor: Option<String>,
 }
@@ -4299,6 +4338,7 @@ async fn read_setting_in_tx(
     caller: &Caller,
     args: SettingReadArgs,
     conn: &mut PgConnection,
+    go_live: Option<GoLiveReadContext>,
 ) -> Result<Value, ToolError> {
     let Some(raw) = args.setting.as_deref() else {
         if args.snippet_id.is_some() {
@@ -4307,11 +4347,20 @@ async fn read_setting_in_tx(
         if args.schedule_id.is_some() {
             return Err(invalid("schedule_id needs setting 'schedule'"));
         }
+        if args.go_account.is_some() {
+            return Err(invalid("go_account needs setting 'go_profiles'"));
+        }
         if args.limit.is_some() || args.cursor.is_some() {
             return Err(invalid("limit and cursor need a setting"));
         }
         return read_catalog(caller, conn).await;
     };
+    if raw == "go_profiles" {
+        return go_profiles::read_go_profiles(context, caller, args, conn, go_live).await;
+    }
+    if args.go_account.is_some() {
+        return Err(invalid("go_account is only for the go_profiles setting"));
+    }
     let id = parse_setting(raw)?;
     let snippet = parse_snippet_id(id, args.snippet_id.as_deref())?;
     let schedule = parse_schedule_id(id, args.schedule_id.as_deref())?;
@@ -4357,10 +4406,19 @@ pub async fn read_settings_tool(
     caller: &Caller,
     arguments: Value,
 ) -> Result<Value, ToolError> {
+    read_settings_tool_with_go_live(context, caller, arguments, None).await
+}
+
+pub(crate) async fn read_settings_tool_with_go_live(
+    context: &ToolContext,
+    caller: &Caller,
+    arguments: Value,
+    go_live: Option<GoLiveReadContext>,
+) -> Result<Value, ToolError> {
     let args: SettingReadArgs = parse_arguments("settings.read", arguments)?;
     let mut tx =
         crate::db::begin_with(&context.pool, "begin isolation level repeatable read").await?;
-    let result = read_setting_in_tx(context, caller, args, &mut tx).await;
+    let result = read_setting_in_tx(context, caller, args, &mut tx, go_live).await;
     match result {
         Ok(value) => {
             tx.commit().await?;
