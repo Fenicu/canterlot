@@ -1073,6 +1073,13 @@ async fn submit_attempt(
         queue
             .save(&mut *conn, &slot, None, req.correlation_id)
             .await?;
+        crate::inplace_jobs::wait::close_unconfirmed_in_tx(
+            conn,
+            req.conversation_id,
+            id,
+            req.correlation_id,
+        )
+        .await?;
     }
 
     let title_changed = if auto_title && input_seq == 1 {

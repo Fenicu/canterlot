@@ -26,15 +26,20 @@ async fn locked(
     let Ok(id) = Uuid::parse_str(job_id) else {
         return Ok(None);
     };
-    let owned: Option<Option<Uuid>> = sqlx::query_scalar("select machine_id from jobs where id=$1")
-        .bind(id)
-        .fetch_optional(&mut *conn)
-        .await?;
-    if owned.flatten() != Some(machine_id) {
+    let owned: Option<(Option<Uuid>, Option<Uuid>)> =
+        sqlx::query_as("select machine_id, conversation_id from jobs where id=$1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((machine, conversation)) = owned else {
+        return Ok(None);
+    };
+    if machine != Some(machine_id) {
         return Ok(None);
     }
     lock_machine(conn, machine_id).await?;
-    lock_dispatch_admissions(conn, machine_id, &[]).await?;
+    let extra: Vec<Uuid> = conversation.into_iter().collect();
+    lock_dispatch_admissions(conn, machine_id, &extra).await?;
     let Some(job) = lock_row(conn, id).await? else {
         return Ok(None);
     };
@@ -82,8 +87,15 @@ pub async fn apply_command_rejected(
     else {
         return Ok(());
     };
+    let conversation: Option<Uuid> =
+        sqlx::query_scalar("select conversation_id from jobs where id=$1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
     lock_machine(conn, machine_id).await?;
-    lock_dispatch_admissions(conn, machine_id, &[]).await?;
+    let extra: Vec<Uuid> = conversation.into_iter().collect();
+    lock_dispatch_admissions(conn, machine_id, &extra).await?;
     let Some(job) = lock_row(conn, id).await? else {
         return Ok(());
     };
@@ -305,9 +317,17 @@ pub async fn apply_report(
     correlation_id: Uuid,
 ) -> Result<(), sqlx::Error> {
     // Снимки публикуют события, а итог будит очередь машины: допуск её заказчиков
-    // берётся до первого события.
+    // берётся до первого события. Все беседы-заказчики машины блокируются сразу в
+    // порядке возрастания, чтобы отчёт не брал их по одной в произвольном порядке.
     lock_machine(conn, machine_id).await?;
-    lock_dispatch_admissions(conn, machine_id, &[]).await?;
+    let callers: Vec<Uuid> = sqlx::query_scalar(
+        "select distinct conversation_id from jobs
+         where machine_id=$1 and conversation_id is not null",
+    )
+    .bind(machine_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    lock_dispatch_admissions(conn, machine_id, &callers).await?;
     for snapshot in &report.jobs {
         apply_snapshot(conn, machine_id, snapshot, correlation_id).await?;
     }
@@ -430,7 +450,14 @@ pub async fn finish_from_report(
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
     lock_machine(conn, machine_id).await?;
-    lock_dispatch_admissions(conn, machine_id, &[]).await?;
+    let conversation: Option<Uuid> =
+        sqlx::query_scalar("select conversation_id from jobs where id=$1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?
+            .flatten();
+    let extra: Vec<Uuid> = conversation.into_iter().collect();
+    lock_dispatch_admissions(conn, machine_id, &extra).await?;
     let Some(job) = lock_row(conn, id).await? else {
         return Ok(false);
     };

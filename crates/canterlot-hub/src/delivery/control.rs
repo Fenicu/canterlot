@@ -276,6 +276,15 @@ async fn cancel_local_input(
         .bind(input_id)
         .execute(&mut *conn)
         .await?;
+    crate::inplace_jobs::wait::note_input_state_in_tx(
+        conn,
+        conversation_id,
+        input_id,
+        "cancelled",
+        None,
+        correlation_id,
+    )
+    .await?;
     crate::go_named::cancel_named_turn_for_command_in_tx(conn, command_id).await?;
     complete_deliver_in_tx(conn, command_id, delivery, InputState::Cancelled).await?;
     events::append(
@@ -1140,6 +1149,17 @@ pub async fn continue_queue_in_tx(
             matches!(reason, PauseReason::RestorePending)
                 || (owner_lost && *reason == PauseReason::OwnerLost)
         });
+    for reason in &removed {
+        if let PauseReason::UnconfirmedDelivery { input_id } = reason {
+            crate::inplace_jobs::wait::close_unconfirmed_in_tx(
+                &mut *conn,
+                conversation_id,
+                *input_id,
+                correlation_id,
+            )
+            .await?;
+        }
+    }
     let outcome = ContinueOutcome { removed, remaining };
     queue.pause_reasons.0 = outcome.remaining.clone();
     crate::quota_lifecycle::clear_manual_pi_pauses_in_tx(&mut *conn, conversation_id).await?;

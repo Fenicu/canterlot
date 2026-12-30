@@ -649,6 +649,13 @@ async fn seed_everything(
     .await;
     exec(
         pool,
+        "insert into job_wait_reservations(conversation_id,owner_id,fingerprint,state)
+         values($1,$2,'seed:'||$1::text,'drained')",
+        &[conversation, owner],
+    )
+    .await;
+    exec(
+        pool,
         "insert into nudge_rules(conversation_id,owner_id,set_by,set_by_conversation,notify_conversation_id)
          values($1,$2,'agent',$1,$1)",
         &[conversation, owner],
@@ -1078,6 +1085,8 @@ async fn delete_leaves_no_row_in_any_table_that_references_the_conversation(pool
     .unwrap();
     assert_eq!(revisions, 1);
     let untouched = mentions(&f.pool, &bystander.needles).await;
+    assert_eq!(seeded["job_wait_reservations"].len(), 1);
+    assert_eq!(untouched["job_wait_reservations"].len(), 1);
     for (conversation, rows) in [
         (victim.conversation, &seeded),
         (bystander.conversation, &untouched),

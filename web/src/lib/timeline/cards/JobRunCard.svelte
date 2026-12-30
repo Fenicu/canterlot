@@ -34,13 +34,15 @@
   const finished = $derived(isTerminal(facts?.state ?? data.state));
   const note = $derived(facts ? offlineNote(facts) : data.offline && !finished ? 'машина не на связи' : '');
   const why = $derived(reasonText(facts?.endReason ?? data.reason));
+  const resultError = $derived(facts?.resultError ?? data.resultError);
+  const delivery = $derived(resultError ? `итог не доставлен: ${resultError}` : '');
   const stateNow = $derived(facts?.state ?? data.state);
   // Раннер называется, когда его выбирает хаб: до выбора строка говорит «ждёт раннер», после — имя. У команды на названной машине имя уже в шапке.
   const runner = $derived(data.refusal === null && (data.auto || stateNow === 'waiting_runner') ? runnerLine({ state: stateNow, machineName: facts ? facts.machineName : data.machine }) : '');
   const source = $derived(sourceLine(facts?.source ?? data.source));
   // Подвоз кода и сбор результатов идут не на раннере, а на несущей: тот же мотив пера, что у живой строки хода; без движения он стоит написанным.
   const staged = $derived(!note && (stateNow === 'staging' || stateNow === 'collecting'));
-  const meta = $derived(data.refusal === null ? [runner, source, facts?.workdir || data.workdir, finished && exit !== null ? `код ${exit}` : '', took, note, why].filter(Boolean) : []);
+  const meta = $derived(data.refusal === null ? [runner, source, facts?.workdir || data.workdir, finished && exit !== null ? `код ${exit}` : '', took, note, why, delivery].filter(Boolean) : []);
   const results = $derived(data.refusal === null ? outputsLine({ state: stateNow, outputsDir: facts ? facts.outputsDir : data.outputsDir || null, outputsNote: facts ? facts.outputsNote : data.outputsNote || null }) : null);
   const all = $derived(data.outputTail.replace(/\n$/, '').split('\n'));
   const lines = $derived(all.slice(-SHOWN).map((text) => ({ text })));

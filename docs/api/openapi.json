@@ -29260,6 +29260,13 @@
               "null"
             ]
           },
+          "result_error": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Причина окончательной недоставки итога сообщением."
+          },
           "shell": {
             "type": "string"
           },

@@ -14,7 +14,7 @@ fn request() -> Value {
 /// Команда и задача созданы вместе. Первая новая версия строки — уточнение
 /// срока после фиксации. Ждём её, чтобы остановить именно выбор доставки,
 /// а не запись срока, от которой ещё не начался отсчёт.
-async fn block_waiter(fx: &Fx, elapsed: Duration) -> (Uuid, Transaction<'static, Postgres>) {
+async fn awaited_job(fx: &Fx) -> Uuid {
     let id = fx.only_job().await;
     until("the waiter to refresh its deadline", || async {
         sqlx::query_scalar(
@@ -27,8 +27,16 @@ async fn block_waiter(fx: &Fx, elapsed: Duration) -> (Uuid, Transaction<'static,
         .unwrap()
     })
     .await;
+    id
+}
+
+async fn block_waiter(fx: &Fx, elapsed: Duration) -> (Uuid, Transaction<'static, Postgres>) {
+    let id = awaited_job(fx).await;
     let mut finish = db::begin(&fx.pool).await.unwrap();
     inplace_jobs::lock_machine(&mut finish, fx.a).await.unwrap();
+    inplace_jobs::lock_dispatch_admissions(&mut finish, fx.a, &[fx.conversation])
+        .await
+        .unwrap();
     let job = inplace_jobs::lock_row(&mut finish, id)
         .await
         .unwrap()
@@ -74,6 +82,51 @@ async fn waiter_crossing_the_default_deadline_under_the_row_lock_sends_one_messa
     let (reply, id) = tokio::join!(fx.call("job.run", request()), finish);
     let reply = reply.unwrap();
     assert_eq!(job_id(&reply), id);
+    assert_eq!(fx.job(id).await.delivery.as_deref(), Some("message"));
+    assert!(reply.get("output_tail").is_none(), "{reply}");
+    assert_eq!(fx.messages(id).await, 1);
+}
+
+/// Срок под замком именно строки задачи: держатель держит только строку (без допуска),
+/// поэтому ждущий уже взял допуск и стоит на строке; после сдвига часов выбор — сообщение.
+#[tokio::test]
+async fn waiter_crossing_the_deadline_on_a_row_only_lock_sends_one_message() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let call = fx.call("job.run", request());
+    let interlock = async {
+        let id = awaited_job(&fx).await;
+        let mut holder = db::begin(&fx.pool).await.unwrap();
+        let job = inplace_jobs::lock_row(&mut holder, id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.delivery, None);
+        let pid = locks::pid(&mut holder).await;
+        locks::waiting_behind(&fx.pool, pid, 1).await;
+        // Синтетический терминальный итог под той же строкой: без факта, который
+        // брал бы допуск заказчика под уже взятой строкой.
+        sqlx::query(
+            "update jobs set state='succeeded', exit_code=0, duration_ms=1000,
+                    output_bytes=6, tail=decode('726573756c74','hex'), truncated=false,
+                    finished_at=clock_timestamp(), last_fact_at=clock_timestamp(),
+                    updated_at=clock_timestamp()
+             where id=$1",
+        )
+        .bind(id)
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(20)).await;
+        tokio::time::resume();
+        holder.commit().await.unwrap();
+        id
+    };
+    let (reply, id) = tokio::join!(call, interlock);
+    let reply = reply.unwrap();
+    assert_eq!(job_id(&reply), id);
+    assert_eq!(reply["state"], "succeeded");
     assert_eq!(fx.job(id).await.delivery.as_deref(), Some("message"));
     assert!(reply.get("output_tail").is_none(), "{reply}");
     assert_eq!(fx.messages(id).await, 1);
@@ -247,6 +300,50 @@ async fn sweep_revalidates_the_waiter_deadline_under_the_row_lock() {
     gate.commit().await.unwrap();
     assert_eq!(sweep.await.unwrap().unwrap(), 0);
     assert_eq!(fx.job(id).await.delivery, None);
+}
+
+/// Подбор берёт допуск заказчика раньше строки задачи: иначе он держит строку и ждёт
+/// допуск, который встречная заявка/итог держит до строки. Держим допуск заказчика, пока
+/// подбор обязан стоять на нём, и проверяем, что строка ещё свободна.
+#[tokio::test]
+async fn sweep_takes_the_caller_admission_before_the_job_row() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let id = job_id(&fx.run("job").await);
+    let now = Utc::now();
+    sqlx::query(
+        "update jobs set delivery=null, waiter_instance=$2, waiter_deadline=$3 where id=$1",
+    )
+    .bind(id)
+    .bind(inplace_jobs::hub_instance())
+    .bind(now - chrono::TimeDelta::seconds(1))
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    fx.finished(fx.a, id, JobOutcome::Succeeded, Some(0)).await;
+    let mut holder = db::begin(&fx.pool).await.unwrap();
+    inplace_jobs::lock_admission(&mut holder, &[fx.conversation])
+        .await
+        .unwrap();
+    let holder_pid = locks::pid(&mut holder).await;
+    let sweep_pool = fx.pool.clone();
+    let sweep = tokio::spawn(async move { sweep::undelivered_sweep(&sweep_pool, now).await });
+    locks::waiting_behind(&fx.pool, holder_pid, 1).await;
+    let row_free =
+        sqlx::query_scalar::<_, Uuid>("select id from jobs where id=$1 for update nowait")
+            .bind(id)
+            .fetch_optional(&mut *holder)
+            .await;
+    holder.commit().await.unwrap();
+    assert_eq!(sweep.await.unwrap().unwrap(), 1);
+    assert!(
+        row_free.is_ok(),
+        "sweep took the job row before caller admission: {row_free:?}"
+    );
+    assert_eq!(fx.job(id).await.delivery.as_deref(), Some("message"));
+    assert_eq!(fx.messages(id).await, 1);
+    assert_eq!(sweep::undelivered_sweep(&fx.pool, now).await.unwrap(), 0);
+    assert_eq!(fx.messages(id).await, 1);
 }
 
 /// Наблюдение можно менять в повторе, исполнение — нет; изменённый env отклоняется без

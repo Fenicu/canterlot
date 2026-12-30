@@ -57,6 +57,8 @@ mod held_delivery;
 mod held_queue_resume;
 #[path = "it/instructions.rs"]
 mod instructions;
+#[path = "it/job_wait.rs"]
+mod job_wait;
 #[path = "it/repeated_failure.rs"]
 mod repeated_failure;
 

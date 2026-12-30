@@ -82,16 +82,45 @@ describe('nudge signal labels', () => {
 });
 
 describe('nudge feed line', () => {
-  test('shows the attempt and the first signals', () => {
+  test('pairs total attempts with max_total and series with max_consecutive', () => {
     expect(
       nudgeEntryLine({
         kind: 'nudge',
         chain_depth: 0,
-        attempt: 2,
+        attempt: 19,
+        max: 20,
+        max_total: 20,
+        consecutive: 1,
+        max_consecutive: 3,
+        signals: { no_marker: true },
+      } as never),
+    ).toBe('Автопинок: толчок 19 из 20 · подряд 1 из 3 · нет маркера готовности');
+    expect(
+      nudgeEntryLine({
+        kind: 'nudge',
+        chain_depth: 0,
+        attempt: 20,
+        max: 20,
+        max_total: 20,
+        consecutive: 3,
+        max_consecutive: 3,
+        signals: { no_marker: true, continue_phrase: true },
+      } as never),
+    ).toBe(
+      'Автопинок: толчок 20 из 20 · подряд 3 из 3 · нет маркера готовности, обещал продолжить',
+    );
+  });
+
+  test('shows only the number for legacy events without reliable pairs', () => {
+    expect(
+      nudgeEntryLine({
+        kind: 'nudge',
+        chain_depth: 0,
+        attempt: 19,
         max: 3,
         signals: { no_marker: true, continue_phrase: true },
       } as never),
-    ).toBe('Автопинок: толчок 2 из 3 · нет маркера готовности, обещал продолжить');
+    ).toBe('Автопинок: толчок 19 · нет маркера готовности, обещал продолжить');
   });
 
   test('falls back to the delivered text when the attempt is unknown', () => {
@@ -100,10 +129,18 @@ describe('nudge feed line', () => {
     ).toBe('Автопинок: толчок');
   });
 
-  test('states exhaustion with the number of nudges', () => {
+  test('states exhaustion with the number of nudges and its reason', () => {
     expect(nudgeExhaustedLine({ kind: 'session_result', nudges: 3, nudge_exhausted: true } as never)).toBe(
       'Автопинок сдался после 3 толчков без прогресса',
     );
+    expect(
+      nudgeExhaustedLine({
+        kind: 'session_result',
+        nudges: 3,
+        nudge_exhausted: true,
+        reason: 'owner_request_open',
+      } as never),
+    ).toBe('Автопинок сдался после 3 толчков без прогресса: ожидает ответа владельца');
     expect(nudgeExhaustedLine({ kind: 'session_result' } as never)).toBeNull();
   });
 });

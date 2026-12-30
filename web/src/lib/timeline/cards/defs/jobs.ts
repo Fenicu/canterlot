@@ -51,6 +51,8 @@ export interface JobCallData {
   /** Каталог на несущей, куда собраны результаты; только в итоговом ответе. */
   outputsDir: string;
   outputsNote: string;
+  /** Причина окончательной недоставки итога сообщением. */
+  resultError: string;
 }
 
 function sourceOf(value: unknown): JobCallData['source'] {
@@ -94,7 +96,8 @@ function jobParse(tool: JobCallData['tool']): CardLogic<JobCallData>['parse'] {
       auto,
       source: sourceOf(call.input.source),
       outputsDir: str(a?.outputs_dir),
-      outputsNote: str(a?.outputs_note)
+      outputsNote: str(a?.outputs_note),
+      resultError: str(a?.result_error)
     };
   };
 }

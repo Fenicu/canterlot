@@ -249,7 +249,14 @@ pub async fn current_in_tx(
         return Ok(None);
     }
     if current.state == Settled::Idle
-        && super::nudge::would_hold_in_tx(conn, target_id, now, config.nudge_enabled).await?
+        && super::nudge::would_hold_in_tx(
+            conn,
+            target_id,
+            &current.fingerprint,
+            now,
+            config.nudge_enabled,
+        )
+        .await?
     {
         return Ok(None);
     }
@@ -595,6 +602,12 @@ pub(super) async fn release_held_in_tx(
     .fetch_optional(&mut *conn)
     .await?;
     if alive.is_none() {
+        return Ok(false);
+    }
+    if state == "idle"
+        && crate::inplace_jobs::wait::withhold_release_in_tx(conn, target_id, fingerprint, now)
+            .await?
+    {
         return Ok(false);
     }
     let payload = event_job(

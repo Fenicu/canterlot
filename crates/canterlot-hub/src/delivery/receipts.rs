@@ -294,6 +294,15 @@ pub async fn apply_input_receipt_in_tx(
             .bind(next.as_str())
             .execute(&mut *conn)
             .await?;
+        crate::inplace_jobs::wait::note_input_state_in_tx(
+            conn,
+            queue.conversation_id,
+            target.input_id,
+            next.as_str(),
+            None,
+            correlation_id,
+        )
+        .await?;
         let mut slot = queue.slot()?;
         if matches!(slot, RunSlot::Dispatching { input_id, .. } if input_id == target.input_id) {
             slot = RunSlot::Free;
@@ -651,6 +660,15 @@ pub async fn apply_input_receipt_in_tx(
         queue
             .save(conn, &slot, target.execution_id, correlation_id)
             .await?;
+        crate::inplace_jobs::wait::note_input_state_in_tx(
+            conn,
+            queue.conversation_id,
+            target.input_id,
+            input_state.as_str(),
+            reject_reason,
+            correlation_id,
+        )
+        .await?;
         crate::go_named::on_input_receipt_in_tx(
             conn,
             command_id,
@@ -947,6 +965,13 @@ pub async fn apply_run_finished_in_tx(
                 payload: json!({"input_id": input_id, "input_command_id": input_command_id}),
                 correlation_id,
             },
+        )
+        .await?;
+        crate::inplace_jobs::wait::mark_handled_for_input_in_tx(
+            conn,
+            queue.conversation_id,
+            input_id,
+            chrono::Utc::now(),
         )
         .await?;
     }

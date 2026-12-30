@@ -20,6 +20,7 @@ const job = (patch: Partial<JobFacts> = {}): JobFacts => ({
   source: null,
   outputsDir: null,
   outputsNote: null,
+  resultError: null,
   ...patch
 });
 
@@ -152,6 +153,7 @@ describe('runner job facts', () => {
     const facts = jobFacts(view({ outputs_dir: '/srv/jobs/outputs/j1', outputs_note: 'cap reached' }));
     expect(facts).toMatchObject({ machineId: '', workdir: '', labels: ['kernel-6.12'], expectedMinutes: 45, source: { repo: 'project', rev: '1a2b3c4' }, outputsDir: '/srv/jobs/outputs/j1', outputsNote: 'cap reached' });
     expect(jobFacts(view({ source: null })).source).toBeNull();
+    expect(jobFacts(view({ result_error: 'invalid_content' }) as never).resultError).toBe('invalid_content');
   });
 
   it('names_the_runner_or_says_the_job_waits_for_one', () => {

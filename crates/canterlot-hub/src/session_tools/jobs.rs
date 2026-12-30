@@ -15,7 +15,7 @@ use crate::{
     delivery::{ContentBlock, SubmitError, SubmitInput, submit_input_in_tx},
     scheduler::ClaimedJob,
     session::Registry,
-    session_tools::{accept, origin, settle::IDLE_BACKGROUND, spawn, summary},
+    session_tools::{accept, origin, send, settle::IDLE_BACKGROUND, spawn, summary},
 };
 
 #[derive(Deserialize)]
@@ -40,6 +40,9 @@ struct EventJob {
     nudges: i64,
     #[serde(default)]
     asks_in_text: bool,
+    /// Причина исчерпания автопинка в отпущенном итоге.
+    #[serde(default)]
+    reason: Option<String>,
     /// Начало простоя для предупреждения `idle_background`.
     #[serde(default)]
     idle_since: Option<DateTime<Utc>>,
@@ -386,22 +389,50 @@ pub async fn run_in_tx_with_cloud(
             else {
                 return Ok(JobOutcome::Cancelled("invalid_payload"));
             };
+            send::lock_queue(conn, subscriber).await?;
             let Some(task) = crate::inplace_jobs::load(conn, job_id).await? else {
                 return Ok(JobOutcome::Cancelled("job_missing"));
             };
             // Итог получает только тот разговор, что заказал задачу, пока он существует, не
-            // в архиве и в том же домене памяти: иначе ни сообщения, ни следа.
+            // в архиве и в том же домене памяти: иначе ни сообщения, ни следа. Прежняя
+            // область проверяется раньше окончательного закрытия ожидания.
             if task.conversation_id != Some(subscriber) {
                 return Ok(JobOutcome::Cancelled("not_the_caller"));
             }
             let Some(facts) = crate::inplace_jobs::caller_facts(conn, subscriber).await? else {
+                crate::inplace_jobs::wait::close_result_wait_in_tx(
+                    conn,
+                    job_id,
+                    "caller_deleted",
+                    correlation_id,
+                )
+                .await?;
                 return Ok(JobOutcome::Cancelled("caller_deleted"));
             };
             if facts.archived {
+                crate::inplace_jobs::wait::close_result_wait_in_tx(
+                    conn,
+                    job_id,
+                    "caller_archived",
+                    correlation_id,
+                )
+                .await?;
                 return Ok(JobOutcome::Cancelled("caller_archived"));
             }
             if facts.memory_domain.as_deref() != Some(task.domain.as_str()) {
+                crate::inplace_jobs::wait::close_result_wait_in_tx(
+                    conn,
+                    job_id,
+                    "domain_mismatch",
+                    correlation_id,
+                )
+                .await?;
                 return Ok(JobOutcome::Cancelled("domain_mismatch"));
+            }
+            // Ожидание уже окончательно закрыто (архив, домен, постоянный отказ доставки):
+            // вернувшийся позже доступ не воскрешает доставку и не пересылает вывод.
+            if task.result_closed_at.is_some() {
+                return Ok(JobOutcome::Cancelled("result_wait_closed"));
             }
             if let Some(at) = crate::crunch::notification_hold_in_tx(
                 conn,
@@ -443,7 +474,7 @@ pub async fn run_in_tx_with_cloud(
                 ..origin::HubEvent::default()
             };
             let origin = origin::with_event(origin::note_origin(0), event);
-            deliver(
+            let outcome = deliver(
                 conn,
                 job,
                 subscriber,
@@ -453,7 +484,17 @@ pub async fn run_in_tx_with_cloud(
                 now,
                 correlation_id,
             )
-            .await
+            .await?;
+            if let JobOutcome::Done(result) = &outcome
+                && let Some(input_id) = result
+                    .get("input_id")
+                    .and_then(Value::as_str)
+                    .and_then(|value| Uuid::parse_str(value).ok())
+            {
+                crate::inplace_jobs::wait::record_result_input_in_tx(conn, job_id, input_id)
+                    .await?;
+            }
+            Ok(outcome)
         }
         Action::Spawn => {
             let routing_stale = spawn_runtime
@@ -650,6 +691,9 @@ async fn event_message(
             }
             if event.asks_in_text {
                 facts.asks_in_text = Some(true);
+            }
+            if let Some(reason) = &event.reason {
+                facts.reason = Some(reason.clone());
             }
             let text = summary.notice(summary::TEXT_LIMIT, Some(&facts));
             let origin = json!({"kind":"event","from":id,"title":summary.title,"harness":summary.harness,"model":summary.model,"chain_depth":depth,"event":facts});
@@ -959,7 +1003,41 @@ pub async fn abandon_in_tx(
     };
     match action {
         // Итог задачи не держит ничего, что надо закрывать: задача остаётся у владельца.
-        Action::Event | Action::Note | Action::MachineEvent | Action::JobResult => Ok(false),
+        Action::Event | Action::Note | Action::MachineEvent => Ok(false),
+        Action::JobResult => {
+            let Some(job_id) = payload
+                .get("job_id")
+                .and_then(Value::as_str)
+                .and_then(|value| Uuid::parse_str(value).ok())
+            else {
+                return Ok(false);
+            };
+            send::lock_queue(conn, conversation).await?;
+            let reason: Option<String> = sqlx::query_scalar(
+                "select coalesce(result->>'error', result->>'reason',
+                         case when state='cancelled' then 'delivery_cancelled'
+                              else 'delivery_failed' end)
+                 from scheduled_jobs
+                 where kind='session_task' and conversation_id=$1
+                   and payload->>'action'='job_result' and payload->>'job_id'=$2
+                 order by case when state in ('failed','cancelled') then 0 else 1 end,
+                          created_at desc, id desc
+                 limit 1",
+            )
+            .bind(conversation)
+            .bind(job_id.to_string())
+            .fetch_optional(&mut *conn)
+            .await?;
+            let reason = reason.unwrap_or_else(|| "delivery_failed".to_owned());
+            crate::inplace_jobs::wait::close_result_wait_in_tx(
+                conn,
+                job_id,
+                &reason,
+                correlation_id,
+            )
+            .await?;
+            Ok(false)
+        }
         Action::Spawn => {
             spawn::abandon_spawn_in_tx(conn, conversation, payload, now, correlation_id)
                 .await

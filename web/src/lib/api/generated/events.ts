@@ -1895,6 +1895,7 @@ export interface JobView {
   } | null;
   outputs_dir: string | null;
   outputs_note: string | null;
+  result_error: string | null;
   created_at: Time;
   started_at: Time | null;
   finished_at: Time | null;

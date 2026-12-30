@@ -19,6 +19,7 @@ pub mod place;
 pub mod retry;
 pub mod spec;
 pub mod sweep;
+pub mod wait;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -189,6 +190,13 @@ pub struct Job {
     pub outputs_dir: Option<String>,
     pub outputs_note: Option<String>,
     pub outputs_files: Option<Value>,
+    /// Вход, которым доставлен итог сообщением (миграция 0253).
+    pub result_input_id: Option<Uuid>,
+    /// Итог обработан разговором; ожидание снято.
+    pub result_handled_at: Option<DateTime<Utc>>,
+    /// Окончательная недоставка итога и её причина.
+    pub result_closed_at: Option<DateTime<Utc>>,
+    pub result_close_reason: Option<String>,
     pub owner_job: bool,
     /// Названная в заявке машина, пока задача ждёт на ней свободного места.
     pub requested_machine_id: Option<Uuid>,
@@ -278,6 +286,8 @@ pub struct JobView {
     /// Каталог на несущей, куда собраны результаты.
     pub outputs_dir: Option<String>,
     pub outputs_note: Option<String>,
+    /// Причина окончательной недоставки итога сообщением.
+    pub result_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -524,6 +534,7 @@ pub fn view_with(job: &Job, machine_name: String, conversation_title: Option<Str
         },
         outputs_dir: job.outputs_dir.clone(),
         outputs_note: job.outputs_note.clone(),
+        result_error: job.result_close_reason.clone(),
         created_at: job.created_at,
         started_at: job.started_at,
         finished_at: job.finished_at,
@@ -660,6 +671,9 @@ pub fn result_json(job: &Job, machine: &str) -> Value {
     if let Some(note) = &job.outputs_note {
         value["outputs_note"] = json!(note);
     }
+    if let Some(reason) = &job.result_close_reason {
+        value["result_error"] = json!(reason);
+    }
     value
 }
 
@@ -676,6 +690,9 @@ pub fn state_json(job: &Job, machine: &str) -> Value {
     }
     if job.cancel_requested_at.is_some() && !job.is_terminal() {
         value["cancel_requested"] = json!(true);
+    }
+    if let Some(reason) = &job.result_close_reason {
+        value["result_error"] = json!(reason);
     }
     value
 }
@@ -795,6 +812,33 @@ pub async fn enqueue_message_in_tx(conn: &mut PgConnection, job: &Job) -> Result
     Ok(())
 }
 
+/// Замок строки задачи после допуска её заказчика: заказчик читается без замка,
+/// допуск берётся до строки, а после строки сверяется, что заказчик не сменился.
+/// Возвращает `None`, если задачи нет или её заказчик изменился до строки.
+pub async fn lock_row_after_admission_in_tx(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<Option<Job>, sqlx::Error> {
+    let conversation: Option<Option<Uuid>> =
+        sqlx::query_scalar("select conversation_id from jobs where id=$1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some(conversation) = conversation else {
+        return Ok(None);
+    };
+    if let Some(conversation) = conversation {
+        lock_admission(conn, &[conversation]).await?;
+    }
+    let Some(job) = lock_row(conn, id).await? else {
+        return Ok(None);
+    };
+    if job.conversation_id != conversation {
+        return Ok(None);
+    }
+    Ok(Some(job))
+}
+
 /// Ждущий вызов берёт доставку на себя. `true` — теперь отвечает он. Под замком строки.
 pub async fn claim_inline_in_tx(conn: &mut PgConnection, id: Uuid) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query(
@@ -808,26 +852,35 @@ pub async fn claim_inline_in_tx(conn: &mut PgConnection, id: Uuid) -> Result<boo
         > 0)
 }
 
-/// Итог уйдёт сообщением: срок ожидания, оборванный вызов, старт хаба. Если задача уже
-/// терминальна, сообщение ставится здесь же. Под замком строки; повтор ничего не делает.
-pub async fn fallback_to_message_in_tx(
+/// Итог уйдёт сообщением под уже взятыми допуском заказчика и строкой задачи.
+/// Если задача уже терминальна, сообщение ставится здесь же; повтор ничего не делает.
+pub async fn fallback_to_message_locked_in_tx(
     conn: &mut PgConnection,
-    id: Uuid,
+    job: &Job,
 ) -> Result<(), sqlx::Error> {
-    let Some(job) = lock_row(conn, id).await? else {
-        return Ok(());
-    };
     if job.delivery.is_some() {
         return Ok(());
     }
     sqlx::query("update jobs set delivery='message', updated_at=clock_timestamp() where id=$1")
-        .bind(id)
+        .bind(job.id)
         .execute(&mut *conn)
         .await?;
     if job.is_terminal() {
-        enqueue_message_in_tx(conn, &job).await?;
+        enqueue_message_in_tx(conn, job).await?;
     }
     Ok(())
+}
+
+/// Итог уйдёт сообщением: срок ожидания, оборванный вызов, старт хаба. Замок заказчика
+/// берётся до строки задачи; повтор ничего не делает.
+pub async fn fallback_to_message_in_tx(
+    conn: &mut PgConnection,
+    id: Uuid,
+) -> Result<(), sqlx::Error> {
+    let Some(job) = lock_row_after_admission_in_tx(conn, id).await? else {
+        return Ok(());
+    };
+    fallback_to_message_locked_in_tx(conn, &job).await
 }
 
 /// Состояние ведёт только вперёд; возвращает строку после изменения или `None`, если

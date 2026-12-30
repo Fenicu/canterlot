@@ -8,8 +8,8 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 use super::{
-    Outcome, State, dispatch_machine_in_tx, fallback_to_message_in_tx, finish_in_tx,
-    lock_dispatch_admissions, lock_machine, lock_row,
+    Outcome, State, dispatch_machine_in_tx, fallback_to_message_locked_in_tx, finish_in_tx,
+    lock_dispatch_admissions, lock_machine, lock_row, lock_row_after_admission_in_tx,
 };
 use crate::session::{Availability, Registry};
 
@@ -51,7 +51,7 @@ async fn sweep_undelivered(
     for id in ids {
         let switched = crate::db::in_tx(pool, move |conn| {
             Box::pin(async move {
-                let Some(job) = lock_row(conn, id).await? else {
+                let Some(job) = lock_row_after_admission_in_tx(conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);
                 };
                 if job.delivery.is_some() {
@@ -62,7 +62,7 @@ async fn sweep_undelivered(
                 if !expired && !foreign {
                     return Ok(false);
                 }
-                fallback_to_message_in_tx(conn, id).await?;
+                fallback_to_message_locked_in_tx(conn, &job).await?;
                 Ok(true)
             })
         })
@@ -163,8 +163,8 @@ pub async fn lost_sweep(
     grace: Duration,
     now: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
-    let candidates: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "select id, machine_id from jobs
+    let candidates: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select id, machine_id, conversation_id from jobs
          where state in ('dispatched','waiting_lease','running')
            and coalesce(last_fact_at, dispatched_at, created_at)
                + make_interval(secs => timeout_seconds + $1) < $2
@@ -175,14 +175,15 @@ pub async fn lost_sweep(
     .fetch_all(pool)
     .await?;
     let mut lost = 0;
-    for (id, machine_id) in candidates {
+    for (id, machine_id, conversation_id) in candidates {
         if registry.availability(machine_id) == Availability::Available {
             continue;
         }
         let ended = crate::db::in_tx(pool, move |conn| {
             Box::pin(async move {
                 lock_machine(conn, machine_id).await?;
-                lock_dispatch_admissions(conn, machine_id, &[]).await?;
+                let extra: Vec<Uuid> = conversation_id.into_iter().collect();
+                lock_dispatch_admissions(conn, machine_id, &extra).await?;
                 let Some(job) = lock_row(conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);
                 };
@@ -219,8 +220,8 @@ pub async fn waiting_timeout_sweep(
     if timeout.is_zero() {
         return Ok(0);
     }
-    let ids: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
-        "select id, carrier_id from jobs
+    let ids: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "select id, carrier_id, conversation_id from jobs
          where state='waiting_runner'
            and coalesce(placement_waiting_since, created_at) + make_interval(secs => $1) < $2
          order by created_at, id limit 200",
@@ -230,12 +231,15 @@ pub async fn waiting_timeout_sweep(
     .fetch_all(pool)
     .await?;
     let mut done = 0;
-    for (id, carrier) in ids {
+    for (id, carrier, conversation_id) in ids {
         let ended = crate::db::in_tx(pool, move |conn| {
             Box::pin(async move {
                 // Замки машин несущей раньше строки: порядок расстановки.
                 if let Some(carrier) = carrier {
                     super::place::lock_candidates(conn, carrier).await?;
+                }
+                if let Some(conversation_id) = conversation_id {
+                    super::lock_admission(conn, &[conversation_id]).await?;
                 }
                 let Some(job) = lock_row(conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);

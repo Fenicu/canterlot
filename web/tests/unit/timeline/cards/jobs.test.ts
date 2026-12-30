@@ -126,7 +126,7 @@ describe('job_run', () => {
       const done = card<JobCallData>(made('mcp__canterlot__job_run', AUTO, hub(finished({ machine: 'runner-a', outputs_dir: '/srv/jobs/outputs/j1', outputs_note: 'outputs truncated at the size cap' }))))!;
       expect(done.data).toMatchObject({ outputsDir: '/srv/jobs/outputs/j1', outputsNote: 'outputs truncated at the size cap' });
       const plain = card<JobCallData>(made('mcp__canterlot__job_run', RUN, hub(finished())))!;
-      expect(plain.data).toMatchObject({ auto: false, source: null, outputsDir: '', outputsNote: '' });
+      expect(plain.data).toMatchObject({ auto: false, source: null, outputsDir: '', outputsNote: '', resultError: '' });
     });
 
     it('the_list_row_of_a_waiting_job_has_no_machine', () => {
@@ -178,6 +178,11 @@ describe('job_status', () => {
     expect(she.link).toEqual({ text: '01a1b3b9', href: `/machines?job=${ID}` });
     const delegate = card<JobCallData>(cardCall(callBlock('mcp__canterlot__job_status', { job_id: ID }), resultBlock(answer), { root: false }))!;
     expect(delegate.line).toBe('Состояние задачи 01a1b3b9 на machine-b');
+  });
+
+  it('keeps_the_reason_when_the_result_message_was_not_delivered', () => {
+    const resolved = card<JobCallData>(made('mcp__canterlot__job_status', { job_id: ID }, hub(finished({ state: 'succeeded', result_error: 'invalid_content' }))))!;
+    expect(resolved.data.resultError).toBe('invalid_content');
   });
 
   it('keeps_the_hub_marks_of_a_lost_job', () => {
