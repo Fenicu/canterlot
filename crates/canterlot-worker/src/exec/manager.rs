@@ -2853,9 +2853,11 @@ impl Actor {
             &exe,
             &dir,
             self.shared.config.build_jobs,
-            lease_socket.as_deref(),
-            admission_fence.as_deref(),
-            &worker_bin,
+            spawn::WorkerPaths {
+                lease_socket: lease_socket.as_deref(),
+                admission_fence: admission_fence.as_deref(),
+                worker_bin: &worker_bin,
+            },
             self.shared.go_execution.load(Ordering::SeqCst),
             native.is_some() && self.shared.go_native_execution.load(Ordering::SeqCst),
         ) {
