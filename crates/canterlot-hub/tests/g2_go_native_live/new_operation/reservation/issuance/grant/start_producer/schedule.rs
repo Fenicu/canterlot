@@ -1124,8 +1124,22 @@ async fn native_auto_schedule_upgrade_preserves_populated_explicit_choice(pool: 
     let f = &worker.f;
     let schedule = save(f, "pi", MODEL).await;
     let before = schedule_row(f, schedule.id).await;
+    let raw_revision = before["revision"]
+        .as_i64()
+        .expect("pre-upgrade raw schedule revision");
+    let visible_baseline = raw_revision.max(1);
+    assert!(
+        before.get("visible_revision").is_none(),
+        "old schema already exposed visible_revision"
+    );
+    assert!(
+        visible_baseline > 0,
+        "post-upgrade visible baseline must be positive"
+    );
+    let mut expected = before.clone();
+    expected["visible_revision"] = json!(visible_baseline);
     MIGRATOR.run(&pool).await.unwrap();
-    assert_eq!(schedule_row(f, schedule.id).await, before);
+    assert_eq!(schedule_row(f, schedule.id).await, expected);
     assert!(
         sqlx::query("update schedules set go_intent='native_auto',go_account=null where id=$1")
             .bind(schedule.id)
