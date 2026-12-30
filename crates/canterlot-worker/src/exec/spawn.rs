@@ -194,16 +194,26 @@ fn build_jobs_env(configured: Option<u32>, inherited: Option<&OsStr>) -> Option<
     configured.map(|jobs| jobs.max(1).to_string())
 }
 
+pub(super) struct WorkerPaths<'a> {
+    pub(super) lease_socket: Option<&'a Path>,
+    pub(super) admission_fence: Option<&'a Path>,
+    pub(super) worker_bin: &'a Path,
+}
+
 /// Сопровождение запускается отдельным процессом без привязки к жизни этого; ждём его только ради zombie.
 pub(super) fn spawn_supervisor(
     exe: &Path,
     dir: &Path,
     configured_build_jobs: Option<u32>,
-    lease_socket: Option<&Path>,
-    worker_bin: &Path,
+    paths: WorkerPaths<'_>,
     test_go_execution: bool,
     test_go_native_execution: bool,
 ) -> std::io::Result<Spawned> {
+    let WorkerPaths {
+        lease_socket,
+        admission_fence,
+        worker_bin,
+    } = paths;
     let build_jobs = build_jobs_env(
         configured_build_jobs,
         std::env::var_os("CARGO_BUILD_JOBS").as_deref(),
@@ -238,6 +248,9 @@ pub(super) fn spawn_supervisor(
         // Бинарник нужен и без пути сокета: клиент аренды найдёт сокет в `XDG_RUNTIME_DIR`.
         if let Some(socket) = lease_socket {
             command.env(crate::containment::LEASE_SOCKET_ENV, socket);
+        }
+        if let Some(fence) = admission_fence {
+            command.env(crate::containment::ADMISSION_FENCE_ENV, fence);
         }
         command.env(crate::containment::WORKER_BIN_ENV, worker_bin);
         #[cfg(feature = "test-seams")]
@@ -383,7 +396,7 @@ pub(super) async fn connect_attach_negotiated(
 
 #[cfg(test)]
 mod tests {
-    use super::{build_jobs_env, spawn_supervisor};
+    use super::{WorkerPaths, build_jobs_env, spawn_supervisor};
 
     #[test]
     fn periods_table_is_written_only_for_non_default_periods() {
@@ -437,8 +450,11 @@ mod tests {
             std::path::Path::new("/bin/true"),
             directory.path(),
             Some(1),
-            None,
-            std::path::Path::new("/bin/true"),
+            WorkerPaths {
+                lease_socket: None,
+                admission_fence: None,
+                worker_bin: std::path::Path::new("/bin/true"),
+            },
             false,
             false,
         );
@@ -458,8 +474,11 @@ mod tests {
             &script,
             directory.path(),
             Some(1),
-            None,
-            &script,
+            WorkerPaths {
+                lease_socket: None,
+                admission_fence: None,
+                worker_bin: &script,
+            },
             false,
             false,
         )

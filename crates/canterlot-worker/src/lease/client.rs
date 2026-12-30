@@ -63,6 +63,16 @@ fn note(text: impl AsRef<str>) {
     let _ = writeln!(io::stderr(), "canterlot lease: {}", text.as_ref());
 }
 
+fn refuse_if_fenced() -> Option<ExitCode> {
+    match crate::admission::client_fence_check() {
+        Ok(()) => None,
+        Err(reason) => {
+            note(reason);
+            Some(ExitCode::from(STRICT_REFUSED_EXIT))
+        }
+    }
+}
+
 /// Диагностика строгого ожидания. Оболочка задачи держит её stderr в файле без ограничения
 /// размера, а сокет аренды может не отвечать часами, поэтому строки ограничены: повторы
 /// идут не чаще одной за `NOTE_GAP`, а весь объём не больше `NOTE_CAP` байт, включая
@@ -280,6 +290,10 @@ fn spawn_failure(program: &OsString, error: &io::Error) -> ExitCode {
 }
 
 fn unwrapped(command: &[OsString], reason: &str) -> ExitCode {
+    if let Err(error) = crate::admission::register_fallback_self() {
+        note(error);
+        return ExitCode::from(STRICT_REFUSED_EXIT);
+    }
     note(format!("{reason}, running without lease"));
     exec_direct(command, Some(UNLEASED))
 }
@@ -445,9 +459,18 @@ pub async fn run(args: RunArgs) -> ExitCode {
         note("no command given");
         return ExitCode::from(2);
     }
+    if let Some(code) = refuse_if_fenced() {
+        return code;
+    }
     if let Ok(held) = std::env::var(HELD_ENV)
         && !held.is_empty()
     {
+        // Устаревшая/унаследованная метка на открытом управляемом запрете тоже должна
+        // быть учтена до exec; закрытый запрет пропускает только доказанную прежнюю работу.
+        if let Err(error) = crate::admission::register_fallback_self() {
+            note(error);
+            return ExitCode::from(STRICT_REFUSED_EXIT);
+        }
         note(format!(
             "already inside lease {held}, running {} directly",
             args.kind.as_str()
@@ -458,6 +481,9 @@ pub async fn run(args: RunArgs) -> ExitCode {
         if args.strict {
             note("no lease socket known, strict mode does not run without a lease");
             return ExitCode::from(STRICT_REFUSED_EXIT);
+        }
+        if let Some(code) = refuse_if_fenced() {
+            return code;
         }
         return unwrapped(&args.command, "no lease socket known");
     };
@@ -491,6 +517,9 @@ pub async fn run(args: RunArgs) -> ExitCode {
         let stream = match connect(&socket, patience, lost_since.is_some()).await {
             Connect::Stream(stream) => stream,
             Connect::Unreachable(reason) => {
+                if let Some(code) = refuse_if_fenced() {
+                    return code;
+                }
                 return unwrapped(&args.command, &format!("worker unreachable ({reason})"));
             }
         };
@@ -514,6 +543,13 @@ pub async fn run(args: RunArgs) -> ExitCode {
         match outcome {
             Wait::Granted(granted) => break granted,
             Wait::Failed(reason) => {
+                if reason.starts_with("admission_closed") {
+                    note("admission closed for maintenance");
+                    return ExitCode::from(STRICT_REFUSED_EXIT);
+                }
+                if let Some(code) = refuse_if_fenced() {
+                    return code;
+                }
                 return unwrapped(&args.command, &format!("lease refused ({reason})"));
             }
             Wait::Lost(reason, answered) => {
@@ -527,6 +563,9 @@ pub async fn run(args: RunArgs) -> ExitCode {
                 let since = lost_since.unwrap_or_else(tokio::time::Instant::now);
                 let left = RECONNECT_TOTAL.saturating_sub(since.elapsed());
                 if left.is_zero() {
+                    if let Some(code) = refuse_if_fenced() {
+                        return code;
+                    }
                     return unwrapped(&args.command, "worker unreachable");
                 }
                 patience = left;
@@ -679,6 +718,9 @@ const STRICT_REFUSED_EXIT: u8 = 75;
 /// Строгий `lease run`: слот, затем команда в своей группе процессов. Сигналы завершения
 /// пересылаются группе команды; код выхода — код команды.
 async fn run_strict(socket: PathBuf, args: RunArgs) -> ExitCode {
+    if let Some(code) = refuse_if_fenced() {
+        return code;
+    }
     let label = args.label.clone().unwrap_or_default();
     let dir = current_dir_name();
     let granted = tokio::select! {
@@ -796,6 +838,9 @@ pub async fn acquire_strict_with(
                 tokio::time::sleep(RETRY_STEP).await;
             }
             Wait::Failed(reason) => {
+                if reason.starts_with("admission_closed") {
+                    return Err(StrictError::Refused(reason));
+                }
                 refusals += 1;
                 if refusals >= STRICT_REFUSALS {
                     return Err(StrictError::Refused(reason));

@@ -22,6 +22,7 @@ pub const GROUP_FILE: &str = "group.json";
 /// перечисляют окружение CLI, поэтому их, как и метку, ставит `prepare_command`.
 pub const LEASE_SOCKET_ENV: &str = "CANTERLOT_LEASE_SOCKET";
 pub const WORKER_BIN_ENV: &str = "CANTERLOT_WORKER_BIN";
+pub const ADMISSION_FENCE_ENV: &str = "CANTERLOT_ADMISSION_FENCE";
 
 /// Приоритет OOM агентских деревьев: ядро убивает их раньше воркера и его хранилища.
 /// Значение наследуют все потомки, поэтому достаточно поставить его сопровождению и
@@ -327,7 +328,7 @@ impl TreeContainment {
             cli: Mutex::new(None),
             prepared: AtomicBool::new(false),
             lease_env: if marker.is_some() {
-                [LEASE_SOCKET_ENV, WORKER_BIN_ENV]
+                [LEASE_SOCKET_ENV, WORKER_BIN_ENV, ADMISSION_FENCE_ENV]
                     .into_iter()
                     .filter_map(|name| Some((name, std::env::var_os(name)?)))
                     .collect()

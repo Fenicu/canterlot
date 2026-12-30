@@ -19,9 +19,11 @@ use canterlot_proto::worker::v1::{
     StartInPlaceJob, command::Kind, record_body::Body,
 };
 use canterlot_worker::{
+    admission::{AdmissionFence, DrainState, FENCE_ENV, FenceIdentity, FenceRelease, FenceState},
     config::JobsConfig,
     containment::LEASE_SOCKET_ENV,
     jobs::{JobError, JobManager, JobSink, JobsRuntime},
+    lease,
     lease::server::{LeaseServer, ServerConfig},
 };
 use tokio::sync::{Notify, watch};
@@ -472,6 +474,7 @@ async fn command_runs_in_the_workdir_with_a_minimal_environment_plus_env() {
                     | "OLDPWD"
                     | "LOGNAME"
                     | "SHELL"
+                    | "CANTERLOT_ADMISSION_FENCE"
             ) || name.starts_with("XDG_"),
             "unexpected variable {name}"
         );
@@ -1221,6 +1224,43 @@ async fn strict_lease_without_a_worker_socket_keeps_waiting_instead_of_running()
     assert!(!marker.exists());
 }
 
+/// Характеризация №11: при недоступном сокете строгая попытка с арендой ждёт и не стартует,
+/// а попытка без аренды в том же менеджере запускается и завершается. Запрет обслуживания
+/// обязан остановить вторую до локального старта, не полагаясь на сокет аренды.
+#[tokio::test(flavor = "multi_thread")]
+async fn lease_free_job_runs_while_a_leased_shim_waits_for_a_missing_worker() {
+    let nowhere = tempfile::tempdir().unwrap();
+    fs::write(nowhere.path().join("file"), "").unwrap();
+    let harness = Harness::with(
+        JobsConfig::default(),
+        Some(nowhere.path().join("file/missing.sock")),
+        WORKER,
+    )
+    .await;
+    let leased = Uuid::now_v7().to_string();
+    let mut start = harness.start_command(&leased, "echo leased");
+    start.lease = JobLease::Build as i32;
+    harness.start(start).await;
+    let shim_log = harness.attempt_dir(&leased).join("shim.log");
+    harness
+        .wait("the leased shim to wait without a socket", || {
+            fs::read_to_string(&shim_log).is_ok_and(|log| log.contains("still waiting"))
+                && harness.sink.kinds(&leased).contains(&"waiting_lease")
+        })
+        .await;
+
+    let free = harness.run("echo free").await;
+    let finished = harness.finished(&free).await;
+    assert_eq!(finished.outcome, JobOutcome::Succeeded as i32);
+    assert_eq!(finished.tail, b"free\n");
+    assert_eq!(harness.sink.kinds(&leased), ["dispatched", "waiting_lease"]);
+    assert!(harness.sink.finished(&leased).is_none());
+
+    harness.cancel(&leased).await;
+    let finished = harness.finished(&leased).await;
+    assert_eq!(finished.outcome, JobOutcome::Canceled as i32);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn sweep_removes_only_the_expired_attempt_directory() {
     let harness = Harness::new().await;
@@ -1396,4 +1436,563 @@ async fn an_orphan_of_the_command_disappears_while_the_job_still_runs() {
     let finished = harness.finished(&id).await;
     assert_eq!(finished.tail, b"gone\n");
     assert_eq!(finished.outcome, JobOutcome::Succeeded as i32);
+}
+
+fn admission_ids() -> (Uuid, Uuid) {
+    (
+        Uuid::parse_str("00000000-0000-7000-8000-000000000201").unwrap(),
+        Uuid::parse_str("00000000-0000-7000-8000-000000000202").unwrap(),
+    )
+}
+
+fn managed_fence(data: &Path) -> AdmissionFence {
+    let (installation, participant) = admission_ids();
+    let fence = AdmissionFence::managed(data, installation, participant);
+    fence.initialize().unwrap();
+    fence
+}
+
+fn command_for(work: &Path, job_id: &str, shell: &str, lease: JobLease) -> Command {
+    Command {
+        command_id: Uuid::now_v7().to_string(),
+        dispatch_attempt: 1,
+        kind: Some(Kind::StartInPlaceJob(StartInPlaceJob {
+            job_id: job_id.into(),
+            attempt: 1,
+            workdir: work.display().to_string(),
+            shell: shell.into(),
+            env: vec![],
+            timeout_seconds: 60,
+            lease: lease as i32,
+        })),
+        ..Default::default()
+    }
+}
+
+fn release_for(fence: &AdmissionFence, identity: FenceIdentity) -> FenceRelease {
+    FenceRelease {
+        identity,
+        process_generation: fence.process_generation(),
+        lease_generation: fence.lease_generation(),
+    }
+}
+
+/// Совместный сценарий №11: занятый слот, ранее выданный shim в очереди аренды, новая
+/// локальная обёртка, новая попытка без аренды, потеря сокета/рестарт и слив прежней
+/// работы после освобождения места; новый запуск не стартует до разрешённого снятия.
+#[tokio::test(flavor = "multi_thread")]
+async fn combined_fence_drains_prior_shim_and_blocks_new_work_across_socket_restart() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let runtime_dir = root.path().join("runtime");
+    let work = root.path().join("work");
+    let home = root.path().join("home");
+    for path in [&data, &runtime_dir, &work, &home] {
+        fs::create_dir(path).unwrap();
+    }
+    let work = work.canonicalize().unwrap();
+    let fence = managed_fence(&data);
+    let (installation, participant) = admission_ids();
+    let identity = FenceIdentity::new(
+        installation,
+        participant,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000203").unwrap(),
+        1,
+    );
+    let mut config = ServerConfig::new(Some(&runtime_dir), &data, 1).with_fence(fence.clone());
+    config.restore_grace = Duration::ZERO;
+    let socket = config.socket.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let server = LeaseServer::start(config.clone(), shutdown);
+    let mut holder = HeldLease::take("gate", &socket, root.path());
+    snapshot_until(&server, "holder gate", |s| s.holders.len() == 1).await;
+
+    let (manager_stop, manager_shutdown) = watch::channel(false);
+    let sink = Arc::new(Recorder::default());
+    let rt = runtime(
+        &data,
+        &work,
+        &home,
+        &JobsConfig::default(),
+        Some(socket.clone()),
+        WORKER,
+    )
+    .with_fence(fence.clone());
+    let manager = JobManager::new(rt, sink.clone(), manager_shutdown);
+    manager.set_enabled(true);
+
+    let issued_id = Uuid::now_v7().to_string();
+    let issued_marker = root.path().join("issued");
+    let issued_command = command_for(
+        &work,
+        &issued_id,
+        &format!("echo issued; touch '{}'", issued_marker.display()),
+        JobLease::Build,
+    );
+    manager.start(&issued_command).await.unwrap();
+    snapshot_until(&server, "issued shim waiting behind holder", |s| {
+        s.holders.len() == 1 && s.waiters.len() == 1
+    })
+    .await;
+    until(manager.progress(), "waiting lease fact", || {
+        sink.kinds(&issued_id).contains(&"waiting_lease")
+    })
+    .await;
+    let issued_dir = data.join("jobs").join(&issued_id).join("1");
+    assert!(
+        issued_dir.join("pid").is_file(),
+        "the shim must record its identity before begin"
+    );
+
+    let begun = fence.begin(&identity).unwrap();
+    assert_eq!(begun.state, FenceState::Closed);
+    assert_eq!(begun.drain, DrainState::Pending);
+    assert!(begun.pending_jobs.iter().any(|attempt| {
+        attempt.job_id.to_string() == issued_id
+            && attempt.attempt == 1
+            && attempt.command_id.to_string() == issued_command.command_id
+    }));
+
+    // Новая локальная обёртка и новая попытка без аренды не стартуют под запретом.
+    let local_marker = root.path().join("new-local");
+    let script = format!("touch '{}'", local_marker.display());
+    let out = Process::new(WORKER)
+        .args(["lease", "run", "--kind", "build", "--", "sh", "-c"])
+        .arg(&script)
+        .env(LEASE_SOCKET_ENV, &socket)
+        .env(FENCE_ENV, fence.path())
+        .env("HOME", &home)
+        .env_remove(lease::HELD_ENV)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(75), "{out:?}");
+    assert!(
+        !local_marker.exists(),
+        "a new local wrapper ran under the fence"
+    );
+
+    let new_free_id = Uuid::now_v7().to_string();
+    let free_marker = root.path().join("new-free");
+    let free_command = command_for(
+        &work,
+        &new_free_id,
+        &format!("touch '{}'", free_marker.display()),
+        JobLease::None,
+    );
+    assert!(matches!(
+        manager.start(&free_command).await,
+        Err(JobError::AdmissionClosed)
+    ));
+    assert!(
+        !free_marker.exists(),
+        "a new lease-free attempt ran under the fence"
+    );
+    assert!(!data.join("jobs").join(&new_free_id).exists());
+
+    // Сокет потерян и поднят заново: прежний запрет и выданный shim живут на диске.
+    server.stop().await;
+    let _ = fs::remove_file(&socket);
+    let (stop2, shutdown2) = watch::channel(false);
+    let restarted = LeaseServer::start(config.clone(), shutdown2);
+    snapshot_until(
+        &restarted,
+        "holder restored and issued shim reconnected",
+        |s| s.holders.len() == 1 && s.waiters.len() == 1,
+    )
+    .await;
+
+    let blocked_after_restart = command_for(
+        &work,
+        &Uuid::now_v7().to_string(),
+        &format!("touch '{}'", local_marker.display()),
+        JobLease::None,
+    );
+    assert!(matches!(
+        manager.start(&blocked_after_restart).await,
+        Err(JobError::AdmissionClosed)
+    ));
+    assert!(!local_marker.exists());
+
+    // Освобождение занятого слота даёт прежнему shim получить аренду и завершиться.
+    holder.release();
+    until(manager.progress(), "issued shim finished", || {
+        sink.finished(&issued_id).is_some()
+    })
+    .await;
+    let finished = sink.finished(&issued_id).unwrap();
+    assert_eq!(finished.outcome, JobOutcome::Succeeded as i32);
+    assert_eq!(finished.tail, b"issued\n");
+    assert!(issued_marker.exists());
+    snapshot_until(&restarted, "lease queue drained", |s| {
+        s.holders.is_empty() && s.waiters.is_empty()
+    })
+    .await;
+
+    let drained = fence.drain().unwrap();
+    assert_eq!(drained.drain, DrainState::Drained, "{drained:?}");
+    assert_eq!(drained.state, FenceState::Closed);
+
+    // Новый запуск всё ещё запрещён до явного снятия; чужое поколение не снимает запрет.
+    let blocked_after_drain = command_for(
+        &work,
+        &Uuid::now_v7().to_string(),
+        &format!("touch '{}'", free_marker.display()),
+        JobLease::None,
+    );
+    assert!(matches!(
+        manager.start(&blocked_after_drain).await,
+        Err(JobError::AdmissionClosed)
+    ));
+    assert!(!free_marker.exists());
+    assert!(
+        fence
+            .release(&FenceRelease {
+                identity: identity.clone(),
+                process_generation: Uuid::now_v7(),
+                lease_generation: drained.lease_generation,
+            })
+            .is_err()
+    );
+    assert_eq!(fence.status().state, FenceState::Closed);
+
+    let released = fence.release(&release_for(&fence, identity)).unwrap();
+    assert_eq!(released.state, FenceState::Open);
+    let after_id = Uuid::now_v7().to_string();
+    let after_command = command_for(
+        &work,
+        &after_id,
+        &format!("touch '{}'", free_marker.display()),
+        JobLease::None,
+    );
+    manager.start(&after_command).await.unwrap();
+    until(manager.progress(), "new job after release", || {
+        sink.finished(&after_id).is_some()
+    })
+    .await;
+    assert_eq!(
+        sink.finished(&after_id).unwrap().outcome,
+        JobOutcome::Succeeded as i32
+    );
+    assert!(free_marker.exists());
+
+    restarted.stop().await;
+    let _ = manager_stop.send(true);
+    let _ = stop.send(true);
+    let _ = stop2.send(true);
+}
+
+/// Ранее выданная ожидающая попытка выполняет настоящий скрипт репозитория и вложенный
+/// Rust-вызов аренды под закрытым запретом после потери сокета и рестарта: это продолжение
+/// прежней работы по доказанному происхождению, а не новая выдача.
+#[tokio::test(flavor = "multi_thread")]
+async fn prior_issued_shim_runs_real_wrapper_and_rust_nested_call_under_closed_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let runtime_dir = root.path().join("runtime");
+    let work = root.path().join("work");
+    let home = root.path().join("home");
+    for path in [&data, &runtime_dir, &work, &home] {
+        fs::create_dir(path).unwrap();
+    }
+    let work = work.canonicalize().unwrap();
+    let fence = managed_fence(&data);
+    let (installation, participant) = admission_ids();
+    let identity = FenceIdentity::new(
+        installation,
+        participant,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000206").unwrap(),
+        1,
+    );
+    let mut config = ServerConfig::new(Some(&runtime_dir), &data, 1).with_fence(fence.clone());
+    config.restore_grace = Duration::ZERO;
+    let socket = config.socket.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let server = LeaseServer::start(config.clone(), shutdown);
+    let mut holder = HeldLease::take("gate", &socket, root.path());
+    snapshot_until(&server, "holder gate", |s| s.holders.len() == 1).await;
+
+    let (manager_stop, manager_shutdown) = watch::channel(false);
+    let sink = Arc::new(Recorder::default());
+    let rt = runtime(
+        &data,
+        &work,
+        &home,
+        &JobsConfig::default(),
+        Some(socket.clone()),
+        WORKER,
+    )
+    .with_fence(fence.clone());
+    let manager = JobManager::new(rt, sink.clone(), manager_shutdown);
+    manager.set_enabled(true);
+
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/lease.sh")
+        .canonicalize()
+        .unwrap();
+    let script_marker = root.path().join("script-marker");
+    let rust_marker = root.path().join("rust-marker");
+    let shell = format!(
+        "set -euo pipefail; source '{}'; lease_self_wrap build nested true; touch '{}'; \"$CANTERLOT_WORKER_BIN\" lease run --kind build -- touch '{}'; echo wrapped",
+        lib.display(),
+        script_marker.display(),
+        rust_marker.display()
+    );
+    let issued_id = Uuid::now_v7().to_string();
+    let mut issued_command = command_for(&work, &issued_id, &shell, JobLease::Build);
+    if let Some(Kind::StartInPlaceJob(start)) = issued_command.kind.as_mut() {
+        start.env.push(JobEnvVar {
+            name: "CANTERLOT_WORKER_BIN".into(),
+            value: WORKER.into(),
+        });
+    }
+    manager.start(&issued_command).await.unwrap();
+    snapshot_until(&server, "issued shim waiting behind holder", |s| {
+        s.holders.len() == 1 && s.waiters.len() == 1
+    })
+    .await;
+    until(manager.progress(), "waiting lease fact", || {
+        sink.kinds(&issued_id).contains(&"waiting_lease")
+    })
+    .await;
+
+    assert_eq!(fence.begin(&identity).unwrap().drain, DrainState::Pending);
+    server.stop().await;
+    let _ = fs::remove_file(&socket);
+    let (stop2, shutdown2) = watch::channel(false);
+    let restarted = LeaseServer::start(config.clone(), shutdown2);
+    snapshot_until(
+        &restarted,
+        "holder restored and issued shim reconnected",
+        |s| s.holders.len() == 1 && s.waiters.len() == 1,
+    )
+    .await;
+
+    holder.release();
+    until(manager.progress(), "issued shim finished", || {
+        sink.finished(&issued_id).is_some()
+    })
+    .await;
+    let finished = sink.finished(&issued_id).unwrap();
+    assert_eq!(
+        finished.outcome,
+        JobOutcome::Succeeded as i32,
+        "{}",
+        String::from_utf8_lossy(&finished.tail)
+    );
+    assert!(
+        script_marker.exists(),
+        "real script wrapper did not continue"
+    );
+    assert!(
+        rust_marker.exists(),
+        "nested Rust lease run did not continue"
+    );
+    assert!(String::from_utf8_lossy(&finished.tail).contains("wrapped"));
+    assert_eq!(
+        fence.drain().unwrap().drain,
+        DrainState::Drained,
+        "prior issued work did not drain under closed fence"
+    );
+    assert_eq!(
+        fence.release(&release_for(&fence, identity)).unwrap().state,
+        FenceState::Open
+    );
+
+    restarted.stop().await;
+    let _ = manager_stop.send(true);
+    let _ = stop.send(true);
+    let _ = stop2.send(true);
+}
+
+/// Потеря настроенного наблюдателя аренды закрывает тишину: новый раунд не может
+/// объявить слив, пока нет положительного наблюдения.
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_fence_does_not_drain_without_configured_lease_observer() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let runtime_dir = root.path().join("runtime");
+    for path in [&data, &runtime_dir] {
+        fs::create_dir(path).unwrap();
+    }
+    let fence = managed_fence(&data);
+    let (installation, participant) = admission_ids();
+    let first = FenceIdentity::new(
+        installation,
+        participant,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000207").unwrap(),
+        1,
+    );
+    let mut config = ServerConfig::new(Some(&runtime_dir), &data, 1).with_fence(fence.clone());
+    config.restore_grace = Duration::ZERO;
+    let socket = config.socket.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let server = LeaseServer::start(config, shutdown);
+    snapshot_until(&server, "lease server ready", |_| true).await;
+    assert_eq!(fence.begin(&first).unwrap().drain, DrainState::Drained);
+    server.stop().await;
+    let _ = fs::remove_file(&socket);
+
+    let lost = fence.drain().unwrap();
+    assert_ne!(lost.drain, DrainState::Drained, "{lost:?}");
+    assert!(fence.release(&release_for(&fence, first)).is_err());
+
+    let second = FenceIdentity::new(
+        installation,
+        participant,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000208").unwrap(),
+        2,
+    );
+    let next = fence.begin(&second).unwrap();
+    assert_ne!(next.drain, DrainState::Drained, "{next:?}");
+    assert!(fence.release(&release_for(&fence, second)).is_err());
+    assert_eq!(managed_fence(&data).status().state, FenceState::Closed);
+    let _ = stop.send(true);
+}
+
+/// Сервер аренды отказывает новой заявке под запретом, даже если клиент не знает путь файла.
+#[tokio::test(flavor = "multi_thread")]
+async fn active_fence_rejects_new_lease_request_at_server() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let runtime_dir = root.path().join("runtime");
+    let home = root.path().join("home");
+    for path in [&data, &runtime_dir, &home] {
+        fs::create_dir(path).unwrap();
+    }
+    let fence = managed_fence(&data);
+    let (installation, participant) = admission_ids();
+    let mut config = ServerConfig::new(Some(&runtime_dir), &data, 1).with_fence(fence.clone());
+    config.restore_grace = Duration::ZERO;
+    let socket = config.socket.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let server = LeaseServer::start(config, shutdown);
+    let mut holder = HeldLease::take("gate", &socket, root.path());
+    snapshot_until(&server, "holder gate", |s| s.holders.len() == 1).await;
+    let identity = FenceIdentity::new(
+        installation,
+        participant,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000204").unwrap(),
+        1,
+    );
+    fence.begin(&identity).unwrap();
+
+    let marker = root.path().join("rejected");
+    let script = format!("touch '{}'", marker.display());
+    let out = Process::new(WORKER)
+        .args(["lease", "run", "--kind", "build", "--", "sh", "-c"])
+        .arg(&script)
+        .env(LEASE_SOCKET_ENV, &socket)
+        .env("HOME", &home)
+        .env_remove(FENCE_ENV)
+        .env_remove(lease::HELD_ENV)
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(75), "{stderr}");
+    assert!(!marker.exists(), "a rejected wrapper started its command");
+    assert!(stderr.contains("admission"), "{stderr}");
+    assert_eq!(server.snapshot().borrow().waiters.len(), 0);
+    holder.release();
+    server.stop().await;
+    let _ = stop.send(true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn restarted_worker_keeps_fence_and_rejects_new_jobs_until_release() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let work = root.path().join("work");
+    let home = root.path().join("home");
+    for path in [&data, &work, &home] {
+        fs::create_dir(path).unwrap();
+    }
+    let work = work.canonicalize().unwrap();
+    let fence = managed_fence(&data);
+    let (installation, participant) = admission_ids();
+    let identity = FenceIdentity::new(
+        installation,
+        participant,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000205").unwrap(),
+        1,
+    );
+    assert_eq!(fence.begin(&identity).unwrap().drain, DrainState::Drained);
+
+    let restarted = managed_fence(&data);
+    let (stop, shutdown) = watch::channel(false);
+    let sink = Arc::new(Recorder::default());
+    let rt = runtime(&data, &work, &home, &JobsConfig::default(), None, WORKER)
+        .with_fence(restarted.clone());
+    let manager = JobManager::new(rt, sink.clone(), shutdown);
+    manager.set_enabled(true);
+    let refused_marker = root.path().join("refused");
+    let refused_id = Uuid::now_v7().to_string();
+    let refused = command_for(
+        &work,
+        &refused_id,
+        &format!("touch '{}'", refused_marker.display()),
+        JobLease::None,
+    );
+    assert!(matches!(
+        manager.start(&refused).await,
+        Err(JobError::AdmissionClosed)
+    ));
+    assert!(!refused_marker.exists());
+    assert!(!data.join("jobs").join(&refused_id).exists());
+    let drained = restarted.drain().unwrap();
+    assert_eq!(drained.drain, DrainState::Drained);
+    restarted
+        .release(&release_for(&restarted, identity))
+        .unwrap();
+
+    let allowed_id = Uuid::now_v7().to_string();
+    let allowed_marker = root.path().join("allowed");
+    manager
+        .start(&command_for(
+            &work,
+            &allowed_id,
+            &format!("touch '{}'", allowed_marker.display()),
+            JobLease::None,
+        ))
+        .await
+        .unwrap();
+    until(manager.progress(), "allowed job finished", || {
+        sink.finished(&allowed_id).is_some()
+    })
+    .await;
+    assert_eq!(
+        sink.finished(&allowed_id).unwrap().outcome,
+        JobOutcome::Succeeded as i32
+    );
+    assert!(allowed_marker.exists());
+    let _ = stop.send(true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn unmanaged_worker_without_fence_file_keeps_starting_jobs() {
+    let harness = Harness::new().await;
+    let id = harness.run("echo free").await;
+    let finished = harness.finished(&id).await;
+    assert_eq!(finished.outcome, JobOutcome::Succeeded as i32);
+    assert_eq!(finished.tail, b"free\n");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn admission_fence_variable_cannot_be_smuggled_through_env() {
+    let harness = Harness::new().await;
+    let id = Uuid::now_v7().to_string();
+    let mut start = harness.start_command(&id, "true");
+    start.env = vec![JobEnvVar {
+        name: "CANTERLOT_ADMISSION_FENCE".into(),
+        value: "/tmp/forged".into(),
+    }];
+    let refused = harness
+        .manager
+        .start(&Harness::envelope(Kind::StartInPlaceJob(start)))
+        .await;
+    assert!(matches!(refused, Err(JobError::Invalid)));
+    assert!(!harness.data.path().join("jobs").join(&id).exists());
 }

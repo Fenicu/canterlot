@@ -269,6 +269,14 @@ enum LeaseCommand {
         #[arg(long)]
         signal: i32,
     },
+    /// Внутренняя проверка/регистрация локального запрета для обёрток.
+    #[command(hide = true)]
+    Admission {
+        #[arg(long)]
+        register_fallback: bool,
+        #[arg(long)]
+        pid: Option<u32>,
+    },
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -571,6 +579,27 @@ async fn lease() -> Option<ExitCode> {
         }
         LeaseCommand::Status { json } => client::status(json).await,
         LeaseCommand::Raise { signal } => client::raise(signal),
+        LeaseCommand::Admission {
+            register_fallback,
+            pid,
+        } => {
+            let result = if register_fallback {
+                canterlot_worker::admission::cli_admission_register_fallback(pid)
+                    .map(|()| "registered")
+            } else {
+                canterlot_worker::admission::cli_admission_status()
+            };
+            match result {
+                Ok(line) => {
+                    println!("{line}");
+                    ExitCode::SUCCESS
+                }
+                Err(reason) => {
+                    eprintln!("admission: {reason}");
+                    ExitCode::from(75)
+                }
+            }
+        }
     })
 }
 

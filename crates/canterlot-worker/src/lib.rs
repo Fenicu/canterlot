@@ -4,6 +4,7 @@
 compile_error!("fault-injection must not be built in release");
 
 pub mod adapter;
+pub mod admission;
 pub mod attachments;
 pub mod carrier;
 pub mod cli_install;

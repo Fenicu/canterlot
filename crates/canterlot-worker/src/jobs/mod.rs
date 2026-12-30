@@ -80,6 +80,8 @@ pub enum JobError {
     Io,
     #[error("job fact sink failed")]
     Sink,
+    #[error("admission is closed for maintenance")]
+    AdmissionClosed,
 }
 
 impl From<io::Error> for JobError {
@@ -107,6 +109,8 @@ pub struct JobsRuntime {
     /// Исполняемый файл воркера: он же оболочка попытки.
     pub shim_exe: PathBuf,
     pub lease_socket: Option<PathBuf>,
+    /// Локальный запрет допуска: общий с арендой и управляющей сессией воркера.
+    pub fence: crate::admission::AdmissionFence,
     /// Окружение воркера, из которого берутся `PATH`, `HOME`, `USER`, `LANG`, `TERM`, `XDG_*`.
     pub env: Vec<(String, String)>,
     /// Прокси из `[jobs] env_file`, прочитанные один раз при старте воркера: только они
@@ -142,12 +146,14 @@ impl JobsRuntime {
             },
             None => Vec::new(),
         };
+        let fence = crate::admission::AdmissionFence::unmanaged(&data_dir);
         Self {
             data_dir,
             allowed_roots,
             config,
             shim_exe,
             lease_socket,
+            fence,
             env: std::env::vars().collect(),
             env_file_vars,
             poll_interval: Duration::from_millis(250),
@@ -155,6 +161,11 @@ impl JobsRuntime {
             chunk_interval: Duration::from_secs(1),
             process_table: crate::containment::process_table,
         }
+    }
+
+    pub fn with_fence(mut self, fence: crate::admission::AdmissionFence) -> Self {
+        self.fence = fence;
+        self
     }
 
     /// Минимальное окружение команды: только названное воркером, без остального его окружения,
@@ -173,6 +184,13 @@ impl JobsRuntime {
             env.push(("PATH".into(), "/usr/local/bin:/usr/bin:/bin".into()));
         }
         env.extend(self.env_file_vars.iter().cloned());
+        env.retain(|(name, _)| name != crate::admission::FENCE_ENV);
+        if let Some(path) = self.fence.env_path() {
+            env.push((
+                crate::admission::FENCE_ENV.into(),
+                path.display().to_string(),
+            ));
+        }
         env
     }
 }
@@ -268,14 +286,38 @@ impl JobManager {
             return Err(JobError::Invalid);
         };
         let spec = self.spec_for(command, start)?;
+        let issued = crate::admission::issued_from_spec(&spec);
         let dir = attempt_dir(&self.rt.data_dir, &spec.job_id, spec.attempt);
         let claim_dir = dir.clone();
-        let claimed = tokio::task::spawn_blocking(move || -> io::Result<bool> {
-            fs::create_dir_all(claim_dir.parent().expect("attempt has a job directory"))?;
-            match fs::create_dir(&claim_dir) {
-                Ok(()) => Ok(true),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
-                Err(error) => Err(error),
+        let spec_for_claim = spec.clone();
+        let fence = self.rt.fence.clone();
+        let claimed = tokio::task::spawn_blocking(move || -> Result<bool, JobError> {
+            let guard = match fence.lock_admission() {
+                Ok(guard) => guard,
+                Err(_) => return Err(JobError::AdmissionClosed),
+            };
+            match guard.job_start(issued.as_ref()) {
+                Ok(crate::admission::JobAdmission::Open) => {
+                    fs::create_dir_all(claim_dir.parent().expect("attempt has a job directory"))
+                        .map_err(|_| JobError::Io)?;
+                    match fs::create_dir(&claim_dir) {
+                        Ok(()) => {
+                            write_json(&claim_dir.join(state::SPEC), &spec_for_claim)?;
+                            Ok(true)
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+                        Err(_) => Err(JobError::Io),
+                    }
+                }
+                Ok(crate::admission::JobAdmission::Prior) => {
+                    let current = read_json::<Spec>(&claim_dir.join(state::SPEC));
+                    if claimed_matches(current.as_ref(), issued.as_ref()) && claim_dir.is_dir() {
+                        Ok(false)
+                    } else {
+                        Err(JobError::AdmissionClosed)
+                    }
+                }
+                Err(_) => Err(JobError::AdmissionClosed),
             }
         })
         .await
@@ -289,7 +331,6 @@ impl JobManager {
             self.attach(spec.job_id, spec.attempt, false);
             return Ok(());
         }
-        write_json(&dir.join(state::SPEC), &spec)?;
         // Команда погашается вместе с фактом «принято»: дальше за попыткой следят файлы.
         self.sink
             .facts(vec![dispatched_fact(&spec)], terminal)
@@ -523,6 +564,18 @@ impl JobManager {
     }
 }
 
+fn claimed_matches(
+    current: Option<&Spec>,
+    issued: Option<&crate::admission::IssuedAttempt>,
+) -> bool {
+    match (current, issued) {
+        (Some(spec), Some(issued)) => {
+            crate::admission::issued_from_spec(spec).as_ref() == Some(issued)
+        }
+        _ => false,
+    }
+}
+
 fn valid_env_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars
@@ -530,6 +583,7 @@ fn valid_env_name(name: &str) -> bool {
         .is_some_and(|first| first.is_ascii_alphabetic() || first == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !name.starts_with("CANTERLOT_LEASE_")
+        && !name.starts_with("CANTERLOT_ADMISSION_")
         && name != "CANTERLOT_NO_LEASE"
 }
 

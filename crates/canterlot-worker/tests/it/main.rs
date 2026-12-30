@@ -60,6 +60,7 @@ mod trace;
 
 #[cfg(feature = "synthetic-adapter")]
 mod adapter;
+mod admission;
 mod attachments;
 mod canterlot_mcp_presets;
 mod canterlot_mcp_sessions;
