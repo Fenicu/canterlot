@@ -3367,7 +3367,7 @@ async fn fenced_carrier_demand_does_not_open_window_or_block_other_machine() -> 
         .pricing()
         .await
         .map_err(|error| error.to_string())?;
-    let (config, registry) = (rig.config.clone(), rig.registry.clone());
+    let config = rig.config.clone();
     let replacement = canterlot_hub::db::in_tx(&rig.pool, move |tx| {
         Box::pin(async move {
             windows::create_detailed_in_tx(
@@ -3508,9 +3508,13 @@ async fn auto_creation_takes_machine_admission_before_budget_lock() -> TestResul
     );
     probe.rollback().await?;
     blocker.commit().await?;
-    tokio::time::timeout(Duration::from_secs(10), create)
+    let outcome = tokio::time::timeout(Duration::from_secs(10), create)
         .await
         .unwrap()
         .unwrap();
+    assert!(
+        matches!(outcome, Err(CreateRefusal::AutoConditionsChanged)),
+        "no waiting demand must refuse with AutoConditionsChanged: {outcome:?}"
+    );
     Ok(())
 }

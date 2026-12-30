@@ -630,15 +630,35 @@ async fn begin_captures_exact_pending_and_claimed_start_commands() {
     assert!(!second.resolved);
 
     // После begin новая выдача того же ожидающего старта не захватывается.
+    let attempts_before = maintenance::inspect(&fx.pool)
+        .await
+        .unwrap()
+        .unwrap()
+        .attempts;
+    let claimed_before: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+            .bind(claimed.id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert!(claimed_before.is_some());
     assert!(
         outbox::claim_for_send(&fx.pool, &pending)
             .await
             .unwrap()
             .is_none()
     );
+    let pending_claimed: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+            .bind(pending.id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert!(pending_claimed.is_none());
     let pending_row = command_for_job(&fx, fx.b, pending_job).await;
-    assert!(pending_row.dispatch_claimed_at.is_none());
+    assert_eq!(pending_row.id, pending.id);
     assert_eq!(pending_row.dispatch_attempt, 1);
+    assert_eq!(pending_row.delivery_state, "pending");
     assert!(
         outbox::claim_for_send(&fx.pool, &claimed)
             .await
@@ -646,8 +666,19 @@ async fn begin_captures_exact_pending_and_claimed_start_commands() {
             .is_none(),
         "claimed but unconfirmed start is not blindly replayed under the fence"
     );
-    let claimed_row = command_for_job(&fx, fx.b, claimed_job).await;
-    assert!(claimed_row.dispatch_claimed_at.is_some());
+    let claimed_after: Option<chrono::DateTime<Utc>> =
+        sqlx::query_scalar("select dispatch_claimed_at from commands where id=$1")
+            .bind(claimed.id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(claimed_after, claimed_before);
+    let attempts_after = maintenance::inspect(&fx.pool)
+        .await
+        .unwrap()
+        .unwrap()
+        .attempts;
+    assert_eq!(attempts_after, attempts_before);
 }
 
 #[tokio::test]
@@ -1244,21 +1275,27 @@ async fn begin_waits_for_inflight_dispatch_and_captures_its_command() {
     assert_eq!(fx.state(race).await, "queued");
     set_max_running(&fx, fx.b, 2).await;
 
-    sqlx::raw_sql(&format!(
-        "create function block_dispatch_job() returns trigger language plpgsql as $$
+    sqlx::raw_sql(
+        "create table test_dispatch_gate(job_id uuid primary key);
+         create function block_dispatch_job() returns trigger language plpgsql as $$
          begin
-           if new.id = '{}'::uuid and new.state = 'dispatched' then
+           if new.state = 'dispatched'
+              and exists(select 1 from test_dispatch_gate where job_id = new.id) then
              perform pg_advisory_xact_lock(991250);
            end if;
            return new;
          end $$;
          create trigger block_dispatch_job before update on jobs
            for each row execute function block_dispatch_job();",
-        race
-    ))
+    )
     .execute(&fx.pool)
     .await
     .unwrap();
+    sqlx::query("insert into test_dispatch_gate(job_id) values($1)")
+        .bind(race)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
     let mut blocker = fx.pool.begin().await.unwrap();
     sqlx::query("select pg_advisory_xact_lock(991250)")
         .execute(&mut *blocker)
