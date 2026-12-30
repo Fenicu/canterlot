@@ -192,22 +192,22 @@ pub enum MaintenanceError {
 
 #[derive(Clone, Debug, FromRow)]
 pub(crate) struct FenceRow {
-    pub(crate) installation_id: Uuid,
-    pub(crate) round: i64,
-    pub(crate) operation_id: Uuid,
-    pub(crate) coordinator_id: Uuid,
-    pub(crate) coordinator_generation: Uuid,
+    installation_id: Uuid,
+    round: i64,
+    operation_id: Uuid,
+    coordinator_id: Uuid,
+    coordinator_generation: Uuid,
     pub(crate) restore_generation: Uuid,
     pub(crate) carrier_id: Uuid,
     pub(crate) scope_digest: Vec<u8>,
     pub(crate) state: String,
     pub(crate) handoff: String,
-    pub(crate) reason: String,
-    pub(crate) abort_reason: Option<String>,
-    pub(crate) created_at: DateTime<Utc>,
-    pub(crate) updated_at: DateTime<Utc>,
-    pub(crate) aborted_at: Option<DateTime<Utc>>,
-    pub(crate) handoff_unknown_at: Option<DateTime<Utc>>,
+    reason: String,
+    abort_reason: Option<String>,
+    created_at: DateTime<Utc>,
+    updated_at: DateTime<Utc>,
+    aborted_at: Option<DateTime<Utc>>,
+    handoff_unknown_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, FromRow)]

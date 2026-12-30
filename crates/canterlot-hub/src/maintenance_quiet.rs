@@ -600,7 +600,7 @@ async fn validate_expectations_in_tx(
                 continue;
             }
             if let Some(blocker) = journal_boundary(
-                &mut *conn,
+                conn,
                 expectation.machine_id,
                 expectation.journal_id,
                 reply.cj_last_seq,
