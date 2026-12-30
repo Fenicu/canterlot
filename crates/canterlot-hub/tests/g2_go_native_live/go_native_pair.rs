@@ -1253,13 +1253,16 @@ fn action_private_markers(f: &Fixture, pair: &Value, approval_request: Uuid) -> 
 async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down) = active_fixture(pool).await;
-    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let (conversation_a, execution_a, generation_a) =
+        reader(&f, f.scope().owner, "ask", None).await;
+    let (conversation_b, execution_b, generation_b) =
+        reader(&f, f.scope().owner, "ask", None).await;
+    let before_scope = scope_snapshot(&f).await;
     let pwa = pwa_client(&f);
-    approve_main_pair(&f, conversation, execution, generation).await;
+    approve_main_pair(&f, conversation_a, execution_a, generation_a).await;
     let pair = pwa_pair(&pwa, MAIN.0).await;
     let facts = approval_facts(&f, MAIN.0).await;
     let markers = action_private_markers(&f, &pair, facts.request_id);
-    let before_scope = scope_snapshot(&f).await;
     let mut delegation_revision = 0;
     let mut auto_revision = 0;
     let steps: [(&str, bool, bool, bool, i64, i64); 8] = [
@@ -1276,6 +1279,12 @@ async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
     for (index, (action, delegates, owner_auto, delegate_auto, next_delegation, next_auto)) in
         steps.into_iter().enumerate()
     {
+        let actor = if index < 4 { "a" } else { "b" };
+        let (conversation, execution, generation) = if index < 4 {
+            (conversation_a, execution_a, generation_a)
+        } else {
+            (conversation_b, execution_b, generation_b)
+        };
         let read = go_action_read_ok(&f, execution, generation, action).await;
         assert_no_markers(&read.to_string(), &markers);
         assert_eq!(read["setting"], "go_native_pair");
@@ -1324,7 +1333,7 @@ async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
                 .is_some_and(|proof| !proof.is_empty())
         );
 
-        let key = format!("action-step-{index}-{action}");
+        let key = format!("action-{actor}-{index}-{conversation}-{action}");
         let args = go_action_args(&f, action, &read, &key);
         let response = go_action_propose(&f, execution, generation, &args).await;
         assert_eq!(response.error_code, "", "{}", response.error_message);
@@ -1366,20 +1375,18 @@ async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
         );
         assert_eq!(payload["after"]["affected"], read["value"]["affected"]);
         assert_eq!(payload["after"]["paid_readiness"], "not_established");
-        if index == 0 {
-            let event_payload: Value = sqlx::query_scalar(
-                "select payload from events
-                  where kind='request_opened' and conversation_id=$1
-                    and payload->>'request_id'=$2
-                  order by scope_seq desc limit 1",
-            )
-            .bind(conversation)
-            .bind(request.to_string())
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-            assert_no_markers(&event_payload.to_string(), &markers);
-        }
+        let event_payload: Value = sqlx::query_scalar(
+            "select payload from events
+              where kind='request_opened' and conversation_id=$1
+                and payload->>'request_id'=$2
+              order by scope_seq desc limit 1",
+        )
+        .bind(conversation)
+        .bind(request.to_string())
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_no_markers(&event_payload.to_string(), &markers);
         assert_eq!(decide(&f, conversation, request, "allow").await, 200);
         assert_eq!(request_state(&f, request).await, "decision_saved");
         assert_eq!(active_approvals(&f, MAIN.0).await, 1);
@@ -1423,6 +1430,37 @@ async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
             assert_eq!(noop.error_code, "invalid_arguments");
             assert!(noop.error_message.contains("go_native_pair_action_noop"));
         }
+        if index == 3 {
+            let rate_read = go_action_read_ok(&f, execution_a, generation_a, "grant").await;
+            let rate_args = go_action_args(&f, "grant", &rate_read, "action-rate-limited-a");
+            let refused = go_action_propose(&f, execution_a, generation_a, &rate_args).await;
+            assert_eq!(
+                refused.error_code, "rate_limited",
+                "{}",
+                refused.error_message
+            );
+            assert!(
+                refused
+                    .error_message
+                    .contains("5 settings proposals in the last hour"),
+                "{}",
+                refused.error_message
+            );
+            let a_requests: i64 =
+                sqlx::query_scalar("select count(*) from requests where conversation_id=$1")
+                    .bind(conversation_a)
+                    .fetch_one(&f.pool)
+                    .await
+                    .unwrap();
+            assert_eq!(a_requests, 5);
+            let unchanged = approval_facts(&f, MAIN.0).await;
+            assert_eq!(unchanged.delegation, None);
+            assert!(unchanged.owner_auto.is_some());
+            assert!(unchanged.delegate_auto.is_some());
+            assert_eq!(unchanged.delegation_revision, 2);
+            assert_eq!(unchanged.auto_revision, 2);
+            assert_eq!(active_approvals(&f, MAIN.0).await, 1);
+        }
     }
     let final_pair = pwa_pair(&pwa, MAIN.0).await;
     assert_eq!(final_pair["approved"], true);
@@ -1439,20 +1477,33 @@ async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
     ));
     assert_eq!(active_approvals(&f, MAIN.0).await, 1);
     for action in ["revoke", "revoke_owner_auto", "revoke_delegate_auto"] {
-        let noop = go_action_read_response(&f, execution, generation, action).await;
+        let noop = go_action_read_response(&f, execution_b, generation_b, action).await;
         assert_eq!(noop.error_code, "invalid_arguments");
         assert!(noop.error_message.contains("go_native_pair_action_noop"));
     }
     let confirm_read = call_tool(
         &f,
-        execution,
-        generation,
+        execution_b,
+        generation_b,
         "settings.read",
         &json!({"setting": "go_native_pair", "go_pair": main_selector(&f)}),
     )
     .await;
     assert_eq!(confirm_read.error_code, "invalid_arguments");
     assert!(confirm_read.error_message.contains("not_confirmable"));
+    let a_requests: i64 =
+        sqlx::query_scalar("select count(*) from requests where conversation_id=$1")
+            .bind(conversation_a)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    let b_requests: i64 =
+        sqlx::query_scalar("select count(*) from requests where conversation_id=$1")
+            .bind(conversation_b)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!((a_requests, b_requests), (5, 4));
     let total_requests: i64 = sqlx::query_scalar("select count(*) from requests")
         .fetch_one(&f.pool)
         .await
