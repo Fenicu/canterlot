@@ -517,34 +517,6 @@ pub async fn lock_tasks_owned_board(
     Ok(())
 }
 
-pub async fn lock_tasks_for_apply(
-    conn: &mut PgConnection,
-    owner_id: Uuid,
-    expected: &BTreeMap<Uuid, i64>,
-) -> Result<(), ToolError> {
-    if expected.is_empty() {
-        return Ok(());
-    }
-    let ids: Vec<Uuid> = expected.keys().copied().collect();
-    let rows: Vec<(Uuid, i64)> = sqlx::query_as(
-        "select id,revision from plan_tasks where owner_id=$1
-           and id=any($2) and archived_at is null and state in ('waiting','in_progress','in_review','blocked')
-         order by number for update",
-    )
-    .bind(owner_id)
-    .bind(ids)
-    .fetch_all(&mut *conn)
-    .await?;
-    if rows.len() != expected.len()
-        || rows
-            .iter()
-            .any(|(id, revision)| expected.get(id) != Some(revision))
-    {
-        return Err(conflict("Expected current open tasks"));
-    }
-    Ok(())
-}
-
 pub async fn ensure_origins(
     conn: &mut PgConnection,
     caller: &Caller,
