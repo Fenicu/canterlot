@@ -157,3 +157,77 @@ pub fn sanitize(fact: &mut AdapterDiagnostic) {
     fact.field_names.dedup();
     fact.field_names.truncate(32);
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn check(kind: &str, code: &str, expected: &str) {
+        let mut fact = AdapterDiagnostic {
+            kind: kind.into(),
+            event_type: code.into(),
+            field_names: vec!["type".into(), "fixture_private_key".into(), "type".into()],
+            ..Default::default()
+        };
+        // Запись SJ, повторная отправка и приём хабом не меняют известную причину.
+        for _ in 0..3 {
+            sanitize(&mut fact);
+            assert_eq!(fact.kind, kind);
+            assert_eq!(fact.event_type, expected, "{kind}: {code}");
+            assert_eq!(fact.field_names, ["type"]);
+        }
+    }
+
+    #[test]
+    fn refusal_codes_survive_repeated_sanitization() {
+        for code in [
+            "request_outside_turn",
+            "record_too_large",
+            "request_too_large",
+        ] {
+            check("unknown_optional_event", code, code);
+        }
+    }
+
+    #[test]
+    fn startup_codes_survive_repeated_sanitization() {
+        for code in [
+            "unknown_profile",
+            "mcp_isolation_unsupported",
+            "instructions_missing",
+            "invalid_instructions",
+            "fork_failed",
+            "adapter_error",
+            "adapter_start_timeout",
+            "go_profile_binding_invalid",
+            "local_native_config_mismatch",
+            "cli_not_found",
+            "cli_spawn_failed",
+            "thread_start_failed",
+            "server_not_ready",
+            "pi_not_ready",
+        ] {
+            check("start_failed", code, code);
+        }
+    }
+
+    #[test]
+    fn neighboring_labels_and_external_frame_names_are_not_internal_reasons() {
+        for code in [
+            "request_too_large_extra",
+            "adapter_error",
+            "fork_failed",
+            "fixture_frame",
+        ] {
+            check("unknown_optional_event", code, "unknown_reason");
+        }
+        for code in [
+            "adapter_error_private",
+            "instructions_missing_extra",
+            "fixture text",
+            "",
+        ] {
+            check("start_failed", code, "unknown_reason");
+        }
+    }
+}
