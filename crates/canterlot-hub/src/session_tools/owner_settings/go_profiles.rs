@@ -1,0 +1,841 @@
+//! Безопасная проекция чтения `go_profiles` для `settings.read`: видимые
+//! владельцу аккаунты, источники, потребители, окна, сохранённые права и
+//! сохранённые нативные разрешения. Только чтение в снимке вызывающего.
+
+use std::time::Duration as StdDuration;
+
+use canterlot_proto::limits::valid_account;
+use chrono::SecondsFormat;
+use serde_json::Map;
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use super::*;
+use crate::{
+    go_native_approval::owner::StoredNativeProfile,
+    go_sources::{
+        self, GoAccountBlockerView, GoAccountEvidenceView, GoAccountView, GoAccountWindowsView,
+        GoPairLifecycleMode, GoPollFailureView, GoSourcesError, GoWindowStatusView, GoWindowView,
+    },
+};
+
+const TITLE: &str = "Профили и выбор Go";
+const DESCRIPTION: &str = "Обзор аккаунтов, профилей, источников, лимитов и сохранённых прав OpenCode Go без записи и запуска";
+const NOTICE: &str = "Read-only projection. Saved permissions are not live grants; native live readiness is unknown where release gates are unavailable. Nothing is changed or launched.";
+const MAX_MACHINE_NAME_CHARS: usize = 80;
+const MAX_BLOCKER_CODES: usize = 16;
+
+fn wire_time(at: DateTime<Utc>) -> String {
+    at.to_rfc3339_opts(SecondsFormat::Millis, true)
+}
+
+fn parse_time(text: &str) -> Option<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(text)
+        .ok()
+        .map(|at| at.with_timezone(&Utc))
+}
+
+fn native_live() -> Value {
+    json!({"known": false, "reason": "release_gate_unavailable"})
+}
+
+fn safe_name(value: &str) -> Option<String> {
+    if !value.is_empty()
+        && value.chars().count() <= MAX_MACHINE_NAME_CHARS
+        && !value.chars().any(char::is_control)
+        && crate::memory::secrets::scan(value).is_none()
+    {
+        Some(value.to_owned())
+    } else {
+        None
+    }
+}
+
+fn safe_label(value: &str, max_chars: usize) -> Option<String> {
+    if !value.is_empty()
+        && value.chars().count() <= max_chars
+        && !value
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace())
+        && crate::memory::secrets::scan(value).is_none()
+    {
+        Some(value.to_owned())
+    } else {
+        None
+    }
+}
+
+fn source_state(value: &str) -> &'static str {
+    match value {
+        "ready" => "ready",
+        "missing" => "missing",
+        "changed" => "changed",
+        "linked" => "linked",
+        "overpermissive" => "overpermissive",
+        "invalid" => "invalid",
+        _ => "unknown",
+    }
+}
+
+fn catalog_state(value: &str) -> &'static str {
+    match value {
+        "ready" => "ready",
+        "missing" => "missing",
+        "stale" => "stale",
+        "uncertain" => "uncertain",
+        "unsupported" => "unsupported",
+        _ => "unknown",
+    }
+}
+
+fn native_state(value: &str) -> &'static str {
+    match value {
+        "ready" => "ready",
+        "uncertain" => "uncertain",
+        "invalid" => "invalid",
+        _ => "unknown",
+    }
+}
+
+fn origin_name(value: Option<&str>) -> Option<&'static str> {
+    match value {
+        Some("converted") => Some("converted"),
+        Some("fresh") => Some("fresh"),
+        _ => None,
+    }
+}
+
+fn status_name(status: go_sources::GoAccountStatus) -> &'static str {
+    match status {
+        go_sources::GoAccountStatus::Ready => "ready",
+        go_sources::GoAccountStatus::Conflicted => "conflicted",
+        go_sources::GoAccountStatus::Missing => "missing",
+        go_sources::GoAccountStatus::Stale => "stale",
+    }
+}
+
+fn evidence_name(evidence: GoAccountEvidenceView) -> &'static str {
+    match evidence {
+        GoAccountEvidenceView::None => "none",
+        GoAccountEvidenceView::Trial => "trial",
+        GoAccountEvidenceView::Published => "published",
+    }
+}
+
+fn failure_name(failure: Option<&GoPollFailureView>) -> Option<&'static str> {
+    Some(match failure? {
+        GoPollFailureView::NoKey => "no_key",
+        GoPollFailureView::Unauthorized => "unauthorized",
+        GoPollFailureView::AccessNotConfirmed => "access_not_confirmed",
+        GoPollFailureView::RateLimited => "rate_limited",
+        GoPollFailureView::Unavailable => "unavailable",
+        GoPollFailureView::InvalidResponse => "invalid_response",
+        GoPollFailureView::BindingConflict => "binding_conflict",
+    })
+}
+
+fn blocker_code(code: &str) -> String {
+    if !code.is_empty()
+        && code.len() <= 64
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_')
+    {
+        code.to_owned()
+    } else {
+        "other".to_owned()
+    }
+}
+
+fn next_steps(blockers: &[GoAccountBlockerView], evidence: &str) -> Vec<String> {
+    let mut steps = std::collections::BTreeSet::new();
+    if evidence == "trial" {
+        steps.insert("register_named_pair");
+    }
+    for blocker in blockers {
+        let step = match blocker.code.as_str() {
+            "pair_not_named" => "register_named_pair",
+            "snapshot_missing" | "snapshot_stale" => "wait_for_fresh_measurement",
+            "source_missing" | "source_not_ready" | "source_conflict" | "source_mismatch" => {
+                "fix_source_declaration"
+            }
+            "catalog_missing" | "catalog_stale" => "wait_for_ready_catalog",
+            "polling_machine_conflict"
+            | "polling_machine_missing"
+            | "legacy_scope_conflict"
+            | "legacy_source_conflict" => "check_pair_lifecycle",
+            _ => continue,
+        };
+        steps.insert(step);
+    }
+    steps.into_iter().map(str::to_owned).collect()
+}
+
+fn window_view(window: &GoWindowView, now: DateTime<Utc>, stale_after: StdDuration) -> Value {
+    let observed = parse_time(&window.observed_at);
+    let resets = window.resets_at.as_deref().and_then(parse_time);
+    let historical = observed
+        .is_none_or(|at| go_sources::subscription_readings::reading_is_stale(at, now, stale_after))
+        || resets.is_none_or(|at| at <= now);
+    json!({
+        "used_permille": window.used_permille,
+        "resets_at": window.resets_at,
+        "observed_at": window.observed_at,
+        "status": match window.status {
+            Some(GoWindowStatusView::Ok) => Some("ok"),
+            Some(GoWindowStatusView::RateLimited) => Some("rate_limited"),
+            None => None,
+        },
+        "historical": historical,
+    })
+}
+
+fn windows_view(
+    windows: Option<&GoAccountWindowsView>,
+    now: DateTime<Utc>,
+    limits: &LimitsConfig,
+) -> Value {
+    match windows {
+        Some(windows) => json!({
+            "five_hour": windows.five_hour.as_ref().map(|window| window_view(window, now, limits.stale_after)),
+            "weekly": windows.weekly.as_ref().map(|window| window_view(window, now, limits.stale_after)),
+            "monthly": windows.monthly.as_ref().map(|window| window_view(window, now, limits.stale_after)),
+        }),
+        None => Value::Null,
+    }
+}
+
+fn profile_for(
+    native: &[StoredNativeProfile],
+    account: &str,
+    machine_id: Uuid,
+    source_profile_id: Uuid,
+    harness: Option<&str>,
+) -> Option<String> {
+    let mut matches = native.iter().filter(|profile| {
+        profile.usage_source.as_str() == account
+            && profile.machine_id == machine_id
+            && profile.source_profile_id == source_profile_id
+            && harness.is_none_or(|harness| profile.harness.as_str() == harness)
+    });
+    let first = matches.next()?;
+    if matches.all(|profile| profile.profile == first.profile) {
+        Some(first.profile.clone())
+    } else {
+        None
+    }
+}
+
+fn project_account(
+    account: &GoAccountView,
+    native: &[StoredNativeProfile],
+    now: DateTime<Utc>,
+    limits: &LimitsConfig,
+) -> Value {
+    let evidence = evidence_name(account.evidence);
+    let windows = windows_view(account.windows.as_ref(), now, limits);
+    let snapshot_failed = account
+        .blockers
+        .iter()
+        .any(|blocker| matches!(blocker.code.as_str(), "snapshot_missing" | "snapshot_stale"));
+    let fresh = account.windows.is_some() && !snapshot_failed;
+
+    let sources: Vec<Value> = account
+        .sources
+        .iter()
+        .map(|source| {
+            json!({
+                "machine_id": source.machine_id,
+                "machine_name": safe_name(&source.machine_name),
+                "profile": profile_for(
+                    native,
+                    &account.account,
+                    source.machine_id,
+                    source.profile_id,
+                    None,
+                ),
+                "source_state": source_state(&source.source_state),
+                "account_revision": source.account_revision,
+            })
+        })
+        .collect();
+
+    let consumers: Vec<Value> = account
+        .consumers
+        .iter()
+        .map(|consumer| {
+            json!({
+                "machine_id": consumer.machine_id,
+                "machine_name": safe_name(&consumer.machine_name),
+                "harness": safe_label(&consumer.harness, 40).unwrap_or_else(|| "unknown".to_owned()),
+                "profile": profile_for(
+                    native,
+                    &account.account,
+                    consumer.machine_id,
+                    consumer.profile_id,
+                    Some(&consumer.harness),
+                ),
+                "catalog_state": catalog_state(&consumer.catalog_state),
+                "catalog_generation": consumer.catalog_generation,
+                "account_revision": consumer.account_revision,
+                "models_count": consumer.models.len(),
+            })
+        })
+        .collect();
+
+    let profiles: Vec<Value> = native
+        .iter()
+        .filter(|profile| profile.usage_source == account.account)
+        .map(|profile| {
+            json!({
+                "profile": profile.profile,
+                "machine_id": profile.machine_id,
+                "machine_name": safe_name(&profile.machine_name),
+                "harness": safe_label(&profile.harness, 40).unwrap_or_else(|| "unknown".to_owned()),
+                "usage_source": profile.usage_source,
+                "state": native_state(&profile.state),
+                "generation": profile.generation,
+                "account_revision": profile.account_revision,
+                "native_grants": {
+                    "approved": profile.approved,
+                    "delegates_allowed": profile.delegates_allowed,
+                    "owner_auto_allowed": profile.owner_auto_allowed,
+                    "delegate_auto_allowed": profile.delegate_auto_allowed,
+                    "delegation_revision": profile.delegation_revision,
+                    "auto_revision": profile.auto_revision,
+                    "live": native_live(),
+                },
+            })
+        })
+        .collect();
+
+    let legacy_scopes: Vec<Value> = account
+        .legacy_scopes
+        .iter()
+        .map(|scope| {
+            json!({
+                "machine_id": scope.machine_id,
+                "machine_name": scope.machine_name.as_deref().and_then(safe_name),
+                "harness": safe_label(&scope.harness, 40).unwrap_or_else(|| "unknown".to_owned()),
+            })
+        })
+        .collect();
+
+    let blockers: Vec<Value> = account
+        .blockers
+        .iter()
+        .map(|blocker| {
+            let mut out = Map::new();
+            out.insert("code".to_owned(), json!(blocker_code(&blocker.code)));
+            if let Some(machine_id) = blocker.machine_id {
+                out.insert("machine_id".to_owned(), json!(machine_id));
+            }
+            if let Some(harness) = blocker.harness.as_deref().and_then(|h| safe_label(h, 40)) {
+                out.insert("harness".to_owned(), json!(harness));
+            }
+            Value::Object(out)
+        })
+        .collect();
+
+    let totals = json!({
+        "sources": sources.len(),
+        "consumers": consumers.len(),
+        "profiles": profiles.len(),
+        "legacy_scopes": legacy_scopes.len(),
+        "blockers": blockers.len(),
+    });
+
+    let poll = &account.poll;
+    json!({
+        "account": account.account,
+        "status": status_name(account.status),
+        "evidence": evidence,
+        "measurement": {
+            "fresh": fresh,
+            "observed_at": poll.started_at,
+            "age_seconds": poll.age_seconds,
+        },
+        "paid_readiness": native_live(),
+        "managed_permissions": {
+            "auto_enabled": account.permissions.auto_enabled,
+            "delegates_allowed": account.permissions.delegates_allowed,
+            "revision": account.permissions.revision,
+        },
+        "lifecycle": {
+            "mode": match account.lifecycle.mode {
+                GoPairLifecycleMode::Legacy => "legacy",
+                GoPairLifecycleMode::Named => "named",
+            },
+            "origin": origin_name(account.lifecycle.origin.as_deref()),
+            "polling_machine_id": account.lifecycle.polling_machine_id,
+            "polling_machine_name": account
+                .lifecycle
+                .polling_machine_name
+                .as_deref()
+                .and_then(safe_name),
+            "converted_at": account.lifecycle.converted_at,
+            "updated_at": account.lifecycle.updated_at,
+        },
+        "sources": sources,
+        "consumers": consumers,
+        "profiles": profiles,
+        "legacy_scopes": legacy_scopes,
+        "windows": windows,
+        "poll": {
+            "started_at": poll.started_at,
+            "fetched_at": poll.fetched_at,
+            "received_at": poll.received_at,
+            "age_seconds": poll.age_seconds,
+            "last_failure_at": poll.last_failure_at,
+            "last_failure": failure_name(poll.last_failure.as_ref()),
+            "retry_after_seconds": poll.retry_after_seconds,
+            "in_flight": poll.in_flight,
+            "last_good_retained": poll.last_good_retained,
+        },
+        "blockers": blockers,
+        "next_steps": next_steps(&account.blockers, evidence),
+        "incomplete": [],
+        "totals": totals,
+    })
+}
+
+/// Отпечаток видимого состояния без выводимых из времени возраста и свежести.
+fn stable_account(mut detail: Value) -> Value {
+    if let Some(object) = detail.as_object_mut() {
+        for key in [
+            "status",
+            "measurement",
+            "blockers",
+            "next_steps",
+            "incomplete",
+            "totals",
+        ] {
+            object.remove(key);
+        }
+        if let Some(poll) = object.get_mut("poll").and_then(Value::as_object_mut) {
+            poll.remove("age_seconds");
+        }
+        if let Some(windows) = object.get_mut("windows").and_then(Value::as_object_mut) {
+            for window in windows.values_mut() {
+                if let Some(window) = window.as_object_mut() {
+                    window.remove("historical");
+                }
+            }
+        }
+    }
+    detail
+}
+
+fn summary_from(detail: &Value) -> Value {
+    let mut blocker_codes: Vec<String> = detail["blockers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|blocker| blocker["code"].as_str().map(str::to_owned))
+        .collect();
+    let mut incomplete: Vec<String> = detail["incomplete"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect();
+    if blocker_codes.len() > MAX_BLOCKER_CODES {
+        blocker_codes.truncate(MAX_BLOCKER_CODES);
+        incomplete.push("blocker_codes_truncated".to_owned());
+    }
+    let profiles: &[Value] = match detail["profiles"].as_array() {
+        Some(items) => items.as_slice(),
+        None => &[],
+    };
+    let count_flag = |flag: &str| {
+        profiles
+            .iter()
+            .filter(|profile| profile["native_grants"][flag] == json!(true))
+            .count()
+    };
+    json!({
+        "account": detail["account"],
+        "status": detail["status"],
+        "evidence": detail["evidence"],
+        "measurement": detail["measurement"],
+        "paid_readiness": detail["paid_readiness"],
+        "managed_permissions": detail["managed_permissions"],
+        "native_grants": {
+            "profiles": detail["totals"]["profiles"],
+            "approved": count_flag("approved"),
+            "delegates_allowed": count_flag("delegates_allowed"),
+            "owner_auto_allowed": count_flag("owner_auto_allowed"),
+            "delegate_auto_allowed": count_flag("delegate_auto_allowed"),
+            "live": native_live(),
+        },
+        "lifecycle": {
+            "mode": detail["lifecycle"]["mode"],
+            "origin": detail["lifecycle"]["origin"],
+            "polling_machine_id": detail["lifecycle"]["polling_machine_id"],
+            "polling_machine_name": detail["lifecycle"]["polling_machine_name"],
+        },
+        "counts": detail["totals"],
+        "blocker_codes": blocker_codes,
+        "next_steps": detail["next_steps"],
+        "incomplete": incomplete,
+    })
+}
+
+#[derive(Clone, Copy)]
+struct Caps {
+    sources: usize,
+    consumers: usize,
+    profiles: usize,
+    legacy_scopes: usize,
+    blockers: usize,
+}
+
+fn cap_array(value: &mut Value, key: &str, cap: usize, flag: &str, flags: &mut Vec<String>) {
+    let Some(items) = value.get_mut(key).and_then(Value::as_array_mut) else {
+        return;
+    };
+    if items.len() > cap {
+        items.truncate(cap);
+        flags.push(flag.to_owned());
+    }
+}
+
+fn render_detail(full: &Value) -> Result<Value, ToolError> {
+    let mut caps = Caps {
+        sources: 16,
+        consumers: 32,
+        profiles: 16,
+        legacy_scopes: 32,
+        blockers: 32,
+    };
+    loop {
+        let mut out = full.clone();
+        let mut flags = Vec::new();
+        cap_array(
+            &mut out,
+            "sources",
+            caps.sources,
+            "sources_truncated",
+            &mut flags,
+        );
+        cap_array(
+            &mut out,
+            "consumers",
+            caps.consumers,
+            "consumers_truncated",
+            &mut flags,
+        );
+        cap_array(
+            &mut out,
+            "profiles",
+            caps.profiles,
+            "profiles_truncated",
+            &mut flags,
+        );
+        cap_array(
+            &mut out,
+            "legacy_scopes",
+            caps.legacy_scopes,
+            "legacy_scopes_truncated",
+            &mut flags,
+        );
+        cap_array(
+            &mut out,
+            "blockers",
+            caps.blockers,
+            "blockers_truncated",
+            &mut flags,
+        );
+        out["incomplete"] = json!(flags);
+        if wire_len(&out)? <= MAX_SETTINGS_PAGE_BYTES {
+            return Ok(out);
+        }
+        if caps.sources == 1
+            && caps.consumers == 1
+            && caps.profiles == 1
+            && caps.legacy_scopes == 1
+            && caps.blockers == 1
+        {
+            let mut fallback = full.clone();
+            for key in [
+                "sources",
+                "consumers",
+                "profiles",
+                "legacy_scopes",
+                "blockers",
+            ] {
+                fallback[key] = json!([]);
+            }
+            flags.push("detail_too_large".to_owned());
+            flags.sort();
+            flags.dedup();
+            fallback["incomplete"] = json!(flags);
+            return Ok(fallback);
+        }
+        caps.sources = (caps.sources / 2).max(1);
+        caps.consumers = (caps.consumers / 2).max(1);
+        caps.profiles = (caps.profiles / 2).max(1);
+        caps.legacy_scopes = (caps.legacy_scopes / 2).max(1);
+        caps.blockers = (caps.blockers / 2).max(1);
+    }
+}
+
+fn base_response(now: DateTime<Utc>) -> Value {
+    let observed = wire_time(now);
+    json!({
+        "setting": "go_profiles",
+        "title": TITLE,
+        "description": DESCRIPTION,
+        "family": "limits",
+        "family_title": "Лимиты",
+        "scope": "owner",
+        "effect": "live_read_only",
+        "actions": ["read"],
+        "form_version": 1,
+        "revision": 0,
+        "source": "live",
+        "observed_at": observed.clone(),
+        "saved": null,
+        "effective": null,
+        "provenance": {
+            "source": "live",
+            "saved": false,
+            "defaulted": false,
+            "scope": "owner",
+            "observed_at": observed,
+            "basis": "go_profiles_live_projection",
+            "default_name": null,
+            "effective_basis": "read_only_projection",
+        },
+        "selected": null,
+        "next_cursor": null,
+        "read_proof": null,
+        "notice": NOTICE,
+    })
+}
+
+fn list_response(
+    now: DateTime<Utc>,
+    items: &[Value],
+    limit: usize,
+    total: usize,
+    has_more: bool,
+    next_cursor: Value,
+) -> Value {
+    let mut answer = base_response(now);
+    answer["value"] = json!({
+        "accounts": items,
+        "native_live": native_live(),
+        "incomplete": [],
+    });
+    answer["value_complete"] = json!(!has_more);
+    answer["next_cursor"] = next_cursor.clone();
+    answer["page"] = json!({
+        "limit": limit,
+        "count": items.len(),
+        "total": total,
+        "has_more": has_more,
+        "next_cursor": next_cursor,
+    });
+    answer
+}
+
+fn too_large_page(
+    now: DateTime<Utc>,
+    limit: usize,
+    total: usize,
+    serialized_bytes: usize,
+) -> Value {
+    let mut answer = base_response(now);
+    answer["value"] = json!({
+        "accounts": [],
+        "native_live": native_live(),
+        "incomplete": ["page_too_large"],
+        "too_large": {
+            "serialized_bytes": serialized_bytes,
+            "page_limit_bytes": MAX_SETTINGS_PAGE_BYTES,
+        },
+    });
+    answer["value_complete"] = json!(false);
+    answer["next_cursor"] = Value::Null;
+    answer["page"] = json!({
+        "limit": limit,
+        "count": 0,
+        "total": total,
+        "has_more": true,
+        "next_cursor": null,
+    });
+    answer
+}
+
+fn map_inventory_error(error: GoSourcesError) -> ToolError {
+    match error {
+        GoSourcesError::Db(error) => error.into(),
+        _ => ToolError::with_message(ToolErrorCode::Internal, "go_profiles_unavailable"),
+    }
+}
+
+pub(super) async fn read_go_profiles(
+    context: &ToolContext,
+    caller: &Caller,
+    args: SettingReadArgs,
+    conn: &mut PgConnection,
+) -> Result<Value, ToolError> {
+    let role = current_role(conn, caller).await?;
+    if !role.can_propose {
+        return Err(ToolError::with_message(
+            ToolErrorCode::ReadOnlySession,
+            "go_profiles is available only to a live root session with owner settings proposal authority",
+        ));
+    }
+    if args.snippet_id.is_some() {
+        return Err(invalid("snippet_id is only for the snippet setting"));
+    }
+    if args.schedule_id.is_some() {
+        return Err(invalid("schedule_id is only for the schedule setting"));
+    }
+    let requested_limit = match args.limit {
+        Some(value) if (1..=MAX_SETTINGS_PAGE as i64).contains(&value) => Some(value as usize),
+        Some(_) => return Err(invalid("limit must be between 1 and 50")),
+        None => None,
+    };
+    let now = observed_at(conn).await?;
+    let restore = restore_generation(conn)
+        .await
+        .map_err(|error| match error {
+            sqlx::Error::RowNotFound => not_found(),
+            error => error.into(),
+        })?;
+
+    let inventory =
+        go_sources::inventory_in_tx(conn, None, caller.owner_id, now, context.limits.as_ref())
+            .await
+            .map_err(map_inventory_error)?;
+    let native =
+        crate::go_native_approval::owner::stored_profiles_in_tx(conn, caller.owner_id, restore)
+            .await?;
+    let mut accounts: Vec<&GoAccountView> = inventory.accounts.iter().collect();
+    accounts.sort_by(|left, right| left.account.as_bytes().cmp(right.account.as_bytes()));
+
+    let mut projected = Vec::with_capacity(accounts.len());
+    for account in accounts {
+        let detail = project_account(account, &native, now, context.limits.as_ref());
+        let stable = stable_account(detail.clone());
+        projected.push((account.account.clone(), detail, stable));
+    }
+
+    if let Some(raw_account) = args.go_account.as_deref() {
+        if args.cursor.is_some() {
+            return Err(invalid("cursor is only for paged go_profiles list reads"));
+        }
+        if requested_limit.is_some() {
+            return Err(invalid("limit is only for list reads"));
+        }
+        if !valid_account(raw_account) {
+            return Err(not_found());
+        }
+        let Some((_, full, _)) = projected
+            .iter()
+            .find(|(account, _, _)| account == raw_account)
+        else {
+            return Err(not_found());
+        };
+        let detail = render_detail(full)?;
+        let complete = detail["incomplete"].as_array().is_some_and(Vec::is_empty);
+        let mut answer = base_response(now);
+        answer["value"] = json!({
+            "account": detail,
+            "native_live": native_live(),
+        });
+        answer["value_complete"] = json!(complete);
+        return Ok(answer);
+    }
+
+    let summaries: Vec<Value> = projected
+        .iter()
+        .map(|(_, detail, _)| summary_from(detail))
+        .collect();
+    let stable: Vec<Value> = projected
+        .iter()
+        .map(|(_, _, stable)| stable.clone())
+        .collect();
+    let fingerprint = items_fingerprint(&[Value::Array(stable)]);
+    let rights_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let selection: Option<String> = None;
+
+    let (offset, limit) = if let Some(token) = args.cursor.as_deref() {
+        let Some(Continuation::GoProfiles(state)) = load_continuation(token) else {
+            return Err(refresh());
+        };
+        if token.is_empty()
+            || state.owner_id != caller.owner_id
+            || state.conversation_id != caller.conversation_id
+            || state.execution_id != caller.execution_id
+            || state.machine_id != caller.machine_id
+            || state.rights_fingerprint != rights_fingerprint
+            || state.restore_generation != restore
+            || state.selection != selection
+            || state.fingerprint != fingerprint
+        {
+            return Err(refresh());
+        }
+        if let Some(limit) = requested_limit
+            && limit != state.limit
+        {
+            return Err(invalid("limit does not match the continuation"));
+        }
+        (state.offset, state.limit)
+    } else {
+        (0, requested_limit.unwrap_or(DEFAULT_SETTINGS_PAGE))
+    };
+
+    let total = summaries.len();
+    let start = offset.min(total);
+    let remaining = total - start;
+    let mut take = remaining.min(limit);
+    if take == 0 {
+        return Ok(list_response(now, &[], limit, total, false, Value::Null));
+    }
+    loop {
+        let has_more = start + take < total;
+        let placeholder = if has_more {
+            json!("x".repeat(32))
+        } else {
+            Value::Null
+        };
+        let mut answer = list_response(
+            now,
+            &summaries[start..start + take],
+            limit,
+            total,
+            has_more,
+            placeholder,
+        );
+        let bytes = wire_len(&answer)?;
+        if bytes <= MAX_SETTINGS_PAGE_BYTES {
+            if has_more {
+                let token = store_continuation(Continuation::GoProfiles(GoProfilesState {
+                    owner_id: caller.owner_id,
+                    conversation_id: caller.conversation_id,
+                    execution_id: caller.execution_id,
+                    machine_id: caller.machine_id,
+                    rights_fingerprint: rights_fingerprint.clone(),
+                    restore_generation: restore,
+                    selection: selection.clone(),
+                    fingerprint: fingerprint.clone(),
+                    offset: start + take,
+                    limit,
+                    expires_at: expiry(),
+                }));
+                answer["next_cursor"] = json!(token);
+                answer["page"]["next_cursor"] = json!(token);
+            }
+            return Ok(answer);
+        }
+        if take == 1 {
+            return Ok(too_large_page(now, limit, total, bytes));
+        }
+        take -= 1;
+    }
+}

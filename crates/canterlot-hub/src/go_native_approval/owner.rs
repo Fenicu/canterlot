@@ -3,7 +3,7 @@
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use canterlot_proto::go_native_execution::offers_data_incarnation;
 use serde::{Deserialize, Serialize};
-use sqlx::{Postgres, Transaction};
+use sqlx::{PgConnection, Postgres, Transaction};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -332,6 +332,110 @@ pub(crate) async fn registration_revision_in_tx(
             b.pins.account_revision,
         ),
     )))
+}
+
+/// Сохранённые нативные профили и их активные разрешения без живого допуска,
+/// доказательств решения и закрытых закреплений. Живое соединение здесь не
+/// проверяется: вызывающий обязан отдельно назвать неизвестность живого состояния.
+#[derive(Clone, Debug)]
+pub(crate) struct StoredNativeProfile {
+    pub(crate) machine_id: Uuid,
+    pub(crate) machine_name: String,
+    pub(crate) harness: String,
+    pub(crate) profile: String,
+    pub(crate) usage_source: String,
+    pub(crate) generation: i64,
+    pub(crate) state: String,
+    pub(crate) account_revision: i64,
+    pub(crate) source_profile_id: Uuid,
+    pub(crate) approved: bool,
+    pub(crate) delegates_allowed: bool,
+    pub(crate) owner_auto_allowed: bool,
+    pub(crate) delegate_auto_allowed: bool,
+    pub(crate) delegation_revision: i64,
+    pub(crate) auto_revision: i64,
+}
+
+pub(crate) async fn stored_profiles_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    restore: Uuid,
+) -> Result<Vec<StoredNativeProfile>, sqlx::Error> {
+    let mut targets: Vec<Target> = sqlx::query_as(
+        "select g.*, m.name as machine_name from go_native_pair_generations g
+           join machines m on m.id=g.machine_id and m.owner_id=g.owner_id
+          where g.owner_id=$1 and g.restore_generation=$2 and g.state <> 'invalid'
+          order by g.usage_source, m.name, g.harness, g.profile_name, g.machine_id",
+    )
+    .bind(owner)
+    .bind(restore)
+    .fetch_all(&mut *conn)
+    .await?;
+    targets.sort_by(|left, right| {
+        left.row
+            .usage_source
+            .as_bytes()
+            .cmp(right.row.usage_source.as_bytes())
+            .then_with(|| left.machine_id.as_bytes().cmp(right.machine_id.as_bytes()))
+            .then_with(|| {
+                left.row
+                    .harness
+                    .as_bytes()
+                    .cmp(right.row.harness.as_bytes())
+            })
+            .then_with(|| {
+                left.row
+                    .profile_name
+                    .as_bytes()
+                    .cmp(right.row.profile_name.as_bytes())
+            })
+    });
+    let mut out = Vec::with_capacity(targets.len());
+    for target in targets {
+        let row = target.row;
+        let approval = load_active_approval(
+            conn,
+            owner,
+            target.machine_id,
+            &row.harness,
+            &row.profile_name,
+        )
+        .await?
+        .filter(|saved| {
+            saved.pair_generation == row.generation
+                && saved.restore_generation == row.restore_generation
+                && row.matches_pins(&saved.pins())
+        });
+        let auto = match &approval {
+            Some(saved) => authority::auto_grants(conn, owner, saved.request_id).await?,
+            None => None,
+        };
+        let approved = approval.is_some();
+        out.push(StoredNativeProfile {
+            machine_id: target.machine_id,
+            machine_name: target.machine_name,
+            harness: row.harness,
+            profile: row.profile_name,
+            usage_source: row.usage_source,
+            generation: row.generation,
+            state: row.state,
+            account_revision: row.account_revision,
+            source_profile_id: row.source_profile_id,
+            approved,
+            delegates_allowed: auto
+                .as_ref()
+                .is_some_and(|grants| grants.delegation_grant_id.is_some()),
+            owner_auto_allowed: auto
+                .as_ref()
+                .is_some_and(|grants| grants.owner_auto_grant_id.is_some()),
+            delegate_auto_allowed: auto
+                .as_ref()
+                .is_some_and(|grants| grants.delegate_auto_grant_id.is_some()),
+            delegation_revision: auto.as_ref().map_or(0, |grants| grants.delegation_revision),
+            auto_revision: auto.as_ref().map_or(0, |grants| grants.auto_revision),
+        });
+    }
+    Ok(out)
 }
 
 pub(crate) async fn inventory_in_tx(
