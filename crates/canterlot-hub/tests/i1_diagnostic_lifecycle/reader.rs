@@ -130,7 +130,10 @@ async fn new_owned_machine(pool: &PgPool, owner: Uuid) -> Seed {
 async fn send_heartbeat(peer: &mut wire::Client, seq: u64) {
     peer.tx
         .send(ControlUp {
-            msg: Some(control_up::Msg::Heartbeat(Heartbeat { seq })),
+            msg: Some(control_up::Msg::Heartbeat(Heartbeat {
+                seq,
+                ..Default::default()
+            })),
         })
         .await
         .unwrap();
@@ -1060,8 +1063,10 @@ async fn reader_keeps_observed_and_received_and_delayed_excerpts_unambiguous() {
 #[tokio::test]
 async fn reader_uses_configured_threshold_consistently_and_exposes_it() {
     let pool = canterlot_hub::testkit::db().await;
-    let mut machines = canterlot_hub::config::MachinesConfig::default();
-    machines.metrics_stale_after = Duration::from_secs(7);
+    let machines = canterlot_hub::config::MachinesConfig {
+        metrics_stale_after: Duration::from_secs(7),
+        ..Default::default()
+    };
     let hub = testkit::spawn_test_hub_with(
         pool.clone(),
         testkit::TestHubOptions {
