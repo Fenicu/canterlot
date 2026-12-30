@@ -10,6 +10,7 @@ use canterlot_hub::{
     config::{ActivityConfig, LimitsConfig, MemoryConfig, SchedulerConfig, SessionToolsConfig},
     executions,
     http::router,
+    machines,
     scheduler::{ClaimedJob, JobKind},
     session_tools::{self, Caller, ToolContext, ToolErrorCode, settle::SettleConfig},
     singleton::Singleton,
@@ -786,12 +787,24 @@ async fn go_registration_fresh_settings_matches_direct_pwa_and_applies_only_afte
     );
     assert_eq!(
         post_read["value"]["effect"]["registration"],
-        "registered_named_fresh_pair"
+        "registered_named_pair"
     );
+    assert_eq!(
+        post_read["value"]["effect"]["transition_reading"],
+        "unknown"
+    );
+    assert_eq!(post_read["value"]["effect"]["limit_alarms"], "unknown");
     assert_eq!(
         post_read["value"]["effect"]["paid_readiness"],
         "not_established"
     );
+    assert!(
+        !post_read
+            .to_string()
+            .contains("registered_named_fresh_pair")
+    );
+    assert!(!post_read.to_string().contains("may_evaluate"));
+    assert!(!post_read.to_string().contains("\"published\""));
     assert!(
         post_read["value"]["blockers"]
             .as_array()
@@ -1519,6 +1532,78 @@ async fn go_registration_deadline_during_write_rolls_back_and_replays_terminal()
         .await
         .unwrap();
     assert_eq!(request_count, 1);
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
+}
+
+#[tokio::test]
+async fn go_registration_already_converted_named_pair_is_reported_neutrally() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, mut scheduler) = registration_fixture(pool, true).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (_, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let _ = f.reading_at("usage-main", now, now).await;
+    let saved_machine = machines::add(&f.pool, owner, "synthetic-converted")
+        .await
+        .unwrap();
+    let confirmation = Uuid::now_v7();
+    let inserted = sqlx::query(
+        "insert into quota_pair_lifecycle
+           (owner_id,provider,account,mode,origin,converted_at,confirmation_id,
+            polling_machine_id)
+         values($1,'opencode','usage-main','named','converted',clock_timestamp(),$2,$3)",
+    )
+    .bind(owner)
+    .bind(confirmation)
+    .bind(saved_machine.machine_id)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(inserted.rows_affected(), 1);
+    let before = business_state(&f, "usage-main").await;
+    let direct = direct_preview(&f, "usage-main", machine).await;
+    assert_eq!(direct["status"], "conflicted", "{direct}");
+    assert!(
+        direct["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker["code"] == "already_named"),
+        "{direct}"
+    );
+    let read = read_ok(&f, execution, generation, read_args("usage-main", machine)).await;
+    assert_eq!(read["value"]["registered"], true);
+    assert_eq!(read["value"]["lifecycle"], "named");
+    assert_eq!(
+        read["value"]["saved_polling_machine_id"],
+        json!(saved_machine.machine_id.to_string())
+    );
+    assert_eq!(read["value"]["machine_id"], json!(machine.to_string()));
+    assert_eq!(
+        read["value"]["effect"]["registration"],
+        "registered_named_pair"
+    );
+    assert_eq!(read["value"]["effect"]["transition_reading"], "unknown");
+    assert_eq!(read["value"]["effect"]["limit_alarms"], "unknown");
+    assert_eq!(read["value"]["effect"]["paid_readiness"], "not_established");
+    assert!(!read.to_string().contains("registered_named_fresh_pair"));
+    assert!(!read.to_string().contains("may_evaluate"));
+    assert!(!read.to_string().contains("\"published\""));
+    assert!(
+        read["value"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "already_named"),
+        "{read}"
+    );
+    assert_eq!(read["value_complete"], false);
+    assert!(read["read_proof"].is_null());
+    let markers = private_markers(&f, &direct, &[confirmation.to_string()]);
+    assert_no_markers(&read.to_string(), &markers);
+    assert_eq!(business_state(&f, "usage-main").await, before);
     assert!(scheduler.still_held().await);
     scheduler.release().await;
 }
