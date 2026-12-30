@@ -5563,6 +5563,554 @@ async fn cloud_consent_configuration_loss_marks_stale_without_budget_mutation() 
     assert_eq!(closed, 1, "single finalization");
 }
 
+async fn pending_settings_job(pool: &PgPool, request: Uuid) -> (Uuid, Value) {
+    sqlx::query_as(
+        "select id,payload from scheduled_jobs
+          where kind='session_task' and state='pending'
+            and payload->>'action'='settings_change'
+            and payload->>'request_id'=$1 order by id limit 1",
+    )
+    .bind(request.to_string())
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+async fn set_go_permissions(f: &Fx, account: &str, auto: bool, delegates: bool) {
+    let mut tx = f.pool.begin().await.unwrap();
+    let current =
+        canterlot_hub::go_policy::load_account_permissions_in_tx(&mut tx, f.owner, account)
+            .await
+            .unwrap();
+    canterlot_hub::go_policy::save_account_permissions_in_tx(
+        &mut tx,
+        f.owner,
+        account,
+        auto,
+        delegates,
+        current.revision,
+        Utc::now(),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn schedule_note_text(f: &Fx) -> String {
+    sqlx::query_scalar(
+        "select payload->>'text' from scheduled_jobs
+          where kind='session_task' and payload->>'action'='note' order by id desc limit 1",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap()
+}
+
+/// Задание правки расписания сначала ждёт строку расписания, а не держит owner-lock:
+/// иначе прямой писатель строки, ждущий owner, образовал бы цикл.
+#[tokio::test]
+async fn schedule_job_waits_on_row_before_owner_lock() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let id = f.seed_schedule("Строка", Some("work"), None).await;
+    let current = f.read_schedule(Some(id)).await;
+    let base_revision = current["revision"].as_i64().unwrap();
+    let mut after = current["value"].clone();
+    after["name"] = json!("Правка после строки");
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(after, Some(id), base_revision),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select id from schedules where id=$1 for update")
+        .bind(id)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    let owner_free: bool = sqlx::query_scalar(
+        "select pg_try_advisory_xact_lock(hashtextextended('canterlot:attributes:'||$1::text,0))",
+    )
+    .bind(f.owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert!(
+        owner_free,
+        "the job must wait for the schedule row before taking the owner lock"
+    );
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let stored: String = sqlx::query_scalar("select name from schedules where id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "Правка после строки");
+}
+
+/// Срок перепроверяется после ожидания строки расписания: задание не применяет
+/// правку, если 24 часа истекли, пока держатель строки не отпускал lock.
+#[tokio::test]
+async fn schedule_job_rechecks_deadline_after_row_wait() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let id = f.seed_schedule("Строка", Some("work"), None).await;
+    let current = f.read_schedule(Some(id)).await;
+    let base_revision = current["revision"].as_i64().unwrap();
+    let mut after = current["value"].clone();
+    after["name"] = json!("Поздняя правка");
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(after, Some(id), base_revision),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, request).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select id from schedules where id=$1 for update")
+        .bind(id)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: chrono::DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '2 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    let still_live: bool = sqlx::query_scalar("select clock_timestamp() < $1")
+        .bind(deadline)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(still_live, "the job must wait while the deadline is live");
+    let crossed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let crossed: bool = sqlx::query_scalar("select clock_timestamp() >= $1")
+                .bind(deadline)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+            if crossed {
+                break true;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("deadline predicate must become true within the safety bound");
+    assert!(crossed, "the deadline must have crossed");
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    let stored: String = sqlx::query_scalar("select name from schedules where id=$1")
+        .bind(id)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(stored, "Строка");
+    let closed: Vec<Option<String>> = sqlx::query_scalar(
+        "select payload->>'reason' from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, vec![Some("expired".to_owned())]);
+}
+
+/// Создание расписания: отзыв и возврат доступа к целевой машине после открытия
+/// карточки не проходит первое согласие и не создаёт расписание.
+#[tokio::test]
+async fn schedule_create_target_revoke_restore_before_consent_is_stale() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let remote = f.add_machine(true).await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(remote, "/tmp/w"), None, 0),
+        )
+        .await;
+    f.set_accepts(remote, false).await;
+    f.set_accepts(remote, true).await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    let marker: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some("setting_changed"));
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let count: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+/// Создание расписания: отзыв и возврат доступа после согласия всё равно
+/// перепроверяются при записи и закрывают карточку как устаревшую.
+#[tokio::test]
+async fn schedule_create_target_revoke_restore_after_consent_blocks_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let remote = f.add_machine(true).await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(remote, "/tmp/w"), None, 0),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    assert_eq!(f.request_state(request).await, "decision_saved");
+    let marker: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker, None, "first consent was valid");
+    f.set_accepts(remote, false).await;
+    f.set_accepts(remote, true).await;
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let count: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+/// Перенос существующего расписания на другую машину: отзыв и возврат доступа
+/// к новой целевой машине до согласия инвалидирует карточку.
+#[tokio::test]
+async fn schedule_retarget_revoke_restore_before_consent_is_stale() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let id = f.seed_schedule("Старое", Some("work"), None).await;
+    let current = f.read_schedule(Some(id)).await;
+    let base_revision = current["revision"].as_i64().unwrap();
+    let remote = f.add_machine(true).await;
+    let mut after = current["value"].clone();
+    after["name"] = json!("На другой машине");
+    after["target"]["machine_id"] = json!(remote);
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(after, Some(id), base_revision),
+        )
+        .await;
+    f.set_accepts(remote, false).await;
+    f.set_accepts(remote, true).await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let marker: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some("setting_changed"));
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let stored: (String, i64, Value) =
+        sqlx::query_as("select name,revision,target from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.0, "Старое");
+    assert_eq!(stored.1, base_revision);
+    assert_eq!(stored.2["machine_id"], json!(f.machine));
+}
+
+/// Перенос расписания: отзыв и возврат доступа к новой цели после согласия
+/// блокирует запись и оставляет прежнюю цель.
+#[tokio::test]
+async fn schedule_retarget_revoke_restore_after_consent_blocks_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let id = f.seed_schedule("Старое", Some("work"), None).await;
+    let current = f.read_schedule(Some(id)).await;
+    let base_revision = current["revision"].as_i64().unwrap();
+    let remote = f.add_machine(true).await;
+    let mut after = current["value"].clone();
+    after["name"] = json!("На другой машине");
+    after["target"]["machine_id"] = json!(remote);
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(after, Some(id), base_revision),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let marker: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker, None, "first consent was valid");
+    f.set_accepts(remote, false).await;
+    f.set_accepts(remote, true).await;
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let stored: (String, i64, Value) =
+        sqlx::query_as("select name,revision,target from schedules where id=$1")
+            .bind(id)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.0, "Старое");
+    assert_eq!(stored.1, base_revision);
+    assert_eq!(stored.2["machine_id"], json!(f.machine));
+}
+
+/// Цель «отчёт из сессии»: отзыв и возврат доступа к разговору-источнику после
+/// предложения делает согласие устаревшим.
+#[tokio::test]
+async fn schedule_report_target_revoke_restore_before_consent_is_stale() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let parent = canterlot_hub::testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
+    let mut value = schedule_value(f.machine, "/tmp/w");
+    value["target"] = json!({"kind": "session_report", "conversation_id": parent});
+    let (request, _) = f
+        .proposal("settings.propose", schedule_proposal(value, None, 0))
+        .await;
+    sqlx::query("update conversations set trashed_at=clock_timestamp() where id=$1")
+        .bind(parent)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update conversations set trashed_at=null where id=$1")
+        .bind(parent)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let marker: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some("setting_changed"));
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let count: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+/// Несвязанное обновление машины, не меняющее доступ, не инвалидирует карточку.
+#[tokio::test]
+async fn schedule_target_unrelated_machine_update_keeps_proposal_valid() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let remote = f.add_machine(true).await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(schedule_value(remote, "/tmp/w"), None, 0),
+        )
+        .await;
+    sqlx::query("update machines set reported_at=clock_timestamp() where id=$1")
+        .bind(remote)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let stored: Vec<(Uuid, Value)> =
+        sqlx::query_as("select id,target from schedules where owner_id=$1")
+            .bind(f.owner)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(stored.len(), 1);
+    assert_eq!(stored[0].1["machine_id"], json!(remote));
+}
+
+/// Разрешение Go отозвали и вернули до первого согласия: карточка фиксирует
+/// отказ по pin-у уже при согласии и не создаёт расписание.
+#[tokio::test]
+async fn schedule_go_pin_revoke_restore_before_consent_is_rejected() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    f.activate_go_pair("go-primary", true, true).await;
+    let mut after = schedule_value(f.machine, "/tmp/w");
+    after["go_intent"] = json!({"kind": "explicit", "account": "go-primary"});
+    let (request, _) = f
+        .proposal("settings.propose", schedule_proposal(after, None, 0))
+        .await;
+    set_go_permissions(&f, "go-primary", true, false).await;
+    set_go_permissions(&f, "go-primary", true, true).await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let marker: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some("go_permission_revoked"));
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "decision_not_applied");
+    let note = schedule_note_text(&f).await;
+    assert!(note.contains("go_permission_revoked"), "{note}");
+    let count: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+/// Разрешение Go отозвали после согласия, затем вернули: запись всё равно
+/// отклоняется по сохранённому pin-у и расписание не создаётся.
+#[tokio::test]
+async fn schedule_go_pin_revoke_restore_after_consent_blocks_write() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    f.activate_go_pair("go-primary", true, true).await;
+    let mut after = schedule_value(f.machine, "/tmp/w");
+    after["go_intent"] = json!({"kind": "explicit", "account": "go-primary"});
+    let (request, _) = f
+        .proposal("settings.propose", schedule_proposal(after, None, 0))
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let marker: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker, None, "first consent was valid");
+    set_go_permissions(&f, "go-primary", true, false).await;
+    set_go_permissions(&f, "go-primary", true, true).await;
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "decision_not_applied");
+    let note = schedule_note_text(&f).await;
+    assert!(note.contains("go_permission_revoked"), "{note}");
+    let count: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+/// Действительный Go pin: явный выбор сохраняется и расписание создаётся.
+#[tokio::test]
+async fn schedule_go_pin_valid_control_applies() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    f.activate_go_pair("go-primary", true, true).await;
+    let mut after = schedule_value(f.machine, "/tmp/w");
+    after["go_intent"] = json!({"kind": "explicit", "account": "go-primary"});
+    let (request, _) = f
+        .proposal("settings.propose", schedule_proposal(after, None, 0))
+        .await;
+    f.allow(request).await;
+    assert_eq!(f.request_state(request).await, "decision_applied");
+    let stored: Vec<(Option<String>, Option<String>)> =
+        sqlx::query_as("select go_intent,go_account from schedules where owner_id=$1")
+            .bind(f.owner)
+            .fetch_all(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stored,
+        vec![(Some("explicit".to_owned()), Some("go-primary".to_owned()))]
+    );
+}
+
+/// Удалённое после согласия расписание не пересоздаётся и закрывается одним
+/// устаревшим итогом.
+#[tokio::test]
+async fn schedule_deleted_after_consent_finalizes_stale_without_recreate() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let id = f.seed_schedule("Удалить", Some("work"), None).await;
+    let current = f.read_schedule(Some(id)).await;
+    let base_revision = current["revision"].as_i64().unwrap();
+    let mut after = current["value"].clone();
+    after["name"] = json!("После удаления");
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            schedule_proposal(after, Some(id), base_revision),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    sqlx::query("delete from schedules where id=$1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    let count: i64 = sqlx::query_scalar("select count(*) from schedules where owner_id=$1")
+        .bind(f.owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+    let closed: Vec<Option<String>> = sqlx::query_scalar(
+        "select payload->>'reason' from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, vec![Some("setting_changed".to_owned())]);
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
