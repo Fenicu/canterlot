@@ -1,9 +1,11 @@
 //! Живой барьер тишины обслуживания: `job_quiet_v1` на Control, память доказательств
 //! только в живом сеансе и проверка границы журнала и фактов задач в PostgreSQL.
 //!
-//! Модуль не выдаёт разрешение на передачу или установщик: он лишь возвращает
-//! типизированный [`VerifiedQuiet`] для следующего координатора и закрывается при
-//! любом расхождении состава, поколений, соединения или незавершённых записях.
+//! Модуль возвращает живое [`VerifiedQuiet`] и одноразовое [`HandoffDecision`]
+//! для точного удерживаемого раунда и закрывается при любом расхождении состава,
+//! поколений, соединения или незавершённых записях. Он не отправляет команду
+//! установщику и не меняет установщик; долговечная внешняя запись операции живёт
+//! в [`crate::maintenance_external`].
 
 use std::time::Duration;
 
@@ -1024,6 +1026,21 @@ pub async fn verify_quiet_token(
     let boundary = boundary_from_proof(token);
     let blockers = validate_boundary(pool, registry, &boundary, BoundaryPurpose::HeldQuiet).await?;
     Ok(blockers.is_empty())
+}
+
+pub(crate) async fn verify_quiet_proof_for_owner(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+    proof: &VerifiedQuiet,
+) -> Result<Vec<QuietBlocker>, MaintenanceError> {
+    if proof.owner != *owner {
+        return Ok(vec![QuietBlocker::ScopeChanged {
+            reason: "owner_mismatch".into(),
+        }]);
+    }
+    let boundary = boundary_from_proof(proof);
+    validate_boundary(pool, registry, &boundary, BoundaryPurpose::HeldQuiet).await
 }
 
 fn boundary_from_proof(token: &VerifiedQuiet) -> QuietBoundary {

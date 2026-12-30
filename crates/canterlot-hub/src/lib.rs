@@ -71,6 +71,7 @@ pub mod machine_updates;
 pub mod machine_watch;
 pub mod machines;
 pub mod maintenance;
+pub mod maintenance_external;
 pub mod maintenance_quiet;
 pub mod media;
 pub mod memory;
