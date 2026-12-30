@@ -465,6 +465,12 @@ pub async fn run(args: RunArgs) -> ExitCode {
     if let Ok(held) = std::env::var(HELD_ENV)
         && !held.is_empty()
     {
+        // Устаревшая/унаследованная метка на открытом управляемом запрете тоже должна
+        // быть учтена до exec; закрытый запрет пропускает только доказанную прежнюю работу.
+        if let Err(error) = crate::admission::register_fallback_self() {
+            note(error);
+            return ExitCode::from(STRICT_REFUSED_EXIT);
+        }
         note(format!(
             "already inside lease {held}, running {} directly",
             args.kind.as_str()

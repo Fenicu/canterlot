@@ -19,6 +19,7 @@ _lease_resolve_fence() {
     _LA_MARKER=""
     _LA_LOCK=""
     _LA_FALLBACKS=""
+    _LA_STATE=""
     _LA_EXPLICIT=0
     if [[ -n "${CANTERLOT_ADMISSION_FENCE:-}" ]]; then
         _LA_PATH=$CANTERLOT_ADMISSION_FENCE
@@ -383,12 +384,14 @@ PY
                 echo "canterlot lease: admission fence is corrupt or unavailable" >&2
                 return 75
             }
+            _LA_STATE=open
             ;;
         register)
             [[ "$out" == "registered" ]] || {
                 echo "canterlot lease: admission fence is corrupt or unavailable" >&2
                 return 75
             }
+            _LA_STATE=registered
             ;;
     esac
     return 0
@@ -397,7 +400,10 @@ PY
 _lease_admission_check() {
     local bin=$1
     _lease_resolve_fence
-    [[ -n "$_LA_PATH" ]] || return 0
+    [[ -n "$_LA_PATH" ]] || {
+        _LA_STATE=unmanaged
+        return 0
+    }
     if [[ ! -e "$_LA_PATH" && ! -L "$_LA_PATH" ]]; then
         if (( _LA_EXPLICIT )) || [[ -e "$_LA_MARKER" || -L "$_LA_MARKER" ]]; then
             echo "canterlot lease: admission fence is missing" >&2
@@ -410,7 +416,10 @@ _lease_admission_check() {
         out="$("$bin" lease admission 2>/dev/null)" || rc=$?
         if (( rc == 0 )); then
             case "$out" in
-                open|prior) return 0 ;;
+                open|prior)
+                    _LA_STATE=$out
+                    return 0
+                    ;;
             esac
         elif (( rc == 75 )); then
             echo "canterlot lease: admission is closed or unavailable" >&2
@@ -437,7 +446,12 @@ _lease_admission_register() {
     if [[ -n "$bin" && -x "$bin" ]]; then
         out="$("$bin" lease admission --register-fallback --pid "$pid" 2>/dev/null)" || rc=$?
         if (( rc == 0 )); then
-            [[ "$out" == "registered" ]] && return 0
+            case "$out" in
+                registered|prior)
+                    _LA_STATE=$out
+                    return 0
+                    ;;
+            esac
         elif (( rc == 75 )); then
             echo "canterlot lease: admission is closed or unavailable" >&2
             return 75
@@ -474,7 +488,13 @@ lease_self_wrap() {
     fi
     case "$reason" in
         "") exec "$bin" lease run --kind "$kind" --label "$label" -- "$@" ;;
-        held) _lease_admission_check "$bin" || return $? ;;
+        held)
+            # На открытом управляемом запрете устаревшая/унаследованная HELD тоже
+            # регистрирует процесс до продолжения; закрытый запрет уже проверен выше.
+            if [[ -n "${_LA_PATH:-}" && "${_LA_STATE:-}" == "open" ]]; then
+                _lease_admission_register "$bin" "$$" || return $?
+            fi
+            ;;
         no-binary)
             _lease_admission_register "$bin" "$$" || return $?
             echo "canterlot lease: canterlot-worker not found, running without lease" >&2

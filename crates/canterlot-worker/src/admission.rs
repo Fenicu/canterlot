@@ -1534,6 +1534,11 @@ fn register_fallback_for(pid: u32, start_ticks: u64) -> Result<(), &'static str>
         Err(error) => return Err(fence_error_text(error)),
     };
     if file.active {
+        // Гонка open→begin: продолжить можно только уже выданной работе, подтверждённой
+        // живым происхождением; новый запуск под закрытым запретом отказывает.
+        if prior_work_evidence(&path, &file, pid) {
+            return Ok(());
+        }
         return Err("admission is closed for maintenance");
     }
     let mut registry = match read_fallback_file(&path).map_err(fence_error_text)? {
