@@ -1799,22 +1799,6 @@ async fn go_profiles_profile_relation_binds_binding_and_account_revision() {
     .execute(&f.pool)
     .await
     .unwrap();
-    sqlx::query(
-        "insert into go_native_pair_generations
-           (owner_id,machine_id,harness,profile_name,generation,state,restore_generation,
-            native_profile_id,native_revision,usage_source,source_profile_id,
-            source_binding_revision,account_revision)
-         values($1,$2,'opencode','bad-rev',1,'ready',$3,gen_random_uuid(),gen_random_uuid(),
-                'go-shift',$4,$5,2)",
-    )
-    .bind(f.owner)
-    .bind(f.machine)
-    .bind(restore)
-    .bind(shift_profile)
-    .bind(shift_binding)
-    .execute(&f.pool)
-    .await
-    .unwrap();
     let request_id = Uuid::now_v7();
     let owner_grant = Uuid::now_v7();
     let delegation_grant = Uuid::now_v7();
@@ -1878,6 +1862,47 @@ async fn go_profiles_profile_relation_binds_binding_and_account_revision() {
     .await
     .unwrap();
 
+    let single = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": "go-shift"}),
+        )
+        .await;
+    page_is_bounded(&single);
+    assert_no_forbidden_keys(&single);
+    let single = detail(&single, "go-shift");
+    assert!(single["sources"][0]["profile"].is_null());
+    assert!(single["consumers"][0]["profile"].is_null());
+    let single_profiles = single["profiles"].as_array().expect("profiles");
+    assert_eq!(single_profiles.len(), 1);
+    assert_eq!(single_profiles[0]["profile"], "bad-bind");
+    assert_eq!(single_profiles[0]["native_grants"]["approved"], true);
+    assert_eq!(
+        single_profiles[0]["native_grants"]["owner_auto_allowed"],
+        true
+    );
+    assert_eq!(
+        single_profiles[0]["native_grants"]["delegates_allowed"],
+        true
+    );
+
+    sqlx::query(
+        "insert into go_native_pair_generations
+           (owner_id,machine_id,harness,profile_name,generation,state,restore_generation,
+            native_profile_id,native_revision,usage_source,source_profile_id,
+            source_binding_revision,account_revision)
+         values($1,$2,'opencode','bad-rev',1,'ready',$3,gen_random_uuid(),gen_random_uuid(),
+                'go-shift',$4,$5,2)",
+    )
+    .bind(f.owner)
+    .bind(f.machine)
+    .bind(restore)
+    .bind(shift_profile)
+    .bind(shift_binding)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
     let shifted = f
         .read(
             f.root,
@@ -1890,6 +1915,7 @@ async fn go_profiles_profile_relation_binds_binding_and_account_revision() {
     assert!(shifted["sources"][0]["profile"].is_null());
     assert!(shifted["consumers"][0]["profile"].is_null());
     let profiles = shifted["profiles"].as_array().expect("profiles");
+    assert_eq!(profiles.len(), 2);
     let bad_bind = profiles
         .iter()
         .find(|profile| profile["profile"] == "bad-bind")
@@ -1915,6 +1941,68 @@ async fn go_profiles_profile_relation_binds_binding_and_account_revision() {
         assert!(
             !shifted.to_string().contains(&id.to_string()),
             "shifted detail leaked internal id {id}"
+        );
+    }
+
+    let (rev_profile, rev_binding) = add_source(&f.pool, f.machine, "go-rev-shift", "ready").await;
+    add_lifecycle(&f.pool, f.owner, Some(f.machine), "go-rev-shift", "named").await;
+    add_consumer(
+        &f.pool,
+        f.machine,
+        "go-rev-shift",
+        (rev_profile, rev_binding),
+        "opencode",
+        "ready",
+        &[(
+            "opencode-go/deepseek-v4.1-flash",
+            &["low"] as &[&str],
+            "low",
+        )],
+    )
+    .await;
+    let rev_native_profile = Uuid::now_v7();
+    let rev_native_revision = Uuid::now_v7();
+    sqlx::query(
+        "insert into go_native_pair_generations
+           (owner_id,machine_id,harness,profile_name,generation,state,restore_generation,
+            native_profile_id,native_revision,usage_source,source_profile_id,
+            source_binding_revision,account_revision)
+         values($1,$2,'opencode','rev-bad',1,'ready',$3,$4,$5,'go-rev-shift',$6,$7,2)",
+    )
+    .bind(f.owner)
+    .bind(f.machine)
+    .bind(restore)
+    .bind(rev_native_profile)
+    .bind(rev_native_revision)
+    .bind(rev_profile)
+    .bind(rev_binding)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let rev_shift = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": "go-rev-shift"}),
+        )
+        .await;
+    page_is_bounded(&rev_shift);
+    assert_no_forbidden_keys(&rev_shift);
+    let rev_shift = detail(&rev_shift, "go-rev-shift");
+    assert!(rev_shift["sources"][0]["profile"].is_null());
+    assert!(rev_shift["consumers"][0]["profile"].is_null());
+    let rev_profiles = rev_shift["profiles"].as_array().expect("profiles");
+    assert_eq!(rev_profiles.len(), 1);
+    assert_eq!(rev_profiles[0]["profile"], "rev-bad");
+    assert_eq!(rev_profiles[0]["native_grants"]["approved"], false);
+    for id in [
+        rev_profile,
+        rev_binding,
+        rev_native_profile,
+        rev_native_revision,
+    ] {
+        assert!(
+            !rev_shift.to_string().contains(&id.to_string()),
+            "rev-shift detail leaked internal id {id}"
         );
     }
 
@@ -2282,6 +2370,7 @@ async fn go_profiles_cursor_rejects_stable_conflict_change_without_native_profil
         .await;
     let before = detail(&before, "go-a").clone();
     assert_eq!(before["status"], "ready");
+    assert_eq!(before["legacy_scopes"], json!([]));
 
     let first = f
         .read(f.root, json!({"setting": "go_profiles", "limit": 1}))
@@ -2289,9 +2378,11 @@ async fn go_profiles_cursor_rejects_stable_conflict_change_without_native_profil
     let cursor = first["next_cursor"].as_str().unwrap().to_owned();
 
     sqlx::query(
-        "update go_launch_declarations set binding_revision=gen_random_uuid()
-          where machine_id=$1 and account='go-a' and harness='opencode'",
+        "insert into quota_pair_legacy_scopes
+           (owner_id,provider,account,machine_id,harness)
+         values($1,'opencode','go-a',$2,'opencode')",
     )
+    .bind(f.owner)
     .bind(f.machine)
     .execute(&f.pool)
     .await
@@ -2310,11 +2401,85 @@ async fn go_profiles_cursor_rejects_stable_conflict_change_without_native_profil
             .as_array()
             .unwrap()
             .iter()
-            .any(|blocker| blocker["code"] == "source_mismatch")
+            .any(|blocker| blocker["code"] == "legacy_scope_conflict")
     );
     assert_eq!(before["sources"], after["sources"]);
     assert_eq!(before["consumers"], after["consumers"]);
     assert_eq!(before["profiles"], after["profiles"]);
+    assert_eq!(before["legacy_scopes"], after["legacy_scopes"]);
+
+    let error = f
+        .call_as(
+            f.root,
+            "settings.read",
+            json!({"setting": "go_profiles", "cursor": cursor, "limit": 1}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ToolErrorCode::InvalidArguments);
+    assert!(error.message.contains("refresh_selection"));
+}
+
+#[tokio::test]
+async fn go_profiles_launch_binding_mismatch_removes_consumer_and_stales_cursor() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    for account in ["go-launch", "go-z-other"] {
+        let source = add_source(&f.pool, f.machine, account, "ready").await;
+        add_lifecycle(&f.pool, f.owner, Some(f.machine), account, "named").await;
+        add_consumer(
+            &f.pool,
+            f.machine,
+            account,
+            source,
+            "opencode",
+            "ready",
+            &[(
+                "opencode-go/deepseek-v4.1-flash",
+                &["low"] as &[&str],
+                "low",
+            )],
+        )
+        .await;
+        add_snapshot(&f.pool, f.owner, f.machine, account, 1, None).await;
+    }
+    let before = read_account_detail(&f, "go-launch").await;
+    assert_eq!(before["status"], "ready");
+    assert_eq!(before["consumers"].as_array().unwrap().len(), 1);
+
+    let first = f
+        .read(f.root, json!({"setting": "go_profiles", "limit": 1}))
+        .await;
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+
+    sqlx::query(
+        "update go_launch_declarations set binding_revision=gen_random_uuid()
+          where machine_id=$1 and account='go-launch' and harness='opencode'",
+    )
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let after = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": "go-launch"}),
+        )
+        .await;
+    let after = detail(&after, "go-launch");
+    assert_eq!(after["status"], "missing");
+    assert_eq!(after["consumers"], json!([]));
+    assert!(
+        after["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker["code"] == "catalog_missing")
+    );
+    assert_eq!(before["sources"], after["sources"]);
+    assert_eq!(before["profiles"], after["profiles"]);
+    assert_eq!(before["legacy_scopes"], after["legacy_scopes"]);
 
     let error = f
         .call_as(
