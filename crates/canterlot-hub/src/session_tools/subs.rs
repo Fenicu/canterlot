@@ -605,14 +605,8 @@ pub(super) async fn release_held_in_tx(
         return Ok(false);
     }
     if state == "idle"
-        && crate::inplace_jobs::wait::withhold_release_in_tx(
-            conn,
-            target_id,
-            owner_id,
-            fingerprint,
-            now,
-        )
-        .await?
+        && crate::inplace_jobs::wait::withhold_release_in_tx(conn, target_id, fingerprint, now)
+            .await?
     {
         return Ok(false);
     }

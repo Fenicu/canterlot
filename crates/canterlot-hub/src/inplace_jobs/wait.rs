@@ -540,7 +540,6 @@ pub async fn withhold_nudge_release_in_tx(
 pub async fn withhold_release_in_tx(
     conn: &mut PgConnection,
     conversation_id: Uuid,
-    _owner_id: Uuid,
     _fingerprint: &str,
     now: DateTime<Utc>,
 ) -> Result<bool, sqlx::Error> {

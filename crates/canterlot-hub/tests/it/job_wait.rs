@@ -43,7 +43,6 @@ fn thresholds() -> Thresholds {
 struct Fx {
     pool: PgPool,
     context: ToolContext,
-    #[allow(dead_code)]
     registry: Registry,
     owner: Uuid,
     machine: Uuid,
