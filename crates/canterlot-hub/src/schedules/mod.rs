@@ -1949,8 +1949,13 @@ pub async fn claim_due(
     now: DateTime<Utc>,
     limit: i64,
 ) -> Result<Vec<ClaimedRun>, sqlx::Error> {
+    // Явные колонки не дают миграциям schedules изменить форму
+    // подготовленного результата при повторном использовании соединения.
     let rows: Vec<ScheduleRow> = sqlx::query_as(
-        "select * from schedules where enabled and next_fire_at<=$1
+        "select id,owner_id,name,enabled,cron,timezone,target,prompt,precheck,
+                precheck_timeout_seconds,catch_up_minutes,overlap,title_template,
+                next_fire_at,created_at,updated_at,revision,go_intent,go_account
+           from schedules where enabled and next_fire_at<=$1
          order by next_fire_at,id for update skip locked limit $2",
     )
     .bind(now)
