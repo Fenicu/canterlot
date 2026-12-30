@@ -124,6 +124,7 @@ mod go_declarations;
 mod go_native_pair_settings;
 mod go_profiles;
 mod go_profiles_settings;
+mod go_registration_settings;
 mod hub_dial;
 mod instructions;
 mod jobs;
