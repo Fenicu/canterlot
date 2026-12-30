@@ -5020,6 +5020,478 @@ async fn decision_retry_after_expiry_no_duplicates_and_changed_intent_conflicts(
     assert_eq!(events(f.pool.clone()).await, 1);
 }
 
+/// Прямая запись владельца меняет и возвращает значение, удерживая строку: задание
+/// после свежего согласия обязано увидеть сдвиг поколения после ожидания и не применить.
+#[tokio::test]
+async fn hibernate_direct_writer_change_restore_under_lock_rejects_stale_job() {
+    use canterlot_hub::hibernate::HibernateSettings;
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    f.put("/api/v1/hibernate-settings", json!({"idle_minutes":60}))
+        .await;
+    let read = f.read_setting("hibernate").await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"до прямого писателя",
+                "base_revision":read["revision"],
+                "read_proof":proof_of(&read),
+            }),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload): (Uuid, Value) = sqlx::query_as(
+        "select id,payload from scheduled_jobs
+          where kind='session_task' and state='pending'
+            and payload->>'action'='settings_change'
+            and payload->>'request_id'=$1 order by id limit 1",
+    )
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    canterlot_hub::hibernate::replace_settings_in_tx(
+        &mut holder,
+        f.owner,
+        &HibernateSettings {
+            idle_minutes: Some(30),
+        },
+    )
+    .await
+    .unwrap();
+    canterlot_hub::hibernate::replace_settings_in_tx(
+        &mut holder,
+        f.owner,
+        &HibernateSettings {
+            idle_minutes: Some(60),
+        },
+    )
+    .await
+    .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        60
+    );
+    let closed: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, 1, "single finalization");
+}
+
+/// Первая вставка отсутствующей строки держит владельца: задание не проскакивает
+/// мимо SELECT FOR UPDATE и не перезаписывает только что появившееся значение.
+#[tokio::test]
+async fn hibernate_missing_row_first_write_blocks_stale_job() {
+    use canterlot_hub::hibernate::HibernateSettings;
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let read = f.read_setting("hibernate").await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"до первой записи",
+                "base_revision":read["revision"],
+                "read_proof":proof_of(&read),
+            }),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload): (Uuid, Value) = sqlx::query_as(
+        "select id,payload from scheduled_jobs
+          where kind='session_task' and state='pending'
+            and payload->>'action'='settings_change'
+            and payload->>'request_id'=$1 order by id limit 1",
+    )
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    canterlot_hub::hibernate::replace_settings_in_tx(
+        &mut holder,
+        f.owner,
+        &HibernateSettings {
+            idle_minutes: Some(30),
+        },
+    )
+    .await
+    .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        30
+    );
+}
+
+/// Срок перепроверяется после ожидания строки: держатель только блокирует
+/// строку настроек, не меняя значение и не беря owner-lock; срок истекает во время ожидания.
+#[tokio::test]
+async fn hibernate_expiry_rechecked_after_blocked_resource_lock() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    f.put("/api/v1/hibernate-settings", json!({"idle_minutes":60}))
+        .await;
+    let read = f.read_setting("hibernate").await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"срок после ожидания",
+                "base_revision":read["revision"],
+                "read_proof":proof_of(&read),
+            }),
+        )
+        .await;
+    assert_eq!(f.decide(request, "allow").await, 200);
+    let (job_id, payload): (Uuid, Value) = sqlx::query_as(
+        "select id,payload from scheduled_jobs
+          where kind='session_task' and state='pending'
+            and payload->>'action'='settings_change'
+            and payload->>'request_id'=$1 order by id limit 1",
+    )
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let mut holder = f.pool.begin().await.unwrap();
+    sqlx::query("select 1 from hibernate_settings where owner_id=$1 for update")
+        .bind(f.owner)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let holder_pid = pid(&mut holder).await;
+    let deadline: DateTime<Utc> =
+        sqlx::query_scalar("select clock_timestamp() + interval '2 seconds'")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    sqlx::query("update requests set expires_at=$2 where id=$1")
+        .bind(request)
+        .bind(deadline)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let task = tokio::spawn(settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    ));
+    waiting_behind(&f.pool, holder_pid, 1).await;
+    let still_live: bool = sqlx::query_scalar("select clock_timestamp() < $1")
+        .bind(deadline)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(still_live, "the job must wait while the deadline is live");
+    let _ = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        std::future::pending::<()>(),
+    )
+    .await;
+    let crossed: bool = sqlx::query_scalar("select clock_timestamp() >= $1")
+        .bind(deadline)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert!(crossed, "the deadline must have crossed");
+    holder.commit().await.unwrap();
+    let _ = task.await.unwrap();
+    assert_eq!(f.request_state(request).await, "expired");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        60
+    );
+    let closed: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, 1, "single finalization");
+}
+
+/// Согласие владельца по HTTP ждёт прямого писателя, затем фиксирует устаревший
+/// результат в durable-маркере; задание только финализирует его безопасным отказом.
+#[tokio::test]
+async fn hibernate_allow_waits_for_direct_writer_and_records_stale_consent() {
+    use canterlot_hub::hibernate::HibernateSettings;
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    f.put("/api/v1/hibernate-settings", json!({"idle_minutes":60}))
+        .await;
+    let read = f.read_setting("hibernate").await;
+    let (request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"согласие против писателя",
+                "base_revision":read["revision"],
+                "read_proof":proof_of(&read),
+            }),
+        )
+        .await;
+    let path = format!(
+        "/api/v1/conversations/{}/requests/{request}/decision",
+        f.conversation
+    );
+    let mut holder = f.pool.begin().await.unwrap();
+    for minutes in [30, 60] {
+        canterlot_hub::hibernate::replace_settings_in_tx(
+            &mut holder,
+            f.owner,
+            &HibernateSettings {
+                idle_minutes: Some(minutes),
+            },
+        )
+        .await
+        .unwrap();
+    }
+    let holder_pid = pid(&mut holder).await;
+    let client = f.client.clone();
+    let task = tokio::spawn(async move {
+        client
+            .send(
+                Method::POST,
+                &path,
+                Some("consent-key"),
+                Some(json!({"kind":"permission","behavior":"allow","message":null})),
+            )
+            .await
+    });
+    let observed_wait = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if task.is_finished() {
+                return false;
+            }
+            let waiting: i64 = sqlx::query_scalar(
+                "select count(*) from pg_stat_activity
+                  where datname=current_database() and $1=any(pg_blocking_pids(pid))",
+            )
+            .bind(holder_pid)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+            if waiting > 0 {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("decision must settle or wait behind the holder");
+    holder.commit().await.unwrap();
+    let response = task.await.unwrap();
+    assert!(observed_wait, "decision must wait for the direct writer");
+    assert_eq!(u16::from(response.status), 200);
+    let body: Value = serde_json::from_slice(&response.body).unwrap();
+    assert_eq!(body["request_id"], request.to_string());
+    assert!(body["winner_decision_id"].is_string());
+    assert_eq!(body["state"], "decision_saved");
+    assert_eq!(
+        body["decision"],
+        json!({"kind":"permission","behavior":"allow","message":null})
+    );
+    let marker: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(marker.as_deref(), Some("setting_changed"));
+    let decided: Value = sqlx::query_scalar(
+        "select payload from events
+          where kind='request_decided' and conversation_id=$1
+            and payload->>'request_id'=$2 order by scope_seq limit 1",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(decided["request_id"], request.to_string());
+    assert!(decided["winner_decision_id"].is_string());
+    assert_eq!(
+        decided["decision"],
+        json!({"kind":"permission","behavior":"allow","message":null})
+    );
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(request).await, "setting_changed");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        60
+    );
+    let closed: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where kind='request_closed' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(closed, 1, "single finalization");
+}
+
+/// Свежее согласие после прямой записи применяется; отказ и повтор того же ключа
+/// по-прежнему не создают лишних эффектов.
+#[tokio::test]
+async fn hibernate_fresh_allow_denial_and_replay_stay_safe() {
+    use canterlot_hub::hibernate::HibernateSettings;
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    let mut holder = f.pool.begin().await.unwrap();
+    canterlot_hub::hibernate::replace_settings_in_tx(
+        &mut holder,
+        f.owner,
+        &HibernateSettings {
+            idle_minutes: Some(30),
+        },
+    )
+    .await
+    .unwrap();
+    holder.commit().await.unwrap();
+
+    let read = f.read_setting("hibernate").await;
+    assert_eq!(read["value"]["idle_minutes"], 30);
+    let (applied, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":120},
+                "reason":"свежее согласие",
+                "base_revision":read["revision"],
+                "read_proof":proof_of(&read),
+            }),
+        )
+        .await;
+    assert_eq!(f.decide(applied, "allow").await, 200);
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(applied).await, "decision_applied");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        120
+    );
+    sqlx::query(
+        "delete from scheduled_jobs where payload->>'action' in ('settings_change','note')",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let next = f.read_setting("hibernate").await;
+    let (denied, _) = f
+        .proposal(
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":240},
+                "reason":"обычный отказ",
+                "base_revision":next["revision"],
+                "read_proof":proof_of(&next),
+            }),
+        )
+        .await;
+    let path = format!(
+        "/api/v1/conversations/{}/requests/{denied}/decision",
+        f.conversation
+    );
+    let body = json!({"kind":"permission","behavior":"deny","message":null});
+    let first = f
+        .client
+        .send(Method::POST, &path, Some("deny-op"), Some(body.clone()))
+        .await;
+    assert_eq!(u16::from(first.status), 200);
+    let first_json: Value = serde_json::from_slice(&first.body).unwrap();
+    sqlx::query("update requests set expires_at=now()-interval '1 minute' where id=$1")
+        .bind(denied)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let replay = f
+        .client
+        .send(Method::POST, &path, Some("deny-op"), Some(body))
+        .await;
+    assert_eq!(u16::from(replay.status), 200);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&replay.body).unwrap(),
+        first_json
+    );
+    let events: i64 = sqlx::query_scalar(
+        "select count(*) from events
+          where kind='request_decided' and conversation_id=$1
+            and payload->>'request_id'=$2",
+    )
+    .bind(f.conversation)
+    .bind(denied.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(events, 1);
+    sqlx::query("update requests set expires_at=now()+interval '1 hour' where id=$1")
+        .bind(denied)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    f.run_job_by_action("settings_change", Utc::now()).await;
+    assert_eq!(f.request_state(denied).await, "declined");
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        120
+    );
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
