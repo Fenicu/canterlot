@@ -587,7 +587,7 @@ pub async fn apply_report_with_origin(
         .collect();
     sqlx::query(
         "delete from machine_harnesses
-          where machine_id=$1 and not (harness = any($2))",
+          where machine_id=$1 and not (harness = any($2::text[]))",
     )
     .bind(machine_id)
     .bind(&reported_harnesses)
