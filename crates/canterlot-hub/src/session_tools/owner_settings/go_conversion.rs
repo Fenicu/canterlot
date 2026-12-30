@@ -128,8 +128,68 @@ fn live_evidence_snapshot(
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SavedLifecycleMode {
+    None,
+    Legacy,
+    Named,
+}
+
+impl SavedLifecycleMode {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Legacy => "legacy",
+            Self::Named => "named",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SavedLifecycleFacts {
+    mode: SavedLifecycleMode,
+    polling_machine_id: Option<Uuid>,
+}
+
+async fn saved_lifecycle_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    account: &str,
+) -> Result<SavedLifecycleFacts, sqlx::Error> {
+    let row: Option<(String, Option<Uuid>)> = sqlx::query_as(
+        "select q.mode,
+                case when m.owner_id = $1 then q.polling_machine_id else null end
+           from quota_pair_lifecycle q
+           left join machines m on m.id = q.polling_machine_id
+          where q.owner_id = $1 and q.provider = 'opencode' and q.account = $2",
+    )
+    .bind(owner)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match row {
+        None => SavedLifecycleFacts {
+            mode: SavedLifecycleMode::None,
+            polling_machine_id: None,
+        },
+        Some((mode, polling_machine_id)) => SavedLifecycleFacts {
+            mode: match mode.as_str() {
+                "named" => SavedLifecycleMode::Named,
+                "legacy" => SavedLifecycleMode::Legacy,
+                _ => SavedLifecycleMode::None,
+            },
+            polling_machine_id,
+        },
+    })
+}
+
+fn requires_current_native_evidence(view: &GoConversionPreviewView) -> bool {
+    view.kind == GoConversionKind::Recovery
+        || (view.kind == GoConversionKind::Fresh && view.expected.launches.is_empty())
+}
+
 fn validate_final_evidence(
-    _view: &GoConversionPreviewView,
+    view: &GoConversionPreviewView,
     before: Option<LiveEvidenceFacts>,
     after: Option<LiveEvidenceFacts>,
 ) -> Result<(), ToolError> {
@@ -138,6 +198,18 @@ fn validate_final_evidence(
             return Err(refresh());
         };
         if before != after {
+            return Err(refresh());
+        }
+    }
+    if view.status == GoAccountStatus::Ready && requires_current_native_evidence(view) {
+        let Some(after) = after else {
+            return Err(refresh());
+        };
+        if !after.native_gate
+            || after.connection.is_none()
+            || after.catalog.is_none()
+            || after.start_data.is_none()
+        {
             return Err(refresh());
         }
     }
@@ -172,6 +244,7 @@ struct Projected {
 fn project(
     view: &GoConversionPreviewView,
     selector: &GoConversionSelectorArgs,
+    saved_lifecycle: SavedLifecycleFacts,
     minimal: bool,
     response_budget: bool,
 ) -> Projected {
@@ -291,17 +364,10 @@ fn project(
         "complete": affected_complete,
     });
 
-    let lifecycle = if all_codes.contains("already_named") {
-        "named"
-    } else if view.expected.lifecycle_updated_at.is_some() {
-        "legacy"
-    } else {
-        "none"
-    };
     let saved = json!({
         "account": view.account,
-        "polling_machine_id": view.polling_machine_id,
-        "lifecycle": lifecycle,
+        "polling_machine_id": saved_lifecycle.polling_machine_id,
+        "lifecycle": saved_lifecycle.mode.as_str(),
         "required_legacy_scopes_count": view.required_legacy_scopes.len(),
         "required_legacy_scopes_complete": !scopes_truncated,
         "selected_legacy_scopes_count": view.legacy_scopes.len(),
@@ -502,6 +568,7 @@ pub(super) async fn read_go_conversion(
             "go_conversion polling_machine_id is not a known owner machine",
         ));
     }
+    let saved_lifecycle = saved_lifecycle_in_tx(conn, caller.owner_id, &selector.account).await?;
     let native_enabled = live.enabled && context.registry.schedule_release.go_native_execution();
     let before = native_enabled.then(|| {
         live_evidence_snapshot(
@@ -537,10 +604,10 @@ pub(super) async fn read_go_conversion(
     });
     validate_final_evidence(&view, before, after)?;
     let observed = wire_time(observed_at(conn).await?);
-    let projected = project(&view, &selector, false, false);
+    let projected = project(&view, &selector, saved_lifecycle, false, false);
     let response = response_value(projected, &observed);
     if wire_len(&response)? > MAX_SETTINGS_PAGE_BYTES {
-        let projected = project(&view, &selector, true, true);
+        let projected = project(&view, &selector, saved_lifecycle, true, true);
         let response = response_value(projected, &observed);
         if wire_len(&response)? > MAX_SETTINGS_PAGE_BYTES {
             return Err(ToolError::with_message(
@@ -608,11 +675,19 @@ mod tests {
         LiveEvidenceFacts {
             native_gate: true,
             connection: Some(Uuid::from_u128(0x300)),
-            catalog: catalog.then(|| LiveCatalogFacts {
-                incarnation: Uuid::from_u128(0x400),
-                report_generation: 7,
-            }),
-            start_data: start_data.then(|| Uuid::from_u128(0x500)),
+            catalog: if catalog {
+                Some(LiveCatalogFacts {
+                    incarnation: Uuid::from_u128(0x400),
+                    report_generation: 7,
+                })
+            } else {
+                None
+            },
+            start_data: if start_data {
+                Some(Uuid::from_u128(0x500))
+            } else {
+                None
+            },
         }
     }
 
