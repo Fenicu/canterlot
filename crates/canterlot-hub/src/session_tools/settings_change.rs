@@ -398,6 +398,7 @@ async fn live_access_fingerprint(
     }
 }
 
+#[derive(Clone, Copy)]
 enum Revalidation {
     Fresh,
     ScheduleDependenciesChanged,
