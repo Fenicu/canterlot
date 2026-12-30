@@ -80,6 +80,8 @@ fn choice_status_key(status: GoNativeChoiceStatus) -> &'static str {
 struct LiveMachineFacts {
     catalog_ready: bool,
     choice_eligible: bool,
+    #[allow(dead_code)]
+    start_ready: bool,
     choice_labels: BTreeSet<String>,
 }
 
@@ -135,6 +137,7 @@ async fn live_context_snapshot(
                 LiveMachineFacts {
                     catalog_ready: true,
                     choice_eligible: facts.credential_eligible,
+                    start_ready: facts.start_data.is_some(),
                     choice_labels,
                 },
             );
@@ -148,6 +151,7 @@ async fn live_context_snapshot(
                 LiveMachineFacts {
                     catalog_ready: false,
                     choice_eligible: false,
+                    start_ready: false,
                     choice_labels: BTreeSet::new(),
                 },
             );
@@ -1487,6 +1491,7 @@ mod tests {
             LiveMachineFacts {
                 catalog_ready: true,
                 choice_eligible: true,
+                start_ready: true,
                 choice_labels: BTreeSet::new(),
             },
         );
@@ -1520,6 +1525,210 @@ mod tests {
         assert_eq!(
             choice_status_value("go-test", &linked, &live),
             json!({"known": false, "reason": "choice_inventory_unavailable"})
+        );
+    }
+
+    fn machine_facts(
+        catalog_ready: bool,
+        choice_eligible: bool,
+        start_ready: bool,
+        labels: &[&str],
+    ) -> LiveMachineFacts {
+        LiveMachineFacts {
+            catalog_ready,
+            choice_eligible,
+            start_ready,
+            choice_labels: labels.iter().map(|label| (*label).to_owned()).collect(),
+        }
+    }
+
+    fn choice_row(
+        account: &str,
+        machine: Uuid,
+        model: &str,
+        status: GoNativeChoiceStatus,
+    ) -> GoNativeChoice {
+        GoNativeChoice {
+            label: account.to_owned(),
+            machine_id: machine,
+            harness: "opencode".to_owned(),
+            model: model.to_owned(),
+            effort: "low".to_owned(),
+            status,
+            owner_auto_allowed: false,
+            revision: None,
+        }
+    }
+
+    #[test]
+    fn choice_status_rejects_stale_usable_choices_without_current_start_data() {
+        let stale_machine = Uuid::from_u128(11);
+        let live_machine = Uuid::from_u128(12);
+        let mut machines = BTreeMap::new();
+        machines.insert(
+            stale_machine,
+            machine_facts(true, true, false, &["go-stale", "go-stale-free"]),
+        );
+        machines.insert(
+            live_machine,
+            machine_facts(true, true, true, &["go-stale", "go-other"]),
+        );
+        let choices = vec![
+            choice_row(
+                "go-stale",
+                stale_machine,
+                "paid",
+                GoNativeChoiceStatus::Measured,
+            ),
+            choice_row(
+                "go-stale-free",
+                stale_machine,
+                "free",
+                GoNativeChoiceStatus::KnownFree,
+            ),
+            choice_row(
+                "go-stale",
+                live_machine,
+                "current-paid",
+                GoNativeChoiceStatus::Measured,
+            ),
+            choice_row(
+                "go-other",
+                live_machine,
+                "other-free",
+                GoNativeChoiceStatus::KnownFree,
+            ),
+        ];
+        let live = LiveProjection {
+            reason: None,
+            pairs: &[],
+            choices: &choices,
+            machines: Some(&machines),
+        };
+        for account in ["go-stale", "go-stale-free"] {
+            assert_eq!(
+                choice_status_value(account, &BTreeSet::new(), &live),
+                json!({"known": false, "reason": "choice_inventory_unavailable"}),
+                "{account}"
+            );
+        }
+        let other = choice_status_value("go-other", &BTreeSet::new(), &live);
+        assert_eq!(other["known"], json!(true));
+        assert_eq!(other["entries"]["known_free"], 1);
+        assert_eq!(other["models"]["known_free"], 1);
+        assert_eq!(other["entries_total"], 1);
+        assert_eq!(other["models_total"], 1);
+
+        for status in [
+            GoNativeChoiceStatus::Measured,
+            GoNativeChoiceStatus::KnownFree,
+        ] {
+            let one = vec![choice_row("go-stale", stale_machine, "one", status)];
+            let live = LiveProjection {
+                reason: None,
+                pairs: &[],
+                choices: &one,
+                machines: Some(&machines),
+            };
+            assert_eq!(
+                choice_status_value("go-stale", &BTreeSet::new(), &live),
+                json!({"known": false, "reason": "choice_inventory_unavailable"}),
+                "{status:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn choice_status_preserves_empty_unsupported_source_unavailable_and_positive_control() {
+        let empty = Uuid::from_u128(21);
+        let unsupported = Uuid::from_u128(22);
+        let source = Uuid::from_u128(23);
+        let positive = Uuid::from_u128(24);
+        let no_catalog = Uuid::from_u128(25);
+        let mut machines = BTreeMap::new();
+        machines.insert(empty, machine_facts(true, true, false, &["go-empty"]));
+        machines.insert(
+            unsupported,
+            machine_facts(true, true, false, &["go-unsupported"]),
+        );
+        machines.insert(source, machine_facts(true, true, false, &["go-source"]));
+        machines.insert(positive, machine_facts(true, true, true, &["go-positive"]));
+        machines.insert(
+            no_catalog,
+            machine_facts(false, false, false, &["go-nocat"]),
+        );
+        let choices = vec![
+            choice_row(
+                "go-unsupported",
+                unsupported,
+                "unsupported-model",
+                GoNativeChoiceStatus::Unsupported,
+            ),
+            choice_row(
+                "go-source",
+                source,
+                "source-model",
+                GoNativeChoiceStatus::SourceUnavailable,
+            ),
+            choice_row(
+                "go-positive",
+                positive,
+                "paid-model",
+                GoNativeChoiceStatus::Measured,
+            ),
+            choice_row(
+                "go-positive",
+                positive,
+                "free-model",
+                GoNativeChoiceStatus::KnownFree,
+            ),
+        ];
+        let live = LiveProjection {
+            reason: None,
+            pairs: &[],
+            choices: &choices,
+            machines: Some(&machines),
+        };
+
+        let zero = choice_status_value("go-empty", &BTreeSet::from([empty]), &live);
+        assert_eq!(zero["known"], json!(true));
+        assert_eq!(zero["entries_total"], 0);
+        assert_eq!(zero["models_total"], 0);
+        for key in CHOICE_STATUS_KEYS {
+            assert_eq!(zero["entries"][key], 0, "{key}");
+            assert_eq!(zero["models"][key], 0, "{key}");
+        }
+
+        let unsupported_status = choice_status_value("go-unsupported", &BTreeSet::new(), &live);
+        assert_eq!(unsupported_status["known"], json!(true));
+        assert_eq!(unsupported_status["entries"]["unsupported"], 1);
+        assert_eq!(unsupported_status["models"]["unsupported"], 1);
+        assert_eq!(unsupported_status["entries_total"], 1);
+        assert_eq!(unsupported_status["models_total"], 1);
+
+        let source_status = choice_status_value("go-source", &BTreeSet::new(), &live);
+        assert_eq!(source_status["known"], json!(true));
+        assert_eq!(source_status["entries"]["source_unavailable"], 1);
+        assert_eq!(source_status["models"]["source_unavailable"], 1);
+        assert_eq!(source_status["entries_total"], 1);
+        assert_eq!(source_status["models_total"], 1);
+
+        let positive_status = choice_status_value("go-positive", &BTreeSet::new(), &live);
+        assert_eq!(positive_status["known"], json!(true));
+        assert_eq!(positive_status["entries"]["measured"], 1);
+        assert_eq!(positive_status["models"]["measured"], 1);
+        assert_eq!(positive_status["entries"]["known_free"], 1);
+        assert_eq!(positive_status["models"]["known_free"], 1);
+        assert_eq!(positive_status["entries_total"], 2);
+        assert_eq!(positive_status["models_total"], 2);
+
+        assert_eq!(
+            choice_status_value("go-missing", &BTreeSet::new(), &live),
+            json!({"known": false, "reason": "choice_evidence_unavailable"})
+        );
+        assert_eq!(
+            choice_status_value("go-nocat", &BTreeSet::new(), &live),
+            json!({"known": false, "reason": "live_catalog_unavailable"})
         );
     }
 }
