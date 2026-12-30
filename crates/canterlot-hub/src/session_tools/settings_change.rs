@@ -398,6 +398,12 @@ async fn live_access_fingerprint(
     }
 }
 
+enum Revalidation {
+    Fresh,
+    ScheduleDependenciesChanged,
+    Stale,
+}
+
 async fn revalidate_live_binding(
     context: &ToolContext,
     caller: &Caller,
@@ -405,7 +411,7 @@ async fn revalidate_live_binding(
     conn: &mut PgConnection,
     expected: &EvidenceBinding,
 ) -> Result<(), ToolError> {
-    revalidate_live_binding_live(
+    match revalidate_live_binding_live(
         conn,
         caller,
         role,
@@ -415,6 +421,12 @@ async fn revalidate_live_binding(
         &context.config,
     )
     .await?
+    {
+        Revalidation::Fresh => Ok(()),
+        Revalidation::ScheduleDependenciesChanged | Revalidation::Stale => {
+            Err(settings_evidence::refresh_error())
+        }
+    }
 }
 
 async fn revalidate_live_binding_live(
@@ -425,8 +437,8 @@ async fn revalidate_live_binding_live(
     limits: &crate::config::LimitsConfig,
     cloud_configured: bool,
     config: &SessionToolsConfig,
-) -> Result<Result<(), ToolError>, sqlx::Error> {
-    let stale = || Ok(Err(settings_evidence::refresh_error()));
+) -> Result<Revalidation, sqlx::Error> {
+    let stale = || Ok(Revalidation::Stale);
     let live = match expected.kind.as_str() {
         "snippet" | "schedule" => {
             let id = if expected.kind == "snippet" {
@@ -457,7 +469,7 @@ async fn revalidate_live_binding_live(
                 }
                 Err(_) => return stale(),
             };
-            owner_settings::setting_evidence_binding(
+            let mut binding = owner_settings::setting_evidence_binding(
                 id,
                 (expected.kind == "snippet")
                     .then_some(expected.resource_id)
@@ -466,7 +478,17 @@ async fn revalidate_live_binding_live(
                     .then_some(expected.resource_id)
                     .flatten(),
                 &evidence,
-            )
+            );
+            if expected.kind == "schedule" {
+                let mut keys = settings_evidence::dependency_keys(&binding.basis);
+                for key in settings_evidence::dependency_keys(&expected.basis) {
+                    if !keys.contains(&key) {
+                        keys.push(key);
+                    }
+                }
+                settings_evidence::attach_dependencies(conn, &mut binding.basis, &keys).await?;
+            }
+            binding
         }
         kind if kind.starts_with("setting:") => {
             let raw = kind.trim_start_matches("setting:");
@@ -583,11 +605,19 @@ async fn revalidate_live_binding_live(
         || live.projection_hash != expected.projection_hash
         || live.visible_revision != expected.visible_revision
         || live.access_fingerprint != expected.access_fingerprint
-        || live.basis_hash() != expected.basis_hash()
     {
         return stale();
     }
-    Ok(Ok(()))
+    if live.basis_hash() == expected.basis_hash() {
+        return Ok(Revalidation::Fresh);
+    }
+    if expected.kind == "schedule"
+        && settings_evidence::without_dependencies(&live.basis)
+            == settings_evidence::without_dependencies(&expected.basis)
+    {
+        return Ok(Revalidation::ScheduleDependenciesChanged);
+    }
+    stale()
 }
 
 /// Создать карточку, событие в ленте, push владельцу и задание на суточный срок.
@@ -2427,6 +2457,7 @@ pub async fn propose_setting(
     let agent_session =
         owner_settings::agent_caller(&mut conn, caller.owner_id, caller.conversation_id).await?;
     let mut schedule_value_opt: Option<crate::schedules::agent::ScheduleValue> = None;
+    let mut proposed_schedule_target: Option<crate::schedules::ScheduleTarget> = None;
     let mut after = if id == owner_settings::SettingId::Schedule {
         let value = crate::schedules::agent::canonical_value(
             &mut conn,
@@ -2436,6 +2467,7 @@ pub async fn propose_setting(
         )
         .await
         .map_err(invalid)?;
+        proposed_schedule_target = Some(value.target.clone());
         let encoded =
             serde_json::to_value(&value).map_err(|_| ToolError::new(ToolErrorCode::Internal))?;
         schedule_value_opt = Some(value);
@@ -2586,7 +2618,7 @@ pub async fn propose_setting(
     if same {
         return Err(identical());
     }
-    let binding = owner_settings::setting_evidence_binding(id, snippet, schedule, &evidence);
+    let read_binding = owner_settings::setting_evidence_binding(id, snippet, schedule, &evidence);
     let legacy_safe = legacy_setting_safe(id, snippet, schedule, &evidence, &after);
     let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
     let proof_token = settings_evidence::authorize_replacement(
@@ -2594,10 +2626,17 @@ pub async fn propose_setting(
         caller,
         &role_fingerprint,
         &args.read_proof,
-        &binding,
+        &read_binding,
         legacy_safe,
     )
     .await?;
+    let mut binding = read_binding;
+    if let Some(target) = proposed_schedule_target.as_ref() {
+        // Доказательство чтения относится к прочитанному предмету, а основание
+        // предложения дополнительно привязывает предложенную цель.
+        let keys = owner_settings::schedule_target_dependency_keys(target);
+        settings_evidence::extend_dependencies(&mut conn, &mut binding.basis, &keys).await?;
+    }
     ensure_can_propose(&role)?;
     if evidence.hidden {
         return Err(invalid(
@@ -2633,6 +2672,7 @@ pub(crate) enum ConsentVerdict {
     Allow,
     Stale,
     Expired,
+    GoPermissionRevoked,
 }
 
 /// Проверка первого согласия владельца на SettingsChange под уже взятыми
@@ -2647,8 +2687,8 @@ pub(crate) async fn consent_check_in_tx(
     cloud_configured: bool,
     config: &SessionToolsConfig,
 ) -> Result<ConsentVerdict, sqlx::Error> {
-    let row: Option<(Uuid, String, String, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "select c.owner_id, r.kind, r.state, r.expires_at
+    let row: Option<(Uuid, String, String, Value, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select c.owner_id, r.kind, r.state, r.request_payload, r.expires_at
            from requests r
            join conversations c on c.id = r.conversation_id
           where r.id = $1 and r.conversation_id = $2",
@@ -2657,7 +2697,7 @@ pub(crate) async fn consent_check_in_tx(
     .bind(conversation)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((row_owner, kind, state, expires_at)) = row else {
+    let Some((row_owner, kind, state, request_payload, expires_at)) = row else {
         return Ok(ConsentVerdict::Stale);
     };
     if row_owner != owner || kind != "settings_change" || state != "open" {
@@ -2698,7 +2738,7 @@ pub(crate) async fn consent_check_in_tx(
         basis: stored_basis.basis.0.clone(),
         access_fingerprint: stored_basis.access_fingerprint.clone(),
     };
-    match revalidate_live_binding_live(
+    let revalidation = revalidate_live_binding_live(
         conn,
         &caller,
         &role,
@@ -2707,11 +2747,35 @@ pub(crate) async fn consent_check_in_tx(
         cloud_configured,
         config,
     )
-    .await?
-    {
-        Ok(()) => Ok(ConsentVerdict::Allow),
-        Err(_) => Ok(ConsentVerdict::Stale),
+    .await?;
+    if matches!(revalidation, Revalidation::Stale) {
+        return Ok(ConsentVerdict::Stale);
     }
+    if !crate::go_policy::request_permission_pin_valid_in_tx(conn, owner, request).await? {
+        return Ok(ConsentVerdict::GoPermissionRevoked);
+    }
+    if matches!(revalidation, Revalidation::ScheduleDependenciesChanged) {
+        let target = serde_json::from_value::<SettingsProposal>(request_payload)
+            .ok()
+            .as_ref()
+            .and_then(proposed_schedule_target);
+        let blocked = match target {
+            Some(target) => {
+                owner_settings::schedule_target_currently_blocked(
+                    conn,
+                    owner,
+                    conversation,
+                    &target,
+                )
+                .await?
+            }
+            None => false,
+        };
+        if !blocked {
+            return Ok(ConsentVerdict::Stale);
+        }
+    }
+    Ok(ConsentVerdict::Allow)
 }
 
 /// Вместо команды машине: решение выполнит задание хаба.
@@ -2758,6 +2822,66 @@ fn note_job(request: Uuid, resolution: &Resolution) -> Value {
         ),
         "dedupe_key": format!("settings_change:{request}"),
     })
+}
+
+/// Цель блокировки строки расписания из payload запроса: только неавторизующий
+/// просмотр, окончательная идентичность проверяется после взятия замков.
+fn proposed_schedule_target(
+    proposal: &SettingsProposal,
+) -> Option<crate::schedules::ScheduleTarget> {
+    let SettingsProposal::Schedule(change) = proposal else {
+        return None;
+    };
+    let value: crate::schedules::agent::ScheduleValue =
+        serde_json::from_value(change.after.clone()).ok()?;
+    Some(value.target)
+}
+
+pub(crate) fn schedule_lock_target_from_payload(payload: &Value) -> Option<Uuid> {
+    if payload.get("setting").and_then(Value::as_str) != Some("schedule") {
+        return None;
+    }
+    let raw = payload.get("schedule_id")?.as_str()?;
+    Uuid::parse_str(raw).ok()
+}
+
+/// Стабильный неавторизующий поиск вида запроса и строки расписания для
+/// предварительного порядка замков; владелец и разговор сверяются в запросе.
+pub(crate) async fn settings_request_lock_target(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    conversation: Uuid,
+    request: Uuid,
+) -> Result<Option<(String, Option<Uuid>)>, sqlx::Error> {
+    let row: Option<(String, Value)> = sqlx::query_as(
+        "select r.kind,r.request_payload from requests r
+           join conversations c on c.id=r.conversation_id
+          where r.id=$1 and r.conversation_id=$2 and c.owner_id=$3",
+    )
+    .bind(request)
+    .bind(conversation)
+    .bind(owner)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.map(|(kind, payload)| {
+        let schedule_id = (kind == "settings_change")
+            .then(|| schedule_lock_target_from_payload(&payload))
+            .flatten();
+        (kind, schedule_id)
+    }))
+}
+
+pub(crate) async fn lock_schedule_row_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    schedule_id: Uuid,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("select id from schedules where id=$1 and owner_id=$2 for update")
+        .bind(schedule_id)
+        .bind(owner)
+        .fetch_optional(&mut *conn)
+        .await?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2835,6 +2959,7 @@ async fn apply(
         basis: stored_basis.basis.0.clone(),
         access_fingerprint: stored_basis.access_fingerprint.clone(),
     };
+    let schedule_target = proposed_schedule_target(&proposal);
     match revalidate_live_binding_live(
         conn,
         &caller,
@@ -2846,8 +2971,20 @@ async fn apply(
     )
     .await?
     {
-        Ok(()) => {}
-        Err(_) => return Ok(stale()),
+        Revalidation::Fresh => {}
+        Revalidation::ScheduleDependenciesChanged => {
+            let blocked = match schedule_target.as_ref() {
+                Some(target) => {
+                    owner_settings::schedule_target_currently_blocked(conn, owner, parent, target)
+                        .await?
+                }
+                None => false,
+            };
+            if !blocked {
+                return Ok(stale());
+            }
+        }
+        Revalidation::Stale => return Ok(stale()),
     }
     if !crate::go_policy::request_permission_pin_valid_in_tx(conn, owner, request).await? {
         return Ok(invalid("go_permission_revoked".to_owned()));
@@ -3350,6 +3487,14 @@ pub(crate) async fn run_job(
     let Ok(ChangeJob { request_id }) = serde_json::from_value(job.payload.clone()) else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };
+    let lock_target = settings_request_lock_target(conn, job.owner_id, parent, request_id).await?;
+    let prelocked_schedule = lock_target
+        .as_ref()
+        .and_then(|(kind, schedule)| (kind.as_str() == "settings_change").then_some(*schedule))
+        .flatten();
+    if let Some(schedule_id) = prelocked_schedule {
+        lock_schedule_row_in_tx(conn, job.owner_id, schedule_id).await?;
+    }
     crate::conversations::lock_owner(conn, job.owner_id).await?;
     let reserve_change: bool = sqlx::query_scalar(
         "select exists(
@@ -3393,6 +3538,18 @@ pub(crate) async fn run_job(
     let Ok(proposal) = serde_json::from_value::<SettingsProposal>(payload) else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };
+    let proposal_schedule = match &proposal {
+        SettingsProposal::Schedule(change) => change.schedule_id,
+        _ => None,
+    };
+    if proposal_schedule != prelocked_schedule {
+        // Payload изменился между неавторизующим просмотром и замком запроса:
+        // повтор заново возьмёт строку в установленном порядке.
+        return Ok(JobOutcome::Retry {
+            at: now,
+            poll: false,
+        });
+    }
     let resolution = if let Some(reason) = consent_rejection {
         if reason == "expired" {
             Resolution {
@@ -3403,6 +3560,12 @@ pub(crate) async fn run_job(
                     "expired",
                     "The 24-hour deadline passed before the decision could be applied; nothing was changed.",
                 ),
+            }
+        } else if reason == "go_permission_revoked" {
+            Resolution {
+                state: RequestState::DecisionNotApplied,
+                reason: "invalid_value",
+                text: outcome_text(request_id, "not applied", "go_permission_revoked"),
             }
         } else {
             Resolution {

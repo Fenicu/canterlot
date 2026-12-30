@@ -539,6 +539,7 @@ pub enum ScheduleError {
     Conflict(&'static str),
     /// Отказ агентской карточке: сообщение для модели, экраны владельца его не видят.
     AgentRefused(String),
+    Expired,
     Db(sqlx::Error),
 }
 impl fmt::Display for ScheduleError {
@@ -548,6 +549,7 @@ impl fmt::Display for ScheduleError {
             Self::StaleRevision => "stale_revision",
             Self::Invalid(reason) | Self::Conflict(reason) => reason,
             Self::AgentRefused(message) => message,
+            Self::Expired => "expired",
             Self::Db(e) => return fmt::Debug::fmt(&crate::dberr::describe(e), f),
         })
     }
@@ -1049,6 +1051,28 @@ pub(crate) async fn validate_agent_go_intent_proposal(
     Ok(())
 }
 
+/// Перепроверка срока и Go-pin прямо перед мутацией агентской карточки,
+/// после всех ожиданий блокировок в записи расписания.
+async fn check_agent_request_for_write(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    request: Uuid,
+) -> Result<(), ScheduleError> {
+    let expired: bool = sqlx::query_scalar(
+        "select coalesce((select expires_at <= clock_timestamp() from requests where id=$1), false)",
+    )
+    .bind(request)
+    .fetch_one(&mut *conn)
+    .await?;
+    if expired {
+        return Err(ScheduleError::Expired);
+    }
+    if !crate::go_policy::request_permission_pin_valid_in_tx(&mut *conn, owner_id, request).await? {
+        return Err(ScheduleError::Invalid("go_permission_revoked"));
+    }
+    Ok(())
+}
+
 pub(crate) struct NewScheduleWrite {
     pub request: NewSchedule,
     pub timezone: String,
@@ -1133,6 +1157,9 @@ pub(crate) async fn create_in_tx_with_go_intent(
         }
     }
     let memory_domain = domain_of_target(&mut *conn, owner_id, &req.target).await?;
+    if let Some((_, request)) = agent {
+        check_agent_request_for_write(&mut *conn, owner_id, request).await?;
+    }
     let (agent_origin, agent_harness, agent_mode, agent_machine) =
         match agent.map(|(context, _)| context) {
             Some(context) => (
@@ -1580,6 +1607,7 @@ pub(crate) async fn update_in_tx_with_go_intent(
         if choice.is_none() {
             validate_agent_go_intent(conn, owner_id, &schedule.target, &effective_intent).await?;
         }
+        check_agent_request_for_write(&mut *conn, owner_id, request).await?;
     }
     let (intent_col, account_col) = effective_intent.columns();
     let go_intent_col = intent_col.map(str::to_owned);

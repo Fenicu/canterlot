@@ -433,6 +433,45 @@ pub(crate) async fn attach_dependencies(
     Ok(())
 }
 
+/// Добавляет к снимку зависимостей новые ключи, сохраняя уже связанные чтением.
+pub(crate) async fn extend_dependencies(
+    conn: &mut PgConnection,
+    basis: &mut Value,
+    keys: &[String],
+) -> Result<(), sqlx::Error> {
+    let mut map = basis
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    let snapshot = dependency_snapshot(conn, keys).await?;
+    if let Some(added) = snapshot.as_object() {
+        for (key, generation) in added {
+            map.insert(key.clone(), generation.clone());
+        }
+    }
+    if let Some(object) = basis.as_object_mut() {
+        object.insert("dependencies".to_owned(), Value::Object(map));
+    }
+    Ok(())
+}
+
+pub(crate) fn dependency_keys(basis: &Value) -> Vec<String> {
+    basis
+        .get("dependencies")
+        .and_then(Value::as_object)
+        .map(|map| map.keys().cloned().collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn without_dependencies(basis: &Value) -> Value {
+    let mut copy = basis.clone();
+    if let Some(object) = copy.as_object_mut() {
+        object.remove("dependencies");
+    }
+    copy
+}
+
 pub(crate) async fn dependencies_live_match(
     conn: &mut PgConnection,
     basis: &Value,

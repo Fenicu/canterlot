@@ -1073,6 +1073,64 @@ fn schedule_refusal(error: schedules::ScheduleError) -> String {
     }
 }
 
+/// Отказ живой проверки цели расписания важнее устаревшего поколения доступа:
+/// владелец, отозвавший доступ без возврата, получает прежний `invalid_value`.
+pub(crate) async fn schedule_target_currently_blocked(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    conversation_id: Uuid,
+    target: &crate::schedules::ScheduleTarget,
+) -> Result<bool, sqlx::Error> {
+    let Some(caller) = agent_caller(&mut *conn, owner, conversation_id).await? else {
+        return Ok(true);
+    };
+    match target {
+        crate::schedules::ScheduleTarget::ExistingSession { .. } => Ok(true),
+        crate::schedules::ScheduleTarget::NewSession {
+            machine_id,
+            workdir,
+            ..
+        } => {
+            if *machine_id != caller.machine_id
+                && !crate::machines::accepts_remote_work_for_share(&mut *conn, *machine_id).await?
+            {
+                return Ok(true);
+            }
+            let row: Option<(String, Value)> = sqlx::query_as(
+                "select role,allowed_roots from machines where id=$1 and owner_id=$2",
+            )
+            .bind(machine_id)
+            .bind(owner)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((role, roots)) = row else {
+                return Ok(true);
+            };
+            if role == "runner" || !crate::conversations::workdir_allowed(workdir, &roots) {
+                return Ok(true);
+            }
+            let domain = crate::memory::path_domain(&mut *conn, *machine_id, workdir).await?;
+            if domain.map(crate::memory::MemoryDomain::as_str) != caller.domain.as_deref() {
+                return Ok(true);
+            }
+            Ok(false)
+        }
+        crate::schedules::ScheduleTarget::SessionReport { conversation_id } => {
+            let row: Option<(Option<DateTime<Utc>>, Option<String>)> = sqlx::query_as(
+                "select trashed_at,memory_domain from conversations where id=$1 and owner_id=$2",
+            )
+            .bind(conversation_id)
+            .bind(owner)
+            .fetch_optional(&mut *conn)
+            .await?;
+            let Some((trashed, domain)) = row else {
+                return Ok(true);
+            };
+            Ok(trashed.is_some() || domain != caller.domain)
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn apply_schedule(
     conn: &mut PgConnection,
@@ -1119,12 +1177,37 @@ async fn apply_schedule(
         ));
     }
     let now = Utc::now();
+    let proposed_target_keys = schedule_target_dependency_keys(&value.target);
     match change.schedule_id {
         None => {
             if change.base_revision != 0 {
                 return Ok(Applied::Invalid(
                     "schedule: base_revision must be 0 for a new schedule".to_owned(),
                 ));
+            }
+            let mut live_basis = json!({
+                "new_object": "schedule",
+                "memory_domain": &caller.domain,
+            });
+            let mut keys = vec![role_dependency_key(conversation_id)];
+            keys.extend(proposed_target_keys.clone());
+            settings_evidence::attach_dependencies(&mut *conn, &mut live_basis, &keys).await?;
+            let deps_only = stored_basis.basis.0 != live_basis
+                && settings_evidence::without_dependencies(&stored_basis.basis.0)
+                    == settings_evidence::without_dependencies(&live_basis)
+                && stored_basis.visible_revision == 0;
+            let blocked = deps_only
+                && schedule_target_currently_blocked(
+                    &mut *conn,
+                    owner,
+                    conversation_id,
+                    &value.target,
+                )
+                .await?;
+            if (stored_basis.basis.0 != live_basis && !blocked)
+                || stored_basis.visible_revision != 0
+            {
+                return Ok(Applied::SettingChanged { current: 0 });
             }
             match schedules::create_in_tx_with_go_intent(
                 &mut *conn,
@@ -1143,6 +1226,10 @@ async fn apply_schedule(
             .await
             {
                 Ok(_) => Ok(Applied::Done),
+                Err(schedules::ScheduleError::Expired) => Ok(Applied::Expired),
+                Err(schedules::ScheduleError::Invalid("go_permission_revoked")) => {
+                    Ok(Applied::Invalid("go_permission_revoked".to_owned()))
+                }
                 Err(error) => Ok(Applied::Invalid(schedule_refusal(error))),
             }
         }
@@ -1167,10 +1254,24 @@ async fn apply_schedule(
             };
             let mut live_basis =
                 schedule_basis(&mut *conn, &live, visible_live, caller.domain.as_deref()).await?;
-            let keys = schedule_dependency_keys(conversation_id, schedule_id, &live.target);
+            let mut keys = schedule_dependency_keys(conversation_id, schedule_id, &live.target);
+            keys.extend(proposed_target_keys.clone());
             settings_evidence::attach_dependencies(&mut *conn, &mut live_basis, &keys).await?;
             let raw_revision = stored_basis.basis.0["raw_revision"].as_i64();
-            if stored_basis.basis.0 != live_basis
+            let deps_only = stored_basis.basis.0 != live_basis
+                && settings_evidence::without_dependencies(&stored_basis.basis.0)
+                    == settings_evidence::without_dependencies(&live_basis)
+                && stored_basis.visible_revision == visible_live
+                && raw_revision.is_some();
+            let blocked = deps_only
+                && schedule_target_currently_blocked(
+                    &mut *conn,
+                    owner,
+                    conversation_id,
+                    &value.target,
+                )
+                .await?;
+            if (stored_basis.basis.0 != live_basis && !blocked)
                 || stored_basis.visible_revision != visible_live
                 || raw_revision.is_none()
             {
@@ -1197,6 +1298,10 @@ async fn apply_schedule(
             .await
             {
                 Ok(_) => Ok(Applied::Done),
+                Err(schedules::ScheduleError::Expired) => Ok(Applied::Expired),
+                Err(schedules::ScheduleError::Invalid("go_permission_revoked")) => {
+                    Ok(Applied::Invalid("go_permission_revoked".to_owned()))
+                }
                 Err(schedules::ScheduleError::StaleRevision) => {
                     let revision: Option<i64> = sqlx::query_scalar(
                         "select visible_revision from schedules where id=$1 and owner_id=$2",
@@ -2732,6 +2837,20 @@ pub(crate) fn machine_dependency_key(machine: Uuid) -> String {
     format!("machine:{machine}")
 }
 
+pub(crate) fn schedule_target_dependency_keys(
+    target: &crate::schedules::ScheduleTarget,
+) -> Vec<String> {
+    match target {
+        crate::schedules::ScheduleTarget::ExistingSession { conversation_id }
+        | crate::schedules::ScheduleTarget::SessionReport { conversation_id } => {
+            vec![role_dependency_key(*conversation_id)]
+        }
+        crate::schedules::ScheduleTarget::NewSession { machine_id, .. } => {
+            vec![machine_dependency_key(*machine_id)]
+        }
+    }
+}
+
 pub(crate) fn schedule_dependency_keys(
     conversation: Uuid,
     schedule_id: Uuid,
@@ -2741,15 +2860,7 @@ pub(crate) fn schedule_dependency_keys(
         role_dependency_key(conversation),
         format!("value:schedule:{schedule_id}"),
     ];
-    match target {
-        crate::schedules::ScheduleTarget::ExistingSession { conversation_id }
-        | crate::schedules::ScheduleTarget::SessionReport { conversation_id } => {
-            keys.push(role_dependency_key(*conversation_id));
-        }
-        crate::schedules::ScheduleTarget::NewSession { machine_id, .. } => {
-            keys.push(machine_dependency_key(*machine_id));
-        }
-    }
+    keys.extend(schedule_target_dependency_keys(target));
     keys
 }
 

@@ -927,18 +927,27 @@ async fn decision(
                 .bind(lock_id)
                 .execute(&mut *conn)
                 .await?;
+            let mut prelocked_schedule = None;
             if settings_allow {
-                let request_kind: Option<String> = sqlx::query_scalar(
-                    "select r.kind from requests r
-                       join conversations c on c.id = r.conversation_id
-                      where r.id = $1 and r.conversation_id = $2 and c.owner_id = $3",
-                )
-                .bind(request_id)
-                .bind(id)
-                .bind(o.owner_id)
-                .fetch_optional(&mut *conn)
-                .await?;
-                if request_kind.as_deref() == Some("settings_change") {
+                if let Some((kind, schedule_id)) =
+                    crate::session_tools::settings_change::settings_request_lock_target(
+                        &mut *conn,
+                        o.owner_id,
+                        id,
+                        request_id,
+                    )
+                    .await?
+                    && kind == "settings_change"
+                {
+                    if let Some(schedule_id) = schedule_id {
+                        crate::session_tools::settings_change::lock_schedule_row_in_tx(
+                            &mut *conn,
+                            o.owner_id,
+                            schedule_id,
+                        )
+                        .await?;
+                        prelocked_schedule = Some(schedule_id);
+                    }
                     crate::conversations::lock_owner(&mut *conn, o.owner_id).await?;
                 }
             }
@@ -982,6 +991,14 @@ async fn decision(
             .fetch_optional(&mut *conn)
             .await?
             .ok_or_else(|| ApiError::new(ErrorCode::NotFound))?;
+            if settings_allow
+                && row.kind == RequestKind::SettingsChange
+                && crate::session_tools::settings_change::schedule_lock_target_from_payload(
+                    &row.request_payload,
+                ) != prelocked_schedule
+            {
+                return Err(ApiError::new(ErrorCode::DecisionConflict));
+            }
             if row.state == RequestState::Open {
                 validate_decision(&row, &body)?;
             }
@@ -1012,6 +1029,14 @@ async fn decision(
                             &mut *conn,
                             request_id,
                             "setting_changed",
+                        )
+                        .await?;
+                    }
+                    crate::session_tools::settings_change::ConsentVerdict::GoPermissionRevoked => {
+                        crate::session_tools::settings_evidence::record_consent_rejection(
+                            &mut *conn,
+                            request_id,
+                            "go_permission_revoked",
                         )
                         .await?;
                     }
