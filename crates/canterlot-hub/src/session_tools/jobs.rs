@@ -390,6 +390,11 @@ pub async fn run_in_tx_with_cloud(
             let Some(task) = crate::inplace_jobs::load(conn, job_id).await? else {
                 return Ok(JobOutcome::Cancelled("job_missing"));
             };
+            // Ожидание уже окончательно закрыто (архив, домен, постоянный отказ доставки):
+            // вернувшийся позже доступ не воскрешает доставку и не пересылает вывод.
+            if task.result_closed_at.is_some() {
+                return Ok(JobOutcome::Cancelled("result_wait_closed"));
+            }
             // Итог получает только тот разговор, что заказал задачу, пока он существует, не
             // в архиве и в том же домене памяти: иначе ни сообщения, ни следа.
             if task.conversation_id != Some(subscriber) {
