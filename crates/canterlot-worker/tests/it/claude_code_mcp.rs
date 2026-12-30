@@ -17,6 +17,47 @@ use tokio::{
     net::{UnixListener, UnixStream},
 };
 
+fn assert_release_tools(tools: &[Value]) {
+    const RELEASE_TOOLS: [&str; 7] = [
+        "release_create",
+        "release_evidence",
+        "release_get",
+        "release_list",
+        "release_readiness",
+        "release_stage",
+        "release_update",
+    ];
+    let mut found: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| name.starts_with("release_"))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, RELEASE_TOOLS, "exact release tools listed once");
+    let tool = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    assert_eq!(
+        tool("release_readiness")
+            .get("annotations")
+            .and_then(|a| a.get("readOnlyHint")),
+        Some(&json!(true)),
+        "release_readiness is read-only"
+    );
+    for name in ["release_update", "release_stage", "release_evidence"] {
+        assert_ne!(
+            tool(name)
+                .get("annotations")
+                .and_then(|a| a.get("readOnlyHint")),
+            Some(&json!(true)),
+            "{name} must not be marked read-only"
+        );
+    }
+}
+
 fn worker_binary() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_canterlot-worker"))
 }
@@ -158,11 +199,12 @@ fn initialize_echoes_protocol_and_lists_approve_and_limits_tools() {
         .as_array()
         .expect("tools array")
         .clone();
-    assert_eq!(tools.len(), 54);
+    assert_eq!(tools.len(), 58);
     let names: Vec<&str> = tools
         .iter()
         .map(|tool| tool["name"].as_str().expect("tool name"))
         .collect();
+    assert_release_tools(&tools);
     assert!(names.contains(&"approve"), "{names:?}");
     assert!(names.contains(&"canterlot_limits"), "{names:?}");
     assert!(names.contains(&"plan_archive"), "{names:?}");

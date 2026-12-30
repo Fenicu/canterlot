@@ -11,6 +11,47 @@ use canterlot_worker::adapter::{AdapterEvent, canterlot_mcp::ToolSet};
 use serde_json::{Value, json};
 use std::path::PathBuf;
 
+fn assert_release_tools(tools: &[Value]) {
+    const RELEASE_TOOLS: [&str; 7] = [
+        "release_create",
+        "release_evidence",
+        "release_get",
+        "release_list",
+        "release_readiness",
+        "release_stage",
+        "release_update",
+    ];
+    let mut found: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .filter(|name| name.starts_with("release_"))
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, RELEASE_TOOLS, "exact release tools listed once");
+    let tool = |name: &str| {
+        tools
+            .iter()
+            .find(|tool| tool["name"] == name)
+            .unwrap_or_else(|| panic!("missing {name}"))
+    };
+    assert_eq!(
+        tool("release_readiness")
+            .get("annotations")
+            .and_then(|a| a.get("readOnlyHint")),
+        Some(&json!(true)),
+        "release_readiness is read-only"
+    );
+    for name in ["release_update", "release_stage", "release_evidence"] {
+        assert_ne!(
+            tool(name)
+                .get("annotations")
+                .and_then(|a| a.get("readOnlyHint")),
+            Some(&json!(true)),
+            "{name} must not be marked read-only"
+        );
+    }
+}
+
 #[test]
 fn limits_only_tool_set_lists_only_canterlot_limits() {
     let list = canterlot_worker::adapter::canterlot_mcp::mcp::handle_rpc_with_provider(
@@ -21,7 +62,8 @@ fn limits_only_tool_set_lists_only_canterlot_limits() {
     let tools = list.as_reply().expect("tools/list")["result"]["tools"]
         .as_array()
         .expect("tools");
-    assert_eq!(tools.len(), 53);
+    assert_eq!(tools.len(), 57);
+    assert_release_tools(tools);
     assert_eq!(tools[0]["name"], "canterlot_limits");
     assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
     let names: Vec<&str> = tools
@@ -41,7 +83,8 @@ fn limits_only_tool_set_lists_only_canterlot_limits() {
     let tools = claude.as_reply().expect("claude tools/list")["result"]["tools"]
         .as_array()
         .expect("tools");
-    assert_eq!(tools.len(), 54);
+    assert_eq!(tools.len(), 58);
+    assert_release_tools(tools);
     let names: Vec<&str> = tools
         .iter()
         .map(|t| t["name"].as_str().expect("name"))
