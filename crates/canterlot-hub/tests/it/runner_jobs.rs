@@ -1357,6 +1357,10 @@ async fn cancel_in_collecting_is_ignored_and_the_job_ends_with_the_runners_outco
         .await;
     let reply = fx.call("job.cancel", json!({"job_id": id})).await.unwrap();
     assert_eq!(reply["state"], "collecting", "{reply}");
+    assert!(
+        reply.get("cancel_requested").is_none(),
+        "collecting cancellation was not recorded: {reply}"
+    );
     let job = fx.job(id).await;
     assert!(job.cancel_requested_at.is_none());
     fx.collected(id, false).await;
@@ -1372,6 +1376,49 @@ async fn revoking_a_runner_ends_its_staging_jobs_lost() {
     machines::revoke(&fx.pool, runner).await.unwrap();
     assert_eq!(fx.state(id).await, "lost");
     assert_eq!(fx.commands(fx.carrier, "cleanup_source").await, 1);
+}
+
+/// Повтор заявки с исходниками сверяет исполнение, а не только ключ: изменённые место,
+/// env или исходники отклоняются, исходный call_id остаётся у задачи.
+#[tokio::test]
+async fn source_replay_requires_same_intent_and_keeps_the_original_call() {
+    let pool = canterlot_hub::testkit::db().await;
+    let mut fx = Fx::new(pool).await;
+    fx.runner("runner-a", 20, &[], 2, true).await;
+    let caller = fx.caller();
+    let args = json!({
+        "machine": "auto",
+        "shell": "make test",
+        "wait_seconds": 0,
+        "placement": ["runner"],
+        "source": {"repo": "/srv/src/app", "rev": REV},
+        "idempotency_key": "source-key",
+    });
+    let first = session_tools::call(&fx.context, &caller, "job.run", args.clone())
+        .await
+        .unwrap();
+    let id = job_id(&first);
+    let retry = fx.caller();
+    assert_ne!(retry.call_id, caller.call_id);
+    let again = session_tools::call(&fx.context, &retry, "job.run", args.clone())
+        .await
+        .unwrap();
+    assert_eq!(job_id(&again), id);
+    assert_eq!(fx.job(id).await.call_id, Some(caller.call_id));
+    assert_eq!(fx.commands(fx.carrier, "stage_source").await, 1);
+    let mut changed_placement = args.clone();
+    changed_placement["placement"] = json!(["local"]);
+    assert!(fx.call("job.run", changed_placement).await.is_err());
+    let mut changed_env = args.clone();
+    changed_env["env"] = json!({"TOKEN": "secret-value"});
+    let conflict = fx.call("job.run", changed_env).await;
+    assert!(conflict.is_err(), "changed env was accepted");
+    let text = format!("{conflict:?}");
+    assert!(!text.contains("secret-value"), "{text}");
+    let mut changed_source = args.clone();
+    changed_source["source"]["rev"] = json!("89abcdef0123456789abcdef0123456789abcdef");
+    assert!(fx.call("job.run", changed_source).await.is_err());
+    assert_eq!(fx.commands(fx.carrier, "stage_source").await, 1);
 }
 
 // ───────── Факты чужих машин ─────────

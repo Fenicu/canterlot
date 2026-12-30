@@ -189,3 +189,121 @@ async fn a_key_cannot_replay_a_different_command_or_disclose_the_old_output() {
         "changed intent was accepted: {conflict:?}"
     );
 }
+
+/// Граница верхнего ожидания та же: 60 секунд под замком строки уже не дают inline.
+#[tokio::test]
+async fn waiter_crossing_sixty_seconds_under_the_row_lock_sends_one_message() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let finish = async {
+        let (id, mut tx) = block_waiter(&fx, Duration::from_secs(60)).await;
+        record_finish(&fx, &mut tx, id).await;
+        tx.commit().await.unwrap();
+        id
+    };
+    let mut args = request();
+    args["wait_seconds"] = json!(60);
+    let (reply, id) = tokio::join!(fx.call("job.run", args), finish);
+    let reply = reply.unwrap();
+    assert_eq!(job_id(&reply), id);
+    assert_eq!(fx.job(id).await.delivery.as_deref(), Some("message"));
+    assert!(reply.get("output_tail").is_none(), "{reply}");
+    assert_eq!(fx.messages(id).await, 1);
+}
+
+/// Подбор выбрал задачу по старому сроку вне транзакции, но под замком строки её уже
+/// продлили: решение не принимается по устаревшей выборке.
+#[tokio::test]
+async fn sweep_revalidates_the_waiter_deadline_under_the_row_lock() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let id = job_id(&fx.run("job").await);
+    let own = inplace_jobs::hub_instance();
+    sqlx::query(
+        "update jobs set delivery=null, waiter_instance=$2,
+           waiter_deadline=now()-interval '1 second' where id=$1",
+    )
+    .bind(id)
+    .bind(own)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let mut gate = db::begin(&fx.pool).await.unwrap();
+    let locked = inplace_jobs::lock_row(&mut gate, id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(locked.delivery, None);
+    let pid = locks::pid(&mut gate).await;
+    let sweep_pool = fx.pool.clone();
+    let sweep =
+        tokio::spawn(async move { sweep::undelivered_sweep(&sweep_pool, Utc::now()).await });
+    locks::waiting_behind(&fx.pool, pid, 1).await;
+    sqlx::query("update jobs set waiter_deadline=now()+interval '1 minute' where id=$1")
+        .bind(id)
+        .execute(&mut *gate)
+        .await
+        .unwrap();
+    gate.commit().await.unwrap();
+    assert_eq!(sweep.await.unwrap().unwrap(), 0);
+    assert_eq!(fx.job(id).await.delivery, None);
+}
+
+/// Наблюдение можно менять в повторе, исполнение — нет; изменённый env отклоняется без
+/// выдачи старого итога и без секрета в ошибке.
+#[tokio::test]
+async fn a_key_replay_allows_another_wait_but_rejects_changed_env() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let mut args = request();
+    args["wait_seconds"] = json!(0);
+    args["env"] = json!({"B": "2", "A": "1"});
+    let pending = fx.call("job.run", args.clone()).await.unwrap();
+    let id = job_id(&pending);
+    let mut tx = db::begin(&fx.pool).await.unwrap();
+    record_finish(&fx, &mut tx, id).await;
+    tx.commit().await.unwrap();
+    let mut observed = args.clone();
+    observed["wait_seconds"] = json!(60);
+    let replay = fx.call("job.run", observed).await.unwrap();
+    assert_eq!(job_id(&replay), id);
+    assert_eq!(replay["output_tail"], "result");
+    let mut changed = args.clone();
+    changed["env"] = json!({"A": "1", "B": "secret-value"});
+    let conflict = fx.call("job.run", changed).await;
+    assert!(conflict.is_err(), "changed env was accepted");
+    let text = format!("{conflict:?}");
+    assert!(!text.contains("secret-value"), "{text}");
+    assert!(!text.contains("output_tail"), "{text}");
+    assert_eq!(fx.commands(fx.a, "start_inplace_job").await, 1);
+    assert_eq!(fx.messages(id).await, 1);
+}
+
+/// Без ключа повтор распознаётся только по тому же id вызова; другая команда с тем же
+/// вызовом тоже не получает старый результат.
+#[tokio::test]
+async fn a_call_id_replay_rejects_a_changed_command_without_the_old_output() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let caller = fx.caller();
+    let args = json!({"workdir": "/tmp/w", "shell": "echo result", "wait_seconds": 0});
+    let pending = session_tools::call(&fx.context, &caller, "job.run", args.clone())
+        .await
+        .unwrap();
+    let id = job_id(&pending);
+    let mut tx = db::begin(&fx.pool).await.unwrap();
+    record_finish(&fx, &mut tx, id).await;
+    tx.commit().await.unwrap();
+    let mut changed = args.clone();
+    changed["shell"] = json!("echo different");
+    let conflict = session_tools::call(&fx.context, &caller, "job.run", changed).await;
+    assert!(conflict.is_err(), "changed command was accepted");
+    let text = format!("{conflict:?}");
+    assert!(!text.contains("output_tail"), "{text}");
+    assert_eq!(fx.commands(fx.a, "start_inplace_job").await, 1);
+    let replay = session_tools::call(&fx.context, &caller, "job.run", args)
+        .await
+        .unwrap();
+    assert_eq!(job_id(&replay), id);
+    assert_eq!(replay["output_tail"], "result");
+}

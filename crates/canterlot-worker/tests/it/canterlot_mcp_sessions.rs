@@ -1089,3 +1089,51 @@ fn history_search_answer_is_compact_text_then_json() {
     assert!(is_error);
     assert_eq!(text, "invalid_arguments: Invalid arguments");
 }
+
+/// Разрыв соединения или ошибка записи ответа не заставляют брокер повторить job_run:
+/// у вызова нет автоматического повтора без ключа идемпотентности.
+#[tokio::test]
+async fn a_lost_job_run_connection_is_not_resubmitted_by_the_broker() {
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let mut broker = Broker::bind_with(dir.path(), ToolSet::LimitsOnly, "codex")
+        .await
+        .expect("bind");
+    let stream = UnixStream::connect(dir.path().join("mcp.sock"))
+        .await
+        .expect("connect");
+    let (read, mut sink) = stream.into_split();
+    sink.write_all(relay_hello(broker.relay_secret()).as_bytes())
+        .await
+        .expect("hello");
+    let mut line = json!({"jsonrpc":"2.0","id":11,"method":"tools/call","params":{
+        "name":"job_run","arguments":{"workdir":"/tmp/w","shell":"echo hi","wait_seconds":0}}})
+    .to_string();
+    line.push('\n');
+    sink.write_all(line.as_bytes()).await.expect("write");
+    sink.flush().await.expect("flush");
+    let call_id = match tokio::time::timeout(Duration::from_secs(10), broker.next())
+        .await
+        .expect("broker event")
+    {
+        BrokerEvent::AgentTool { call_id, tool, .. } => {
+            assert_eq!(tool, "job.run");
+            call_id
+        }
+        other => panic!("expected AgentTool, got {other:?}"),
+    };
+    // Соединение оборвано до ответа: брокер не повторяет вызов сам.
+    drop(sink);
+    drop(BufReader::new(read));
+    broker
+        .answer_agent_tool(
+            call_id,
+            &AgentCallResult::Ok(json!({"job_id": "synthetic", "state": "queued"})),
+        )
+        .await;
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), broker.next())
+            .await
+            .is_err(),
+        "the broker must not resubmit job_run after the reply was lost"
+    );
+}

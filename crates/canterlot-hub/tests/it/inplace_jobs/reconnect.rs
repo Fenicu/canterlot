@@ -127,3 +127,66 @@ async fn mixed_report_and_remote_submission_do_not_invert_admission_and_events()
     assert_eq!(fx.state(queued).await, "dispatched");
     assert_eq!(fx.commands(fx.a, "start_inplace_job").await, 3);
 }
+
+/// Одиночный итог без отчёта идёт тем же порядком: сначала допуск очереди под замком
+/// машины, потом события. Иначе итог A держит событие и ждёт допуск заказчика, а заявка на B
+/// держит тот же допуск и ждёт событие.
+#[tokio::test]
+async fn standalone_finish_and_remote_submission_do_not_invert_admission_and_events() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    fx.switch(true).await;
+    let (conversation, execution) = fx.other_conversation().await;
+    let reply = session_tools::call(
+        &fx.context,
+        &fx.caller_of(conversation, execution),
+        "job.run",
+        json!({"workdir": "/tmp/w", "shell": "running", "wait_seconds": 0}),
+    )
+    .await
+    .unwrap();
+    let live = job_id(&reply);
+    fx.started(fx.a, live).await;
+    sqlx::query("update machines set jobs_max_running=1 where id=$1")
+        .bind(fx.a)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let queued = job_id(&fx.run("next").await);
+    assert_eq!(fx.state(queued).await, "queued");
+    let mut gate = db::begin(&fx.pool).await.unwrap();
+    events::lock_scope(&mut gate, &events::Scope::Conversation { id: conversation })
+        .await
+        .unwrap();
+    let pid = locks::pid(&mut gate).await;
+    let a = fx.a;
+    let finish = db::in_tx(&fx.pool, move |conn| {
+        Box::pin(async move {
+            let fact = JobFinished {
+                job_id: live.to_string(),
+                attempt: 1,
+                outcome: JobOutcome::Succeeded as i32,
+                exit_code: Some(0),
+                log_bytes: 6,
+                tail: b"result".to_vec(),
+                ..Default::default()
+            };
+            facts::apply_finished(conn, a, &fact, Uuid::now_v7()).await
+        })
+    });
+    let compete = async {
+        locks::waiting_behind(&fx.pool, pid, 1).await;
+        fx.run_on_b("remote").await
+    };
+    let release = async {
+        locks::waiting_behind(&fx.pool, pid, 2).await;
+        gate.commit().await.unwrap();
+    };
+    let (applied, reply, ()) = tokio::join!(finish, compete, release);
+    applied.expect("the finish must commit");
+    let reply = reply.expect("the concurrent call must commit");
+    assert_eq!(reply["state"], "dispatched");
+    assert_eq!(fx.state(queued).await, "dispatched");
+    assert_eq!(fx.commands(fx.a, "start_inplace_job").await, 2);
+    assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 1);
+}
