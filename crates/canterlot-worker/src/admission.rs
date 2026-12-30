@@ -388,6 +388,14 @@ pub struct AdmissionFence {
     inner: Arc<Inner>,
 }
 
+impl std::fmt::Debug for AdmissionFence {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AdmissionFence")
+            .field("managed", &self.inner.managed)
+            .finish_non_exhaustive()
+    }
+}
+
 fn path_lock(path: &Path) -> Arc<Mutex<()>> {
     static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>> = OnceLock::new();
     let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
