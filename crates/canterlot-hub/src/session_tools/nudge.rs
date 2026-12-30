@@ -1035,10 +1035,7 @@ pub async fn would_hold_in_tx(
     let Some(rule) = rule else {
         return Ok(false);
     };
-    if !rule.enabled || !matches!(rule.state.as_str(), "watching" | "pending") {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(rule.enabled && matches!(rule.state.as_str(), "watching" | "pending"))
 }
 
 // ---------------------------------------------------------------------------
