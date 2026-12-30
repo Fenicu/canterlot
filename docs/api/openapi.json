@@ -14413,6 +14413,122 @@
         }
       }
     },
+    "/api/v1/machines/{id}/diagnostics": {
+      "get": {
+        "tags": [
+          "machines"
+        ],
+        "operationId": "get__api_v1_machines__id__diagnostics",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "format": "uuid"
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Размер страницы хронологии: 1–50, по умолчанию 20.",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "format": "int64"
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "description": "Непрозрачное продолжение `next_cursor` предыдущей страницы.",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Безопасная диагностика машины и применимость конфигурации",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MachineDiagnosticsView"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "Неверный размер страницы или продолжение",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Машины нет у владельца",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/machines/{id}/harnesses/opencode/login": {
       "get": {
         "tags": [
@@ -23504,6 +23620,133 @@
           }
         }
       },
+      "ConfigurationCheckView": {
+        "type": "object",
+        "required": [
+          "check",
+          "status",
+          "reason",
+          "required",
+          "missing",
+          "source",
+          "explanation"
+        ],
+        "properties": {
+          "check": {
+            "type": "string"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "missing": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reason": {
+            "type": "string"
+          },
+          "required": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "source": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ConfigurationHarnessView": {
+        "type": "object",
+        "required": [
+          "harness",
+          "status",
+          "reason",
+          "sandbox_unavailable",
+          "source",
+          "explanation"
+        ],
+        "properties": {
+          "explanation": {
+            "type": "string"
+          },
+          "harness": {
+            "type": "string"
+          },
+          "installed_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "min_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "reason": {
+            "type": "string"
+          },
+          "sandbox_unavailable": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "ConfigurationPreflightView": {
+        "type": "object",
+        "required": [
+          "source",
+          "generated_at",
+          "report",
+          "read_only",
+          "checks",
+          "harnesses"
+        ],
+        "properties": {
+          "checks": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigurationCheckView"
+            }
+          },
+          "generated_at": {
+            "type": "string"
+          },
+          "harnesses": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ConfigurationHarnessView"
+            }
+          },
+          "read_only": {
+            "type": "boolean"
+          },
+          "report": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
       "Considered": {
         "type": "object",
         "description": "Кандидат в ответе: пара, вердикт и короткая английская причина.",
@@ -24746,6 +24989,634 @@
           "installer",
           "manual"
         ]
+      },
+      "DiagnosticsCapabilitiesView": {
+        "type": "object",
+        "required": [
+          "source",
+          "items",
+          "explicit_empty",
+          "filtered",
+          "explanation"
+        ],
+        "properties": {
+          "explanation": {
+            "type": "string"
+          },
+          "explicit_empty": {
+            "type": "boolean"
+          },
+          "filtered": {
+            "type": "boolean"
+          },
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "reported_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "DiagnosticsChronologyItem": {
+        "type": "object",
+        "required": [
+          "kind",
+          "code",
+          "source",
+          "certainty",
+          "late",
+          "explanation"
+        ],
+        "properties": {
+          "certainty": {
+            "type": "string"
+          },
+          "code": {
+            "type": "string"
+          },
+          "delay_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "inference": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "kind": {
+            "type": "string"
+          },
+          "late": {
+            "type": "boolean"
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "observed_at_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "occurrences": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "received_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "DiagnosticsChronologyView": {
+        "type": "object",
+        "required": [
+          "items",
+          "source"
+        ],
+        "properties": {
+          "items": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticsChronologyItem"
+            }
+          },
+          "next_cursor": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "DiagnosticsComponentView": {
+        "type": "object",
+        "required": [
+          "id",
+          "status",
+          "sandbox_unavailable",
+          "source"
+        ],
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "installed_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "latest_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "min_version": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sandbox_unavailable": {
+            "type": "boolean"
+          },
+          "source": {
+            "type": "string"
+          },
+          "status": {
+            "type": "string"
+          }
+        }
+      },
+      "DiagnosticsConnectionView": {
+        "type": "object",
+        "required": [
+          "role",
+          "availability",
+          "availability_source",
+          "live_presence",
+          "live_source",
+          "observed_opens",
+          "observed_closes",
+          "coverage_lost",
+          "open_episodes",
+          "explanation"
+        ],
+        "properties": {
+          "availability": {
+            "type": "string"
+          },
+          "availability_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "availability_source": {
+            "type": "string"
+          },
+          "coverage_lost": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "last_observed_disconnect_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "live_presence": {
+            "type": "string"
+          },
+          "live_source": {
+            "type": "string"
+          },
+          "observed_closes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "observed_opens": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "open_episodes": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "role": {
+            "type": "string"
+          }
+        }
+      },
+      "DiagnosticsCursorView": {
+        "type": "object",
+        "required": [
+          "current",
+          "last_seq",
+          "last_accepted",
+          "lost"
+        ],
+        "properties": {
+          "current": {
+            "type": "boolean"
+          },
+          "last_accepted": {
+            "type": "boolean"
+          },
+          "last_seq": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "lost": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "DiagnosticsExcerptView": {
+        "type": "object",
+        "required": [
+          "code",
+          "occurrences",
+          "late_occurrences",
+          "explanation"
+        ],
+        "properties": {
+          "code": {
+            "type": "string"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "last_received_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "late_occurrences": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "occurrences": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "DiagnosticsHeartbeatView": {
+        "type": "object",
+        "required": [
+          "source",
+          "certainty",
+          "explanation"
+        ],
+        "properties": {
+          "age_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "certainty": {
+            "type": "string"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "source": {
+            "type": "string"
+          }
+        }
+      },
+      "DiagnosticsJournalStopView": {
+        "type": "object",
+        "required": [
+          "journal",
+          "reason",
+          "stopped_at",
+          "certainty",
+          "explanation"
+        ],
+        "properties": {
+          "certainty": {
+            "type": "string"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "journal": {
+            "type": "string"
+          },
+          "reason": {
+            "type": "string"
+          },
+          "seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "stopped_at": {
+            "type": "string"
+          }
+        }
+      },
+      "DiagnosticsJournalView": {
+        "type": "object",
+        "required": [
+          "state",
+          "source",
+          "explanation"
+        ],
+        "properties": {
+          "committed_seq": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "explanation": {
+            "type": "string"
+          },
+          "lag": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "source": {
+            "type": "string"
+          },
+          "state": {
+            "type": "string"
+          },
+          "updated_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DiagnosticsJournalsView": {
+        "type": "object",
+        "required": [
+          "cj",
+          "sessions",
+          "stops",
+          "stops_truncated"
+        ],
+        "properties": {
+          "cj": {
+            "$ref": "#/components/schemas/DiagnosticsJournalView"
+          },
+          "sessions": {
+            "$ref": "#/components/schemas/DiagnosticsSessionJournalsView"
+          },
+          "stops": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticsJournalStopView"
+            }
+          },
+          "stops_truncated": {
+            "type": "boolean"
+          }
+        }
+      },
+      "DiagnosticsMachineView": {
+        "type": "object",
+        "required": [
+          "id",
+          "role"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "role": {
+            "type": "string"
+          }
+        }
+      },
+      "DiagnosticsMetricsView": {
+        "type": "object",
+        "required": [
+          "state",
+          "source",
+          "stale_after_ms",
+          "stale",
+          "invalidated",
+          "explanation"
+        ],
+        "properties": {
+          "explanation": {
+            "type": "string"
+          },
+          "invalidated": {
+            "type": "boolean"
+          },
+          "observed_age_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "observed_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "received_age_ms": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64",
+            "minimum": 0
+          },
+          "received_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          },
+          "stale": {
+            "type": "boolean"
+          },
+          "stale_after_ms": {
+            "type": "integer",
+            "format": "int64",
+            "minimum": 0
+          },
+          "state": {
+            "type": "string"
+          }
+        }
+      },
+      "DiagnosticsSessionJournalsView": {
+        "type": "object",
+        "required": [
+          "open",
+          "closed",
+          "discarded"
+        ],
+        "properties": {
+          "closed": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "discarded": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "open": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "DiagnosticsSyncView": {
+        "type": "object",
+        "required": [
+          "source",
+          "window_days",
+          "sources",
+          "sources_truncated",
+          "lost_total",
+          "lost_current",
+          "gap_occurrences",
+          "explanation"
+        ],
+        "properties": {
+          "explanation": {
+            "type": "string"
+          },
+          "gap_occurrences": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "lag": {
+            "type": [
+              "integer",
+              "null"
+            ],
+            "format": "int64"
+          },
+          "lost_current": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "lost_total": {
+            "type": "integer",
+            "format": "int64"
+          },
+          "source": {
+            "type": "string"
+          },
+          "sources": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticsCursorView"
+            }
+          },
+          "sources_truncated": {
+            "type": "boolean"
+          },
+          "window_days": {
+            "type": "integer",
+            "format": "int64"
+          }
+        }
+      },
+      "DiagnosticsVersionView": {
+        "type": "object",
+        "required": [
+          "source",
+          "explanation"
+        ],
+        "properties": {
+          "explanation": {
+            "type": "string"
+          },
+          "reported_at": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source": {
+            "type": "string"
+          },
+          "value": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        }
+      },
+      "DiagnosticsVersionsView": {
+        "type": "object",
+        "required": [
+          "hub",
+          "worker",
+          "components",
+          "components_source"
+        ],
+        "properties": {
+          "components": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticsComponentView"
+            }
+          },
+          "components_source": {
+            "type": "string"
+          },
+          "hub": {
+            "type": "string"
+          },
+          "worker": {
+            "$ref": "#/components/schemas/DiagnosticsVersionView"
+          }
+        }
       },
       "DictationStatus": {
         "type": "object",
@@ -31205,6 +32076,64 @@
           }
         ],
         "description": "Сбросы лимитов, о которых сообщила одна машина учётной записи."
+      },
+      "MachineDiagnosticsView": {
+        "type": "object",
+        "required": [
+          "generated_at",
+          "machine",
+          "versions",
+          "capabilities",
+          "connection",
+          "journals",
+          "metrics",
+          "heartbeat",
+          "sync",
+          "excerpts",
+          "chronology",
+          "configuration"
+        ],
+        "properties": {
+          "capabilities": {
+            "$ref": "#/components/schemas/DiagnosticsCapabilitiesView"
+          },
+          "chronology": {
+            "$ref": "#/components/schemas/DiagnosticsChronologyView"
+          },
+          "configuration": {
+            "$ref": "#/components/schemas/ConfigurationPreflightView"
+          },
+          "connection": {
+            "$ref": "#/components/schemas/DiagnosticsConnectionView"
+          },
+          "excerpts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/DiagnosticsExcerptView"
+            }
+          },
+          "generated_at": {
+            "type": "string"
+          },
+          "heartbeat": {
+            "$ref": "#/components/schemas/DiagnosticsHeartbeatView"
+          },
+          "journals": {
+            "$ref": "#/components/schemas/DiagnosticsJournalsView"
+          },
+          "machine": {
+            "$ref": "#/components/schemas/DiagnosticsMachineView"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/DiagnosticsMetricsView"
+          },
+          "sync": {
+            "$ref": "#/components/schemas/DiagnosticsSyncView"
+          },
+          "versions": {
+            "$ref": "#/components/schemas/DiagnosticsVersionsView"
+          }
+        }
       },
       "MachineHeadroom": {
         "type": "object",

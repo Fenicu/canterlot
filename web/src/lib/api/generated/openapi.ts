@@ -2311,6 +2311,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/machines/{id}/diagnostics": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_machines__id__diagnostics"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/machines/{id}/harnesses/opencode/login": {
         parameters: {
             query?: never;
@@ -4034,6 +4050,34 @@ export interface components {
             version: string;
             ws: components["schemas"]["WsView"];
         };
+        ConfigurationCheckView: {
+            check: string;
+            explanation: string;
+            missing: string[];
+            reason: string;
+            required: string[];
+            source: string;
+            status: string;
+        };
+        ConfigurationHarnessView: {
+            explanation: string;
+            harness: string;
+            installed_version?: string | null;
+            latest_version?: string | null;
+            min_version?: string | null;
+            reason: string;
+            sandbox_unavailable: boolean;
+            source: string;
+            status: string;
+        };
+        ConfigurationPreflightView: {
+            checks: components["schemas"]["ConfigurationCheckView"][];
+            generated_at: string;
+            harnesses: components["schemas"]["ConfigurationHarnessView"][];
+            read_only: boolean;
+            report: string;
+            source: string;
+        };
         /** @description Кандидат в ответе: пара, вердикт и короткая английская причина. */
         Considered: {
             harness: string;
@@ -4375,6 +4419,169 @@ export interface components {
          * @enum {string}
          */
         DeploymentKind: "compose" | "installer" | "manual";
+        DiagnosticsCapabilitiesView: {
+            explanation: string;
+            explicit_empty: boolean;
+            filtered: boolean;
+            items: string[];
+            reported_at?: string | null;
+            source: string;
+        };
+        DiagnosticsChronologyItem: {
+            certainty: string;
+            code: string;
+            /** Format: int64 */
+            delay_ms?: number | null;
+            explanation: string;
+            inference?: string | null;
+            kind: string;
+            late: boolean;
+            observed_at?: string | null;
+            /** Format: int64 */
+            observed_at_ms?: number | null;
+            /** Format: int64 */
+            occurrences?: number | null;
+            reason?: string | null;
+            received_at?: string | null;
+            source: string;
+        };
+        DiagnosticsChronologyView: {
+            items: components["schemas"]["DiagnosticsChronologyItem"][];
+            next_cursor?: string | null;
+            source: string;
+        };
+        DiagnosticsComponentView: {
+            id: string;
+            installed_version?: string | null;
+            latest_version?: string | null;
+            min_version?: string | null;
+            sandbox_unavailable: boolean;
+            source: string;
+            status: string;
+        };
+        DiagnosticsConnectionView: {
+            availability: string;
+            availability_at?: string | null;
+            availability_source: string;
+            /** Format: int64 */
+            coverage_lost: number;
+            explanation: string;
+            last_observed_disconnect_at?: string | null;
+            live_presence: string;
+            live_source: string;
+            /** Format: int64 */
+            observed_closes: number;
+            /** Format: int64 */
+            observed_opens: number;
+            /** Format: int64 */
+            open_episodes: number;
+            role: string;
+        };
+        DiagnosticsCursorView: {
+            current: boolean;
+            last_accepted: boolean;
+            /** Format: int64 */
+            last_seq: number;
+            /** Format: int64 */
+            lost: number;
+        };
+        DiagnosticsExcerptView: {
+            code: string;
+            explanation: string;
+            last_received_at?: string | null;
+            /** Format: int64 */
+            late_occurrences: number;
+            /** Format: int64 */
+            occurrences: number;
+        };
+        DiagnosticsHeartbeatView: {
+            /** Format: int64 */
+            age_ms?: number | null;
+            certainty: string;
+            explanation: string;
+            source: string;
+        };
+        DiagnosticsJournalStopView: {
+            certainty: string;
+            explanation: string;
+            journal: string;
+            reason: string;
+            /** Format: int64 */
+            seq?: number | null;
+            stopped_at: string;
+        };
+        DiagnosticsJournalView: {
+            /** Format: int64 */
+            committed_seq?: number | null;
+            explanation: string;
+            /** Format: int64 */
+            lag?: number | null;
+            source: string;
+            state: string;
+            updated_at?: string | null;
+        };
+        DiagnosticsJournalsView: {
+            cj: components["schemas"]["DiagnosticsJournalView"];
+            sessions: components["schemas"]["DiagnosticsSessionJournalsView"];
+            stops: components["schemas"]["DiagnosticsJournalStopView"][];
+            stops_truncated: boolean;
+        };
+        DiagnosticsMachineView: {
+            /** Format: uuid */
+            id: string;
+            role: string;
+        };
+        DiagnosticsMetricsView: {
+            explanation: string;
+            invalidated: boolean;
+            /** Format: int64 */
+            observed_age_ms?: number | null;
+            observed_at?: string | null;
+            /** Format: int64 */
+            received_age_ms?: number | null;
+            received_at?: string | null;
+            source: string;
+            stale: boolean;
+            /** Format: int64 */
+            stale_after_ms: number;
+            state: string;
+        };
+        DiagnosticsSessionJournalsView: {
+            /** Format: int64 */
+            closed: number;
+            /** Format: int64 */
+            discarded: number;
+            /** Format: int64 */
+            open: number;
+        };
+        DiagnosticsSyncView: {
+            explanation: string;
+            /** Format: int64 */
+            gap_occurrences: number;
+            /** Format: int64 */
+            lag?: number | null;
+            /** Format: int64 */
+            lost_current: number;
+            /** Format: int64 */
+            lost_total: number;
+            source: string;
+            sources: components["schemas"]["DiagnosticsCursorView"][];
+            sources_truncated: boolean;
+            /** Format: int64 */
+            window_days: number;
+        };
+        DiagnosticsVersionView: {
+            explanation: string;
+            reported_at?: string | null;
+            source: string;
+            value?: string | null;
+        };
+        DiagnosticsVersionsView: {
+            components: components["schemas"]["DiagnosticsComponentView"][];
+            components_source: string;
+            hub: string;
+            worker: components["schemas"]["DiagnosticsVersionView"];
+        };
         /** @description Состояние службы распознавания речи для кнопки микрофона. */
         DictationStatus: {
             /** @description Можно начинать диктовку: включена в конфигурации и служба здорова. */
@@ -6207,6 +6414,20 @@ export interface components {
             /** Format: uuid */
             machine_id: string;
             machine_name: string;
+        };
+        MachineDiagnosticsView: {
+            capabilities: components["schemas"]["DiagnosticsCapabilitiesView"];
+            chronology: components["schemas"]["DiagnosticsChronologyView"];
+            configuration: components["schemas"]["ConfigurationPreflightView"];
+            connection: components["schemas"]["DiagnosticsConnectionView"];
+            excerpts: components["schemas"]["DiagnosticsExcerptView"][];
+            generated_at: string;
+            heartbeat: components["schemas"]["DiagnosticsHeartbeatView"];
+            journals: components["schemas"]["DiagnosticsJournalsView"];
+            machine: components["schemas"]["DiagnosticsMachineView"];
+            metrics: components["schemas"]["DiagnosticsMetricsView"];
+            sync: components["schemas"]["DiagnosticsSyncView"];
+            versions: components["schemas"]["DiagnosticsVersionsView"];
         };
         /**
          * @description Запас машины для предпросмотра: минимум свободного диска, нагрузка на ядро,
@@ -17422,6 +17643,68 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ClaudeHistoryList"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_machines__id__diagnostics: {
+        parameters: {
+            query?: {
+                /** @description Размер страницы хронологии: 1–50, по умолчанию 20. */
+                limit?: number;
+                /** @description Непрозрачное продолжение `next_cursor` предыдущей страницы. */
+                cursor?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Безопасная диагностика машины и применимость конфигурации */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MachineDiagnosticsView"];
+                };
+            };
+            /** @description Неверный размер страницы или продолжение */
+            400: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Машины нет у владельца */
+            404: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
