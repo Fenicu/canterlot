@@ -65,6 +65,40 @@ struct SaveArgs {
         deserialize_with = "crate::session_tools::settings_evidence::deserialize_read_proof"
     )]
     read_proof: crate::session_tools::settings_evidence::ProofArg,
+    operation_key: Option<String>,
+}
+
+#[derive(Debug)]
+enum SaveUpdateError {
+    Preset(crate::presets::PresetError),
+    Agent { code: String, message: String },
+}
+
+impl From<crate::presets::PresetError> for SaveUpdateError {
+    fn from(error: crate::presets::PresetError) -> Self {
+        Self::Preset(error)
+    }
+}
+
+impl From<sqlx::Error> for SaveUpdateError {
+    fn from(error: sqlx::Error) -> Self {
+        Self::Preset(crate::presets::PresetError::Db(error))
+    }
+}
+
+impl From<crate::idempotency::IdempotencyConflict> for SaveUpdateError {
+    fn from(error: crate::idempotency::IdempotencyConflict) -> Self {
+        Self::Preset(error.into())
+    }
+}
+
+impl crate::db::TransientError for SaveUpdateError {
+    fn is_transient(&self) -> bool {
+        match self {
+            Self::Preset(error) => crate::db::TransientError::is_transient(error),
+            Self::Agent { .. } => false,
+        }
+    }
 }
 
 /// Аргументы `presets.apply`: ссылка на пресет своей сессии.
@@ -379,12 +413,16 @@ async fn list(
             };
             let revision = preset.summary.revision.unwrap_or(1);
             let binding = crate::session_tools::settings_change::preset_evidence_binding(
+                &mut conn,
                 owner,
+                conversation,
                 preset_id,
                 &preset.summary.title,
                 text,
                 revision,
-            );
+            )
+            .await
+            .map_err(|_| Status::internal("database"))?;
             let role = crate::session_tools::owner_settings::current_role(&mut conn, &caller)
                 .await
                 .map_err(|_| Status::internal("database"))?;
@@ -468,9 +506,27 @@ async fn save(
             "Сессия в режиме только чтения не меняет пресеты".into(),
         ));
     }
-    let key = format!("agent:{call_id}");
     let actor = crate::presets::Actor::Agent {
         conversation_id: conversation,
+    };
+    let caller = crate::session_tools::Caller {
+        owner_id: owner,
+        conversation_id: conversation,
+        execution_id,
+        machine_id,
+        call_id: *call_id,
+    };
+    let operation = match crate::session_tools::settings_change::operation_key(
+        args.operation_key.as_deref(),
+        &caller,
+    ) {
+        Ok(key) => key,
+        Err(error) => return Ok(err(error.code.as_str(), error.text())),
+    };
+    let key = if args.operation_key.is_some() {
+        format!("agent:op:{conversation}:{operation}")
+    } else {
+        format!("agent:{call_id}")
     };
     if let Some(id) = args.id {
         match crate::presets::PresetRef::parse(&id) {
@@ -500,89 +556,135 @@ async fn save(
                     }
                     Some(true) => {}
                 }
-                {
-                    let mut conn = pool
-                        .acquire()
-                        .await
-                        .map_err(|_| Status::internal("database"))?;
-                    let caller = crate::session_tools::Caller {
-                        owner_id: owner,
-                        conversation_id: conversation,
-                        execution_id,
-                        machine_id,
-                        call_id: *call_id,
-                    };
-                    let reference = crate::presets::PresetRef::Custom(uuid);
-                    let current = match crate::presets::get_for(
-                        &mut *conn,
-                        owner,
-                        &reference,
-                        crate::presets::PresetPurpose::Instructions,
-                    )
-                    .await
-                    {
-                        Ok(preset) => preset,
-                        Err(error) => return preset_error(error),
-                    };
-                    let text = current.text.unwrap_or_default();
-                    let revision = current.summary.revision.unwrap_or(1);
-                    let binding = crate::session_tools::settings_change::preset_evidence_binding(
-                        owner,
-                        uuid,
-                        &current.summary.title,
-                        &text,
-                        revision,
-                    );
-                    let role =
-                        crate::session_tools::owner_settings::current_role(&mut conn, &caller)
-                            .await
-                            .map_err(|_| Status::internal("database"))?;
-                    let role_fingerprint = role.rights_fingerprint(owner, conversation);
-                    let legacy_safe = text.len() + 2048
-                        <= crate::session_tools::owner_settings::MAX_SETTINGS_PAGE_BYTES
-                        && serde_json::to_vec(&serde_json::json!({
-                            "id": uuid,
-                            "title": &args.title,
-                            "description": &args.description,
-                            "text": &args.text,
-                            "base_revision": base_revision,
-                        }))
-                        .is_ok_and(|bytes| {
-                            bytes.len()
-                                <= canterlot_proto::limits::MAX_AGENT_CALL_BYTES.saturating_sub(256)
-                        });
-                    if let Err(error) =
-                        crate::session_tools::settings_evidence::authorize_replacement(
-                            &mut conn,
-                            &caller,
-                            &role_fingerprint,
-                            &args.read_proof,
-                            &binding,
-                            legacy_safe,
-                        )
-                        .await
-                    {
-                        return Ok(err(error.code.as_str(), error.text()));
-                    }
-                }
-                let preset = match crate::presets::update(
+                let title = args.title.clone();
+                let description = args.description.clone();
+                let text = args.text.clone();
+                let read_proof = args.read_proof.clone();
+                let request = serde_json::json!({
+                    "id": uuid,
+                    "title": title,
+                    "description": description,
+                    "text_sha256": crate::presets::text_digest(&text),
+                    "base_revision": base_revision,
+                    "purpose": crate::presets::PresetPurpose::Instructions,
+                });
+                let outcome = crate::idempotency::run_in_tx::<
+                    crate::presets::Preset,
+                    SaveUpdateError,
+                    _,
+                >(
                     pool,
                     owner,
-                    uuid,
                     &key,
-                    crate::presets::PresetPatch {
-                        title: Some(args.title),
-                        description: args.description,
-                        text: Some(args.text),
-                        base_revision,
+                    "update_preset",
+                    &request,
+                    Some(conversation),
+                    move |conn| {
+                        let title = title.clone();
+                        let description = description.clone();
+                        let text = text.clone();
+                        let read_proof = read_proof.clone();
+                        Box::pin(async move {
+                            crate::conversations::lock_owner(conn, owner).await?;
+                            let read_only: Option<bool> = sqlx::query_scalar(
+                                "select permission_mode='read_only'
+                                        or coalesce(pending_settings->>'permission_mode','')='read_only'
+                                   from conversations where id=$1",
+                            )
+                            .bind(conversation)
+                            .fetch_optional(&mut *conn)
+                            .await?;
+                            if read_only != Some(false) {
+                                return Err(SaveUpdateError::Agent {
+                                    code: "read_only_session".into(),
+                                    message: "Сессия в режиме только чтения не меняет пресеты"
+                                        .into(),
+                                });
+                            }
+                            let role =
+                                crate::session_tools::owner_settings::current_role(
+                                    &mut *conn, &caller,
+                                )
+                                .await
+                                .map_err(|error| SaveUpdateError::Agent {
+                                    code: error.code.as_str().into(),
+                                    message: error.text(),
+                                })?;
+                            let reference = crate::presets::PresetRef::Custom(uuid);
+                            let current = crate::presets::get_for(
+                                &mut *conn,
+                                owner,
+                                &reference,
+                                crate::presets::PresetPurpose::Instructions,
+                            )
+                            .await?;
+                            let current_text = current.text.unwrap_or_default();
+                            let revision = current.summary.revision.unwrap_or(1);
+                            let binding =
+                                crate::session_tools::settings_change::preset_evidence_binding(
+                                    &mut *conn,
+                                    owner,
+                                    conversation,
+                                    uuid,
+                                    &current.summary.title,
+                                    &current_text,
+                                    revision,
+                                )
+                                .await?;
+                            let role_fingerprint = role.rights_fingerprint(owner, conversation);
+                            let legacy_safe = current_text.len() + 2048
+                                <= crate::session_tools::owner_settings::MAX_SETTINGS_PAGE_BYTES
+                                && serde_json::to_vec(&serde_json::json!({
+                                    "id": uuid,
+                                    "title": &title,
+                                    "description": &description,
+                                    "text": &text,
+                                    "base_revision": base_revision,
+                                }))
+                                .is_ok_and(|bytes| {
+                                    bytes.len()
+                                        <= canterlot_proto::limits::MAX_AGENT_CALL_BYTES
+                                            .saturating_sub(256)
+                                });
+                            crate::session_tools::settings_evidence::authorize_replacement(
+                                &mut *conn,
+                                &caller,
+                                &role_fingerprint,
+                                &read_proof,
+                                &binding,
+                                legacy_safe,
+                            )
+                            .await
+                            .map_err(|error| SaveUpdateError::Agent {
+                                code: error.code.as_str().into(),
+                                message: error.text(),
+                            })?;
+                            let updated = crate::presets::update_in_tx(
+                                conn,
+                                owner,
+                                uuid,
+                                crate::presets::PresetPatch {
+                                    title: Some(title),
+                                    description,
+                                    text: Some(text),
+                                    base_revision,
+                                },
+                                actor,
+                                *call_id,
+                                crate::presets::PresetPurpose::Instructions,
+                            )
+                            .await;
+                            crate::presets::without_text(updated).map_err(SaveUpdateError::from)
+                        })
                     },
-                    actor,
-                    *call_id,
                 )
-                .await
-                {
-                    Ok(preset) => preset,
-                    Err(error) => return preset_error(error),
+                .await;
+                let preset = match outcome {
+                    Ok(outcome) => outcome.value,
+                    Err(SaveUpdateError::Preset(error)) => return preset_error(error),
+                    Err(SaveUpdateError::Agent { code, message }) => {
+                        return Ok(err(&code, message));
+                    }
                 };
                 return Ok(ok(serde_json::json!({
                     "id": preset.summary.id,

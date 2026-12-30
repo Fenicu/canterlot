@@ -187,6 +187,7 @@ struct RoutingArgs {
         deserialize_with = "settings_evidence::deserialize_read_proof"
     )]
     read_proof: ProofArg,
+    operation_key: Option<String>,
 }
 
 /// `null` — сброс ко встроенному списку; пропущенное поле не сбрасывает молча.
@@ -208,6 +209,7 @@ struct WhitelistArgs {
         deserialize_with = "settings_evidence::deserialize_read_proof"
     )]
     read_proof: ProofArg,
+    operation_key: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -222,12 +224,361 @@ struct PresetArgs {
         deserialize_with = "settings_evidence::deserialize_read_proof"
     )]
     read_proof: ProofArg,
+    operation_key: Option<String>,
 }
 
 struct ProposalBasis {
     binding: EvidenceBinding,
     role_fingerprint: String,
     proof_token: Option<String>,
+    operation_key: String,
+    intent_hash: String,
+}
+
+pub(crate) fn operation_key(explicit: Option<&str>, caller: &Caller) -> Result<String, ToolError> {
+    match explicit {
+        Some(key) => {
+            if key.is_empty() || key.len() > 128 || key.chars().any(|ch| ch.is_control()) {
+                return Err(invalid("operation_key must be 1..128 printable characters"));
+            }
+            Ok(key.to_owned())
+        }
+        None => Ok(format!("call:{}", caller.call_id)),
+    }
+}
+
+fn intent_hash(family: &str, target: Value, after: &Value, reason: &str) -> String {
+    let normalized_after = if family == "schedule" {
+        crate::schedules::agent::without_display(after)
+    } else {
+        after.clone()
+    };
+    settings_evidence::hash_json(&json!({
+        "family": family,
+        "target": target,
+        "after": normalized_after,
+        "reason": reason,
+    }))
+}
+
+fn operation_answer(request_id: Uuid, state: &str) -> Value {
+    if matches!(state, "open" | "decision_saved") {
+        return pending(request_id);
+    }
+    json!({
+        "request_id": request_id,
+        "status": state,
+        "state": state,
+        "replayed": true,
+        "hint": "The request already has a saved outcome; read the setting again before a new proposal.",
+    })
+}
+
+async fn replay_operation(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    role: &owner_settings::RoleProjection,
+    operation_key: &str,
+    intent_hash: &str,
+    access_fingerprint: &str,
+) -> Result<Option<Value>, ToolError> {
+    let Some(operation) = settings_evidence::load_operation(
+        &mut *conn,
+        caller.owner_id,
+        caller.conversation_id,
+        operation_key,
+    )
+    .await?
+    else {
+        return Ok(None);
+    };
+    ensure_can_propose(role)?;
+    if operation.intent_hash != intent_hash {
+        return Err(invalid(
+            "operation_key_conflict: this operation_key was already used for a different settings intent",
+        ));
+    }
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    if operation.role_fingerprint != role_fingerprint
+        || operation.access_fingerprint != access_fingerprint
+    {
+        return Err(settings_evidence::refresh_error());
+    }
+    let state = settings_evidence::request_state(&mut *conn, operation.request_id)
+        .await?
+        .ok_or_else(settings_evidence::refresh_error)?;
+    Ok(Some(operation_answer(operation.request_id, &state)))
+}
+
+async fn live_access_fingerprint(
+    context: &ToolContext,
+    caller: &Caller,
+    role: &owner_settings::RoleProjection,
+    kind: &str,
+    resource_id: Option<Uuid>,
+    conn: &mut PgConnection,
+) -> Result<String, ToolError> {
+    match kind {
+        "snippet" | "schedule" => {
+            let id = if kind == "snippet" {
+                owner_settings::SettingId::Snippet
+            } else {
+                owner_settings::SettingId::Schedule
+            };
+            let evidence = owner_settings::setting_evidence(
+                context,
+                caller,
+                role,
+                id,
+                (kind == "snippet").then_some(resource_id).flatten(),
+                (kind == "schedule").then_some(resource_id).flatten(),
+                conn,
+            )
+            .await
+            .map_err(|_| settings_evidence::refresh_error())?;
+            Ok(evidence.access_fingerprint)
+        }
+        kind if kind.starts_with("setting:") => {
+            let raw = kind.trim_start_matches("setting:");
+            let Some(id) = owner_settings::SettingId::parse(raw) else {
+                return Err(settings_evidence::refresh_error());
+            };
+            let evidence =
+                owner_settings::setting_evidence(context, caller, role, id, None, None, conn)
+                    .await
+                    .map_err(|_| settings_evidence::refresh_error())?;
+            Ok(evidence.access_fingerprint)
+        }
+        "routing" => Ok(settings_evidence::access_hash(
+            json!({"owner": caller.owner_id, "setting": "routing"}),
+        )),
+        "whitelist" => Ok(settings_evidence::access_hash(
+            json!({"owner": caller.owner_id, "setting": "whitelist"}),
+        )),
+        "preset" => {
+            let Some(preset_id) = resource_id else {
+                return Err(settings_evidence::refresh_error());
+            };
+            let exists: bool = sqlx::query_scalar(
+                "select exists(select 1 from instruction_presets
+                  where owner_id=$1 and id=$2 and purpose='instructions' and deleted_at is null)",
+            )
+            .bind(caller.owner_id)
+            .bind(preset_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !exists {
+                return Err(settings_evidence::refresh_error());
+            }
+            Ok(settings_evidence::access_hash(json!({
+                "owner": caller.owner_id,
+                "preset": preset_id,
+                "purpose": "instructions",
+            })))
+        }
+        "opencode" => {
+            let Some(machine_id) = resource_id else {
+                return Err(settings_evidence::refresh_error());
+            };
+            let exists: bool = sqlx::query_scalar(
+                "select exists(select 1 from machines where id=$1 and owner_id=$2)",
+            )
+            .bind(machine_id)
+            .bind(caller.owner_id)
+            .fetch_one(&mut *conn)
+            .await?;
+            if !exists {
+                return Err(settings_evidence::refresh_error());
+            }
+            Ok(settings_evidence::access_hash(
+                json!({"owner": caller.owner_id, "machine": machine_id}),
+            ))
+        }
+        _ => Err(settings_evidence::refresh_error()),
+    }
+}
+
+async fn revalidate_live_binding(
+    context: &ToolContext,
+    caller: &Caller,
+    role: &owner_settings::RoleProjection,
+    conn: &mut PgConnection,
+    expected: &EvidenceBinding,
+) -> Result<(), ToolError> {
+    revalidate_live_binding_live(
+        conn,
+        caller,
+        role,
+        expected,
+        &context.limits,
+        context.cloud.is_some(),
+        &context.config,
+    )
+    .await
+}
+
+async fn revalidate_live_binding_live(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    role: &owner_settings::RoleProjection,
+    expected: &EvidenceBinding,
+    limits: &crate::config::LimitsConfig,
+    cloud_configured: bool,
+    config: &SessionToolsConfig,
+) -> Result<(), ToolError> {
+    let live = match expected.kind.as_str() {
+        "snippet" | "schedule" => {
+            let id = if expected.kind == "snippet" {
+                owner_settings::SettingId::Snippet
+            } else {
+                owner_settings::SettingId::Schedule
+            };
+            let evidence = owner_settings::setting_evidence_live(
+                conn,
+                caller,
+                role,
+                id,
+                (expected.kind == "snippet")
+                    .then_some(expected.resource_id)
+                    .flatten(),
+                (expected.kind == "schedule")
+                    .then_some(expected.resource_id)
+                    .flatten(),
+                limits,
+                cloud_configured,
+                config,
+            )
+            .await
+            .map_err(|_| settings_evidence::refresh_error())?;
+            owner_settings::setting_evidence_binding(
+                id,
+                (expected.kind == "snippet")
+                    .then_some(expected.resource_id)
+                    .flatten(),
+                (expected.kind == "schedule")
+                    .then_some(expected.resource_id)
+                    .flatten(),
+                &evidence,
+            )
+        }
+        kind if kind.starts_with("setting:") => {
+            let raw = kind.trim_start_matches("setting:");
+            let Some(id) = owner_settings::SettingId::parse(raw) else {
+                return Err(settings_evidence::refresh_error());
+            };
+            let evidence = owner_settings::setting_evidence_live(
+                conn,
+                caller,
+                role,
+                id,
+                None,
+                None,
+                limits,
+                cloud_configured,
+                config,
+            )
+            .await
+            .map_err(|_| settings_evidence::refresh_error())?;
+            owner_settings::setting_evidence_binding(id, None, None, &evidence)
+        }
+        "routing" => {
+            let snapshot = routing_snapshot(conn, caller.owner_id, caller.conversation_id)
+                .await
+                .map_err(|_| settings_evidence::refresh_error())?;
+            EvidenceBinding {
+                kind: "routing".to_owned(),
+                resource_id: None,
+                projection_hash: snapshot.projection_hash,
+                visible_revision: snapshot.revision,
+                basis: snapshot.basis,
+                access_fingerprint: snapshot.access_fingerprint,
+            }
+        }
+        "whitelist" => {
+            let snapshot = whitelist_snapshot(conn, caller.owner_id, caller.conversation_id)
+                .await
+                .map_err(|_| settings_evidence::refresh_error())?;
+            EvidenceBinding {
+                kind: "whitelist".to_owned(),
+                resource_id: None,
+                projection_hash: snapshot.projection_hash,
+                visible_revision: snapshot.revision,
+                basis: snapshot.basis,
+                access_fingerprint: snapshot.access_fingerprint,
+            }
+        }
+        "preset" => {
+            let Some(preset_id) = expected.resource_id else {
+                return Err(settings_evidence::refresh_error());
+            };
+            let reference = PresetRef::Custom(preset_id);
+            let preset = presets::get_for(
+                conn,
+                caller.owner_id,
+                &reference,
+                PresetPurpose::Instructions,
+            )
+            .await
+            .map_err(|_| settings_evidence::refresh_error())?;
+            let text = preset.text.unwrap_or_default();
+            let revision = preset.summary.revision.unwrap_or(1);
+            preset_evidence_binding(
+                conn,
+                caller.owner_id,
+                caller.conversation_id,
+                preset_id,
+                &preset.summary.title,
+                &text,
+                revision,
+            )
+            .await
+            .map_err(|_| settings_evidence::refresh_error())?
+        }
+        "opencode" => {
+            let Some(machine_id) = expected.resource_id else {
+                return Err(settings_evidence::refresh_error());
+            };
+            let name: Option<String> =
+                sqlx::query_scalar("select name from machines where id=$1 and owner_id=$2")
+                    .bind(machine_id)
+                    .bind(caller.owner_id)
+                    .fetch_optional(&mut *conn)
+                    .await?;
+            let Some(name) = name else {
+                return Err(settings_evidence::refresh_error());
+            };
+            let raw_setting = opencode_catalog::load(conn, machine_id)
+                .await
+                .map_err(|_| settings_evidence::refresh_error())?;
+            let raw_value = serde_json::to_value(&raw_setting).unwrap_or(Value::Null);
+            let (projected, hidden) = project_opencode_setting(raw_setting.as_ref());
+            let revision = opencode_catalog::revision(projected.as_ref());
+            let dependencies_match =
+                settings_evidence::dependencies_live_match(conn, &expected.basis)
+                    .await
+                    .map_err(|_| settings_evidence::refresh_error())?;
+            if expected.basis["raw_setting"] != raw_value
+                || expected.basis["machine_name"] != json!(name)
+                || expected.basis["raw_setting_incomplete"] != json!(hidden)
+                || revision != expected.visible_revision
+                || !dependencies_match
+            {
+                return Err(settings_evidence::refresh_error());
+            }
+            expected.clone()
+        }
+        _ => return Err(settings_evidence::refresh_error()),
+    };
+    if live.kind != expected.kind
+        || live.resource_id != expected.resource_id
+        || live.projection_hash != expected.projection_hash
+        || live.visible_revision != expected.visible_revision
+        || live.access_fingerprint != expected.access_fingerprint
+        || live.basis_hash() != expected.basis_hash()
+    {
+        return Err(settings_evidence::refresh_error());
+    }
+    Ok(())
 }
 
 /// Создать карточку, событие в ленте, push владельцу и задание на суточный срок.
@@ -262,6 +613,41 @@ async fn open_proposal(
     {
         return Err(settings_evidence::refresh_error());
     }
+    if let Some(existing) = settings_evidence::load_operation(
+        &mut *tx,
+        caller.owner_id,
+        caller.conversation_id,
+        &basis.operation_key,
+    )
+    .await?
+    {
+        if existing.intent_hash != basis.intent_hash {
+            return Err(invalid(
+                "operation_key_conflict: this operation_key was already used for a different settings intent",
+            ));
+        }
+        if existing.role_fingerprint != basis.role_fingerprint {
+            return Err(settings_evidence::refresh_error());
+        }
+        let access = live_access_fingerprint(
+            context,
+            caller,
+            &live_role,
+            &existing.setting_kind,
+            existing.resource_id,
+            &mut *tx,
+        )
+        .await?;
+        if access != existing.access_fingerprint {
+            return Err(settings_evidence::refresh_error());
+        }
+        let state = settings_evidence::request_state(&mut *tx, existing.request_id)
+            .await?
+            .ok_or_else(settings_evidence::refresh_error)?;
+        tx.commit().await?;
+        return Ok(operation_answer(existing.request_id, &state));
+    }
+    revalidate_live_binding(context, caller, &live_role, &mut *tx, &basis.binding).await?;
     let id = Uuid::now_v7();
     let deadline = Utc::now() + EXPIRY;
     let payload =
@@ -328,6 +714,16 @@ async fn open_proposal(
         &basis.role_fingerprint,
         &basis.binding,
         basis.proof_token.as_deref(),
+    )
+    .await?;
+    settings_evidence::save_operation(
+        &mut *tx,
+        id,
+        caller,
+        &basis.operation_key,
+        &basis.intent_hash,
+        &basis.role_fingerprint,
+        &basis.binding,
     )
     .await?;
     if let SettingsProposal::Schedule(change) = &proposal {
@@ -454,6 +850,7 @@ struct RoutingSnapshot {
 async fn routing_snapshot(
     conn: &mut PgConnection,
     owner: Uuid,
+    conversation_id: Uuid,
 ) -> Result<RoutingSnapshot, sqlx::Error> {
     let row: Option<(Option<Value>, i64)> =
         sqlx::query_as("select routing_policy,routing_policy_revision from owners where id=$1")
@@ -469,7 +866,12 @@ async fn routing_snapshot(
         "revision": revision,
         "builtin": routing::builtin(),
     });
-    let basis = json!({"raw_stored": stored, "revision": revision});
+    let mut basis = json!({"raw_stored": stored, "revision": revision});
+    let keys = vec![
+        owner_settings::role_dependency_key(conversation_id),
+        format!("value:routing:{owner}"),
+    ];
+    settings_evidence::attach_dependencies(&mut *conn, &mut basis, &keys).await?;
     let projection_hash = settings_evidence::hash_json(&response);
     let access_fingerprint =
         settings_evidence::access_hash(json!({"owner": owner, "setting": "routing"}));
@@ -499,6 +901,7 @@ struct WhitelistSnapshot {
 async fn whitelist_snapshot(
     conn: &mut PgConnection,
     owner: Uuid,
+    conversation_id: Uuid,
 ) -> Result<WhitelistSnapshot, sqlx::Error> {
     let (view, revision) = whitelist::view_with_revision(&mut *conn, owner).await?;
     let response = json!({
@@ -507,7 +910,12 @@ async fn whitelist_snapshot(
         "default_entries": &view.default_entries,
         "revision": revision,
     });
-    let basis = json!({"view": &view, "revision": revision});
+    let mut basis = json!({"view": &view, "revision": revision});
+    let keys = vec![
+        owner_settings::role_dependency_key(conversation_id),
+        format!("value:whitelist:{owner}"),
+    ];
+    settings_evidence::attach_dependencies(&mut *conn, &mut basis, &keys).await?;
     let projection_hash = settings_evidence::hash_json(&response);
     let access_fingerprint =
         settings_evidence::access_hash(json!({"owner": owner, "setting": "whitelist"}));
@@ -524,27 +932,34 @@ async fn whitelist_snapshot(
     })
 }
 
-pub(crate) fn preset_evidence_binding(
+pub(crate) async fn preset_evidence_binding(
+    conn: &mut PgConnection,
     owner: Uuid,
+    conversation_id: Uuid,
     preset_id: Uuid,
     title: &str,
     text: &str,
     revision: i64,
-) -> EvidenceBinding {
-    let basis = json!({
+) -> Result<EvidenceBinding, sqlx::Error> {
+    let mut basis = json!({
         "id": preset_id,
         "title": title,
         "text": text,
         "revision": revision,
         "purpose": "instructions",
     });
+    let keys = vec![
+        owner_settings::role_dependency_key(conversation_id),
+        format!("value:preset:{preset_id}"),
+    ];
+    settings_evidence::attach_dependencies(&mut *conn, &mut basis, &keys).await?;
     let projection = json!({
         "id": preset_id,
         "title": title,
         "text": text,
         "revision": revision,
     });
-    EvidenceBinding {
+    Ok(EvidenceBinding {
         kind: "preset".to_owned(),
         resource_id: Some(preset_id),
         projection_hash: settings_evidence::hash_json(&projection),
@@ -553,7 +968,7 @@ pub(crate) fn preset_evidence_binding(
         access_fingerprint: settings_evidence::access_hash(
             json!({"owner": owner, "preset": preset_id, "purpose": "instructions"}),
         ),
-    }
+    })
 }
 
 fn too_large_routing(snapshot: &RoutingSnapshot, bytes: usize) -> Value {
@@ -605,7 +1020,7 @@ pub async fn routing_policy(
 ) -> Result<Value, ToolError> {
     let mut conn = context.pool.acquire().await?;
     let role = owner_settings::current_role(&mut conn, caller).await?;
-    let snapshot = routing_snapshot(&mut conn, caller.owner_id).await?;
+    let snapshot = routing_snapshot(&mut conn, caller.owner_id, caller.conversation_id).await?;
     let bytes = serde_json::to_vec(&snapshot.response).map_or(usize::MAX, |bytes| bytes.len());
     if !snapshot.fits || bytes + 128 > MAX_PAGE_BYTES {
         settings_evidence::mark_read_incomplete(&mut conn, caller, "routing", None).await?;
@@ -636,7 +1051,7 @@ pub async fn whitelist(
 ) -> Result<Value, ToolError> {
     let mut conn = context.pool.acquire().await?;
     let role = owner_settings::current_role(&mut conn, caller).await?;
-    let snapshot = whitelist_snapshot(&mut conn, caller.owner_id).await?;
+    let snapshot = whitelist_snapshot(&mut conn, caller.owner_id, caller.conversation_id).await?;
     let bytes = serde_json::to_vec(&snapshot.response).map_or(usize::MAX, |bytes| bytes.len());
     if !snapshot.fits || bytes + 128 > MAX_PAGE_BYTES {
         settings_evidence::mark_read_incomplete(&mut conn, caller, "whitelist", None).await?;
@@ -672,7 +1087,7 @@ pub async fn propose_routing(
     }
     let mut conn = context.pool.acquire().await?;
     let role = owner_settings::current_role(&mut conn, caller).await?;
-    let snapshot = routing_snapshot(&mut conn, caller.owner_id).await?;
+    let snapshot = routing_snapshot(&mut conn, caller.owner_id, caller.conversation_id).await?;
     let binding = EvidenceBinding {
         kind: "routing".to_owned(),
         resource_id: None,
@@ -681,6 +1096,25 @@ pub async fn propose_routing(
         basis: snapshot.basis.clone(),
         access_fingerprint: snapshot.access_fingerprint.clone(),
     };
+    let op_key = operation_key(args.operation_key.as_deref(), caller)?;
+    let intent = intent_hash(
+        "routing",
+        json!({"setting": "routing"}),
+        &serde_json::to_value(&args.policy).unwrap_or(Value::Null),
+        &args.reason,
+    );
+    if let Some(answer) = replay_operation(
+        &mut conn,
+        caller,
+        &role,
+        &op_key,
+        &intent,
+        &binding.access_fingerprint,
+    )
+    .await?
+    {
+        return Ok(answer);
+    }
     let legacy_safe = snapshot.fits
         && serde_json::to_vec(&json!({
             "policy": &args.policy,
@@ -698,6 +1132,7 @@ pub async fn propose_routing(
         legacy_safe,
     )
     .await?;
+    ensure_can_propose(&role)?;
     if args.base_revision != snapshot.revision {
         return Err(invalid(
             "the routing policy changed; read settings.routing again",
@@ -720,6 +1155,8 @@ pub async fn propose_routing(
             binding,
             role_fingerprint,
             proof_token,
+            operation_key: op_key,
+            intent_hash: intent,
         },
     )
     .await
@@ -740,7 +1177,7 @@ pub async fn propose_whitelist(
     }
     let mut conn = context.pool.acquire().await?;
     let role = owner_settings::current_role(&mut conn, caller).await?;
-    let snapshot = whitelist_snapshot(&mut conn, caller.owner_id).await?;
+    let snapshot = whitelist_snapshot(&mut conn, caller.owner_id, caller.conversation_id).await?;
     let binding = EvidenceBinding {
         kind: "whitelist".to_owned(),
         resource_id: None,
@@ -749,6 +1186,25 @@ pub async fn propose_whitelist(
         basis: snapshot.basis.clone(),
         access_fingerprint: snapshot.access_fingerprint.clone(),
     };
+    let op_key = operation_key(args.operation_key.as_deref(), caller)?;
+    let intent = intent_hash(
+        "whitelist",
+        json!({"setting": "whitelist"}),
+        &serde_json::to_value(&args.entries).unwrap_or(Value::Null),
+        &args.reason,
+    );
+    if let Some(answer) = replay_operation(
+        &mut conn,
+        caller,
+        &role,
+        &op_key,
+        &intent,
+        &binding.access_fingerprint,
+    )
+    .await?
+    {
+        return Ok(answer);
+    }
     let legacy_safe = snapshot.fits
         && serde_json::to_vec(&json!({
             "entries": &args.entries,
@@ -790,6 +1246,8 @@ pub async fn propose_whitelist(
             binding,
             role_fingerprint,
             proof_token,
+            operation_key: op_key,
+            intent_hash: intent,
         },
     )
     .await
@@ -828,12 +1286,34 @@ pub async fn propose_preset(
     let revision = preset.summary.revision.unwrap_or(1);
     let before = preset.text.unwrap_or_default();
     let binding = preset_evidence_binding(
+        &mut conn,
         caller.owner_id,
+        caller.conversation_id,
         id,
         &preset.summary.title,
         &before,
         revision,
+    )
+    .await?;
+    let op_key = operation_key(args.operation_key.as_deref(), caller)?;
+    let intent = intent_hash(
+        "preset",
+        json!({"preset_id": id}),
+        &json!(args.text),
+        &args.reason,
     );
+    if let Some(answer) = replay_operation(
+        &mut conn,
+        caller,
+        &role,
+        &op_key,
+        &intent,
+        &binding.access_fingerprint,
+    )
+    .await?
+    {
+        return Ok(answer);
+    }
     let legacy_safe = before.len() + 2048 <= MAX_PAGE_BYTES
         && serde_json::to_vec(&json!({
             "id": &args.id,
@@ -877,6 +1357,8 @@ pub async fn propose_preset(
             binding,
             role_fingerprint,
             proof_token,
+            operation_key: op_key,
+            intent_hash: intent,
         },
     )
     .await
@@ -913,6 +1395,7 @@ struct OpenCodeProposeArgs {
         deserialize_with = "settings_evidence::deserialize_read_proof"
     )]
     read_proof: ProofArg,
+    operation_key: Option<String>,
 }
 
 struct OpenCodeMachine {
@@ -1308,14 +1791,16 @@ fn opencode_raw_catalog(
     }
 }
 
-fn opencode_snapshot(
+async fn opencode_snapshot(
+    conn: &mut PgConnection,
     owner: Uuid,
+    conversation_id: Uuid,
     machine: &OpenCodeMachine,
     reply: &Result<
         canterlot_proto::worker::v1::OpenCodeCatalogOverview,
         crate::session::OwnerReadError,
     >,
-) -> OpenCodeSnapshot {
+) -> Result<OpenCodeSnapshot, sqlx::Error> {
     let projected =
         project_opencode_observation(machine.id, &machine.name, machine.setting.as_ref(), reply);
     let base = json!({
@@ -1331,13 +1816,19 @@ fn opencode_snapshot(
     let (_, hidden) = project_opencode_setting(machine.setting.as_ref());
     let raw_setting = serde_json::to_value(&machine.setting).unwrap_or(Value::Null);
     let raw_catalog = opencode_raw_catalog(reply);
-    let basis = json!({
+    let mut basis = json!({
         "raw_setting": raw_setting,
         "raw_setting_incomplete": hidden,
         "machine_id": machine.id,
         "machine_name": machine.name,
         "catalog": raw_catalog,
     });
+    let keys = vec![
+        owner_settings::role_dependency_key(conversation_id),
+        owner_settings::machine_dependency_key(machine.id),
+        format!("value:opencode:{}", machine.id),
+    ];
+    settings_evidence::attach_dependencies(&mut *conn, &mut basis, &keys).await?;
     let projection_hash = settings_evidence::hash_json(&base);
     let access_fingerprint =
         settings_evidence::access_hash(json!({"owner": owner, "machine": machine.id}));
@@ -1349,12 +1840,12 @@ fn opencode_snapshot(
         basis,
         access_fingerprint,
     };
-    OpenCodeSnapshot {
+    Ok(OpenCodeSnapshot {
         projected,
         base,
         binding,
         hidden,
-    }
+    })
 }
 
 pub async fn read_opencode(
@@ -1375,7 +1866,15 @@ pub async fn read_opencode(
     drop(conn);
     let machine = opencode_machine(context, caller, args.machine_id.as_deref()).await?;
     let reply = opencode_preview(context, machine.id, machine.setting.as_ref()).await;
-    let snapshot = opencode_snapshot(caller.owner_id, &machine, &reply);
+    let mut state_conn = context.pool.acquire().await?;
+    let snapshot = opencode_snapshot(
+        &mut state_conn,
+        caller.owner_id,
+        caller.conversation_id,
+        &machine,
+        &reply,
+    )
+    .await?;
     let OpenCodeSnapshot {
         projected,
         base,
@@ -1442,7 +1941,6 @@ pub async fn read_opencode(
     }
     let total = units.len();
     let base_bytes = serde_json::to_vec(&base).map_or(usize::MAX, |bytes| bytes.len());
-    let mut state_conn = context.pool.acquire().await?;
     if args.cursor.is_none()
         && total <= limit
         && base_bytes + 128 <= owner_settings::MAX_SETTINGS_PAGE_BYTES
@@ -1637,6 +2135,29 @@ pub async fn propose_opencode(
         ));
     }
     let machine = opencode_machine(context, caller, args.machine_id.as_deref()).await?;
+    let op_key = operation_key(args.operation_key.as_deref(), caller)?;
+    let intent = intent_hash(
+        "opencode",
+        json!({"machine_id": machine.id}),
+        &serde_json::to_value(&after).unwrap_or(Value::Null),
+        &args.reason,
+    );
+    let mut conn = context.pool.acquire().await?;
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    let access_fingerprint =
+        settings_evidence::access_hash(json!({"owner": caller.owner_id, "machine": machine.id}));
+    if let Some(answer) = replay_operation(
+        &mut conn,
+        caller,
+        &role,
+        &op_key,
+        &intent,
+        &access_fingerprint,
+    )
+    .await?
+    {
+        return Ok(answer);
+    }
     let (projected_before, _) = project_opencode_setting(machine.setting.as_ref());
     let projected_revision = opencode_catalog::revision(projected_before.as_ref());
     if args.base_revision != projected_revision {
@@ -1648,9 +2169,14 @@ pub async fn propose_opencode(
         return Err(identical());
     }
     let before_reply = opencode_preview(context, machine.id, machine.setting.as_ref()).await;
-    let snapshot = opencode_snapshot(caller.owner_id, &machine, &before_reply);
-    let mut conn = context.pool.acquire().await?;
-    let role = owner_settings::current_role(&mut conn, caller).await?;
+    let snapshot = opencode_snapshot(
+        &mut conn,
+        caller.owner_id,
+        caller.conversation_id,
+        &machine,
+        &before_reply,
+    )
+    .await?;
     let base_bytes = serde_json::to_vec(&snapshot.base).map_or(usize::MAX, |bytes| bytes.len());
     let mut visible_units = snapshot.projected.providers.len();
     for value in [
@@ -1734,6 +2260,8 @@ pub async fn propose_opencode(
             binding: snapshot.binding,
             role_fingerprint,
             proof_token,
+            operation_key: op_key,
+            intent_hash: intent,
         },
     )
     .await
@@ -1753,6 +2281,7 @@ struct SettingProposeArgs {
         deserialize_with = "settings_evidence::deserialize_read_proof"
     )]
     read_proof: ProofArg,
+    operation_key: Option<String>,
 }
 
 fn setting_id(raw: &str) -> Result<owner_settings::SettingId, ToolError> {
@@ -1910,6 +2439,29 @@ pub async fn propose_setting(
         owner_settings::setting_evidence(context, caller, &role, id, snippet, schedule, &mut conn)
             .await?;
     let current = evidence.current.clone();
+    let op_key = operation_key(args.operation_key.as_deref(), caller)?;
+    let intent = intent_hash(
+        id.as_str(),
+        json!({
+            "setting": id.as_str(),
+            "snippet_id": snippet,
+            "schedule_id": schedule,
+        }),
+        &after,
+        &args.reason,
+    );
+    if let Some(answer) = replay_operation(
+        &mut conn,
+        caller,
+        &role,
+        &op_key,
+        &intent,
+        &evidence.access_fingerprint,
+    )
+    .await?
+    {
+        return Ok(answer);
+    }
     if id == owner_settings::SettingId::Schedule {
         let agent_session = agent_session.ok_or_else(|| invalid("conversation_closed"))?;
         let schedule_context = agent_session.context(
@@ -2062,6 +2614,8 @@ pub async fn propose_setting(
             binding,
             role_fingerprint,
             proof_token,
+            operation_key: op_key,
+            intent_hash: intent,
         },
     )
     .await
@@ -2142,6 +2696,15 @@ async fn apply(
         reason: "invalid_value",
         text: outcome_text(request, "not applied", &message),
     };
+    let stale = || Resolution {
+        state: RequestState::SettingChanged,
+        reason: "setting_changed",
+        text: outcome_text(
+            request,
+            "not applied",
+            "The setting, its rights or its scope changed while the card was open. Read it again and propose the change again.",
+        ),
+    };
     let Some(stored_basis) = settings_evidence::load_proposal_basis(&mut *conn, request).await?
     else {
         return Ok(invalid(
@@ -2152,6 +2715,41 @@ async fn apply(
         return Ok(invalid(
             "the proposal basis is invalid; read the setting again".to_owned(),
         ));
+    }
+    let caller = Caller {
+        owner_id: owner,
+        conversation_id: parent,
+        execution_id: Uuid::nil(),
+        machine_id: Uuid::nil(),
+        call_id: correlation,
+    };
+    let Ok(role) = owner_settings::current_role(&mut *conn, &caller).await else {
+        return Ok(stale());
+    };
+    if role.rights_fingerprint(owner, parent) != stored_basis.role_fingerprint {
+        return Ok(stale());
+    }
+    let expected_binding = EvidenceBinding {
+        kind: stored_basis.setting_kind.clone(),
+        resource_id: stored_basis.resource_id,
+        projection_hash: stored_basis.projection_hash.clone(),
+        visible_revision: stored_basis.visible_revision,
+        basis: stored_basis.basis.0.clone(),
+        access_fingerprint: stored_basis.access_fingerprint.clone(),
+    };
+    if revalidate_live_binding_live(
+        conn,
+        &caller,
+        &role,
+        &expected_binding,
+        limits,
+        cloud_configured,
+        config,
+    )
+    .await
+    .is_err()
+    {
+        return Ok(stale());
     }
     if !crate::go_policy::request_permission_pin_valid_in_tx(conn, owner, request).await? {
         return Ok(invalid("go_permission_revoked".to_owned()));
@@ -2664,15 +3262,15 @@ pub(crate) async fn run_job(
     }
     // Тот же порядок, что у HTTP-решения: очередь, затем строка запроса.
     send::lock_queue(conn, parent).await?;
-    let row: Option<(RequestState, Value, Option<Value>)> = sqlx::query_as(
-        "select state,request_payload,decision_payload from requests
+    let row: Option<(RequestState, Value, Option<Value>, Option<DateTime<Utc>>)> = sqlx::query_as(
+        "select state,request_payload,decision_payload,expires_at from requests
           where id=$1 and conversation_id=$2 and kind='settings_change' for update",
     )
     .bind(request_id)
     .bind(parent)
     .fetch_optional(&mut *conn)
     .await?;
-    let Some((RequestState::DecisionSaved, payload, decision)) = row else {
+    let Some((RequestState::DecisionSaved, payload, decision, expires_at)) = row else {
         return Ok(JobOutcome::Done(json!({"skipped": true})));
     };
     let trashed: bool =
@@ -2683,61 +3281,72 @@ pub(crate) async fn run_job(
     if trashed {
         return Ok(JobOutcome::Done(json!({"skipped": true})));
     }
+    let expired = expires_at.is_some_and(|at| at <= Utc::now());
     let Ok(proposal) = serde_json::from_value::<SettingsProposal>(payload) else {
         return Ok(JobOutcome::Cancelled("invalid_payload"));
     };
-    let resolution = match decision
-        .and_then(|value| serde_json::from_value::<DecisionPayload>(value).ok())
-    {
-        Some(DecisionPayload::Permission {
-            behavior: PermissionBehavior::Deny,
-            message,
-        }) => {
-            let remark = message
-                .filter(|text| !text.trim().is_empty())
-                .map_or(String::new(), |text| format!(" The owner said: {text}"));
-            Resolution {
-                state: RequestState::Declined,
-                reason: "declined",
-                text: format!(
-                    "[canterlot] The owner declined your settings_change request {request_id}. Nothing was changed.{remark}"
-                ),
-            }
+    let resolution = if expired {
+        Resolution {
+            state: RequestState::Expired,
+            reason: "expired",
+            text: outcome_text(
+                request_id,
+                "expired",
+                "The 24-hour deadline passed before the decision could be applied; nothing was changed.",
+            ),
         }
-        Some(DecisionPayload::Permission {
-            behavior: PermissionBehavior::Allow,
-            ..
-        }) => match apply(
-            conn,
-            job.owner_id,
-            parent,
-            request_id,
-            proposal,
-            correlation,
-            limits,
-            cloud_configured,
-            config,
-            registry,
-        )
-        .await
-        {
-            Ok(resolution) => resolution,
-            Err(SubmitError::Db(sqlx::Error::Protocol(message)))
-                if message.as_str() == crate::limit_settings::RESERVE_LOCK_BUSY =>
-            {
-                // Настройка откатилась внутри savepoint, запрос остался decision_saved.
-                return Ok(JobOutcome::Retry {
-                    at: now,
-                    poll: false,
-                });
+    } else {
+        match decision.and_then(|value| serde_json::from_value::<DecisionPayload>(value).ok()) {
+            Some(DecisionPayload::Permission {
+                behavior: PermissionBehavior::Deny,
+                message,
+            }) => {
+                let remark = message
+                    .filter(|text| !text.trim().is_empty())
+                    .map_or(String::new(), |text| format!(" The owner said: {text}"));
+                Resolution {
+                    state: RequestState::Declined,
+                    reason: "declined",
+                    text: format!(
+                        "[canterlot] The owner declined your settings_change request {request_id}. Nothing was changed.{remark}"
+                    ),
+                }
             }
-            Err(error) => return Err(error),
-        },
-        _ => Resolution {
-            state: RequestState::DecisionNotApplied,
-            reason: "invalid_payload",
-            text: outcome_text(request_id, "not applied", "The decision was malformed."),
-        },
+            Some(DecisionPayload::Permission {
+                behavior: PermissionBehavior::Allow,
+                ..
+            }) => match apply(
+                conn,
+                job.owner_id,
+                parent,
+                request_id,
+                proposal,
+                correlation,
+                limits,
+                cloud_configured,
+                config,
+                registry,
+            )
+            .await
+            {
+                Ok(resolution) => resolution,
+                Err(SubmitError::Db(sqlx::Error::Protocol(message)))
+                    if message.as_str() == crate::limit_settings::RESERVE_LOCK_BUSY =>
+                {
+                    // Настройка откатилась внутри savepoint, запрос остался decision_saved.
+                    return Ok(JobOutcome::Retry {
+                        at: now,
+                        poll: false,
+                    });
+                }
+                Err(error) => return Err(error),
+            },
+            _ => Resolution {
+                state: RequestState::DecisionNotApplied,
+                reason: "invalid_payload",
+                text: outcome_text(request_id, "not applied", "The decision was malformed."),
+            },
+        }
     };
     close_request_in_tx(
         conn,

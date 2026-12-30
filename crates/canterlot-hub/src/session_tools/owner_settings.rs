@@ -800,7 +800,7 @@ pub async fn apply(
                 let Some((scope, project_key, title, body, revision)) = row else {
                     return Ok(Applied::Invalid("snippet_not_found".to_owned()));
                 };
-                let live = json!({
+                let mut live = json!({
                     "scope": scope,
                     "project_key": project_key,
                     "title": title,
@@ -808,6 +808,11 @@ pub async fn apply(
                     "revision": revision,
                     "safe": true,
                 });
+                let keys = vec![
+                    role_dependency_key(conversation_id),
+                    format!("value:snippet:{snippet_id}"),
+                ];
+                settings_evidence::attach_dependencies(&mut *conn, &mut live, &keys).await?;
                 if stored_basis.basis.0 != live
                     || stored_basis.visible_revision != change.base_revision
                     || revision != change.base_revision
@@ -840,11 +845,16 @@ pub async fn apply(
     if id == SettingId::DictationTerms {
         let raw = current(&mut *conn, owner, config, id, None, None, None).await?;
         let projected = project_dictation(raw.clone());
-        let live = json!({
+        let mut live = json!({
             "raw_value": raw.value,
             "raw_revision": raw.revision,
             "hidden": projected.hidden,
         });
+        let keys = vec![
+            role_dependency_key(conversation_id),
+            simple_setting_dependency_key(SettingId::DictationTerms, owner),
+        ];
+        settings_evidence::attach_dependencies(&mut *conn, &mut live, &keys).await?;
         if stored_basis.basis.0 != live
             || stored_basis.visible_revision != projected.current.revision
             || change.base_revision != projected.current.revision
@@ -1124,7 +1134,10 @@ async fn apply_schedule(
             let Some(visible_live) = visible_live else {
                 return Ok(Applied::Invalid("schedule_not_found".to_owned()));
             };
-            let live_basis = schedule_basis(&live, visible_live, caller.domain.as_deref());
+            let mut live_basis =
+                schedule_basis(&mut *conn, &live, visible_live, caller.domain.as_deref()).await?;
+            let keys = schedule_dependency_keys(conversation_id, schedule_id, &live.target);
+            settings_evidence::attach_dependencies(&mut *conn, &mut live_basis, &keys).await?;
             let raw_revision = stored_basis.basis.0["raw_revision"].as_i64();
             if stored_basis.basis.0 != live_basis
                 || stored_basis.visible_revision != visible_live
@@ -2563,7 +2576,8 @@ async fn schedule_items(
 }
 
 async fn fetch_current_for_reader(
-    context: &ToolContext,
+    limits: &LimitsConfig,
+    config: &SessionToolsConfig,
     caller: &Caller,
     role: &RoleProjection,
     id: SettingId,
@@ -2594,20 +2608,12 @@ async fn fetch_current_for_reader(
             } else {
                 None
             };
-            let mut current = current(
-                conn,
-                caller.owner_id,
-                &context.limits,
-                id,
-                snippet,
-                schedule,
-                domain,
-            )
-            .await
-            .map_err(|error| match error {
-                sqlx::Error::RowNotFound => not_found(),
-                error => error.into(),
-            })?;
+            let mut current = current(conn, caller.owner_id, limits, id, snippet, schedule, domain)
+                .await
+                .map_err(|error| match error {
+                    sqlx::Error::RowNotFound => not_found(),
+                    error => error.into(),
+                })?;
             if let Some(schedule_id) = schedule {
                 if !schedule_value_safe(&current.value) {
                     return Err(not_found());
@@ -2616,9 +2622,7 @@ async fn fetch_current_for_reader(
                 let target: crate::schedules::ScheduleTarget =
                     serde_json::from_value(current.value["target"].clone())
                         .map_err(|_| not_found())?;
-                if !schedule_target_visible(conn, &context.config, caller, caller.owner_id, &target)
-                    .await?
-                {
+                if !schedule_target_visible(conn, config, caller, caller.owner_id, &target).await? {
                     return Err(not_found());
                 }
                 let visible_revision: Option<i64> = sqlx::query_scalar(
@@ -2638,20 +2642,12 @@ async fn fetch_current_for_reader(
             } else {
                 None
             };
-            current(
-                conn,
-                caller.owner_id,
-                &context.limits,
-                id,
-                snippet,
-                schedule,
-                domain,
-            )
-            .await
-            .map_err(|error| match error {
-                sqlx::Error::RowNotFound => not_found(),
-                error => error.into(),
-            })
+            current(conn, caller.owner_id, limits, id, snippet, schedule, domain)
+                .await
+                .map_err(|error| match error {
+                    sqlx::Error::RowNotFound => not_found(),
+                    error => error.into(),
+                })
         }
     }
 }
@@ -2697,12 +2693,65 @@ pub(crate) fn setting_evidence_binding(
     }
 }
 
-fn schedule_basis(
+pub(crate) fn role_dependency_key(conversation: Uuid) -> String {
+    format!("role:{conversation}")
+}
+
+pub(crate) fn machine_dependency_key(machine: Uuid) -> String {
+    format!("machine:{machine}")
+}
+
+pub(crate) fn schedule_dependency_keys(
+    conversation: Uuid,
+    schedule_id: Uuid,
+    target: &crate::schedules::ScheduleTarget,
+) -> Vec<String> {
+    let mut keys = vec![
+        role_dependency_key(conversation),
+        format!("value:schedule:{schedule_id}"),
+    ];
+    match target {
+        crate::schedules::ScheduleTarget::ExistingSession { conversation_id }
+        | crate::schedules::ScheduleTarget::SessionReport { conversation_id } => {
+            keys.push(role_dependency_key(*conversation_id));
+        }
+        crate::schedules::ScheduleTarget::NewSession { machine_id, .. } => {
+            keys.push(machine_dependency_key(*machine_id));
+        }
+    }
+    keys
+}
+
+fn simple_setting_dependency_key(id: SettingId, owner: Uuid) -> String {
+    match id {
+        SettingId::ProviderBilling => format!("value:provider_billing:{owner}"),
+        SettingId::LimitDisplay => format!("value:limit_display:{owner}"),
+        SettingId::LimitThresholds => format!("setting:limit_thresholds:{owner}"),
+        SettingId::OwnerReserve => format!("setting:owner_reserve:{owner}"),
+        SettingId::Hibernate => format!("value:hibernate_settings:{owner}"),
+        SettingId::PromptSuggestions => format!("value:prompt_suggestion_settings:{owner}"),
+        SettingId::AgentReminders => format!("value:agent_reminder_settings:{owner}"),
+        SettingId::ClaudeAutoMemory => format!("value:claude_auto_memory_settings:{owner}"),
+        SettingId::CloudBudget => "value:cloud_budget".to_owned(),
+        SettingId::CloudBlock => "value:cloud_block".to_owned(),
+        SettingId::DictationTerms => format!("setting:dictation_terms:{owner}"),
+        SettingId::Snippet | SettingId::Schedule => String::new(),
+    }
+}
+
+async fn schedule_basis(
+    conn: &mut PgConnection,
     schedule: &crate::schedules::Schedule,
     visible_revision: i64,
     domain: Option<&str>,
-) -> Value {
-    json!({
+) -> Result<Value, sqlx::Error> {
+    let go_native_choice: Option<Value> =
+        sqlx::query_scalar("select go_native_choice from schedules where id=$1 and owner_id=$2")
+            .bind(schedule.id)
+            .bind(schedule.owner_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    Ok(json!({
         "id": schedule.id,
         "name": &schedule.name,
         "enabled": schedule.enabled,
@@ -2717,10 +2766,11 @@ fn schedule_basis(
         "title_template": &schedule.title_template,
         "go_intent": serde_json::to_value(&schedule.go_intent).unwrap_or(Value::Null),
         "go_account": &schedule.go_account,
+        "go_native_choice": &go_native_choice,
         "raw_revision": schedule.revision,
         "visible_revision": visible_revision,
         "memory_domain": domain,
-    })
+    }))
 }
 
 pub(crate) async fn setting_evidence(
@@ -2732,10 +2782,34 @@ pub(crate) async fn setting_evidence(
     schedule: Option<Uuid>,
     conn: &mut PgConnection,
 ) -> Result<SettingEvidence, ToolError> {
-    let cloud_configured = context.cloud.is_some();
+    setting_evidence_live(
+        conn,
+        caller,
+        role,
+        id,
+        snippet,
+        schedule,
+        &context.limits,
+        context.cloud.is_some(),
+        &context.config,
+    )
+    .await
+}
+
+pub(crate) async fn setting_evidence_live(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    role: &RoleProjection,
+    id: SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+    limits: &LimitsConfig,
+    cloud_configured: bool,
+    config: &SessionToolsConfig,
+) -> Result<SettingEvidence, ToolError> {
     match id {
         SettingId::DictationTerms => {
-            let raw = current(conn, caller.owner_id, &context.limits, id, None, None, None)
+            let raw = current(conn, caller.owner_id, limits, id, None, None, None)
                 .await
                 .map_err(|error| match error {
                     sqlx::Error::RowNotFound => not_found(),
@@ -2757,11 +2831,16 @@ pub(crate) async fn setting_evidence(
             } else {
                 source_and_saved(conn, caller.owner_id, id, None, None, cloud_configured).await?
             };
-            let basis = json!({
+            let mut basis = json!({
                 "raw_value": &raw.value,
                 "raw_revision": raw.revision,
                 "hidden": projected.hidden,
             });
+            let keys = vec![
+                role_dependency_key(caller.conversation_id),
+                simple_setting_dependency_key(id, caller.owner_id),
+            ];
+            settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
             let access_fingerprint = settings_evidence::access_hash(
                 json!({"owner": caller.owner_id, "kind": "dictation_terms"}),
             );
@@ -2783,7 +2862,9 @@ pub(crate) async fn setting_evidence(
                     value: Value::Null,
                     revision: 0,
                 };
-                let basis = json!({"new_object": "snippet"});
+                let mut basis = json!({"new_object": "snippet"});
+                let keys = vec![role_dependency_key(caller.conversation_id)];
+                settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
                 let access_fingerprint = settings_evidence::access_hash(
                     json!({"owner": caller.owner_id, "kind": "snippet", "new_object": true}),
                 );
@@ -2808,7 +2889,7 @@ pub(crate) async fn setting_evidence(
                     value: json!({"title": &raw.title, "body": &raw.body}),
                     revision: raw.revision,
                 };
-                let basis = json!({
+                let mut basis = json!({
                     "scope": &raw.scope,
                     "project_key": &raw.project_key,
                     "title": &raw.title,
@@ -2816,6 +2897,11 @@ pub(crate) async fn setting_evidence(
                     "revision": raw.revision,
                     "safe": true,
                 });
+                let keys = vec![
+                    role_dependency_key(caller.conversation_id),
+                    format!("value:snippet:{snippet_id}"),
+                ];
+                settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
                 let access_fingerprint = settings_evidence::access_hash(json!({
                     "owner": caller.owner_id,
                     "snippet": snippet_id,
@@ -2843,10 +2929,12 @@ pub(crate) async fn setting_evidence(
                     value: Value::Null,
                     revision: 0,
                 };
-                let basis = json!({
+                let mut basis = json!({
                     "new_object": "schedule",
                     "memory_domain": &role.domain,
                 });
+                let keys = vec![role_dependency_key(caller.conversation_id)];
+                settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
                 let access_fingerprint = settings_evidence::access_hash(json!({
                     "owner": caller.owner_id,
                     "kind": "schedule",
@@ -2867,7 +2955,8 @@ pub(crate) async fn setting_evidence(
             }
             Some(schedule_id) => {
                 let visible = fetch_current_for_reader(
-                    context,
+                    limits,
+                    config,
                     caller,
                     role,
                     id,
@@ -2888,7 +2977,11 @@ pub(crate) async fn setting_evidence(
                     .precheck
                     .as_deref()
                     .is_some_and(|text| !text.trim().is_empty());
-                let basis = schedule_basis(&raw, visible.revision, role.domain.as_deref());
+                let mut basis =
+                    schedule_basis(conn, &raw, visible.revision, role.domain.as_deref()).await?;
+                let keys =
+                    schedule_dependency_keys(caller.conversation_id, schedule_id, &raw.target);
+                settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
                 let access_fingerprint = settings_evidence::access_hash(json!({
                     "owner": caller.owner_id,
                     "schedule": schedule_id,
@@ -2910,7 +3003,7 @@ pub(crate) async fn setting_evidence(
         },
         _ => {
             let visible =
-                fetch_current_for_reader(context, caller, role, id, snippet, schedule, conn)
+                fetch_current_for_reader(limits, config, caller, role, id, snippet, schedule, conn)
                     .await?;
             let (source, saved) = source_and_saved(
                 conn,
@@ -2921,12 +3014,17 @@ pub(crate) async fn setting_evidence(
                 cloud_configured,
             )
             .await?;
-            let basis = json!({
+            let mut basis = json!({
                 "value": &visible.value,
                 "revision": visible.revision,
                 "source": &source,
                 "saved": saved,
             });
+            let keys = vec![
+                role_dependency_key(caller.conversation_id),
+                simple_setting_dependency_key(id, caller.owner_id),
+            ];
+            settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
             let access_fingerprint = settings_evidence::access_hash(json!({
                 "owner": caller.owner_id,
                 "setting": id.as_str(),

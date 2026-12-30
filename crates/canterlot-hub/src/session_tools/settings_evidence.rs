@@ -8,7 +8,7 @@ use std::fmt::Write as _;
 
 use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Deserializer};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -77,9 +77,22 @@ pub(crate) struct StoredReadProof {
 pub(crate) struct StoredProposalBasis {
     pub(crate) setting_kind: String,
     pub(crate) resource_id: Option<Uuid>,
+    pub(crate) role_fingerprint: String,
+    pub(crate) access_fingerprint: String,
+    pub(crate) projection_hash: String,
     pub(crate) visible_revision: i64,
     pub(crate) basis_hash: String,
     pub(crate) basis: sqlx::types::Json<Value>,
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub(crate) struct StoredOperation {
+    pub(crate) intent_hash: String,
+    pub(crate) request_id: Uuid,
+    pub(crate) setting_kind: String,
+    pub(crate) resource_id: Option<Uuid>,
+    pub(crate) role_fingerprint: String,
+    pub(crate) access_fingerprint: String,
 }
 
 pub(crate) fn refresh_error() -> ToolError {
@@ -234,11 +247,13 @@ pub(crate) async fn issue_read_proof(
     let token = random_token();
     let now = Utc::now();
     let expires_at = now + PROOF_TTL;
+    sqlx::query("delete from settings_read_proofs where expires_at <= clock_timestamp()")
+        .execute(&mut *conn)
+        .await?;
     sqlx::query(
-        "delete from settings_read_proofs
-          where conversation_id=$1 and expires_at <= clock_timestamp()",
+        "delete from settings_read_states
+          where updated_at < clock_timestamp() - interval '30 days'",
     )
-    .bind(caller.conversation_id)
     .execute(&mut *conn)
     .await?;
     sqlx::query(
@@ -380,12 +395,120 @@ pub(crate) async fn load_proposal_basis(
     request_id: Uuid,
 ) -> Result<Option<StoredProposalBasis>, sqlx::Error> {
     sqlx::query_as(
-        "select setting_kind,resource_id,visible_revision,basis_hash,basis
+        "select setting_kind,resource_id,role_fingerprint,access_fingerprint,projection_hash,
+                visible_revision,basis_hash,basis
            from settings_proposal_bases where request_id=$1",
     )
     .bind(request_id)
     .fetch_optional(&mut *conn)
     .await
+}
+
+pub(crate) async fn dependency_snapshot(
+    conn: &mut PgConnection,
+    keys: &[String],
+) -> Result<Value, sqlx::Error> {
+    let mut map = Map::new();
+    for key in keys {
+        let generation: Option<i64> = sqlx::query_scalar(
+            "select generation from settings_dependency_generations where scope_key=$1",
+        )
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        map.insert(key.clone(), json!(generation.unwrap_or(0)));
+    }
+    Ok(Value::Object(map))
+}
+
+pub(crate) async fn attach_dependencies(
+    conn: &mut PgConnection,
+    basis: &mut Value,
+    keys: &[String],
+) -> Result<(), sqlx::Error> {
+    let dependencies = dependency_snapshot(conn, keys).await?;
+    if let Some(object) = basis.as_object_mut() {
+        object.insert("dependencies".to_owned(), dependencies);
+    }
+    Ok(())
+}
+
+pub(crate) async fn dependencies_live_match(
+    conn: &mut PgConnection,
+    basis: &Value,
+) -> Result<bool, sqlx::Error> {
+    let Some(stored) = basis.get("dependencies").and_then(Value::as_object) else {
+        return Ok(false);
+    };
+    for (key, stored_generation) in stored {
+        let generation: Option<i64> = sqlx::query_scalar(
+            "select generation from settings_dependency_generations where scope_key=$1",
+        )
+        .bind(key)
+        .fetch_optional(&mut *conn)
+        .await?;
+        if json!(generation.unwrap_or(0)) != *stored_generation {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) async fn load_operation(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    conversation: Uuid,
+    operation_key: &str,
+) -> Result<Option<StoredOperation>, sqlx::Error> {
+    sqlx::query_as(
+        "select intent_hash,request_id,setting_kind,resource_id,role_fingerprint,access_fingerprint
+           from settings_proposal_operations
+          where owner_id=$1 and conversation_id=$2 and operation_key=$3",
+    )
+    .bind(owner)
+    .bind(conversation)
+    .bind(operation_key)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+pub(crate) async fn save_operation(
+    conn: &mut PgConnection,
+    request_id: Uuid,
+    caller: &Caller,
+    operation_key: &str,
+    intent_hash: &str,
+    role_fingerprint: &str,
+    binding: &EvidenceBinding,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into settings_proposal_operations
+           (owner_id,conversation_id,operation_key,intent_hash,request_id,setting_kind,
+            resource_id,role_fingerprint,access_fingerprint)
+         values($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(caller.owner_id)
+    .bind(caller.conversation_id)
+    .bind(operation_key)
+    .bind(intent_hash)
+    .bind(request_id)
+    .bind(&binding.kind)
+    .bind(binding.resource_id)
+    .bind(role_fingerprint)
+    .bind(&binding.access_fingerprint)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub(crate) async fn request_state(
+    conn: &mut PgConnection,
+    request_id: Uuid,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("select state from requests where id=$1")
+        .bind(request_id)
+        .fetch_optional(&mut *conn)
+        .await
 }
 
 /// Видимая проекция значения и ревизии для привязки чтения.

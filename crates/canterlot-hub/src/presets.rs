@@ -754,7 +754,7 @@ pub async fn create(
 }
 
 /// Отпечаток текста для ключа идемпотентности: длины мало, чтобы отличить правку.
-fn text_digest(text: &str) -> String {
+pub(crate) fn text_digest(text: &str) -> String {
     use sha2::{Digest, Sha256};
     Sha256::digest(text.as_bytes())
         .iter()
@@ -764,7 +764,7 @@ fn text_digest(text: &str) -> String {
 
 /// Сохранённый ответ ключа идемпотентности не держит текст пресета (хранится 7 дней
 /// и пережил бы удаление пресета); текст берётся из строки версии.
-fn without_text(result: Result<Preset, PresetError>) -> Result<Preset, PresetError> {
+pub(crate) fn without_text(result: Result<Preset, PresetError>) -> Result<Preset, PresetError> {
     result.map(|preset| Preset {
         text: None,
         ..preset

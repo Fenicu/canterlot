@@ -312,25 +312,6 @@ pub async fn save_decision_in_tx(
         });
     }
 
-    // Срок предложения проверяется под блокировкой строки: задержанное задание
-    // истечения не должно открывать просроченную карточку повторным решением.
-    if matches!(
-        row.kind,
-        RequestKind::SettingsChange | RequestKind::CloudWindow
-    ) {
-        let expires_at: Option<DateTime<Utc>> =
-            sqlx::query_scalar("select expires_at from requests where id=$1")
-                .bind(request_id)
-                .fetch_one(&mut *tx)
-                .await?;
-        if expires_at.is_some_and(|at| at <= Utc::now()) {
-            return Ok(DecisionResult::AlreadyClosed {
-                current_state: row.state,
-                reason: "expired".into(),
-            });
-        }
-    }
-
     // Закрытая без решения карточка не несёт winner_decision: конфликт с null
     // не должен превращаться в 500 при разборе ответа.
     if row.state != RequestState::Open && row.decision_payload.is_none() {
@@ -342,6 +323,24 @@ pub async fn save_decision_in_tx(
 
     // 5. Правило единственного победителя (Sole Winner Rule, AT-D-01)
     if row.state == RequestState::Open {
+        // Срок предложения проверяется под блокировкой строки: задержанное задание
+        // истечения не должно открывать просроченную карточку повторным решением.
+        if matches!(
+            row.kind,
+            RequestKind::SettingsChange | RequestKind::CloudWindow
+        ) {
+            let expires_at: Option<DateTime<Utc>> =
+                sqlx::query_scalar("select expires_at from requests where id=$1")
+                    .bind(request_id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            if expires_at.is_some_and(|at| at <= Utc::now()) {
+                return Ok(DecisionResult::AlreadyClosed {
+                    current_state: row.state,
+                    reason: "expired".into(),
+                });
+            }
+        }
         if !matches!(
             row.kind,
             RequestKind::SpawnApproval | RequestKind::SettingsChange | RequestKind::CloudWindow
