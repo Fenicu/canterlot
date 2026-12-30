@@ -1215,3 +1215,562 @@ async fn preset_summaries_hide_sessions_of_another_domain() {
     );
     assert_eq!(body["preset"]["text"], "текст");
 }
+
+async fn preset_detail_pages(fx: &Fx, id: &str) -> (String, Value, String) {
+    let mut cursor: Option<String> = None;
+    let mut text = String::new();
+    let mut final_body = Value::Null;
+    let mut proof = String::new();
+    let mut last_hash: Option<String> = None;
+    loop {
+        let args = match &cursor {
+            Some(cursor) => json!({"id": id, "cursor": cursor}),
+            None => json!({"id": id}),
+        };
+        let response = fx.agent("presets.list", args, &Uuid::now_v7()).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        assert!(
+            response.result_json.len() <= 32_768,
+            "detail page must be bounded: {} bytes",
+            response.result_json.len()
+        );
+        let body: Value = serde_json::from_str(&response.result_json).unwrap();
+        if let Some(read) = body.get("text_read") {
+            assert_eq!(body["preset"]["text"], Value::Null, "{body}");
+            let offset = read["offset"].as_u64().unwrap() as usize;
+            assert_eq!(offset, text.len(), "chunk offset without gaps: {body}");
+            let content = read["content"].as_str().unwrap();
+            let end = read["end"].as_u64().unwrap() as usize;
+            assert_eq!(end, offset + content.len(), "{body}");
+            let hash = read["sha256"].as_str().unwrap().to_owned();
+            if let Some(previous) = &last_hash {
+                assert_eq!(previous, &hash, "stable full-text hash across pages");
+            }
+            last_hash = Some(hash);
+            text.push_str(content);
+            if read["complete"].as_bool().unwrap() {
+                assert_eq!(body["value_complete"], true, "{body}");
+                assert_eq!(read["next_cursor"], Value::Null, "{body}");
+                proof = body["read_proof"].as_str().unwrap().to_owned();
+                final_body = body;
+                break;
+            }
+            assert_eq!(body["read_proof"], Value::Null, "{body}");
+            assert_eq!(body["value_complete"], false, "{body}");
+            cursor = Some(body["next_cursor"].as_str().unwrap().to_owned());
+        } else {
+            assert_eq!(body["value_complete"], true, "{body}");
+            assert_eq!(body["next_cursor"], Value::Null, "{body}");
+            text = body["preset"]["text"].as_str().unwrap().to_owned();
+            proof = body["read_proof"].as_str().unwrap().to_owned();
+            final_body = body;
+            break;
+        }
+    }
+    (text, final_body, proof)
+}
+
+async fn preset_initial_cursor(fx: &Fx, id: &str) -> String {
+    let response = fx
+        .agent("presets.list", json!({"id": id}), &Uuid::now_v7())
+        .await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    assert!(response.result_json.len() <= 32_768);
+    let body: Value = serde_json::from_str(&response.result_json).unwrap();
+    assert_eq!(body["read_proof"], Value::Null, "{body}");
+    assert_eq!(body["value_complete"], false, "{body}");
+    body["next_cursor"].as_str().unwrap().to_owned()
+}
+
+/// Переполненный каталог инструкций разбивается на страницы по реальному JSON без потерь и повторов.
+#[tokio::test]
+async fn preset_catalog_pages_crowded_list_without_drops_or_duplicates() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    for n in 0..80 {
+        presets::create(
+            &fx.pool,
+            fx.owner,
+            &Uuid::now_v7().to_string(),
+            presets::NewPreset {
+                title: format!("Длинный каталог {n:02}"),
+                description: Some("описание ".repeat(55)),
+                text: "текст".to_owned(),
+                purpose: presets::PresetPurpose::Instructions,
+            },
+            presets::Actor::Owner,
+            Uuid::now_v7(),
+        )
+        .await
+        .unwrap();
+    }
+    let mut cursor: Option<String> = None;
+    let mut seen = Vec::new();
+    let mut total = None;
+    loop {
+        let args = match &cursor {
+            Some(cursor) => json!({"limit": 50, "cursor": cursor}),
+            None => json!({"limit": 50}),
+        };
+        let response = fx.agent("presets.list", args, &Uuid::now_v7()).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        assert!(
+            response.result_json.len() <= 32_768,
+            "catalog page must be bounded: {} bytes",
+            response.result_json.len()
+        );
+        let body: Value = serde_json::from_str(&response.result_json).unwrap();
+        let presets = body["presets"].as_array().unwrap();
+        assert!(!presets.is_empty(), "{body}");
+        assert_eq!(
+            body["page"]["count"].as_u64().unwrap() as usize,
+            presets.len()
+        );
+        assert_eq!(body["page"]["limit"], 50);
+        let page_total = body["page"]["total"].as_u64().unwrap() as usize;
+        if let Some(expected) = total {
+            assert_eq!(page_total, expected);
+        } else {
+            total = Some(page_total);
+            assert_eq!(page_total, 82, "2 builtins + 80 customs");
+        }
+        for preset in presets {
+            seen.push(preset["id"].as_str().unwrap().to_owned());
+        }
+        if body["value_complete"].as_bool().unwrap() {
+            assert_eq!(body["page"]["has_more"], false);
+            assert_eq!(body["next_cursor"], Value::Null);
+            assert_eq!(body["page"]["next_cursor"], Value::Null);
+            break;
+        }
+        assert_eq!(body["page"]["has_more"], true);
+        cursor = Some(body["next_cursor"].as_str().unwrap().to_owned());
+        assert_eq!(body["page"]["next_cursor"], body["next_cursor"]);
+        assert!(!presets.is_empty());
+    }
+    assert_eq!(seen.len(), 82, "no dropped or duplicated summaries");
+    let unique: std::collections::BTreeSet<_> = seen.iter().cloned().collect();
+    assert_eq!(unique.len(), seen.len(), "no duplicate summaries");
+}
+
+/// Длинный мультибайтовый текст читается UTF-8 безопасно по страницам; доказательство
+/// выдаётся только на последней странице полной последовательности.
+#[tokio::test]
+async fn preset_detail_pages_long_multibyte_text_and_complete_proof() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let chunk = "строка \"в кавычках\" \\слэш\\, новая строка\n\t😀 ";
+    let mut text = String::new();
+    while text.len() < 48_000 {
+        text.push_str(chunk);
+    }
+    assert!(text.len() <= canterlot_proto::limits::MAX_PRESET_TEXT_BYTES);
+    let created = fx.create_preset("Длинный мультибайтовый", &text).await;
+    let id = created["id"].as_str().unwrap().to_owned();
+    let (reassembled, final_body, proof) = preset_detail_pages(&fx, &id).await;
+    assert_eq!(reassembled, text, "all text bytes reassembled exactly");
+    assert_eq!(final_body["preset"]["text"], Value::Null);
+    assert_eq!(
+        final_body["preset"]["text_bytes"].as_u64().unwrap() as usize,
+        text.len()
+    );
+    assert!(final_body["text_read"]["parts"].as_u64().unwrap() > 1);
+    assert_eq!(
+        final_body["text_read"]["total_bytes"].as_u64().unwrap() as usize,
+        text.len()
+    );
+    assert_eq!(
+        final_body["text_read"]["sha256"].as_str().unwrap().len(),
+        64
+    );
+    assert_eq!(proof.len(), 32, "opaque read proof returned at completion");
+
+    let response = fx
+        .agent(
+            "settings.propose_preset",
+            json!({
+                "id": id,
+                "text": "короткая замена после полного чтения",
+                "reason": "проверка длинного текста",
+                "base_revision": 1,
+                "read_proof": proof,
+            }),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let body: Value = serde_json::from_str(&response.result_json).unwrap();
+    assert!(body["request_id"].is_string(), "{body}");
+
+    let call_id = Uuid::now_v7();
+    let saved = fx
+        .agent(
+            "presets.save",
+            json!({"title": "Агентский длинный", "text": text}),
+            &call_id,
+        )
+        .await;
+    assert_eq!(saved.error_code, "", "{}", saved.error_message);
+    let saved: Value = serde_json::from_str(&saved.result_json).unwrap();
+    let agent_id = saved["id"].as_str().unwrap().to_owned();
+    assert_eq!(saved["revision"], 1);
+    let (agent_text, _, agent_proof) = preset_detail_pages(&fx, &agent_id).await;
+    assert_eq!(agent_text, text);
+    let updated = fx
+        .agent(
+            "presets.save",
+            json!({
+                "id": agent_id,
+                "title": "Агентский длинный",
+                "text": "агентская замена",
+                "base_revision": 1,
+                "read_proof": agent_proof,
+            }),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(updated.error_code, "", "{}", updated.error_message);
+    let updated: Value = serde_json::from_str(&updated.result_json).unwrap();
+    assert_eq!(updated["revision"], 2);
+    let mut conn = fx.pool.acquire().await.unwrap();
+    let stored = presets::get(
+        &mut conn,
+        fx.owner,
+        &presets::PresetRef::Custom(agent_id.parse().unwrap()),
+    )
+    .await
+    .unwrap();
+    assert_eq!(stored.text.as_deref(), Some("агентская замена"));
+}
+
+/// Поддельный, чужой или устаревший курсор и смена роли/исполнения требуют нового чтения.
+#[tokio::test]
+async fn preset_detail_continuation_rejects_forged_wrong_resource_and_snapshot_changes() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let a = fx.create_preset("Длинный A", &"a".repeat(30_000)).await;
+    let b = fx.create_preset("Длинный B", &"b".repeat(30_000)).await;
+    let a_id = a["id"].as_str().unwrap().to_owned();
+    let b_id = b["id"].as_str().unwrap().to_owned();
+    let cursor = preset_initial_cursor(&fx, &a_id).await;
+
+    for args in [
+        json!({"id": a_id, "cursor": "forged-cursor"}),
+        json!({"id": b_id, "cursor": cursor}),
+    ] {
+        let response = fx
+            .agent("presets.list", args.clone(), &Uuid::now_v7())
+            .await;
+        assert_eq!(response.error_code, "invalid_arguments");
+        assert!(
+            response.error_message.contains("refresh_selection"),
+            "{}",
+            response.error_message
+        );
+    }
+
+    let original_title: String =
+        sqlx::query_scalar("select title from instruction_presets where id=$1")
+            .bind(a_id.parse::<Uuid>().unwrap())
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    sqlx::query("update instruction_presets set title='Временное' where id=$1")
+        .bind(a_id.parse::<Uuid>().unwrap())
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    sqlx::query("update instruction_presets set title=$2 where id=$1")
+        .bind(a_id.parse::<Uuid>().unwrap())
+        .bind(&original_title)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let stale = fx
+        .agent(
+            "presets.list",
+            json!({"id": a_id, "cursor": cursor}),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(stale.error_code, "invalid_arguments");
+    assert!(
+        stale.error_message.contains("refresh_selection"),
+        "{}",
+        stale.error_message
+    );
+
+    let role_cursor = preset_initial_cursor(&fx, &a_id).await;
+    sqlx::query("update conversations set memory_domain='personal' where id=$1")
+        .bind(fx.conversation)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let role_response = fx
+        .agent(
+            "presets.list",
+            json!({"id": a_id, "cursor": role_cursor}),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(role_response.error_code, "invalid_arguments");
+    assert!(
+        role_response.error_message.contains("refresh_selection"),
+        "{}",
+        role_response.error_message
+    );
+
+    sqlx::query("update conversations set memory_domain='work' where id=$1")
+        .bind(fx.conversation)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let exec_cursor = preset_initial_cursor(&fx, &a_id).await;
+    executions::set_state(
+        &fx.pool,
+        fx.execution.execution_id,
+        canterlot_hub::model::ExecutionState::Stopped,
+        Some("done"),
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let new_exec = executions::start(&fx.pool, fx.owner, fx.conversation, Uuid::now_v7())
+        .await
+        .unwrap();
+    let result = WorkerData::agent_call(
+        &fx.grpc,
+        fx.request(
+            "presets.list",
+            json!({"id": a_id, "cursor": exec_cursor}),
+            &Uuid::now_v7(),
+            Some((new_exec.execution_id, new_exec.generation)),
+            None,
+        ),
+    )
+    .await
+    .unwrap()
+    .into_inner();
+    assert_eq!(result.error_code, "invalid_arguments");
+    assert!(
+        result.error_message.contains("refresh_selection"),
+        "{}",
+        result.error_message
+    );
+}
+
+/// Экранированный текст, у которого сырые байты малы, но JSON больше страницы, требует
+/// полного чтения и доказательства и для правки агентом, и для предложения владельцу.
+#[tokio::test]
+async fn preset_legacy_escaped_replacement_requires_complete_proof_both_paths() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let escaped = "\"".repeat(16_500);
+    assert!(escaped.len() + 2048 <= 32_768);
+    let owner_preset = fx.create_preset("Экранированный владельца", &escaped).await;
+    let owner_id = owner_preset["id"].as_str().unwrap().to_owned();
+    let no_proof = fx
+        .agent(
+            "settings.propose_preset",
+            json!({
+                "id": owner_id,
+                "text": "новый текст",
+                "reason": "без доказательства",
+                "base_revision": 1,
+            }),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(no_proof.error_code, "invalid_arguments");
+    assert!(
+        no_proof.error_message.contains("refresh_selection"),
+        "{}",
+        no_proof.error_message
+    );
+
+    let agent_preset = fx
+        .agent(
+            "presets.save",
+            json!({"title": "Экранированный агента", "text": escaped}),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(
+        agent_preset.error_code, "",
+        "{}",
+        agent_preset.error_message
+    );
+    let agent_preset: Value = serde_json::from_str(&agent_preset.result_json).unwrap();
+    let agent_id = agent_preset["id"].as_str().unwrap().to_owned();
+    let no_proof_save = fx
+        .agent(
+            "presets.save",
+            json!({
+                "id": agent_id,
+                "title": "Экранированный агента",
+                "text": "новый текст",
+                "base_revision": 1,
+            }),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(no_proof_save.error_code, "invalid_arguments");
+    assert!(
+        no_proof_save.error_message.contains("refresh_selection"),
+        "{}",
+        no_proof_save.error_message
+    );
+
+    let (owner_text, _, owner_proof) = preset_detail_pages(&fx, &owner_id).await;
+    assert_eq!(owner_text, escaped);
+    let (agent_text, _, agent_proof) = preset_detail_pages(&fx, &agent_id).await;
+    assert_eq!(agent_text, escaped);
+
+    for (id, text, proof) in [
+        (owner_id.clone(), "новый текст", owner_proof),
+        (agent_id.clone(), "новый текст", agent_proof),
+    ] {
+        for bad in [Value::Null, json!("forged")] {
+            let args = if id == owner_id {
+                json!({
+                    "id": &id,
+                    "text": text,
+                    "reason": "проверка",
+                    "base_revision": 1,
+                    "read_proof": bad,
+                })
+            } else {
+                json!({
+                    "id": &id,
+                    "title": "Экранированный агента",
+                    "text": text,
+                    "base_revision": 1,
+                    "read_proof": bad,
+                })
+            };
+            let tool = if id == owner_id {
+                "settings.propose_preset"
+            } else {
+                "presets.save"
+            };
+            let response = fx.agent(tool, args, &Uuid::now_v7()).await;
+            assert_eq!(response.error_code, "invalid_arguments", "{response:?}");
+            assert!(
+                response.error_message.contains("refresh_selection"),
+                "{}",
+                response.error_message
+            );
+        }
+        if id == owner_id {
+            let response = fx
+                .agent(
+                    "settings.propose_preset",
+                    json!({
+                        "id": &id,
+                        "text": text,
+                        "reason": "полное чтение",
+                        "base_revision": 1,
+                        "read_proof": proof,
+                    }),
+                    &Uuid::now_v7(),
+                )
+                .await;
+            assert_eq!(response.error_code, "", "{}", response.error_message);
+        } else {
+            let response = fx
+                .agent(
+                    "presets.save",
+                    json!({
+                        "id": &id,
+                        "title": "Экранированный агента",
+                        "text": text,
+                        "base_revision": 1,
+                        "read_proof": proof,
+                    }),
+                    &Uuid::now_v7(),
+                )
+                .await;
+            assert_eq!(response.error_code, "", "{}", response.error_message);
+        }
+    }
+}
+
+/// Маленький пресет по-прежнему читается целиком без курсора, а малая правка без
+/// доказательства доступна как прежний безопасный путь; null-доказательство запрещено.
+#[tokio::test]
+async fn preset_small_legacy_controls_remain_compatible() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let preset = fx.create_preset("Малый пресет", "маленький текст").await;
+    let id = preset["id"].as_str().unwrap().to_owned();
+    let response = fx
+        .agent("presets.list", json!({"id": id}), &Uuid::now_v7())
+        .await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    assert!(response.result_json.len() <= 32_768);
+    let body: Value = serde_json::from_str(&response.result_json).unwrap();
+    assert_eq!(body["preset"]["text"], "маленький текст");
+    assert_eq!(body["value_complete"], true);
+    assert_eq!(body["next_cursor"], Value::Null);
+    assert!(body["read_proof"].is_string());
+    let response = fx
+        .agent(
+            "settings.propose_preset",
+            json!({
+                "id": id,
+                "text": "малая правка",
+                "reason": "старый безопасный путь",
+                "base_revision": 1,
+            }),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let second = fx.create_preset("Второй малый", "другой текст").await;
+    let second_id = second["id"].as_str().unwrap().to_owned();
+    let denied = fx
+        .agent(
+            "settings.propose_preset",
+            json!({
+                "id": second_id,
+                "text": "правка",
+                "reason": "явный null",
+                "base_revision": 1,
+                "read_proof": null,
+            }),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(denied.error_code, "invalid_arguments");
+    assert!(
+        denied.error_message.contains("refresh_selection"),
+        "{}",
+        denied.error_message
+    );
+}
+
+/// Переполнение аргументов замены на лимите MCP подсказывает ручную правку в приложении.
+#[tokio::test]
+async fn preset_oversized_replacement_reports_manual_pwa_path() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let text = "\u{1}".repeat(44_000);
+    assert!(text.len() <= canterlot_proto::limits::MAX_PRESET_TEXT_BYTES);
+    for tool in ["presets.save", "settings.propose_preset"] {
+        let args = json!({
+            "id": Uuid::now_v7().to_string(),
+            "title": "Большой",
+            "text": text,
+            "reason": "больше лимита",
+            "base_revision": 1,
+        });
+        assert!(args.to_string().len() > canterlot_proto::limits::MAX_AGENT_CALL_BYTES);
+        let response = fx.agent(tool, args, &Uuid::now_v7()).await;
+        assert_eq!(response.error_code, "too_large", "{tool}: {response:?}");
+        assert!(
+            response.error_message.contains("/settings?c=instructions"),
+            "{tool}: {}",
+            response.error_message
+        );
+    }
+}
