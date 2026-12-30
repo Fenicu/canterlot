@@ -1331,7 +1331,7 @@ pub async fn propose_preset(
     .map_or(usize::MAX, |bytes| bytes.len());
     if replacement_bytes > MAX_CALL_BYTES.saturating_sub(256) {
         return Err(invalid(
-            "preset_too_large: replacement arguments exceed the agent call limit; edit the preset in the app at /settings?c=instructions",
+            "preset_too_large: replacement arguments exceed the agent call limit; edit the preset in the app at /presets",
         ));
     }
     let mut conn = context.pool.acquire().await?;

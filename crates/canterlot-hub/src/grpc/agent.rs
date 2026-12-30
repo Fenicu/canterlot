@@ -188,8 +188,7 @@ async fn handle(
             body.tool.as_str(),
             "presets.save" | "settings.propose_preset"
         ) {
-            "Превышен допустимый размер данных; измените пресет в приложении: /settings?c=instructions"
-                .into()
+            "Превышен допустимый размер данных; измените пресет в приложении: /presets".into()
         } else {
             "Превышен допустимый размер данных".into()
         };
@@ -448,32 +447,110 @@ fn preset_text_parts(text: &str, budget: usize) -> usize {
     parts.max(1)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn preset_text_read(
+struct PresetTextChunk<'a> {
     part: usize,
     parts: usize,
     offset: usize,
     end: usize,
     total_bytes: usize,
-    content_hash: &str,
+    content_hash: &'a str,
     revision: i64,
     complete: bool,
-    content: &str,
+    content: &'a str,
+}
+
+struct PresetTextAnswer<'a> {
+    metadata: &'a crate::presets::Preset,
+    applied: &'a serde_json::Value,
+    pending: &'a serde_json::Value,
+    chunk: PresetTextChunk<'a>,
+}
+
+fn preset_text_answer(
+    page: PresetTextAnswer<'_>,
     next_cursor: &serde_json::Value,
+    proof: &serde_json::Value,
 ) -> serde_json::Value {
+    let PresetTextAnswer {
+        metadata,
+        applied,
+        pending,
+        chunk,
+    } = page;
     serde_json::json!({
-        "field": "text",
-        "part": part,
-        "parts": parts,
-        "offset": offset,
-        "end": end,
-        "total_bytes": total_bytes,
-        "sha256": content_hash,
-        "revision": revision,
-        "complete": complete,
-        "content": content,
+        "presets": [],
+        "presets_omitted": true,
+        "applied": applied,
+        "pending": pending,
+        "preset": metadata,
+        "value_complete": chunk.complete,
         "next_cursor": next_cursor,
+        "read_proof": proof,
+        "text_read": {
+            "field": "text",
+            "part": chunk.part,
+            "parts": chunk.parts,
+            "offset": chunk.offset,
+            "end": chunk.end,
+            "total_bytes": chunk.total_bytes,
+            "sha256": chunk.content_hash,
+            "revision": chunk.revision,
+            "complete": chunk.complete,
+            "content": chunk.content,
+            "next_cursor": next_cursor,
+        },
     })
+}
+
+fn preset_too_large_error(catalog: bool) -> AgentCallResponse {
+    let message = if catalog {
+        "Превышен допустимый размер данных; откройте пресеты в приложении: /presets"
+    } else {
+        "Превышен допустимый размер данных; откройте пресет в приложении: /presets"
+    };
+    err("too_large", message.into())
+}
+
+async fn finish_preset_text_page(
+    conn: &mut sqlx::PgConnection,
+    identity: &PresetIdentity,
+    caller: &crate::session_tools::Caller,
+    binding: &crate::session_tools::settings_evidence::EvidenceBinding,
+    mut answer: serde_json::Value,
+    complete: bool,
+    next_state: Option<crate::session_tools::owner_settings::PresetTextState>,
+) -> Result<AgentCallResponse, Status> {
+    if preset_wire_len(&answer) > PRESET_PAGE_BYTES {
+        return Ok(preset_too_large_error(false));
+    }
+    if complete {
+        let token = crate::session_tools::settings_evidence::issue_read_proof(
+            conn,
+            caller,
+            &identity.rights_fingerprint,
+            binding,
+        )
+        .await
+        .map_err(|_| Status::internal("database"))?;
+        answer["read_proof"] = serde_json::json!(token);
+    } else {
+        let Some(state) = next_state else {
+            return Err(Status::internal("preset continuation"));
+        };
+        let preset_id = state.preset_id;
+        let token = crate::session_tools::owner_settings::store_preset_text_cursor(state);
+        answer["next_cursor"] = serde_json::json!(token);
+        answer["text_read"]["next_cursor"] = serde_json::json!(token);
+        crate::session_tools::settings_evidence::mark_read_incomplete(
+            conn,
+            caller,
+            "preset",
+            Some(preset_id),
+        )
+        .await
+        .map_err(|_| Status::internal("database"))?;
+    }
+    Ok(ok(answer))
 }
 
 fn preset_binding_hash(
@@ -503,7 +580,7 @@ async fn preset_identity(
         machine_id,
         call_id: Uuid::nil(),
     };
-    let role = crate::session_tools::owner_settings::current_role(&mut *conn, &caller)
+    let role = crate::session_tools::owner_settings::current_role(conn, &caller)
         .await
         .map_err(|_| Status::internal("database"))?;
     let rights_fingerprint = role.rights_fingerprint(owner, conversation);
@@ -536,11 +613,11 @@ async fn preset_catalog_snapshot(
     owner: Uuid,
     conversation: Uuid,
 ) -> Result<PresetCatalogSnapshot, Status> {
-    let mut summaries = crate::presets::list(&mut *conn, owner)
+    let mut summaries = crate::presets::list(conn, owner)
         .await
         .map_err(|_| Status::internal("database"))?;
-    hide_foreign_authors(&mut *conn, conversation, summaries.iter_mut()).await?;
-    let (applied, pending) = applied_and_pending(&mut *conn, owner, conversation).await?;
+    hide_foreign_authors(conn, conversation, summaries.iter_mut()).await?;
+    let (applied, pending) = applied_and_pending(conn, owner, conversation).await?;
     let applied = serde_json::to_value(applied).map_err(|_| Status::internal("database"))?;
     let pending = serde_json::to_value(pending).map_err(|_| Status::internal("database"))?;
     let mut keys = vec![crate::session_tools::owner_settings::role_dependency_key(
@@ -551,10 +628,9 @@ async fn preset_catalog_snapshot(
             keys.push(format!("value:preset:{id}"));
         }
     }
-    let dependencies =
-        crate::session_tools::settings_evidence::dependency_snapshot(&mut *conn, &keys)
-            .await
-            .map_err(|_| Status::internal("database"))?;
+    let dependencies = crate::session_tools::settings_evidence::dependency_snapshot(conn, &keys)
+        .await
+        .map_err(|_| Status::internal("database"))?;
     let fingerprint = crate::session_tools::settings_evidence::hash_json(&serde_json::json!({
         "summaries": &summaries,
         "applied": &applied,
@@ -665,11 +741,21 @@ async fn list(
         {
             return Ok(preset_refresh_error());
         }
+        let restore_generation = preset_restore_generation(&mut conn).await?;
+        if state.restore_generation != restore_generation {
+            return Ok(preset_refresh_error());
+        }
         let snapshot = preset_catalog_snapshot(&mut conn, owner, conversation).await?;
         if snapshot.fingerprint != state.fingerprint {
             return Ok(preset_refresh_error());
         }
-        return preset_catalog_page(&snapshot, &identity, state.offset, state.limit);
+        return preset_catalog_page(
+            &snapshot,
+            &identity,
+            state.offset,
+            state.limit,
+            state.restore_generation,
+        );
     }
 
     if let Some(id) = args.id.as_deref() {
@@ -678,8 +764,9 @@ async fn list(
     let limit = args
         .limit
         .map_or(PRESET_LIST_DEFAULT_LIMIT, |value| value as usize);
+    let restore_generation = preset_restore_generation(&mut conn).await?;
     let snapshot = preset_catalog_snapshot(&mut conn, owner, conversation).await?;
-    preset_catalog_page(&snapshot, &identity, 0, limit)
+    preset_catalog_page(&snapshot, &identity, 0, limit, restore_generation)
 }
 
 fn preset_catalog_page(
@@ -687,6 +774,7 @@ fn preset_catalog_page(
     identity: &PresetIdentity,
     offset: usize,
     limit: usize,
+    restore_generation: Uuid,
 ) -> Result<AgentCallResponse, Status> {
     let total = snapshot.summaries.len();
     let start = offset.min(total);
@@ -700,6 +788,9 @@ fn preset_catalog_page(
         };
         let mut answer = catalog_answer(snapshot, start, limit, take, &placeholder);
         if preset_wire_len(&answer) <= PRESET_PAGE_BYTES {
+            if take == 0 && has_more {
+                return Ok(preset_too_large_error(true));
+            }
             if has_more {
                 let token = crate::session_tools::owner_settings::store_preset_catalog_cursor(
                     crate::session_tools::owner_settings::PresetCatalogState {
@@ -709,6 +800,7 @@ fn preset_catalog_page(
                         machine_id: identity.machine_id,
                         rights_fingerprint: identity.rights_fingerprint.clone(),
                         fingerprint: snapshot.fingerprint.clone(),
+                        restore_generation,
                         offset: start + take,
                         limit,
                         expires_at: chrono::Utc::now(),
@@ -720,11 +812,7 @@ fn preset_catalog_page(
             return Ok(ok(answer));
         }
         if take == 0 {
-            return Ok(err(
-                "too_large",
-                "Превышен допустимый размер данных; откройте пресеты в приложении: /settings?c=instructions"
-                    .into(),
-            ));
+            return Ok(preset_too_large_error(true));
         }
         take -= 1;
     }
@@ -739,11 +827,11 @@ async fn preset_detail_initial(
         Ok(reference) => reference,
         Err(_) => return Ok(err("preset_not_found", "Пресет не найден".into())),
     };
-    let mut preset = match crate::presets::get(&mut *conn, identity.owner_id, &reference).await {
+    let mut preset = match crate::presets::get(conn, identity.owner_id, &reference).await {
         Ok(preset) => preset,
         Err(error) => return preset_error(error),
     };
-    hide_foreign_authors(&mut *conn, identity.conversation_id, [&mut preset.summary]).await?;
+    hide_foreign_authors(conn, identity.conversation_id, [&mut preset.summary]).await?;
     let snapshot =
         preset_catalog_snapshot(conn, identity.owner_id, identity.conversation_id).await?;
     let caller = crate::session_tools::Caller {
@@ -763,7 +851,7 @@ async fn preset_detail_initial(
     if let (Some(preset_id), Some(text)) = (custom_id, text.as_deref()) {
         binding = Some(
             crate::session_tools::settings_change::preset_evidence_binding(
-                &mut *conn,
+                conn,
                 identity.owner_id,
                 identity.conversation_id,
                 preset_id,
@@ -795,7 +883,7 @@ async fn preset_detail_initial(
         let mut answer = complete_with_catalog;
         if let Some(binding) = binding.as_ref() {
             let token = crate::session_tools::settings_evidence::issue_read_proof(
-                &mut *conn,
+                conn,
                 &caller,
                 &identity.rights_fingerprint,
                 binding,
@@ -821,7 +909,7 @@ async fn preset_detail_initial(
         let mut answer = complete_text;
         if let (Some(binding), Some(_)) = (binding.as_ref(), text.as_deref()) {
             let token = crate::session_tools::settings_evidence::issue_read_proof(
-                &mut *conn,
+                conn,
                 &caller,
                 &identity.rights_fingerprint,
                 binding,
@@ -834,11 +922,7 @@ async fn preset_detail_initial(
     }
 
     let Some(preset_id) = custom_id else {
-        return Ok(err(
-            "too_large",
-            "Превышен допустимый размер данных; откройте пресет в приложении: /settings?c=instructions"
-                .into(),
-        ));
+        return Ok(preset_too_large_error(false));
     };
     let Some(text) = text.as_deref() else {
         return Ok(preset_refresh_error());
@@ -846,7 +930,7 @@ async fn preset_detail_initial(
     let Some(binding) = binding.as_ref() else {
         return Ok(preset_refresh_error());
     };
-    let restore_generation = preset_restore_generation(&mut *conn).await?;
+    let restore_generation = preset_restore_generation(conn).await?;
     let total_bytes = text.len();
     let content_hash = crate::presets::text_digest(text);
     let binding_hash = preset_binding_hash(binding);
@@ -865,78 +949,52 @@ async fn preset_detail_initial(
     } else {
         serde_json::Value::Null
     };
-    let mut answer = serde_json::json!({
-        "presets": [],
-        "presets_omitted": true,
-        "applied": &snapshot.applied,
-        "pending": &snapshot.pending,
-        "preset": metadata,
-        "value_complete": complete,
-        "next_cursor": &next_placeholder,
-        "read_proof": proof_value,
-        "text_read": preset_text_read(
-            1,
-            total_parts,
-            0,
-            end,
-            total_bytes,
-            &content_hash,
-            revision,
-            complete,
-            &text[..end],
-            &next_placeholder,
-        ),
-    });
-    if preset_wire_len(&answer) > PRESET_PAGE_BYTES {
-        return Ok(err(
-            "too_large",
-            "Превышен допустимый размер данных; откройте пресет в приложении: /settings?c=instructions"
-                .into(),
-        ));
-    }
-    if complete {
-        let token = crate::session_tools::settings_evidence::issue_read_proof(
-            &mut *conn,
-            &caller,
-            &identity.rights_fingerprint,
-            binding,
-        )
-        .await
-        .map_err(|_| Status::internal("database"))?;
-        answer["read_proof"] = serde_json::json!(token);
-    } else {
-        let token = crate::session_tools::owner_settings::store_preset_text_cursor(
-            crate::session_tools::owner_settings::PresetTextState {
-                owner_id: identity.owner_id,
-                conversation_id: identity.conversation_id,
-                execution_id: identity.execution_id,
-                machine_id: identity.machine_id,
-                preset_id,
-                rights_fingerprint: identity.rights_fingerprint.clone(),
-                binding_hash,
-                revision,
-                content_hash,
-                restore_generation,
-                part: 2,
-                total_parts,
-                offset: end,
+    let answer = preset_text_answer(
+        PresetTextAnswer {
+            metadata: &metadata,
+            applied: &snapshot.applied,
+            pending: &snapshot.pending,
+            chunk: PresetTextChunk {
+                part: 1,
+                parts: total_parts,
+                offset: 0,
+                end,
                 total_bytes,
-                budget: PRESET_TEXT_JSON_BUDGET,
-                expires_at: chrono::Utc::now(),
+                content_hash: &content_hash,
+                revision,
+                complete,
+                content: &text[..end],
             },
-        );
-        answer["next_cursor"] = serde_json::json!(token);
-        answer["text_read"]["next_cursor"] = serde_json::json!(token);
-        crate::session_tools::settings_evidence::mark_read_incomplete(
-            &mut *conn,
-            &caller,
-            "preset",
-            Some(preset_id),
-        )
-        .await
-        .map_err(|_| Status::internal("database"))?;
-    }
-    Ok(ok(answer))
+        },
+        &next_placeholder,
+        &proof_value,
+    );
+    let next_state = if complete {
+        None
+    } else {
+        Some(crate::session_tools::owner_settings::PresetTextState {
+            owner_id: identity.owner_id,
+            conversation_id: identity.conversation_id,
+            execution_id: identity.execution_id,
+            machine_id: identity.machine_id,
+            preset_id,
+            rights_fingerprint: identity.rights_fingerprint.clone(),
+            binding_hash,
+            revision,
+            content_hash,
+            restore_generation,
+            part: 2,
+            total_parts,
+            offset: end,
+            total_bytes,
+            budget: PRESET_TEXT_JSON_BUDGET,
+            expires_at: chrono::Utc::now(),
+        })
+    };
+    finish_preset_text_page(
+        conn, identity, &caller, binding, answer, complete, next_state,
+    )
+    .await
 }
 
 async fn preset_restore_generation(conn: &mut sqlx::PgConnection) -> Result<Uuid, Status> {
@@ -954,7 +1012,7 @@ async fn preset_text_resume(
 ) -> Result<AgentCallResponse, Status> {
     let reference = crate::presets::PresetRef::Custom(state.preset_id);
     let mut preset = match crate::presets::get_for(
-        &mut *conn,
+        conn,
         identity.owner_id,
         &reference,
         crate::presets::PresetPurpose::Instructions,
@@ -972,7 +1030,7 @@ async fn preset_text_resume(
     let restore_generation = preset_restore_generation(conn).await?;
     let content_hash = crate::presets::text_digest(text);
     let binding = crate::session_tools::settings_change::preset_evidence_binding(
-        &mut *conn,
+        conn,
         identity.owner_id,
         identity.conversation_id,
         state.preset_id,
@@ -1007,7 +1065,7 @@ async fn preset_text_resume(
         call_id: Uuid::nil(),
     };
     let (applied, pending) =
-        applied_and_pending(&mut *conn, identity.owner_id, identity.conversation_id).await?;
+        applied_and_pending(conn, identity.owner_id, identity.conversation_id).await?;
     let applied = serde_json::to_value(applied).map_err(|_| Status::internal("database"))?;
     let pending = serde_json::to_value(pending).map_err(|_| Status::internal("database"))?;
     let mut metadata = preset.clone();
@@ -1022,78 +1080,52 @@ async fn preset_text_resume(
     } else {
         serde_json::Value::Null
     };
-    let mut answer = serde_json::json!({
-        "presets": [],
-        "presets_omitted": true,
-        "applied": applied,
-        "pending": pending,
-        "preset": metadata,
-        "value_complete": complete,
-        "next_cursor": &next_placeholder,
-        "read_proof": proof_value,
-        "text_read": preset_text_read(
-            state.part,
-            state.total_parts,
-            state.offset,
-            end,
-            state.total_bytes,
-            &state.content_hash,
-            state.revision,
-            complete,
-            &text[state.offset..end],
-            &next_placeholder,
-        ),
-    });
-    if preset_wire_len(&answer) > PRESET_PAGE_BYTES {
-        return Ok(err(
-            "too_large",
-            "Превышен допустимый размер данных; откройте пресет в приложении: /settings?c=instructions"
-                .into(),
-        ));
-    }
-    if complete {
-        let token = crate::session_tools::settings_evidence::issue_read_proof(
-            &mut *conn,
-            &caller,
-            &identity.rights_fingerprint,
-            &binding,
-        )
-        .await
-        .map_err(|_| Status::internal("database"))?;
-        answer["read_proof"] = serde_json::json!(token);
-    } else {
-        let token = crate::session_tools::owner_settings::store_preset_text_cursor(
-            crate::session_tools::owner_settings::PresetTextState {
-                owner_id: state.owner_id,
-                conversation_id: state.conversation_id,
-                execution_id: state.execution_id,
-                machine_id: state.machine_id,
-                preset_id: state.preset_id,
-                rights_fingerprint: state.rights_fingerprint.clone(),
-                binding_hash: state.binding_hash.clone(),
-                revision: state.revision,
-                content_hash: state.content_hash.clone(),
-                restore_generation: state.restore_generation,
-                part: state.part + 1,
-                total_parts: state.total_parts,
-                offset: end,
+    let answer = preset_text_answer(
+        PresetTextAnswer {
+            metadata: &metadata,
+            applied: &applied,
+            pending: &pending,
+            chunk: PresetTextChunk {
+                part: state.part,
+                parts: state.total_parts,
+                offset: state.offset,
+                end,
                 total_bytes: state.total_bytes,
-                budget: state.budget,
-                expires_at: chrono::Utc::now(),
+                content_hash: &state.content_hash,
+                revision: state.revision,
+                complete,
+                content: &text[state.offset..end],
             },
-        );
-        answer["next_cursor"] = serde_json::json!(token);
-        answer["text_read"]["next_cursor"] = serde_json::json!(token);
-        crate::session_tools::settings_evidence::mark_read_incomplete(
-            &mut *conn,
-            &caller,
-            "preset",
-            Some(state.preset_id),
-        )
-        .await
-        .map_err(|_| Status::internal("database"))?;
-    }
-    Ok(ok(answer))
+        },
+        &next_placeholder,
+        &proof_value,
+    );
+    let next_state = if complete {
+        None
+    } else {
+        Some(crate::session_tools::owner_settings::PresetTextState {
+            owner_id: state.owner_id,
+            conversation_id: state.conversation_id,
+            execution_id: state.execution_id,
+            machine_id: state.machine_id,
+            preset_id: state.preset_id,
+            rights_fingerprint: state.rights_fingerprint.clone(),
+            binding_hash: state.binding_hash.clone(),
+            revision: state.revision,
+            content_hash: state.content_hash.clone(),
+            restore_generation: state.restore_generation,
+            part: state.part + 1,
+            total_parts: state.total_parts,
+            offset: end,
+            total_bytes: state.total_bytes,
+            budget: state.budget,
+            expires_at: chrono::Utc::now(),
+        })
+    };
+    finish_preset_text_page(
+        conn, identity, &caller, &binding, answer, complete, next_state,
+    )
+    .await
 }
 
 /// Пресеты общие для владельца, а сессии чужого домена памяти (и сессии без домена) агенту не
@@ -1247,7 +1279,7 @@ async fn save(
                             }
                             let role =
                                 crate::session_tools::owner_settings::current_role(
-                                    &mut *conn, &caller,
+                                    conn, &caller,
                                 )
                                 .await
                                 .map_err(|error| SaveUpdateError::Agent {
@@ -1256,17 +1288,21 @@ async fn save(
                                 })?;
                             let reference = crate::presets::PresetRef::Custom(uuid);
                             let current = crate::presets::get_for(
-                                &mut *conn,
+                                conn,
                                 owner,
                                 &reference,
                                 crate::presets::PresetPurpose::Instructions,
                             )
                             .await?;
+                            let legacy_read_safe =
+                                crate::session_tools::settings_change::preset_legacy_read_safe(
+                                    &current,
+                                );
                             let current_text = current.text.unwrap_or_default();
                             let revision = current.summary.revision.unwrap_or(1);
                             let binding =
                                 crate::session_tools::settings_change::preset_evidence_binding(
-                                    &mut *conn,
+                                    conn,
                                     owner,
                                     conversation,
                                     uuid,
@@ -1277,7 +1313,7 @@ async fn save(
                                 .await?;
                             let role_fingerprint = role.rights_fingerprint(owner, conversation);
                             let legacy_safe =
-                                crate::session_tools::settings_change::preset_legacy_read_safe(&current)
+                                legacy_read_safe
                                     && serde_json::to_vec(&serde_json::json!({
                                         "id": uuid,
                                         "title": &title,
@@ -1291,7 +1327,7 @@ async fn save(
                                                 .saturating_sub(256)
                                     });
                             crate::session_tools::settings_evidence::authorize_replacement(
-                                &mut *conn,
+                                conn,
                                 &caller,
                                 &role_fingerprint,
                                 &read_proof,

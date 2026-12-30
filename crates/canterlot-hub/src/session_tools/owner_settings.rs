@@ -2056,6 +2056,7 @@ pub(crate) struct PresetCatalogState {
     pub(crate) machine_id: Uuid,
     pub(crate) rights_fingerprint: String,
     pub(crate) fingerprint: String,
+    pub(crate) restore_generation: Uuid,
     pub(crate) offset: usize,
     pub(crate) limit: usize,
     pub(crate) expires_at: DateTime<Utc>,

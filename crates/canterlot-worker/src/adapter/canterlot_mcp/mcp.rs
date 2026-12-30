@@ -461,7 +461,7 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
             "Propose a new delegation whitelist to the owner: pass the full entries (or null for the built-in), a reason and the base_revision from canterlot_spawn_whitelist. The hub validates it like the settings screen and refuses an identical or stale value. Pass the `read_proof` returned by a complete `canterlot_spawn_whitelist` read. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
         }
         "settings_propose_preset" => {
-            "Propose new text for one shared instruction preset to the owner: pass its id and text from canterlot_presets_list, a reason and that preset's base_revision. The hub validates the text like the settings screen and refuses an identical or stale value. Pass the `read_proof` returned by a complete `canterlot_presets_list` detail read; the final page after paging long text returns it, partial pages do not. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open. If replacement arguments exceed the agent call limit, edit the preset in the app at /settings?c=instructions."
+            "Propose new text for one shared instruction preset to the owner: pass its id and text from canterlot_presets_list, a reason and that preset's base_revision. The hub validates the text like the settings screen and refuses an identical or stale value. Pass the `read_proof` returned by a complete `canterlot_presets_list` detail read; the final page after paging long text returns it, partial pages do not. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open. If replacement arguments exceed the agent call limit, edit the preset in the app at /presets."
         }
         "canterlot_opencode_catalog" => {
             "Read which OpenCode models a machine offers: the setting from the app (null while worker.toml rules) with its revision, the providers OpenCode can use there with model and free-model counts, the worker.toml values and how many models are shown now. Older workers without full-catalog evidence report provider counts as null (unknown), not zero. The visible setting and catalog are projected before counting; pages are bounded to 32 KiB with `limit` (default 20, max 50) and opaque `cursor` bound to the visible revision, role and machine. `machine_id` defaults to this session's machine. Pass the revision as base_revision to settings_propose_opencode. Read-only."
@@ -1078,10 +1078,10 @@ fn session_input_schema(mcp_name: &str) -> Value {
 fn preset_tool_description(mcp_name: &str) -> &'static str {
     match mcp_name {
         "canterlot_presets_list" => {
-            "List the instruction presets the owner keeps in canterlot (built-in «Без инструкций» = none of the owner's own instruction files, repository instructions still apply, «Как у владельца» = the owner's own configuration, saved presets with origin and revision) and which one this session uses and has pending. The catalog is bounded to 32 KiB and paginates with `limit` (default 20, max 50) and opaque `cursor`; stale or mixed cursors answer `refresh_selection`. Pass `id` to read one preset: long text is split UTF-8 safely across pages in `text_read` with an opaque `next_cursor`, `value_complete` shows the end, and only the final page of an unbroken sequence returns `read_proof`; pass `read_proof` to the propose tool. If replacement arguments cannot fit the agent call limit, edit the preset in the app at /settings?c=instructions."
+            "List the instruction presets the owner keeps in canterlot (built-in «Без инструкций» = none of the owner's own instruction files, repository instructions still apply, «Как у владельца» = the owner's own configuration, saved presets with origin and revision) and which one this session uses and has pending. The catalog is bounded to 32 KiB and paginates with `limit` (default 20, max 50) and opaque `cursor`; stale or mixed cursors answer `refresh_selection`. Pass `id` to read one preset: long text is split UTF-8 safely across pages in `text_read` with an opaque `next_cursor`, `value_complete` shows the end, and only the final page of an unbroken sequence returns `read_proof`; pass `read_proof` to the propose tool. If replacement arguments cannot fit the agent call limit, edit the preset in the app at /presets."
         }
         "canterlot_preset_save" => {
-            "Create a preset (no `id`) or replace the title, description and text of a preset this session created (`id` + `base_revision` from the list); built-ins and presets of the owner or other sessions cannot be changed, and a read_only session cannot save; saving never changes running sessions; the preset is marked as made by an agent. Existing presets require `read_proof` from a complete `canterlot_presets_list` detail read after partial, long or escaped texts. If replacement arguments exceed the agent call limit, edit the preset in the app at /settings?c=instructions."
+            "Create a preset (no `id`) or replace the title, description and text of a preset this session created (`id` + `base_revision` from the list); built-ins and presets of the owner or other sessions cannot be changed, and a read_only session cannot save; saving never changes running sessions; the preset is marked as made by an agent. Existing presets require `read_proof` from a complete `canterlot_presets_list` detail read after partial, long or escaped texts. If replacement arguments exceed the agent call limit, edit the preset in the app at /presets."
         }
         "canterlot_preset_apply" => {
             "Apply a preset to this session only, from the next turn; a session started by another agent cannot apply `owner`; canterlot restarts the agent between turns with the conversation history kept; in Claude Code the restart waits until the background tasks of this session finish, they are not stopped; call it once, not in a loop."
@@ -2256,12 +2256,7 @@ mod tests {
             assert!(tool["inputSchema"]["properties"].get("text").is_none());
             assert!(tool["inputSchema"]["properties"].get("offset").is_none());
             let description = tool["description"].as_str().unwrap();
-            for phrase in [
-                "cursor",
-                "text_read",
-                "read_proof",
-                "/settings?c=instructions",
-            ] {
+            for phrase in ["cursor", "text_read", "read_proof", "/presets"] {
                 assert!(description.contains(phrase), "{provider}: {description}");
             }
             let args = json!({"id": "preset-id", "limit": 20, "cursor": "opaque-cursor"});
