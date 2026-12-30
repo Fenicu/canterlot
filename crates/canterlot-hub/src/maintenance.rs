@@ -237,9 +237,13 @@ fn clean_reason(reason: &str, fallback: &str) -> String {
 }
 
 async fn lock_maintenance(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
-    sqlx::query("select pg_advisory_xact_lock(hashtextextended('canterlot:maintenance',0))")
-        .execute(&mut *conn)
-        .await?;
+    // Отдельный ключ от `canterlot:maintenance` фоновой службы-одиночки: иначе
+    // begin/abort/unknown ждали бы её постоянный session-level замок.
+    sqlx::query(
+        "select pg_advisory_xact_lock(hashtextextended('canterlot:job-maintenance:fence',0))",
+    )
+    .execute(&mut *conn)
+    .await?;
     Ok(())
 }
 
