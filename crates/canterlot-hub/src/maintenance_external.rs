@@ -844,6 +844,39 @@ impl ExternalStore {
         result
     }
 
+    /// Непотребляющая свежая проверка уже записанной квитанции: точный
+    /// закреплённый снимок сверяется с записью, базой и живым доказательством
+    /// без записи и без перехода фазы.
+    pub(crate) async fn verify_pinned_snapshot(
+        &self,
+        pool: &PgPool,
+        registry: &Registry,
+        owner: &MaintenanceOwner,
+        expected: &PinnedSnapshot,
+        proof: &VerifiedQuiet,
+    ) -> Result<(), ExternalError> {
+        maintenance::validate_owner(owner)?;
+        validate_binding(&expected.binding).map_err(ExternalError::InvalidInput)?;
+        if expected.attempt_id.is_nil() || expected.issued_unix <= 0 {
+            return Err(ExternalError::InvalidInput("attempt"));
+        }
+        if !expected.binding.matches_owner(owner) {
+            return Err(ExternalError::NotOwner);
+        }
+        check_receipt_for_attempt(
+            &expected.receipt,
+            &expected.binding,
+            expected.attempt_id,
+            expected.issued_unix,
+        )
+        .map_err(ExternalError::ReceiptRejected)?;
+        self.read_expected_verified(owner, expected).await?;
+        check_binding_against_db(pool, &expected.binding).await?;
+        verify_live_proof(pool, registry, owner, proof).await?;
+        check_binding_against_db(pool, &expected.binding).await?;
+        self.read_expected_verified(owner, expected).await
+    }
+
     pub async fn abort_operation(
         &self,
         pool: &PgPool,
@@ -1022,7 +1055,7 @@ fn valid_hex(text: &str, bytes: usize) -> bool {
             .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-fn validate_target(target: &DeploymentTarget) -> Result<(), &'static str> {
+pub(crate) fn validate_target(target: &DeploymentTarget) -> Result<(), &'static str> {
     if !validate_version(&target.version) {
         return Err("target_version");
     }

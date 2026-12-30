@@ -160,7 +160,17 @@ pub async fn reconcile_installer_startup(
         return Ok(());
     }
     let store_dir = installer_record_store_dir(config)?;
-    let store = ExternalStore::open(&store_dir)
+    reconcile_installer_store(pool, &store_dir, installation).await
+}
+
+/// Сверка записи в уже выведенном каталоге установщика. Общий путь для запуска
+/// хаба и внутреннего координатора обслуживания.
+pub(crate) async fn reconcile_installer_store(
+    pool: &PgPool,
+    store_dir: &Path,
+    installation: &Installation,
+) -> Result<(), StartupReconcileError> {
+    let store = ExternalStore::open(store_dir)
         .await
         .map_err(map_store_error)?;
     let locked = store.lock_and_inspect().await.map_err(map_store_error)?;

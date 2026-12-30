@@ -21,7 +21,7 @@ use crate::{
     installation::Installation,
     maintenance::{
         self, AttemptKind, HandoffState, MaintenanceError, MaintenanceOwner, MaintenanceStart,
-        MaintenanceState, MaintenanceView,
+        MaintenanceState,
     },
     maintenance_external::{
         DeploymentTarget, ExternalError, ExternalPhase, ExternalStore, OperationBinding,
@@ -317,6 +317,81 @@ pub struct MaintenanceCoordinator {
     store: ExternalStore,
 }
 
+fn owner_of(request: &OperationRequest) -> MaintenanceOwner {
+    MaintenanceOwner {
+        installation_id: request.installation_id,
+        operation_id: request.operation_id,
+        round: request.round,
+        coordinator_id: request.coordinator_id,
+        coordinator_generation: request.coordinator_generation,
+        carrier_id: request.carrier_id,
+    }
+}
+
+fn check_binding_for_request(
+    binding: &OperationBinding,
+    request: &OperationRequest,
+) -> Result<(), CoordinatorError> {
+    if binding.installation_id != request.installation_id {
+        return Err(CoordinatorError::IdentityMismatch);
+    }
+    let owner = owner_of(request);
+    if binding.owner() != owner {
+        if binding.carrier_id != request.carrier_id
+            && binding.operation_id == request.operation_id
+            && binding.round == request.round
+            && binding.coordinator_id == request.coordinator_id
+            && binding.coordinator_generation == request.coordinator_generation
+        {
+            return Err(CoordinatorError::BindingMismatch);
+        }
+        return Err(CoordinatorError::NotOwner);
+    }
+    if binding.restore_generation != request.restore_generation {
+        return Err(CoordinatorError::RestoreGenerationMismatch);
+    }
+    if binding.target != request.target {
+        return Err(CoordinatorError::TargetMismatch);
+    }
+    Ok(())
+}
+
+fn push_blocker(out: &mut Vec<CoordinatorBlocker>, blocker: CoordinatorBlocker) {
+    if out.len() < MAX_WAIT_BLOCKERS && !out.contains(&blocker) {
+        out.push(blocker);
+    }
+}
+
+fn map_quiet_blockers(blockers: Vec<QuietBlocker>) -> Vec<CoordinatorBlocker> {
+    let mut mapped = Vec::new();
+    for blocker in blockers {
+        let code = match blocker {
+            QuietBlocker::NoActiveFence => CoordinatorBlocker::NoActiveFence,
+            QuietBlocker::FenceNotHeld => CoordinatorBlocker::FenceNotHeld,
+            QuietBlocker::HandoffUnknown => CoordinatorBlocker::HandoffUnknown,
+            QuietBlocker::HandoffNotUnknown => CoordinatorBlocker::HandoffNotUnknown,
+            QuietBlocker::NotAborted => CoordinatorBlocker::NotAborted,
+            QuietBlocker::ScopeChanged { .. } => CoordinatorBlocker::ScopeChanged,
+            QuietBlocker::UnresolvedAttempts { .. } => CoordinatorBlocker::UnresolvedAttempts,
+            QuietBlocker::PendingStarts { .. } => CoordinatorBlocker::PendingStarts,
+            QuietBlocker::MissingCapability { .. } => CoordinatorBlocker::MissingCapability,
+            QuietBlocker::MissingSession { .. } => CoordinatorBlocker::MissingSession,
+            QuietBlocker::MissingAnnouncement { .. } => CoordinatorBlocker::MissingAnnouncement,
+            QuietBlocker::RequestFailed { .. } => CoordinatorBlocker::RequestFailed,
+            QuietBlocker::WorkerReplyRejected { .. } => CoordinatorBlocker::WorkerReplyRejected,
+            QuietBlocker::WorkerNotQuiet { .. } => CoordinatorBlocker::WorkerNotQuiet,
+            QuietBlocker::GenerationMismatch { .. } => CoordinatorBlocker::GenerationMismatch,
+            QuietBlocker::JournalNotCommitted { .. } => CoordinatorBlocker::JournalNotCommitted,
+            QuietBlocker::JournalStopped { .. } => CoordinatorBlocker::JournalStopped,
+            QuietBlocker::JournalInvalid { .. } => CoordinatorBlocker::JournalInvalid,
+            QuietBlocker::JournalNotCurrent { .. } => CoordinatorBlocker::JournalNotCurrent,
+            QuietBlocker::EvidenceChanged { .. } => CoordinatorBlocker::EvidenceChanged,
+        };
+        push_blocker(&mut mapped, code);
+    }
+    mapped
+}
+
 impl MaintenanceCoordinator {
     pub async fn new(
         pool: PgPool,
@@ -359,22 +434,279 @@ impl MaintenanceCoordinator {
         self.store.pause_next_write_before_publish()
     }
 
+    fn validate_request(&self, request: &OperationRequest) -> Result<(), CoordinatorError> {
+        if request.installation_id.is_nil()
+            || request.restore_generation.is_nil()
+            || request.operation_id.is_nil()
+            || request.coordinator_id.is_nil()
+            || request.coordinator_generation.is_nil()
+            || request.carrier_id.is_nil()
+            || request.round <= 0
+        {
+            return Err(CoordinatorError::InvalidInput);
+        }
+        if request.installation_id != self.installation.installation_id {
+            return Err(CoordinatorError::IdentityMismatch);
+        }
+        if request.restore_generation != self.installation.restore_generation {
+            return Err(CoordinatorError::RestoreGenerationMismatch);
+        }
+        maintenance_external::validate_target(&request.target)
+            .map_err(|_| CoordinatorError::InvalidInput)?;
+        Ok(())
+    }
+
+    async fn reconcile(&self) -> Result<(), CoordinatorError> {
+        maintenance_startup::reconcile_installer_store(
+            &self.pool,
+            &self.store_dir,
+            &self.installation,
+        )
+        .await
+        .map_err(CoordinatorError::from)
+    }
+
+    async fn park_one_pending(
+        &self,
+        owner: &MaintenanceOwner,
+        request: &OperationRequest,
+    ) -> Result<bool, CoordinatorError> {
+        let Some(view) = maintenance::inspect(&self.pool).await? else {
+            return Ok(false);
+        };
+        if view.owner != *owner
+            || view.restore_generation != self.installation.restore_generation
+            || view.restore_generation != request.restore_generation
+            || view.state != MaintenanceState::Held
+            || view.handoff != HandoffState::None
+            || view.scope_changed
+            || view.scope_reason.is_some()
+        {
+            return Ok(false);
+        }
+        let Some(attempt) = view
+            .attempts
+            .iter()
+            .filter(|attempt| {
+                !attempt.resolved
+                    && attempt.issue == AttemptKind::PendingUndeliveredStart
+                    && attempt.job_state_snapshot == "dispatched"
+                    && attempt.command_kind.as_deref() == Some("start_inplace_job")
+                    && attempt.command_delivery_state.as_deref() == Some("pending")
+                    && attempt.command_claimed_at.is_none()
+            })
+            .min_by_key(|attempt| (attempt.job_id, attempt.attempt))
+        else {
+            return Ok(false);
+        };
+        let (Some(command_id), Some(dispatch_attempt)) =
+            (attempt.command_id, attempt.command_dispatch_attempt)
+        else {
+            return Ok(false);
+        };
+        let start = MaintenanceStart {
+            job_id: attempt.job_id,
+            attempt: attempt.attempt,
+            machine_id: attempt.machine_id,
+            command_id,
+            dispatch_attempt,
+        };
+        maintenance::park_undelivered_start(&self.pool, owner, &start, PARK_REASON).await?;
+        Ok(true)
+    }
+
     pub async fn status(&self) -> Result<CoordinatorStatus, CoordinatorError> {
-        let _ = &self.store_dir;
-        Err(CoordinatorError::InvalidState)
+        self.reconcile().await?;
+        let external = self.store.inspect().await?;
+        let db = maintenance::inspect(&self.pool).await?;
+        let maximum_round = db.as_ref().map(|view| view.owner.round).unwrap_or(0);
+        let active = match external.as_ref().and_then(|view| view.binding.as_ref()) {
+            Some(binding) => {
+                let phase = external
+                    .as_ref()
+                    .and_then(|view| view.phase)
+                    .ok_or(CoordinatorError::InvalidState)?;
+                let view = db.as_ref().ok_or(CoordinatorError::InvalidState)?;
+                if view.owner != binding.owner()
+                    || binding.installation_id != self.installation.installation_id
+                    || view.restore_generation != self.installation.restore_generation
+                    || view.restore_generation != binding.restore_generation
+                {
+                    return Err(CoordinatorError::InvalidState);
+                }
+                Some(CoordinatorActive {
+                    binding: binding.clone(),
+                    phase,
+                    attempt_id: external.as_ref().and_then(|view| view.attempt_id),
+                })
+            }
+            None => None,
+        };
+        let last_aborted = external.as_ref().and_then(|view| view.last_aborted.clone());
+        if let Some(last) = last_aborted.as_ref()
+            && last.installation_id != self.installation.installation_id
+        {
+            return Err(CoordinatorError::IdentityMismatch);
+        }
+        Ok(CoordinatorStatus {
+            installation_id: self.installation.installation_id,
+            restore_generation: self.installation.restore_generation,
+            maximum_round,
+            active,
+            last_aborted,
+        })
     }
 
     pub async fn open(&self, request: &OperationRequest) -> Result<OpenOutcome, CoordinatorError> {
-        let _ = request;
-        Err(CoordinatorError::InvalidState)
+        self.validate_request(request)?;
+        self.reconcile().await?;
+        if let Some(view) = self.store.inspect().await? {
+            if let Some(binding) = view.binding {
+                let phase = view.phase.ok_or(CoordinatorError::InvalidState)?;
+                check_binding_for_request(&binding, request)?;
+                return Ok(OpenOutcome {
+                    binding,
+                    phase,
+                    attempt_id: view.attempt_id,
+                    replayed: true,
+                });
+            }
+            if view.installation_id != self.installation.installation_id {
+                return Err(CoordinatorError::IdentityMismatch);
+            }
+            if let Some(last) = view.last_aborted.as_ref() {
+                if last.installation_id != self.installation.installation_id {
+                    return Err(CoordinatorError::IdentityMismatch);
+                }
+                if request.round <= last.round {
+                    return Err(CoordinatorError::RoundNotNewer);
+                }
+            }
+        }
+        let owner = owner_of(request);
+        let db_view = maintenance::begin(&self.pool, &owner, OPEN_REASON).await?;
+        if db_view.restore_generation != self.installation.restore_generation
+            || db_view.restore_generation != request.restore_generation
+        {
+            return Err(CoordinatorError::RestoreGenerationMismatch);
+        }
+        if db_view.owner != owner {
+            return Err(CoordinatorError::NotOwner);
+        }
+        if db_view.state != MaintenanceState::Held
+            || db_view.handoff != HandoffState::None
+            || db_view.scope_changed
+            || db_view.scope_reason.is_some()
+        {
+            return Err(CoordinatorError::InvalidState);
+        }
+        let binding = self
+            .store
+            .bind_operation(&self.pool, &owner, &request.target)
+            .await?;
+        check_binding_for_request(&binding, request)?;
+        if binding.installation_id != self.installation.installation_id {
+            return Err(CoordinatorError::IdentityMismatch);
+        }
+        if binding.restore_generation != self.installation.restore_generation {
+            return Err(CoordinatorError::RestoreGenerationMismatch);
+        }
+        self.reconcile().await?;
+        Ok(OpenOutcome {
+            binding,
+            phase: ExternalPhase::Bound,
+            attempt_id: None,
+            replayed: false,
+        })
     }
 
     pub async fn prepare_pbs_snapshot(
         &self,
         request: &OperationRequest,
     ) -> Result<PreparePbsOutcome, CoordinatorError> {
-        let _ = request;
-        Err(CoordinatorError::InvalidState)
+        self.validate_request(request)?;
+        self.reconcile().await?;
+        let external = self
+            .store
+            .inspect()
+            .await?
+            .ok_or(CoordinatorError::StoreMissingRecord)?;
+        let binding = external
+            .binding
+            .as_ref()
+            .ok_or(CoordinatorError::NoActiveOperation)?;
+        check_binding_for_request(binding, request)?;
+        match external.phase.ok_or(CoordinatorError::InvalidState)? {
+            ExternalPhase::PbsPending => {
+                return Ok(PreparePbsOutcome::Pending {
+                    attempt_id: external.attempt_id.ok_or(CoordinatorError::InvalidState)?,
+                });
+            }
+            ExternalPhase::PbsVerified => return Err(CoordinatorError::AlreadyVerified),
+            ExternalPhase::HandoffIntent => return Err(CoordinatorError::HandoffIntentRecorded),
+            ExternalPhase::Bound => {}
+        }
+        let owner = owner_of(request);
+        let maintenance_quiet::QuietReadiness {
+            ready,
+            blockers,
+            token,
+        } = maintenance_quiet::begin_worker_quiet(&self.pool, &self.registry, &owner).await?;
+        let mut token = token;
+        if !ready || token.is_none() {
+            if ready && token.is_none() {
+                return Err(CoordinatorError::InvalidState);
+            }
+            let parked = self.park_one_pending(&owner, request).await?;
+            if !parked {
+                let mut wait = map_quiet_blockers(blockers);
+                if wait.is_empty() {
+                    wait.push(CoordinatorBlocker::QuietNotReady);
+                }
+                return Ok(PreparePbsOutcome::Waiting { blockers: wait });
+            }
+            let maintenance_quiet::QuietReadiness {
+                ready,
+                blockers,
+                token: fresh_token,
+            } = maintenance_quiet::check_worker_quiet(&self.pool, &self.registry, &owner).await?;
+            if ready && fresh_token.is_some() {
+                token = fresh_token;
+            } else {
+                if ready && fresh_token.is_none() {
+                    return Err(CoordinatorError::InvalidState);
+                }
+                let mut wait = vec![CoordinatorBlocker::PendingStartParked];
+                for blocker in map_quiet_blockers(blockers) {
+                    push_blocker(&mut wait, blocker);
+                }
+                return Ok(PreparePbsOutcome::Waiting { blockers: wait });
+            }
+        }
+        let proof = token.ok_or(CoordinatorError::InvalidState)?;
+        self.reconcile().await?;
+        match self
+            .store
+            .prepare_pbs_snapshot(&self.pool, &self.registry, &owner, &request.target, &proof)
+            .await
+        {
+            Ok(attempt) => {
+                check_binding_for_request(&attempt.binding, request)?;
+                self.reconcile().await?;
+                Ok(PreparePbsOutcome::Prepared(attempt))
+            }
+            Err(ExternalError::PendingAttempt(attempt_id)) => {
+                Ok(PreparePbsOutcome::Pending { attempt_id })
+            }
+            Err(ExternalError::QuietBlocked(blockers)) => {
+                let mut wait = map_quiet_blockers(blockers);
+                if wait.is_empty() {
+                    wait.push(CoordinatorBlocker::QuietNotReady);
+                }
+                Ok(PreparePbsOutcome::Waiting { blockers: wait })
+            }
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub async fn record_pbs_receipt(
@@ -383,8 +715,44 @@ impl MaintenanceCoordinator {
         expected_attempt: &SnapshotAttempt,
         receipt: &PbsSnapshotReceipt,
     ) -> Result<PinnedSnapshot, CoordinatorError> {
-        let _ = (request, expected_attempt, receipt);
-        Err(CoordinatorError::InvalidState)
+        self.validate_request(request)?;
+        check_binding_for_request(&expected_attempt.binding, request)?;
+        if expected_attempt.attempt_id.is_nil() || expected_attempt.issued_unix <= 0 {
+            return Err(CoordinatorError::InvalidInput);
+        }
+        if receipt.attempt_id != expected_attempt.attempt_id {
+            return Err(CoordinatorError::ReceiptRejected);
+        }
+        self.reconcile().await?;
+        let owner = owner_of(request);
+        let maintenance_quiet::QuietReadiness { ready, token, .. } =
+            maintenance_quiet::check_worker_quiet(&self.pool, &self.registry, &owner).await?;
+        let token = match (ready, token) {
+            (true, Some(token)) => token,
+            _ => return Err(CoordinatorError::QuietBlocked),
+        };
+        self.reconcile().await?;
+        let pinned = self
+            .store
+            .record_pbs_receipt(
+                &self.pool,
+                &self.registry,
+                &owner,
+                expected_attempt,
+                receipt,
+                &token,
+            )
+            .await?;
+        if pinned.binding != expected_attempt.binding
+            || pinned.attempt_id != expected_attempt.attempt_id
+            || pinned.issued_unix != expected_attempt.issued_unix
+            || pinned.receipt != *receipt
+        {
+            return Err(CoordinatorError::StoreContradiction);
+        }
+        check_binding_for_request(&pinned.binding, request)?;
+        self.reconcile().await?;
+        Ok(pinned)
     }
 
     pub async fn verify_pbs_continuity(
@@ -392,8 +760,28 @@ impl MaintenanceCoordinator {
         request: &OperationRequest,
         expected_pin: &PinnedSnapshot,
     ) -> Result<(), CoordinatorError> {
-        let _ = (request, expected_pin);
-        Err(CoordinatorError::InvalidState)
+        self.validate_request(request)?;
+        check_binding_for_request(&expected_pin.binding, request)?;
+        if expected_pin.attempt_id.is_nil() || expected_pin.issued_unix <= 0 {
+            return Err(CoordinatorError::InvalidInput);
+        }
+        if expected_pin.receipt.attempt_id != expected_pin.attempt_id {
+            return Err(CoordinatorError::ReceiptRejected);
+        }
+        self.reconcile().await?;
+        let owner = owner_of(request);
+        let maintenance_quiet::QuietReadiness { ready, token, .. } =
+            maintenance_quiet::check_worker_quiet(&self.pool, &self.registry, &owner).await?;
+        let token = match (ready, token) {
+            (true, Some(token)) => token,
+            _ => return Err(CoordinatorError::QuietBlocked),
+        };
+        self.reconcile().await?;
+        self.store
+            .verify_pinned_snapshot(&self.pool, &self.registry, &owner, expected_pin, &token)
+            .await?;
+        self.reconcile().await?;
+        Ok(())
     }
 
     pub async fn dispatch_handoff(
@@ -401,23 +789,96 @@ impl MaintenanceCoordinator {
         request: &OperationRequest,
         expected_pin: &PinnedSnapshot,
     ) -> Result<HandoffDecision, CoordinatorError> {
-        let _ = (request, expected_pin);
-        Err(CoordinatorError::InvalidState)
+        self.validate_request(request)?;
+        check_binding_for_request(&expected_pin.binding, request)?;
+        if expected_pin.attempt_id.is_nil() || expected_pin.issued_unix <= 0 {
+            return Err(CoordinatorError::InvalidInput);
+        }
+        if expected_pin.receipt.attempt_id != expected_pin.attempt_id {
+            return Err(CoordinatorError::ReceiptRejected);
+        }
+        self.reconcile().await?;
+        let owner = owner_of(request);
+        let maintenance_quiet::QuietReadiness { ready, token, .. } =
+            maintenance_quiet::check_worker_quiet(&self.pool, &self.registry, &owner).await?;
+        let token = match (ready, token) {
+            (true, Some(token)) => token,
+            _ => return Err(CoordinatorError::QuietBlocked),
+        };
+        self.reconcile().await?;
+        let decision = self
+            .store
+            .consume_handoff(&self.pool, &self.registry, &owner, expected_pin, &token)
+            .await?;
+        self.reconcile().await?;
+        Ok(decision)
     }
 
     pub async fn abort(
         &self,
         request: &OperationRequest,
     ) -> Result<AbortOutcome, CoordinatorError> {
-        let _ = request;
-        Err(CoordinatorError::InvalidState)
+        self.validate_request(request)?;
+        self.reconcile().await?;
+        let external = self
+            .store
+            .inspect()
+            .await?
+            .ok_or(CoordinatorError::StoreMissingRecord)?;
+        let binding = external
+            .binding
+            .ok_or(CoordinatorError::NoActiveOperation)?;
+        check_binding_for_request(&binding, request)?;
+        if external.phase == Some(ExternalPhase::HandoffIntent) {
+            return Err(CoordinatorError::HandoffIntentRecorded);
+        }
+        let owner = owner_of(request);
+        let aborted = self
+            .store
+            .abort_operation(&self.pool, &owner, ABORT_REASON)
+            .await?;
+        if aborted != binding {
+            return Err(CoordinatorError::StoreContradiction);
+        }
+        check_binding_for_request(&aborted, request)?;
+        let release =
+            maintenance_quiet::release_worker_after_abort(&self.pool, &self.registry, &owner)
+                .await?;
+        self.reconcile().await?;
+        Ok(AbortOutcome {
+            binding: aborted,
+            released: release.released,
+            blockers: map_quiet_blockers(release.blockers),
+        })
     }
 
     pub async fn release_after_abort(
         &self,
         request: &OperationRequest,
     ) -> Result<ReleaseOutcome, CoordinatorError> {
-        let _ = request;
-        Err(CoordinatorError::InvalidState)
+        self.validate_request(request)?;
+        self.reconcile().await?;
+        let external = self
+            .store
+            .inspect()
+            .await?
+            .ok_or(CoordinatorError::StoreMissingRecord)?;
+        if external.binding.is_some() || external.phase.is_some() {
+            return Err(CoordinatorError::ReleaseNotMatched);
+        }
+        let last = external
+            .last_aborted
+            .as_ref()
+            .ok_or(CoordinatorError::ReleaseNotMatched)?;
+        check_binding_for_request(last, request)?;
+        let owner = owner_of(request);
+        let release =
+            maintenance_quiet::release_worker_after_abort(&self.pool, &self.registry, &owner)
+                .await?;
+        self.reconcile().await?;
+        Ok(ReleaseOutcome {
+            released: release.released,
+            blockers: map_quiet_blockers(release.blockers),
+        })
     }
 }
