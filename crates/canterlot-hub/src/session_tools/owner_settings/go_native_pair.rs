@@ -314,7 +314,7 @@ pub(crate) fn verify_snapshot_binding(
         return false;
     }
     let projection = projection(snapshot);
-    let revision = revision_of(&projection);
+    let revision = js_safe_revision(&projection);
     revision == expected.visible_revision
         && settings_evidence::projection_hash(&projection, revision) == expected.projection_hash
         && expected.basis["projection"] == projection
@@ -331,7 +331,7 @@ pub(crate) async fn evidence_from_snapshot(
         return Ok(None);
     }
     let projection = projection(snapshot);
-    let revision = revision_of(&projection);
+    let revision = js_safe_revision(&projection);
     let Some(mut basis) = pin_basis(snapshot, &projection, revision, restore_generation) else {
         return Ok(None);
     };

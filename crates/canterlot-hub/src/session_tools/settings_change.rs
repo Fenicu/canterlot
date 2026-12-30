@@ -7,7 +7,7 @@ use canterlot_proto::requests::{DecisionPayload, PermissionBehavior};
 use chrono::{DateTime, Duration as TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use sqlx::PgConnection;
+use sqlx::{Connection, PgConnection};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -3836,8 +3836,12 @@ async fn apply_go_native_pair(
             ),
         });
     }
-    match crate::go_native_approval::owner::confirm_prepared_in_tx(
-        conn,
+    // Точка сохранения только для записи подтверждения: если срок карточки
+    // истекает, пока защищённый писатель ждёт замки и вставляет одобрение,
+    // откатываем нативное изменение и закрываем внешний запрос как просроченный.
+    let mut savepoint = conn.begin().await?; // db::begin: savepoint
+    let outcome = match crate::go_native_approval::owner::confirm_prepared_in_tx(
+        &mut savepoint,
         registry,
         owner,
         &prepared.preview,
@@ -3845,18 +3849,49 @@ async fn apply_go_native_pair(
     )
     .await
     {
-        Ok(crate::go_native_approval::Outcome::Applied(_))
-        | Ok(crate::go_native_approval::Outcome::Replay(_)) => Ok(Resolution {
-            state: RequestState::DecisionApplied,
-            reason: "allowed",
+        Ok(outcome) => outcome,
+        Err(crate::go_native_approval::ApprovalError::Db(error)) => {
+            let _ = savepoint.rollback().await;
+            return Err(error.into());
+        }
+    };
+    let expired_after_write = match request_expired_in_tx(&mut savepoint, request).await {
+        Ok(expired) => expired,
+        Err(error) => {
+            let _ = savepoint.rollback().await;
+            return Err(error.into());
+        }
+    };
+    if expired_after_write {
+        let _ = savepoint.rollback().await;
+        return Ok(Resolution {
+            state: RequestState::Expired,
+            reason: "expired",
             text: outcome_text(
                 request,
-                "allowed",
-                "the native Go pair was linked for the owner's chats; no Auto or delegate grants were added, and a fresh measurement is still required before paid turns.",
+                "expired",
+                "The 24-hour deadline passed before the change could be applied; nothing was changed.",
             ),
-        }),
-        Ok(crate::go_native_approval::Outcome::Rejected) => stale(),
-        Err(crate::go_native_approval::ApprovalError::Db(error)) => Err(error.into()),
+        });
+    }
+    match outcome {
+        crate::go_native_approval::Outcome::Applied(_)
+        | crate::go_native_approval::Outcome::Replay(_) => {
+            savepoint.commit().await?;
+            Ok(Resolution {
+                state: RequestState::DecisionApplied,
+                reason: "allowed",
+                text: outcome_text(
+                    request,
+                    "allowed",
+                    "the native Go pair was linked for the owner's chats; no Auto or delegate grants were added, and a fresh measurement is still required before paid turns.",
+                ),
+            })
+        }
+        crate::go_native_approval::Outcome::Rejected => {
+            savepoint.rollback().await?;
+            stale()
+        }
     }
 }
 
