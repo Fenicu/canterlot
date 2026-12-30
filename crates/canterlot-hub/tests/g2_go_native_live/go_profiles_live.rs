@@ -1,0 +1,608 @@
+//! Аутентифицированное чтение `go_profiles` через настоящий AgentCall:
+//! живой контекст Go, сохранённые права, варианты выбора и границы.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use canterlot_hub::{
+    config::{LimitsConfig, MemoryConfig, SessionToolsConfig},
+    executions,
+    session_tools::{self, Caller, ToolContext},
+    testkit,
+};
+use canterlot_proto::worker::v1::worker_data_client::WorkerDataClient;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use tonic::{
+    Request,
+    transport::{Certificate, ClientTlsConfig, Endpoint},
+};
+use uuid::Uuid;
+
+use super::*;
+
+const CHOICE_STATUSES: [&str; 6] = [
+    "unsupported",
+    "source_unavailable",
+    "unapproved",
+    "awaiting_measurement",
+    "measured",
+    "known_free",
+];
+
+fn live_catalog() -> pb::GoNativeCatalog {
+    let mut native = resolution_catalog();
+    native.entries[0]
+        .models
+        .push(model("opencode-go/beam-free", &["low"], "low"));
+    native
+}
+
+async fn reader(f: &Fixture, owner: Uuid, mode: &str, parent: Option<Uuid>) -> (Uuid, Uuid, i64) {
+    let conversation = testkit::seed_conversation(&f.pool, owner, f.machine.machine_id).await;
+    sqlx::query(
+        "update conversations set permission_mode=$2, parent_conversation_id=$3,
+            spawn_depth=case when $3::uuid is null then 0 else 1 end,
+            harness='claude_code', workdir='/tmp/project', memory_domain='work'
+          where id=$1",
+    )
+    .bind(conversation)
+    .bind(mode)
+    .bind(parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let execution = executions::start(&f.pool, owner, conversation, Uuid::now_v7())
+        .await
+        .unwrap();
+    (conversation, execution.execution_id, execution.generation)
+}
+
+async fn call_tool(
+    f: &Fixture,
+    execution: Uuid,
+    generation: i64,
+    tool: &str,
+    args: &Value,
+) -> pb::AgentCallResponse {
+    let channel = Endpoint::from_shared(format!("https://{}", f.hub.addr))
+        .unwrap()
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(&f.hub.pki.ca_pem))
+                .domain_name("localhost"),
+        )
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut request = Request::new(pb::AgentCallRequest {
+        execution_id: execution.to_string(),
+        generation: u64::try_from(generation).unwrap(),
+        call_id: Uuid::now_v7().to_string(),
+        tool: tool.to_owned(),
+        arguments_json: args.to_string(),
+    });
+    let mut token: tonic::metadata::MetadataValue<_> =
+        format!("Bearer {}", f.machine.token).parse().unwrap();
+    token.set_sensitive(true);
+    request.metadata_mut().insert("authorization", token);
+    WorkerDataClient::new(channel)
+        .agent_call(request)
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+async fn read_ok(f: &Fixture, execution: Uuid, generation: i64, args: Value) -> Value {
+    let response = call_tool(f, execution, generation, "settings.read", &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    serde_json::from_str(&response.result_json).expect("settings.read json")
+}
+
+async fn read_account(f: &Fixture, execution: Uuid, generation: i64, account: &str) -> Value {
+    let answer = read_ok(
+        f,
+        execution,
+        generation,
+        json!({"setting": "go_profiles", "go_account": account}),
+    )
+    .await;
+    detail_of(&answer, account).clone()
+}
+
+fn detail_of<'a>(answer: &'a Value, account: &str) -> &'a Value {
+    let value = &answer["value"];
+    if let Some(row) = value.get("account") {
+        assert_eq!(row["account"], account);
+        return row;
+    }
+    panic!("missing detail account for {account}: {answer}");
+}
+
+fn profile_of<'a>(account: &'a Value, name: &str) -> &'a Value {
+    account["profiles"]
+        .as_array()
+        .expect("profiles")
+        .iter()
+        .find(|profile| profile["profile"] == name)
+        .unwrap_or_else(|| panic!("missing profile {name}: {account}"))
+}
+
+fn assert_choice_schema(choice: &Value) {
+    assert_eq!(choice["known"], true, "{choice}");
+    assert_eq!(choice["reason"], Value::Null, "{choice}");
+    for status in CHOICE_STATUSES {
+        assert!(
+            choice["entries"][status].is_u64(),
+            "missing entries.{status}: {choice}"
+        );
+        assert!(
+            choice["models"][status].is_u64(),
+            "missing models.{status}: {choice}"
+        );
+    }
+    assert!(choice["entries_total"].is_u64(), "{choice}");
+    assert!(choice["models_total"].is_u64(), "{choice}");
+}
+
+fn choice_pair(choice: &Value, status: &str) -> (u64, u64) {
+    (
+        choice["entries"][status].as_u64().unwrap(),
+        choice["models"][status].as_u64().unwrap(),
+    )
+}
+
+fn generic_context(f: &Fixture) -> ToolContext {
+    ToolContext {
+        pool: f.pool.clone(),
+        config: Arc::new(SessionToolsConfig::default()),
+        memory: Arc::new(MemoryConfig::default()),
+        limits: Arc::new(LimitsConfig::default()),
+        settle: Default::default(),
+        alarms_enabled: true,
+        nudge_enabled: true,
+        routing_enabled: true,
+        routing_stale: Duration::from_secs(1800),
+        routing_queue_horizon: Duration::from_secs(6 * 3600),
+        spawn_queue: Default::default(),
+        guards: Default::default(),
+        dispatcher: None,
+        cloud: None,
+        registry: f.hub.registry.clone(),
+        shutdown: CancellationToken::new(),
+    }
+}
+
+fn generic_caller(f: &Fixture, conversation: Uuid, execution: Uuid) -> Caller {
+    Caller {
+        owner_id: f.scope().owner,
+        conversation_id: conversation,
+        execution_id: execution,
+        machine_id: f.machine.machine_id,
+        call_id: Uuid::now_v7(),
+    }
+}
+
+#[tokio::test]
+async fn go_profiles_live_authenticated_read_reports_preview_choices_and_privacy() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = Fixture::with_start_data(pool, live_catalog()).await;
+    activate(&f).await;
+    let (root_conversation, root_execution, root_generation) =
+        reader(&f, f.scope().owner, "ask", None).await;
+
+    let answer = read_ok(
+        &f,
+        root_execution,
+        root_generation,
+        json!({"setting": "go_profiles", "go_account": MAIN.1}),
+    )
+    .await;
+    assert_eq!(
+        answer["value"]["native_live"],
+        json!({"known": true, "reason": null})
+    );
+    let main = detail_of(&answer, MAIN.1);
+    assert_eq!(
+        main["paid_readiness"],
+        json!({"known": false, "reason": "paid_readiness_not_established"})
+    );
+    let main_profile = profile_of(main, MAIN.0);
+    assert_eq!(main_profile["native_grants"]["approved"], false);
+    assert_eq!(
+        main_profile["native_grants"]["live"],
+        json!({"known": true, "reason": null})
+    );
+    assert_eq!(
+        main_profile["live"],
+        json!({"known": true, "preview_available": true, "reason": null})
+    );
+    assert_choice_schema(&main["choice_status"]);
+    assert_eq!(choice_pair(&main["choice_status"], "unapproved"), (3, 2));
+    assert_eq!(choice_pair(&main["choice_status"], "known_free"), (0, 0));
+    assert_eq!(main["choice_status"]["entries_total"], 3);
+    assert_eq!(main["choice_status"]["models_total"], 2);
+
+    let pi = read_account(&f, root_execution, root_generation, PI.1).await;
+    let pi_profile = profile_of(&pi, PI.0);
+    assert_eq!(
+        pi_profile["live"],
+        json!({
+            "known": true,
+            "preview_available": false,
+            "reason": "pair_not_activated"
+        })
+    );
+    assert_eq!(pi_profile["native_grants"]["approved"], false);
+    assert_choice_schema(&pi["choice_status"]);
+    assert_eq!(choice_pair(&pi["choice_status"], "unapproved"), (2, 1));
+
+    let unready = read_account(&f, root_execution, root_generation, "usage-unready").await;
+    let unready_profile = profile_of(&unready, "native-unready");
+    assert_eq!(unready_profile["state"], "uncertain");
+    assert_eq!(
+        unready_profile["live"],
+        json!({
+            "known": false,
+            "preview_available": null,
+            "reason": "profile_state_uncertain"
+        })
+    );
+    assert_choice_schema(&unready["choice_status"]);
+    assert_eq!(unready["choice_status"]["entries_total"], 0);
+    assert_eq!(unready["choice_status"]["models_total"], 0);
+
+    let changed = read_account(&f, root_execution, root_generation, "usage-changed").await;
+    assert_eq!(changed["profiles"], json!([]));
+    assert_choice_schema(&changed["choice_status"]);
+    assert_eq!(
+        choice_pair(&changed["choice_status"], "source_unavailable"),
+        (1, 1)
+    );
+    assert_eq!(changed["choice_status"]["entries_total"], 1);
+    assert_eq!(changed["choice_status"]["models_total"], 1);
+
+    let receipt = f.approve(MAIN.0).await;
+    let approved = read_account(&f, root_execution, root_generation, MAIN.1).await;
+    let approved_profile = profile_of(&approved, MAIN.0);
+    assert_eq!(approved_profile["native_grants"]["approved"], true);
+    assert_eq!(
+        approved_profile["live"],
+        json!({"known": true, "preview_available": true, "reason": null})
+    );
+    assert_choice_schema(&approved["choice_status"]);
+    assert_eq!(
+        choice_pair(&approved["choice_status"], "awaiting_measurement"),
+        (2, 1)
+    );
+    assert_eq!(
+        choice_pair(&approved["choice_status"], "known_free"),
+        (1, 1)
+    );
+    assert_eq!(
+        choice_pair(&approved["choice_status"], "unapproved"),
+        (0, 0)
+    );
+    assert_eq!(
+        approved["paid_readiness"],
+        json!({"known": false, "reason": "paid_readiness_not_established"})
+    );
+
+    reading_now(&f).await;
+    let measured_answer = read_ok(
+        &f,
+        root_execution,
+        root_generation,
+        json!({"setting": "go_profiles", "go_account": MAIN.1}),
+    )
+    .await;
+    let measured = detail_of(&measured_answer, MAIN.1);
+    assert_choice_schema(&measured["choice_status"]);
+    assert_eq!(choice_pair(&measured["choice_status"], "measured"), (2, 1));
+    assert_eq!(
+        choice_pair(&measured["choice_status"], "known_free"),
+        (1, 1)
+    );
+    assert_eq!(
+        choice_pair(&measured["choice_status"], "awaiting_measurement"),
+        (0, 0)
+    );
+    assert_eq!(measured["choice_status"]["entries_total"], 3);
+    assert_eq!(measured["choice_status"]["models_total"], 2);
+    assert_eq!(
+        measured["paid_readiness"],
+        json!({"known": false, "reason": "paid_readiness_not_established"})
+    );
+
+    let (_, delegate_execution, delegate_generation) =
+        reader(&f, f.scope().owner, "ask", Some(root_conversation)).await;
+    let delegate = call_tool(
+        &f,
+        delegate_execution,
+        delegate_generation,
+        "settings.read",
+        &json!({"setting": "go_profiles", "go_account": MAIN.1}),
+    )
+    .await;
+    assert_eq!(delegate.error_code, "read_only_session");
+    assert!(!delegate.result_json.contains(MAIN.1));
+    assert!(!delegate.error_message.contains(MAIN.1));
+
+    let (_, read_only_execution, read_only_generation) =
+        reader(&f, f.scope().owner, "read_only", None).await;
+    let read_only = call_tool(
+        &f,
+        read_only_execution,
+        read_only_generation,
+        "settings.read",
+        &json!({"setting": "go_profiles", "go_account": MAIN.1}),
+    )
+    .await;
+    assert_eq!(read_only.error_code, "read_only_session");
+    assert!(!read_only.result_json.contains(MAIN.1));
+    assert!(!read_only.error_message.contains(MAIN.1));
+
+    let text = measured_answer.to_string();
+    let scope = f.scope();
+    let mut private = vec![
+        receipt.request_id.to_string(),
+        scope.owner.to_string(),
+        scope.control.to_string(),
+        scope.restore.to_string(),
+    ];
+    for entry in live_catalog().entries {
+        private.push(entry.native_profile_id);
+        private.push(entry.native_revision);
+    }
+    for (_, profile_id, revision) in source_pins() {
+        private.push(profile_id.to_string());
+        private.push(revision.to_string());
+    }
+    for secret in private {
+        assert!(!text.contains(&secret), "response leaked {secret}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn go_profiles_live_disabled_gate_is_explicitly_unknown() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let (_, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let answer = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({"setting": "go_profiles", "go_account": MAIN.1}),
+    )
+    .await;
+    assert_eq!(
+        answer["value"]["native_live"],
+        json!({"known": false, "reason": "gate_disabled"})
+    );
+    let main = detail_of(&answer, MAIN.1);
+    assert_eq!(
+        main["paid_readiness"],
+        json!({"known": false, "reason": "gate_disabled"})
+    );
+    let profile = profile_of(main, MAIN.0);
+    assert_eq!(
+        profile["live"],
+        json!({
+            "known": false,
+            "preview_available": null,
+            "reason": "gate_disabled"
+        })
+    );
+    assert_eq!(
+        profile["native_grants"]["live"],
+        json!({"known": false, "reason": "gate_disabled"})
+    );
+    assert_eq!(
+        main["choice_status"],
+        json!({"known": false, "reason": "gate_disabled"})
+    );
+}
+
+#[tokio::test]
+async fn go_profiles_live_restore_mismatch_is_never_success() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = Fixture::with_start_data(pool, catalog()).await;
+    let new_restore = Uuid::now_v7();
+    sqlx::query("update installation set restore_generation=$1")
+        .bind(new_restore)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("update go_native_pair_generations set restore_generation=$1")
+        .bind(new_restore)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let (_, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let answer = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({"setting": "go_profiles", "go_account": MAIN.1}),
+    )
+    .await;
+    assert_eq!(
+        answer["value"]["native_live"],
+        json!({"known": false, "reason": "restore_mismatch"})
+    );
+    let main = detail_of(&answer, MAIN.1);
+    assert_eq!(
+        main["paid_readiness"],
+        json!({"known": false, "reason": "restore_mismatch"})
+    );
+    let profile = profile_of(main, MAIN.0);
+    assert_eq!(
+        profile["live"],
+        json!({
+            "known": false,
+            "preview_available": null,
+            "reason": "restore_mismatch"
+        })
+    );
+    assert_eq!(
+        main["choice_status"],
+        json!({"known": false, "reason": "restore_mismatch"})
+    );
+}
+
+#[tokio::test]
+async fn go_profiles_live_lost_catalog_keeps_saved_approval_but_no_live_evidence() {
+    let pool = testkit::db().await;
+    let (mut f, _data_tx, _data_down) = Fixture::with_start_data(pool, catalog()).await;
+    activate(&f).await;
+    let receipt = f.approve(MAIN.0).await;
+    reading_now(&f).await;
+    let (_, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let before = read_account(&f, execution, generation, MAIN.1).await;
+    assert_eq!(
+        profile_of(&before, MAIN.0)["live"]["preview_available"],
+        true
+    );
+
+    publish(
+        &f.hub,
+        &f.machine,
+        &mut f.peer,
+        report("lost-catalog", Some(declarations()), None),
+    )
+    .await;
+    let after = read_account(&f, execution, generation, MAIN.1).await;
+    let profile = profile_of(&after, MAIN.0);
+    assert_eq!(profile["state"], "uncertain");
+    assert_eq!(profile["native_grants"]["approved"], true);
+    assert_eq!(
+        profile["live"],
+        json!({
+            "known": false,
+            "preview_available": null,
+            "reason": "profile_state_uncertain"
+        })
+    );
+    assert_eq!(
+        after["choice_status"],
+        json!({"known": false, "reason": "live_catalog_unavailable"})
+    );
+    assert!(!after.to_string().contains(&receipt.request_id.to_string()));
+}
+
+#[tokio::test]
+async fn go_profiles_live_stale_connection_is_not_current() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = Fixture::with_start_data(pool, catalog()).await;
+    activate(&f).await;
+    f.approve(MAIN.0).await;
+    reading_now(&f).await;
+    let (_, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let before = read_account(&f, execution, generation, MAIN.1).await;
+    assert_eq!(
+        profile_of(&before, MAIN.0)["live"]["preview_available"],
+        true
+    );
+
+    f.hub
+        .registry
+        .expire_control_for_tests(f.machine.machine_id);
+    let after = read_account(&f, execution, generation, MAIN.1).await;
+    let profile = profile_of(&after, MAIN.0);
+    assert_eq!(profile["native_grants"]["approved"], true);
+    assert_eq!(
+        profile["live"],
+        json!({
+            "known": false,
+            "preview_available": null,
+            "reason": "live_catalog_unavailable"
+        })
+    );
+    assert_eq!(
+        after["choice_status"],
+        json!({"known": false, "reason": "live_catalog_unavailable"})
+    );
+}
+
+#[tokio::test]
+async fn go_profiles_live_paging_and_cursors_bind_live_context() {
+    let pool = testkit::db().await;
+    let (mut f, _data_tx, _data_down) = Fixture::with_start_data(pool, resolution_catalog()).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+
+    let first = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({"setting": "go_profiles", "limit": 1}),
+    )
+    .await;
+    assert_eq!(
+        first["value"]["native_live"],
+        json!({"known": true, "reason": null})
+    );
+    assert_eq!(first["page"]["limit"], 1);
+    assert_eq!(first["page"]["count"], 1);
+    assert!(first["page"]["total"].as_u64().unwrap() >= 2);
+    let live_cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    let second = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({"setting": "go_profiles", "limit": 1, "cursor": live_cursor}),
+    )
+    .await;
+    assert_eq!(second["page"]["count"], 1);
+
+    let context = generic_context(&f);
+    let caller = generic_caller(&f, conversation, execution);
+    let generic = session_tools::call(
+        &context,
+        &caller,
+        "settings.read",
+        json!({"setting": "go_profiles", "limit": 1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        generic["value"]["native_live"],
+        json!({"known": false, "reason": "release_gate_unavailable"})
+    );
+    let generic_cursor = generic["next_cursor"].as_str().unwrap().to_owned();
+
+    let mixed_live = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.read",
+        &json!({"setting": "go_profiles", "limit": 1, "cursor": generic_cursor}),
+    )
+    .await;
+    assert_eq!(mixed_live.error_code, "invalid_arguments");
+    assert!(mixed_live.error_message.contains("refresh_selection"));
+
+    let mixed_generic = session_tools::call(
+        &context,
+        &caller,
+        "settings.read",
+        json!({"setting": "go_profiles", "limit": 1, "cursor": live_cursor}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(mixed_generic.code.as_str(), "invalid_arguments");
+    assert!(mixed_generic.message.contains("refresh_selection"));
+
+    f.report("replacement", declarations(), resolution_catalog())
+        .await;
+    let stale_live = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.read",
+        &json!({"setting": "go_profiles", "limit": 1, "cursor": live_cursor}),
+    )
+    .await;
+    assert_eq!(stale_live.error_code, "invalid_arguments");
+    assert!(stale_live.error_message.contains("refresh_selection"));
+}
