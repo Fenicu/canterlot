@@ -478,7 +478,7 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
         code: 1,
         count: 1,
         lost: 0,
-        observed_at_ms: i64::try_from(Utc::now().timestamp_millis()).unwrap() as u64,
+        observed_at_ms: u64::try_from(Utc::now().timestamp_millis()).unwrap(),
     };
     assert!(source.ingest(&pool, &batch).await.unwrap().accepted);
     // Регистрация даёт живой канал и согласованные возможности, но ещё не heartbeat.
@@ -673,13 +673,12 @@ async fn reader_parity_online_after_disconnect_and_after_restart_separates_times
             .unwrap();
     assert_eq!(disconnected_after, disconnected_before);
     assert_eq!(http_restart["capabilities"]["source"], "worker_report");
-    assert_eq!(
+    assert!(
         http_restart["capabilities"]["items"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|item| item == "diagnostic_batches_v1"),
-        true
+            .any(|item| item == "diagnostic_batches_v1")
     );
     assert_eq!(http_restart["versions"]["worker"]["value"], "9.8.7");
     assert_eq!(
