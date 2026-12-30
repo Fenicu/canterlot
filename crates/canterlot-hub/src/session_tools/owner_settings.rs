@@ -1670,7 +1670,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "read_tool": "canterlot_settings",
             "read_rpc": "settings.read",
             "actions": ["read"],
-            "note": "Только чтение в живой корневой сессии с правом предложения настроек; без записи, запуска и предложений.",
+            "note": "Только чтение живой корневой сессии: видимые аккаунты, источники, окна, права; без записи.",
         }));
         references.push(json!({
             "id": "go_native_pair",
@@ -1680,7 +1680,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_rpc": "settings.propose",
             "propose_tool": "settings_propose",
             "actions": ["read", "propose"],
-            "note": "Явное подтверждение или одно из шести действий разрешений нативной пары через необязательный go_action; без обходных прав, платной готовности и изменений вне пары.",
+            "note": "go_pair: machine_id, harness, profile, usage_source; чтение и confirm/go_action grant/revoke, grant_owner_auto/revoke_owner_auto, grant_delegate_auto/revoke_delegate_auto; согласие владельца.",
         }));
         references.push(json!({
             "id": "go_conversion",
@@ -1688,7 +1688,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "read_tool": "canterlot_settings",
             "read_rpc": "settings.read",
             "actions": ["read"],
-            "note": "Только безопасный предпросмотр fresh, conversion или recovery по селектору kind, account, polling_machine_id; без подтверждения, доказательства, записи и без legacy_scopes/expected.",
+            "note": "Только чтение живой корневой сессии: go_conversion {kind: fresh|conversion|recovery, account, polling_machine_id}; безопасный предпросмотр без доказательства и предложения.",
         }));
         references.push(json!({
             "id": "go_registration",
@@ -1698,7 +1698,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_tool": "settings_propose",
             "propose_rpc": "settings.propose",
             "actions": ["read", "propose"],
-            "note": "Явная регистрация новой именованной пары Go по селектору fresh и after action register через карточку владельца; без Авто, делегатов, нативной привязки и платной готовности.",
+            "note": "go_registration {kind:\"fresh\", account, polling_machine_id}: доказательство готовой пары, after register с согласием владельца; без Авто, делегатов, нативной привязки и платной готовности.",
         }));
         references.push(json!({
             "id": "go_legacy_conversion",
@@ -1708,7 +1708,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_tool": "settings_propose",
             "propose_rpc": "settings.propose",
             "actions": ["read", "propose"],
-            "note": "Явный перевод прежнего входа Go по селектору conversion и after convert через карточку владельца; без восстановления, остановки опроса, замеров, Авто, делегатов и платной готовности.",
+            "note": "go_legacy_conversion {kind:\"conversion\", account, polling_machine_id}: видимый охват, перенос запретов, приостановка расписаний после convert с согласием владельца; без восстановления, остановки опроса, замеров, Авто, делегатов и платной готовности.",
         }));
     }
     json!(references)
