@@ -1,29 +1,71 @@
-//! Обработка `job_quiet_v1` на воркере. Блокирующие проверки запрета и обход
-//! каталога попыток уходят в `spawn_blocking` под общим ограниченным сроком;
-//! управляющий цикл, heartbeat и отмена продолжаются, пока идёт оценка.
+//! Обработка `job_quiet_v1` на воркере. Блокирующие проверки запрета и строгий
+//! обход каталога попыток выполняются одной сериализованной задачей в
+//! `spawn_blocking` под ограниченным сроком; управляющий цикл, heartbeat и отмена
+//! продолжаются, а перекрывающиеся запросы получают `busy`.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use canterlot_proto::{
     job_quiet::{
-        self, CODE_BAD_BINDING, CODE_BAD_REQUEST, CODE_CORRUPT, CODE_IO, CODE_OK, CODE_OVERFLOW,
-        CODE_PROOF_REQUIRED, CODE_STALE, CODE_TIMEOUT, MAX_OUTSTANDING, MAX_REPORTED_COUNT,
+        self, CODE_BAD_BINDING, CODE_BAD_REQUEST, CODE_BUSY, CODE_CORRUPT, CODE_IO,
+        CODE_NOT_CLOSED, CODE_OK, CODE_OVERFLOW, CODE_PROOF_REQUIRED, CODE_STALE, CODE_TIMEOUT,
+        MAX_OUTSTANDING, MAX_REPORTED_COUNT,
     },
     worker::v1::{
         JobQuietAction, JobQuietDrainState, JobQuietFenceState, JobQuietOutstandingAttempt,
         JobQuietReply, JobQuietRequest,
     },
 };
+use tokio::sync::oneshot;
 
 use crate::{
     admission::{
-        AdmissionFence, DrainState, FenceError, FenceIdentity, FenceRelease, FenceState,
-        FenceStatus,
+        AdmissionFence, DrainState, FenceBinding, FenceError, FenceIdentity, FenceRelease,
+        FenceState, FenceStatus,
     },
     jobs::{JobManager, QuietScan},
 };
 
 const EVALUATE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Один блокирующий проход обслуживания на воркер. Пока прошлый `spawn_blocking`
+/// не завершился (в том числе после таймаута ответа), новые запросы получают
+/// `busy`, поэтому задачи не накапливаются и устаревшая мутация не обгоняет
+/// освобождение или переподключение.
+#[derive(Default)]
+pub(super) struct QuietGate {
+    busy: AtomicBool,
+}
+
+impl QuietGate {
+    pub(super) fn new() -> Self {
+        Self::default()
+    }
+
+    fn try_enter(&self) -> bool {
+        self.busy
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+    }
+
+    fn leave(&self) {
+        self.busy.store(false, Ordering::Release);
+    }
+}
+
+struct GateGuard(Arc<QuietGate>);
+
+impl Drop for GateGuard {
+    fn drop(&mut self) {
+        self.0.leave();
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct QuietLocal {
@@ -57,10 +99,11 @@ fn error_code(error: FenceError) -> &'static str {
         FenceError::WrongOwner => CODE_BAD_BINDING,
         FenceError::Stale => CODE_STALE,
         FenceError::GenerationMismatch => CODE_STALE,
+        FenceError::BindingMismatch | FenceError::ProofMismatch => CODE_BAD_BINDING,
         FenceError::Corrupt => CODE_CORRUPT,
         FenceError::Io(_) => CODE_IO,
         FenceError::Closed => CODE_BAD_REQUEST,
-        FenceError::NotDrained => "not_closed",
+        FenceError::NotDrained => CODE_NOT_CLOSED,
     }
 }
 
@@ -94,11 +137,93 @@ fn validate(
     Ok(action)
 }
 
+fn request_binding(request: &JobQuietRequest) -> Result<FenceBinding, &'static str> {
+    let restore_generation =
+        uuid::Uuid::parse_str(&request.restore_generation).map_err(|_| CODE_BAD_REQUEST)?;
+    Ok(FenceBinding {
+        restore_generation,
+        admission_generation: request.admission_generation,
+        scope_digest: request.scope_digest.clone(),
+    })
+}
+
+fn evaluate_blocking(
+    action: JobQuietAction,
+    request: &JobQuietRequest,
+    identity: FenceIdentity,
+    binding: FenceBinding,
+    process_generation: uuid::Uuid,
+    lease_generation: uuid::Uuid,
+    admission: AdmissionFence,
+    jobs: Option<Arc<JobManager>>,
+) -> QuietEvaluation {
+    let mut fence_result = match action {
+        JobQuietAction::Begin => admission
+            .begin_with_binding(&identity, &binding)
+            .map(|status| (status, CODE_OK))
+            .map_err(error_code),
+        JobQuietAction::Status => admission
+            .status_bound(&identity, &binding)
+            .map(|status| (status, CODE_OK))
+            .map_err(error_code),
+        JobQuietAction::Release => admission
+            .release_bound(
+                &FenceRelease {
+                    identity,
+                    process_generation,
+                    lease_generation,
+                },
+                &binding,
+                &request.release_proof,
+            )
+            .map(|status| (status, CODE_OK))
+            .map_err(error_code),
+        JobQuietAction::Unspecified => Err(CODE_BAD_REQUEST),
+    };
+    let readiness_action = matches!(action, JobQuietAction::Begin | JobQuietAction::Status);
+    let stale_generations = matches!(
+        &fence_result,
+        Ok((status, _))
+            if readiness_action
+                && status.state == FenceState::Closed
+                && (status.bound_process_generation != Some(process_generation)
+                    || status.bound_lease_generation != Some(lease_generation))
+    );
+    if stale_generations {
+        fence_result = Err(CODE_STALE);
+    }
+    // Строгий обход диска идёт только после долговечного закрытия/проверки запрета
+    // в том же блокирующем проходе; до закрытия снимок не берётся.
+    let scan = if readiness_action && fence_result.is_ok() {
+        match &jobs {
+            Some(jobs) => jobs.quiet_scan_blocking(),
+            None => QuietScan {
+                scanned_ok: true,
+                ..Default::default()
+            },
+        }
+    } else {
+        QuietScan {
+            scanned_ok: true,
+            ..Default::default()
+        }
+    };
+    QuietEvaluation {
+        status: fence_result.as_ref().ok().map(|(status, _)| status.clone()),
+        scan,
+        code: match fence_result {
+            Ok((_, code)) => code,
+            Err(code) => code,
+        },
+    }
+}
+
 pub(super) async fn evaluate(
     request: JobQuietRequest,
     local: QuietLocal,
     admission: AdmissionFence,
     jobs: Option<Arc<JobManager>>,
+    gate: Arc<QuietGate>,
 ) -> QuietEvaluation {
     let action = match validate(&request, &local, &admission) {
         Ok(action) => action,
@@ -113,78 +238,62 @@ pub(super) async fn evaluate(
             };
         }
     };
+    let binding = match request_binding(&request) {
+        Ok(binding) => binding,
+        Err(code) => {
+            return QuietEvaluation {
+                status: None,
+                scan: QuietScan {
+                    scanned_ok: true,
+                    ..Default::default()
+                },
+                code,
+            };
+        }
+    };
+    if !gate.try_enter() {
+        return QuietEvaluation {
+            status: None,
+            scan: QuietScan {
+                scanned_ok: true,
+                ..Default::default()
+            },
+            code: CODE_BUSY,
+        };
+    }
     let installation_id = uuid::Uuid::parse_str(&request.installation_id).unwrap_or_default();
     let machine_id = uuid::Uuid::parse_str(&request.machine_id).unwrap_or_default();
     let operation_id = uuid::Uuid::parse_str(&request.operation_id).unwrap_or_default();
     let process_generation = uuid::Uuid::parse_str(&request.process_generation).unwrap_or_default();
     let lease_generation = uuid::Uuid::parse_str(&request.lease_generation).unwrap_or_default();
     let identity = FenceIdentity::new(installation_id, machine_id, operation_id, request.round);
-    let evaluation = tokio::time::timeout(EVALUATE_TIMEOUT, async {
-        let fence_task = tokio::task::spawn_blocking(move || match action {
-            JobQuietAction::Begin => admission
-                .begin(&identity)
-                .map(|status| (status, CODE_OK))
-                .map_err(error_code),
-            JobQuietAction::Status => {
-                let status = admission.status();
-                let code = if status.state == FenceState::Corrupt {
-                    CODE_CORRUPT
-                } else {
-                    CODE_OK
-                };
-                Ok((status, code))
-            }
-            JobQuietAction::Release => {
-                let current = admission.status();
-                if current.state == FenceState::Open
-                    && current.last_round == identity.round
-                    && current.last_operation_id == Some(identity.operation_id)
-                {
-                    return Ok((current, CODE_OK));
-                }
-                admission
-                    .release(&FenceRelease {
-                        identity,
-                        process_generation,
-                        lease_generation,
-                    })
-                    .map(|status| (status, CODE_OK))
-                    .map_err(error_code)
-            }
-            JobQuietAction::Unspecified => Err(CODE_BAD_REQUEST),
-        });
-        let scan_task = async {
-            match jobs {
-                Some(jobs) => jobs.quiet_scan().await,
-                None => QuietScan {
-                    scanned_ok: true,
-                    ..Default::default()
-                },
-            }
-        };
-        let (fence_result, scan) = tokio::join!(fence_task, scan_task);
-        let fence_result = match fence_result {
-            Ok(result) => result,
-            Err(_) => Err(CODE_IO),
-        };
-        QuietEvaluation {
-            status: fence_result.as_ref().ok().map(|(status, _)| status.clone()),
-            scan,
-            code: match fence_result {
-                Ok((_, code)) => code,
-                Err(code) => code,
+    let (sender, receiver) = oneshot::channel();
+    let guard = GateGuard(gate);
+    let _handle = tokio::task::spawn_blocking(move || {
+        let _guard = guard;
+        let evaluation = evaluate_blocking(
+            action,
+            &request,
+            identity,
+            binding,
+            process_generation,
+            lease_generation,
+            admission,
+            jobs,
+        );
+        let _ = sender.send(evaluation);
+    });
+    match tokio::time::timeout(EVALUATE_TIMEOUT, receiver).await {
+        Ok(Ok(evaluation)) => evaluation,
+        _ => QuietEvaluation {
+            status: None,
+            scan: QuietScan {
+                scanned_ok: true,
+                ..Default::default()
             },
-        }
-    })
-    .await;
-    evaluation.unwrap_or(QuietEvaluation {
-        status: None,
-        scan: QuietScan {
-            scanned_ok: true,
-            ..Default::default()
+            code: CODE_TIMEOUT,
         },
-        code: CODE_TIMEOUT,
-    })
+    }
 }
 
 fn fence_state(state: FenceState) -> JobQuietFenceState {
@@ -262,6 +371,47 @@ pub(super) fn build_reply(
             });
         }
     }
+    let (operation_id, round, restore_generation, admission_generation, scope_digest) =
+        match &status {
+            Some(status) => {
+                let operation_id = status
+                    .identity
+                    .as_ref()
+                    .map(|identity| identity.operation_id)
+                    .or(status.last_operation_id)
+                    .map(|id| id.to_string())
+                    .unwrap_or_else(|| request.operation_id.clone());
+                let round = if status.last_round > 0 {
+                    status.last_round
+                } else {
+                    request.round
+                };
+                if let Some(binding) = &status.binding {
+                    (
+                        operation_id,
+                        round,
+                        binding.restore_generation.to_string(),
+                        binding.admission_generation,
+                        binding.scope_digest.clone(),
+                    )
+                } else {
+                    (
+                        operation_id,
+                        round,
+                        request.restore_generation.clone(),
+                        request.admission_generation,
+                        request.scope_digest.clone(),
+                    )
+                }
+            }
+            None => (
+                request.operation_id.clone(),
+                request.round,
+                request.restore_generation.clone(),
+                request.admission_generation,
+                request.scope_digest.clone(),
+            ),
+        };
     let fence_process_generation = status
         .as_ref()
         .and_then(|status| status.bound_process_generation)
@@ -277,10 +427,10 @@ pub(super) fn build_reply(
         challenge: request.challenge.clone(),
         installation_id: request.installation_id.clone(),
         machine_id: request.machine_id.clone(),
-        restore_generation: request.restore_generation.clone(),
-        operation_id: request.operation_id.clone(),
-        round: request.round,
-        admission_generation: request.admission_generation,
+        restore_generation,
+        operation_id,
+        round,
+        admission_generation,
         connection_id: request.connection_id.clone(),
         process_generation: request.process_generation.clone(),
         lease_generation: request.lease_generation.clone(),
@@ -306,6 +456,7 @@ pub(super) fn build_reply(
         tracked_jobs: scan.tracked_jobs,
         uploading_jobs: scan.uploading_jobs,
         code: code.to_owned(),
+        scope_digest,
     }
 }
 

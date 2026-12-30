@@ -563,28 +563,17 @@ impl JobManager {
         self.tracked.lock().expect("tracked lock").len()
     }
 
-    /// Снимок для доказательства тишины: какие попытки ещё не имеют устойчивого итога,
-    /// записи факта или выгрузки журнала. Обход диска уходит в `spawn_blocking`, чтобы не
-    /// задерживать управляющий цикл и heartbeat.
-    pub async fn quiet_scan(&self) -> QuietScan {
+    /// Строгий снимок для доказательства тишины. Вызывать только из
+    /// `spawn_blocking` после долговечного закрытия допуска: обход диска не должен
+    /// задерживать управляющий цикл, а любая ошибка чтения закрывает готовность.
+    pub(crate) fn quiet_scan_blocking(&self) -> QuietScan {
         let tracked_jobs = u32::try_from(self.tracked_count()).unwrap_or(u32::MAX);
         let uploading_jobs =
             u32::try_from(self.uploading.lock().expect("uploading lock").len()).unwrap_or(u32::MAX);
-        let data_dir = self.rt.data_dir.clone();
-        let scan = tokio::task::spawn_blocking(move || scan_attempts(&data_dir)).await;
-        match scan {
-            Ok(mut scan) => {
-                scan.tracked_jobs = tracked_jobs;
-                scan.uploading_jobs = uploading_jobs;
-                scan
-            }
-            Err(_) => QuietScan {
-                scanned_ok: false,
-                tracked_jobs,
-                uploading_jobs,
-                ..Default::default()
-            },
-        }
+        let mut scan = scan_attempts_strict(&self.rt.data_dir);
+        scan.tracked_jobs = tracked_jobs;
+        scan.uploading_jobs = uploading_jobs;
+        scan
     }
 }
 
@@ -600,23 +589,191 @@ pub struct QuietScan {
     pub uploading_jobs: u32,
 }
 
-fn scan_attempts(data_dir: &Path) -> QuietScan {
+const MAX_QUIET_SCAN_ATTEMPTS: usize = 4096;
+const MAX_QUIET_SCAN_ENTRIES: usize = 8192;
+
+struct StrictScanError;
+
+fn strict_json<T: for<'de> serde::Deserialize<'de>>(
+    path: &Path,
+) -> Result<Option<T>, StrictScanError> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if !meta.file_type().is_file() || meta.file_type().is_symlink() {
+                return Err(StrictScanError);
+            }
+            let bytes = fs::read(path).map_err(|_| StrictScanError)?;
+            serde_json::from_slice(&bytes)
+                .map(Some)
+                .map_err(|_| StrictScanError)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(StrictScanError),
+    }
+}
+
+fn scan_attempts_strict(data_dir: &Path) -> QuietScan {
     let mut scan = QuietScan {
         scanned_ok: true,
         ..Default::default()
     };
-    for (job_id, attempt) in list_attempts(data_dir) {
-        let dir = attempt_dir(data_dir, &job_id, attempt);
-        if read_json::<Finished>(&dir.join(state::RESULT)).is_none() {
-            scan.pending_results = scan.pending_results.saturating_add(1);
-            continue;
+    let root = jobs_root(data_dir);
+    match fs::symlink_metadata(&root) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return scan,
+        Err(_) => {
+            scan.scanned_ok = false;
+            return scan;
         }
-        let emitted = read_json::<Emitted>(&dir.join(state::EMITTED));
-        if !emitted.is_some_and(|emitted| emitted.finished) {
-            scan.pending_fact_writes = scan.pending_fact_writes.saturating_add(1);
+        Ok(meta) => {
+            if !meta.file_type().is_dir() || meta.file_type().is_symlink() {
+                scan.scanned_ok = false;
+                return scan;
+            }
         }
-        if !dir.join(state::UPLOADED).exists() {
-            scan.pending_uploads = scan.pending_uploads.saturating_add(1);
+    }
+    let mut entries_seen = 0usize;
+    let mut attempts_seen = 0usize;
+    let jobs = match fs::read_dir(&root) {
+        Ok(jobs) => jobs,
+        Err(_) => {
+            scan.scanned_ok = false;
+            return scan;
+        }
+    };
+    for job in jobs {
+        entries_seen += 1;
+        if entries_seen > MAX_QUIET_SCAN_ENTRIES {
+            scan.scanned_ok = false;
+            return scan;
+        }
+        let job = match job {
+            Ok(job) => job,
+            Err(_) => {
+                scan.scanned_ok = false;
+                return scan;
+            }
+        };
+        let Some(name) = job.file_name().to_str().map(str::to_owned) else {
+            scan.scanned_ok = false;
+            return scan;
+        };
+        let Some(job_id) = canonical_job_id(&name) else {
+            scan.scanned_ok = false;
+            return scan;
+        };
+        if name != job_id || !job.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            scan.scanned_ok = false;
+            return scan;
+        }
+        let mut job_entries = 0usize;
+        let attempts = match fs::read_dir(job.path()) {
+            Ok(attempts) => attempts,
+            Err(_) => {
+                scan.scanned_ok = false;
+                return scan;
+            }
+        };
+        for attempt in attempts {
+            entries_seen += 1;
+            job_entries += 1;
+            if entries_seen > MAX_QUIET_SCAN_ENTRIES {
+                scan.scanned_ok = false;
+                return scan;
+            }
+            let attempt = match attempt {
+                Ok(attempt) => attempt,
+                Err(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            };
+            let Some(name) = attempt.file_name().to_str().map(str::to_owned) else {
+                scan.scanned_ok = false;
+                return scan;
+            };
+            let kind = match attempt.file_type() {
+                Ok(kind) => kind,
+                Err(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            };
+            if !kind.is_dir() {
+                let allowed_cancel = kind.is_file()
+                    && name
+                        .strip_prefix("cancel.")
+                        .and_then(|raw| raw.parse::<u32>().ok())
+                        .is_some_and(|number| number > 0 && format!("cancel.{number}") == name);
+                if !allowed_cancel {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+                continue;
+            }
+            if name
+                .parse::<u32>()
+                .ok()
+                .is_none_or(|number| number == 0 || number.to_string() != name)
+            {
+                scan.scanned_ok = false;
+                return scan;
+            }
+            attempts_seen += 1;
+            if attempts_seen > MAX_QUIET_SCAN_ATTEMPTS {
+                scan.scanned_ok = false;
+                return scan;
+            }
+            let dir = attempt.path();
+            let spec = match strict_json::<Spec>(&dir.join(state::SPEC)) {
+                Ok(Some(spec)) => spec,
+                _ => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            };
+            if crate::admission::issued_from_spec(&spec).is_none() {
+                scan.scanned_ok = false;
+                return scan;
+            }
+            let finished = match strict_json::<Finished>(&dir.join(state::RESULT)) {
+                Ok(finished) => finished,
+                Err(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            };
+            if finished.is_none() {
+                scan.pending_results = scan.pending_results.saturating_add(1);
+                continue;
+            }
+            match strict_json::<Emitted>(&dir.join(state::EMITTED)) {
+                Ok(Some(emitted)) if emitted.finished => {}
+                Ok(_) => {
+                    scan.pending_fact_writes = scan.pending_fact_writes.saturating_add(1);
+                }
+                Err(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            }
+            match fs::symlink_metadata(dir.join(state::UPLOADED)) {
+                Ok(meta) if meta.file_type().is_file() && !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    scan.pending_uploads = scan.pending_uploads.saturating_add(1);
+                }
+                Err(_) => {
+                    scan.scanned_ok = false;
+                    return scan;
+                }
+            }
+        }
+        if job_entries == 0 {
+            scan.scanned_ok = false;
+            return scan;
         }
     }
     scan

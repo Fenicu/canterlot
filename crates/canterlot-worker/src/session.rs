@@ -1229,6 +1229,8 @@ pub struct Worker {
     lease: Option<crate::lease::server::LeaseServer>,
     /// Долговечный локальный запрет допуска этого воркера.
     admission: crate::admission::AdmissionFence,
+    /// Один сериализованный блокирующий проход `job_quiet_v1` на процесс.
+    quiet_gate: std::sync::Arc<quiet::QuietGate>,
     /// Версия хаба и время последнего принятого рукопожатия для `canterlot-worker status`.
     hub_link: std::sync::Arc<std::sync::Mutex<(Option<String>, Option<String>)>>,
     /// Сокет `canterlot-worker job run`; только у несущей.
@@ -1851,6 +1853,7 @@ impl Worker {
             sweeper: None,
             lease: None,
             admission,
+            quiet_gate: std::sync::Arc::new(quiet::QuietGate::new()),
             hub_link: Default::default(),
             owner_jobs: None,
             #[cfg(feature = "fault-injection")]
@@ -3997,6 +4000,7 @@ impl Worker {
         };
         let quiet_admission = self.admission.clone();
         let quiet_jobs = self.manager.as_ref().unwrap().jobs();
+        let quiet_gate = self.quiet_gate.clone();
         let mut quiet_requests: VecDeque<JobQuietRequest> = VecDeque::new();
         type QuietFuture = Pin<Box<dyn Future<Output = quiet::QuietEvaluation> + Send>>;
         let mut quiet_operation: Option<(JobQuietRequest, QuietFuture)> = None;
@@ -4304,9 +4308,12 @@ impl Worker {
                 let local = quiet_local.clone();
                 let admission = quiet_admission.clone();
                 let jobs = quiet_jobs.clone();
+                let gate = quiet_gate.clone();
                 quiet_operation = Some((
                     request.clone(),
-                    Box::pin(async move { quiet::evaluate(request, local, admission, jobs).await }),
+                    Box::pin(async move {
+                        quiet::evaluate(request, local, admission, jobs, gate).await
+                    }),
                 ));
             }
             if !legacy_go_gate.allows_legacy("opencode") || legacy_go_uncertain.is_some() {
