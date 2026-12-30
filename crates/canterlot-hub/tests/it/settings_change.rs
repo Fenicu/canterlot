@@ -4969,7 +4969,7 @@ async fn decision_retry_after_expiry_no_duplicates_and_changed_intent_conflicts(
         .unwrap();
     let replay = f
         .client
-        .send(Method::POST, &path, Some("decision-a"), Some(body))
+        .send(Method::POST, &path, Some("decision-a"), Some(body.clone()))
         .await;
     assert_eq!(u16::from(replay.status), 200);
     let replay_json: Value = serde_json::from_slice(&replay.body).unwrap();
