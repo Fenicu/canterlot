@@ -1212,6 +1212,7 @@ fn expected_session_rules() -> Vec<(&'static str, Value)> {
                 {"action": "canterlot_plan_archive", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_release_list", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_release_get", "resource": "*", "effect": "allow"},
+                {"action": "canterlot_release_readiness", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_history_search", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_memory_search", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_memory_get", "resource": "*", "effect": "allow"},
@@ -1249,6 +1250,7 @@ fn expected_session_rules() -> Vec<(&'static str, Value)> {
                 {"action": "canterlot_plan_archive", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_release_list", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_release_get", "resource": "*", "effect": "allow"},
+                {"action": "canterlot_release_readiness", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_history_search", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_memory_search", "resource": "*", "effect": "allow"},
                 {"action": "canterlot_memory_get", "resource": "*", "effect": "allow"},
@@ -1307,6 +1309,7 @@ fn permission_modes_shape_the_session_rules() {
             "canterlot_plan_archive",
             "canterlot_release_list",
             "canterlot_release_get",
+            "canterlot_release_readiness",
             "canterlot_history_search",
         ] {
             assert_eq!(effect(tool), read_like, "{mode} {tool}");
@@ -1320,6 +1323,9 @@ fn permission_modes_shape_the_session_rules() {
             "canterlot_spawn_cancel",
             "canterlot_plan_adopt",
             "canterlot_release_create",
+            "canterlot_release_update",
+            "canterlot_release_stage",
+            "canterlot_release_evidence",
         ] {
             assert_eq!(effect(tool), default, "{mode} {tool}");
         }
@@ -7731,6 +7737,10 @@ async fn relay_sees_the_preset_tools_and_the_opencode_budget() {
             "release_create",
             "release_list",
             "release_get",
+            "release_update",
+            "release_stage",
+            "release_evidence",
+            "release_readiness",
             "history_search",
             "memory_search",
             "memory_get",

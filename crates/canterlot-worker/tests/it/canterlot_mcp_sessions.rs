@@ -19,7 +19,7 @@ const PROVIDERS: [(ToolSet, &str); 3] = [
     (ToolSet::LimitsOnly, "opencode"),
 ];
 
-const SESSION_TOOLS: [(&str, &str); 27] = [
+const SESSION_TOOLS: [(&str, &str); 31] = [
     ("sessions_list", "sessions.list"),
     ("session_inspect", "sessions.inspect"),
     ("session_send", "sessions.send"),
@@ -45,6 +45,10 @@ const SESSION_TOOLS: [(&str, &str); 27] = [
     ("release_create", "release.create"),
     ("release_list", "release.list"),
     ("release_get", "release.get"),
+    ("release_update", "release.update"),
+    ("release_stage", "release.stage"),
+    ("release_evidence", "release.evidence"),
+    ("release_readiness", "release.readiness"),
     ("history_search", "history.search"),
     ("secret_request", "secrets.request"),
 ];
@@ -128,6 +132,19 @@ fn session_tools_listed_for_all_three_providers() {
             ("session_wait", vec!["session_id"]),
             ("release_create", vec!["idempotency_key", "version", "goal"]),
             ("release_get", vec!["release_id"]),
+            ("release_readiness", vec!["release_id"]),
+            (
+                "release_update",
+                vec!["idempotency_key", "release_id", "base_revision"],
+            ),
+            (
+                "release_stage",
+                vec!["idempotency_key", "release_id", "base_revision", "stage"],
+            ),
+            (
+                "release_evidence",
+                vec!["idempotency_key", "release_id", "base_revision", "kind"],
+            ),
         ] {
             let tool = tools
                 .iter()
@@ -253,6 +270,7 @@ fn read_tools_are_read_only() {
                         | "plan_list"
                         | "release_list"
                         | "release_get"
+                        | "release_readiness"
                         | "history_search"
                         | "runners_list"
                 )
@@ -689,9 +707,12 @@ fn no_agent_tool_applies_a_setting_itself() {
             "{hub_name}"
         );
     }
-    assert_eq!(mcp::AGENT_TOOLS.len(), 51);
+    assert_eq!(mcp::AGENT_TOOLS.len(), 55);
     assert!(!mcp::MODE_FREE_TOOLS.contains(&"release_create"));
-    for name in ["release_list", "release_get"] {
+    assert!(!mcp::MODE_FREE_TOOLS.contains(&"release_update"));
+    assert!(!mcp::MODE_FREE_TOOLS.contains(&"release_stage"));
+    assert!(!mcp::MODE_FREE_TOOLS.contains(&"release_evidence"));
+    for name in ["release_list", "release_get", "release_readiness"] {
         assert!(mcp::MODE_FREE_TOOLS.contains(&name));
     }
 }
@@ -936,10 +957,14 @@ async fn release_round_trip_through_broker_and_hub() {
     let mut socket = BufReader::new(read);
     let execution_id = uuid::Uuid::now_v7();
     let mut release = Value::Null;
+    let mut updated = Value::Null;
     for (i, name) in [
         "release_create",
-        "release_list",
+        "release_update",
+        "release_readiness",
+        "release_evidence",
         "release_get",
+        "release_list",
         "release_create",
     ]
     .into_iter()
@@ -948,7 +973,27 @@ async fn release_round_trip_through_broker_and_hub() {
         let args = match name {
             "release_list" => json!({}),
             "release_get" => json!({"release_id":release["id"]}),
-            _ => json!({"version":"2.4", "goal":"Импорт", "idempotency_key":"attempt"}),
+            "release_update" => json!({
+                "idempotency_key":"edit",
+                "release_id":release["id"],
+                "base_revision":1,
+                "goal":"Импорт с проверкой"
+            }),
+            "release_readiness" => json!({"release_id":release["id"]}),
+            "release_evidence" => json!({
+                "idempotency_key":"evidence",
+                "release_id":release["id"],
+                "base_revision":2,
+                "kind":"readiness",
+                "member_position":0,
+                "note":"Проверено вручную"
+            }),
+            _ => json!({
+                "version":"2.4",
+                "goal":"Импорт",
+                "idempotency_key":"attempt",
+                "tasks":[{"title":"Импорт","acceptance":"Есть пример"}]
+            }),
         };
         let request = json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":{"name":name,"arguments":args}});
         sink.write_all(format!("{request}\n").as_bytes())
@@ -990,9 +1035,26 @@ async fn release_round_trip_through_broker_and_hub() {
         match i {
             0 => {
                 assert!(value["id"].is_string());
+                assert_eq!(value["revision"], 1);
                 release = value;
             }
-            1 => assert_eq!(value["releases"][0]["id"], release["id"]),
+            1 => {
+                assert_eq!(value["revision"], 2);
+                assert_eq!(value["goal"], "Импорт с проверкой");
+                updated = value;
+            }
+            2 => {
+                assert_eq!(value["ready"], false);
+                assert_eq!(value["reasons"][0]["code"], "manual_evidence_missing");
+            }
+            3 => {
+                assert_eq!(value["evidence"]["source"], "manual");
+                assert_eq!(value["evidence"]["verified"], false);
+                assert_eq!(value["status"], "recorded");
+                updated = value["release"].clone();
+            }
+            4 => assert_eq!(value, updated),
+            5 => assert_eq!(value["releases"][0]["id"], release["id"]),
             _ => assert_eq!(value, release),
         }
     }

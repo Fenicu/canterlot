@@ -172,7 +172,7 @@ pub enum ToolKind {
 }
 
 /// Агентские инструменты: имя MCP → имя инструмента хаба.
-pub const AGENT_TOOLS: [(&str, &str); 51] = [
+pub const AGENT_TOOLS: [(&str, &str); 55] = [
     ("canterlot_presets_list", "presets.list"),
     ("canterlot_preset_save", "presets.save"),
     ("canterlot_preset_apply", "presets.apply"),
@@ -201,6 +201,10 @@ pub const AGENT_TOOLS: [(&str, &str); 51] = [
     ("release_create", "release.create"),
     ("release_list", "release.list"),
     ("release_get", "release.get"),
+    ("release_update", "release.update"),
+    ("release_stage", "release.stage"),
+    ("release_evidence", "release.evidence"),
+    ("release_readiness", "release.readiness"),
     ("history_search", "history.search"),
     ("memory_search", "memory.search"),
     ("memory_get", "memory.get"),
@@ -245,8 +249,8 @@ pub const JOB_TOOLS: [&str; 5] = [
 /// действует на другую сессию или тратит деньги и лимиты (`session_spawn`, `session_send`,
 /// `session_interrupt`, `session_stop`, `session_accept`, `spawn_cancel`, `nudge_set`,
 /// `nudge_clear`, `share_file`, `canterlot_preset_save`, `canterlot_preset_apply`,
-/// `plan_adopt`, `release_create`), решает режим. Имена без префикса сервера: адаптер добавляет свой.
-pub const MODE_FREE_TOOLS: [&str; 29] = [
+/// `plan_adopt`, `release_create`, `release_update`, `release_stage`, `release_evidence`), решает режим. Имена без префикса сервера: адаптер добавляет свой.
+pub const MODE_FREE_TOOLS: [&str; 30] = [
     "canterlot_limits",
     "canterlot_presets_list",
     "sessions_list",
@@ -264,6 +268,7 @@ pub const MODE_FREE_TOOLS: [&str; 29] = [
     "plan_archive",
     "release_list",
     "release_get",
+    "release_readiness",
     "history_search",
     "memory_search",
     "memory_get",
@@ -307,6 +312,10 @@ fn is_session_tool(mcp_name: &str) -> bool {
             | "release_create"
             | "release_list"
             | "release_get"
+            | "release_update"
+            | "release_stage"
+            | "release_evidence"
+            | "release_readiness"
             | "history_search"
             | "memory_search"
             | "memory_get"
@@ -436,7 +445,19 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
             "Show your private drafts and those of the project confirmed by the owner for this session. The top-level project_id is null without a binding. Pass project_id to omit private drafts. Use next_before as before for the next page. Do not poll."
         }
         "release_get" => {
-            "Read a draft and its original promises by release UUID from release_list. Board edits and transfers do not change this snapshot. Do not treat it as publication evidence."
+            "Read a release detail by UUID from release_list: promise, state, revision, publication and immutable history. Board edits and transfers do not change the snapshot. Do not treat it as publication evidence."
+        }
+        "release_update" => {
+            "Change a draft's goal, version or scope, or propose an exact old/new promise change after freeze. After freeze the owner decides on that exact diff and revision; do not claim it changed before the outcome message. Retry with the same key and arguments. Do not reuse the key for a different request."
+        }
+        "release_stage" => {
+            "Move a release through agreed, in_progress, ready, published, closed or cancelled. Freezing a draft and publishing follow owner and evidence rules; readiness does not grant deploy rights. The owner decides a frozen change in the app. Retry with the same key and arguments. Do not deploy or reuse a key for a different intent."
+        }
+        "release_evidence" => {
+            "Record manual evidence for one promise revision: a readiness note for a manual member or a manual publication note with build_id. Manual evidence is always unverified; never claim verified publication. Retry with the same key and arguments. Do not carry evidence to another revision or reuse a key for a different intent."
+        }
+        "release_readiness" => {
+            "Read the live readiness summary of a release: member status, reasons and counts from current task state and manual evidence. It recalculates when tasks change and never grants deploy rights. Do not treat a staged state or manual note as verified publication."
         }
         "memory_search" => {
             "Search the shared memory of this domain (work or personal; never the other one): lessons, owner preferences, decisions, environment facts and incidents written by agents and the owner. Search at the start of a task and before decisions. Returns short rows {id, kind, level, project_label, subject, excerpt, updated_at, expired}; an empty query lists the newest entries. When no entry has all the words, results matching only some words are returned and `match` is `any_word`. Entries of this session's own project and domain-wide entries come first; `include_other_projects` widens the search to other projects of the same domain. Read the whole entry with memory_get. Read-only; do not call it in a loop with the same query."
@@ -892,8 +913,67 @@ fn session_input_schema(mcp_name: &str) -> Value {
         }),
         "release_get" => json!({
             "type": "object",
+            "properties": {
+                "release_id":{"type":"string"},
+                "history_limit":{"type":"integer","minimum":1,"maximum":50,"description":"How many latest history entries to return (default 20)."}
+            },
+            "required": ["release_id"],
+            "additionalProperties": false,
+        }),
+        "release_readiness" => json!({
+            "type": "object",
             "properties": {"release_id":{"type":"string"}},
             "required": ["release_id"],
+            "additionalProperties": false,
+        }),
+        "release_update" => json!({
+            "type": "object",
+            "properties": {
+                "idempotency_key": {"type":"string","minLength":1,"maxLength":256,"description":"Stable key within this session (at most 256 bytes)."},
+                "release_id": {"type":"string","description":"Release UUID from release_list."},
+                "base_revision": {"type":"integer","minimum":1,"description":"Current revision from release_get."},
+                "version": {"type":"string","minLength":1,"maxLength":200},
+                "goal": {"type":"string","minLength":1,"maxLength":4096},
+                "tasks": {"type":"array","maxItems":100,"items":{
+                    "type":"object",
+                    "properties": {
+                        "title":{"type":"string","minLength":1,"maxLength":200},
+                        "acceptance":{"type":"string","minLength":1,"maxLength":2048},
+                        "task_id":{"type":"string","description":"Stable board task UUID; omit for a manual promise."},
+                        "revision":{"type":"integer","minimum":1,"description":"Required with task_id; omit otherwise."}
+                    },
+                    "required":["title"],"additionalProperties":false
+                }},
+                "reason": {"type":"string","maxLength":512,"description":"Why the promise changes; shown to the owner."}
+            },
+            "required": ["idempotency_key", "release_id", "base_revision"],
+            "additionalProperties": false,
+        }),
+        "release_stage" => json!({
+            "type": "object",
+            "properties": {
+                "idempotency_key": {"type":"string","minLength":1,"maxLength":256},
+                "release_id": {"type":"string"},
+                "base_revision": {"type":"integer","minimum":1},
+                "stage": {"type":"string","enum":["agreed","in_progress","ready","published","closed","cancelled"]},
+                "build_id": {"type":"string","minLength":1,"maxLength":200,"description":"Exact build identity required to publish."},
+                "reason": {"type":"string","maxLength":512}
+            },
+            "required": ["idempotency_key", "release_id", "base_revision", "stage"],
+            "additionalProperties": false,
+        }),
+        "release_evidence" => json!({
+            "type": "object",
+            "properties": {
+                "idempotency_key": {"type":"string","minLength":1,"maxLength":256},
+                "release_id": {"type":"string"},
+                "base_revision": {"type":"integer","minimum":1},
+                "kind": {"type":"string","enum":["readiness","publication"]},
+                "member_position": {"type":"integer","minimum":0,"description":"Manual member position for readiness evidence."},
+                "build_id": {"type":"string","minLength":1,"maxLength":200,"description":"Build identity for manual publication evidence."},
+                "note": {"type":"string","minLength":1,"maxLength":1024}
+            },
+            "required": ["idempotency_key", "release_id", "base_revision", "kind"],
             "additionalProperties": false,
         }),
         "plan_adopt" => json!({
@@ -1441,6 +1521,7 @@ fn tools_list(tool_set: ToolSet, provider: &str) -> Value {
                     | "plan_list"
                     | "release_list"
                     | "release_get"
+                    | "release_readiness"
                     | "history_search"
                     | "memory_search"
                     | "memory_get"
@@ -2614,6 +2695,10 @@ mod side_tests {
             "release_create",
             "release_list",
             "release_get",
+            "release_update",
+            "release_stage",
+            "release_evidence",
+            "release_readiness",
         ] {
             let error = handle_rpc_with_provider(
                 &json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call",
