@@ -8,6 +8,27 @@ pub use authority::{Binding, bind, revoke};
 pub(crate) use authority::{check_adoption, project_for};
 pub(crate) use create::create;
 
+/// Граница доверенного приёма факта публикации: вызывается только кодом хаба,
+/// не MCP и не HTTP. Агент не может назвать свидетельство проверенным.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicationIdentity {
+    pub project_id: Option<Uuid>,
+    pub release_id: Uuid,
+    pub revision: i64,
+    pub build_id: String,
+}
+
+/// Временная заглушка RED-контроля; реализация принимает факт под замками.
+pub async fn ingest_trusted_publication(
+    _pool: &sqlx::PgPool,
+    _owner: Uuid,
+    _domain: &str,
+    _identity: &PublicationIdentity,
+    _correlation: Uuid,
+) -> Result<Value, ToolError> {
+    Err(ToolError::new(ToolErrorCode::Internal))
+}
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
