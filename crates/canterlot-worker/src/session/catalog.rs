@@ -2973,7 +2973,7 @@ executable = "/opt/codex"
         let catalogs = Catalogs::new();
         let available: Vec<ModelEntry> = (0..1200)
             .map(|index| ModelEntry {
-                id: format!("hidden-{index:04}-{}", "x".repeat(900)),
+                id: format!("excluded/{index:04}-{}", "x".repeat(880)),
                 title: String::new(),
                 efforts: Vec::new(),
                 images: None,
@@ -3004,13 +3004,37 @@ executable = "/opt/codex"
         assert_eq!(reply.error, "");
         assert!(reply.models.is_empty());
         assert_eq!(reply.providers.len(), 1);
+        assert_eq!(reply.providers[0].id, "excluded");
+        assert_eq!(reply.providers[0].models, 1200);
+        assert_eq!(reply.providers[0].free, 600);
         assert!(
             reply.agent_catalog.is_none(),
             "oversized evidence must be left unknown instead of truncating the catalog"
         );
+
+        let message = ControlUp {
+            msg: Some(control_up::Msg::OpencodeCatalog(reply.clone())),
+        };
         assert!(
-            2 + proto_varint_len(prost::Message::encoded_len(&reply) + 1024)
-                <= canterlot_proto::limits::MAX_MESSAGE_BYTES
+            prost::Message::encoded_len(&message) <= MAX_MESSAGE_BYTES,
+            "the reply without evidence must still fit one ControlUp frame"
+        );
+        let mut full = reply;
+        full.agent_catalog = Some(canterlot_proto::worker::v1::OpenCodeAgentCatalog {
+            models: available
+                .iter()
+                .map(|entry| canterlot_proto::worker::v1::OpenCodeCatalogModel {
+                    id: entry.id.clone(),
+                    free: entry.free,
+                })
+                .collect(),
+        });
+        let message = ControlUp {
+            msg: Some(control_up::Msg::OpencodeCatalog(full)),
+        };
+        assert!(
+            prost::Message::encoded_len(&message) > MAX_MESSAGE_BYTES,
+            "full evidence should not fit the ControlUp frame"
         );
     }
 

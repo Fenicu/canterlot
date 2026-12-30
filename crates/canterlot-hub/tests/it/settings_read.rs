@@ -305,6 +305,15 @@ fn page_is_bounded(answer: &Value) {
     assert!(bytes <= PAGE_BYTES, "response is {bytes} bytes");
 }
 
+fn snippet_ids(answer: &Value) -> Vec<String> {
+    answer["snippets"]
+        .as_array()
+        .expect("snippets")
+        .iter()
+        .map(|row| row["id"].as_str().expect("snippet id").to_owned())
+        .collect()
+}
+
 fn refresh_error(error: &session_tools::ToolError) -> bool {
     error.code == ToolErrorCode::InvalidArguments && error.message.contains("refresh_selection")
 }
@@ -428,6 +437,12 @@ async fn reads_report_source_saved_effective_and_unknown_without_mutation() {
     assert_eq!(defaults["value"], defaults["effective"]);
     assert!(defaults["saved"].is_null());
     assert!(defaults["value"].is_object());
+    assert!(defaults["value"]["warn_remaining_pct"].is_number());
+    assert!(defaults["value"]["danger_remaining_pct"].is_number());
+    assert!(
+        defaults["value"].get("reserve_remaining_pct").is_none(),
+        "limit_thresholds must expose only warn and danger: {defaults}"
+    );
     assert_eq!(defaults["provenance"]["defaulted"], true);
     assert_eq!(
         defaults["provenance"]["default_name"],
@@ -439,12 +454,28 @@ async fn reads_report_source_saved_effective_and_unknown_without_mutation() {
             .is_some_and(|t| !t.is_empty())
     );
 
+    let reserve_defaults = f.read(f.root, json!({"setting": "owner_reserve"})).await;
+    assert_eq!(reserve_defaults["source"], "default");
+    assert_eq!(reserve_defaults["value"], reserve_defaults["effective"]);
+    assert!(reserve_defaults["saved"].is_null());
+    assert!(reserve_defaults["value"]["reserve_remaining_pct"].is_number());
+    assert!(
+        reserve_defaults["value"]
+            .get("warn_remaining_pct")
+            .is_none()
+    );
+    assert_eq!(reserve_defaults["provenance"]["defaulted"], true);
+    assert_eq!(
+        reserve_defaults["provenance"]["default_name"],
+        "hub_weekly_reserve_default"
+    );
+
     let limits = json!({
         "warn_remaining_pct": defaults["value"]["warn_remaining_pct"],
         "danger_remaining_pct": defaults["value"]["danger_remaining_pct"],
-        "reserve_remaining_pct": defaults["value"]["reserve_remaining_pct"],
+        "reserve_remaining_pct": reserve_defaults["value"]["reserve_remaining_pct"],
     });
-    sqlx::query(
+    let inserted = sqlx::query(
         "insert into limit_settings(owner_id,warn_remaining_pct,danger_remaining_pct,reserve_remaining_pct)
          values($1,$2,$3,$4)",
     )
@@ -455,15 +486,25 @@ async fn reads_report_source_saved_effective_and_unknown_without_mutation() {
     .execute(&f.pool)
     .await
     .unwrap();
+    assert_eq!(inserted.rows_affected(), 1);
+
     let stored = f.read(f.root, json!({"setting": "limit_thresholds"})).await;
     assert_eq!(stored["source"], "stored");
     assert_eq!(stored["saved"], stored["effective"]);
     assert_eq!(stored["saved"], stored["value"]);
+    assert!(stored["value"].get("reserve_remaining_pct").is_none());
     assert_eq!(stored["provenance"]["defaulted"], false);
     assert_eq!(
         stored["value"], defaults["value"],
         "explicit equal value must stay distinguishable"
     );
+    let stored_reserve = f.read(f.root, json!({"setting": "owner_reserve"})).await;
+    assert_eq!(stored_reserve["source"], "stored");
+    assert_eq!(stored_reserve["saved"], stored_reserve["effective"]);
+    assert_eq!(stored_reserve["saved"], stored_reserve["value"]);
+    assert_eq!(stored_reserve["value"], reserve_defaults["value"]);
+    assert_eq!(stored_reserve["provenance"]["defaulted"], false);
+    assert!(stored_reserve["value"].get("warn_remaining_pct").is_none());
 
     let suggestions = f
         .read(f.root, json!({"setting": "prompt_suggestions"}))
@@ -524,7 +565,8 @@ async fn snippet_list_filters_before_page_and_keeps_old_shape() {
     let visible = ids(45);
     f.seed_snippets(&visible, "global", "", "Тетрадь", "Лист")
         .await;
-    f.seed_snippets(&ids(1), "global", "", "Секрет", MARKER)
+    let secret = ids(1);
+    f.seed_snippets(&secret, "global", "", "Секрет", MARKER)
         .await;
     let own = ids(1);
     f.seed_snippets(&own, "project", "/tmp/project", "Проект", "Свой")
@@ -532,35 +574,37 @@ async fn snippet_list_filters_before_page_and_keeps_old_shape() {
     let other = ids(1);
     f.seed_snippets(&other, "project", "/tmp/other", "Чужой", "Чужой лист")
         .await;
+    let expected: Vec<String> = visible
+        .iter()
+        .chain(own.iter())
+        .map(|id| id.to_string())
+        .collect();
+    assert_eq!(expected.len(), 46);
 
     for reader in f.readers() {
         let first = f.read(reader, json!({"setting": "snippet"})).await;
         page_is_bounded(&first);
         assert_eq!(first["value"], Value::Null);
         assert_eq!(first["revision"], 0);
-        let page = first["snippets"].as_array().expect("snippets");
-        assert_eq!(page.len(), 20);
+        let first_ids = snippet_ids(&first);
+        assert_eq!(first_ids.as_slice(), &expected[..20]);
+        assert_eq!(first["snippets"].as_array().unwrap().len(), 20);
         assert_eq!(first["page"]["total"], 46);
         assert_eq!(first["page"]["count"], 20);
+        assert_eq!(first["page"]["has_more"], true);
         assert!(!first.to_string().contains(MARKER));
+        assert!(!first.to_string().contains("Секрет"));
+        assert!(!first.to_string().contains("Чужой"));
         let token = first["next_cursor"].as_str().expect("cursor");
         assert_eq!(first["page"]["next_cursor"], token);
-        let first_ids: Vec<&str> = page.iter().map(|row| row["id"].as_str().unwrap()).collect();
-        assert!(first_ids.contains(&own[0].to_string().as_str()));
+        assert!(!first_ids.contains(&own[0].to_string()));
+
         let repeat = f
             .read(reader, json!({"setting": "snippet", "limit": 20}))
             .await;
-        let repeat_ids: Vec<&str> = repeat["snippets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|row| row["id"].as_str().unwrap())
-            .collect();
-        assert_eq!(first_ids, repeat_ids, "order must be stable");
-        let mut collected: BTreeSet<Uuid> = first_ids
-            .iter()
-            .map(|id| Uuid::parse_str(id).unwrap())
-            .collect();
+        assert_eq!(snippet_ids(&repeat), first_ids, "order must be stable");
+
+        let mut collected: Vec<String> = first_ids.clone();
         let mut cursor = Value::String(token.to_owned());
         let mut pages = 1;
         loop {
@@ -569,35 +613,56 @@ async fn snippet_list_filters_before_page_and_keeps_old_shape() {
                 .await;
             page_is_bounded(&next);
             pages += 1;
-            for row in next["snippets"].as_array().unwrap() {
-                let id = Uuid::parse_str(row["id"].as_str().unwrap()).unwrap();
-                assert!(collected.insert(id), "duplicate snippet {id}");
-                assert_ne!(id, other[0]);
+            let page_ids = snippet_ids(&next);
+            let start = collected.len();
+            assert_eq!(
+                page_ids.as_slice(),
+                &expected[start..start + page_ids.len()],
+                "page {pages} order"
+            );
+            for id in &page_ids {
+                let parsed = Uuid::parse_str(id).unwrap();
+                assert_ne!(parsed, secret[0]);
+                assert_ne!(parsed, other[0]);
             }
+            collected.extend(page_ids);
+            assert_eq!(next["page"]["total"], 46);
             cursor = next["next_cursor"].clone();
             if cursor.is_null() {
                 assert_eq!(next["page"]["has_more"], false);
-                assert_eq!(next["snippets"].as_array().unwrap().len(), 6);
                 break;
             }
+            assert_eq!(next["page"]["has_more"], true);
+            assert_eq!(next["page"]["next_cursor"], cursor);
         }
         assert_eq!(pages, 3);
-        assert_eq!(collected.len(), 46);
-        assert!(collected.contains(&own[0]));
+        assert_eq!(collected, expected);
+        assert_eq!(collected.last(), Some(&own[0].to_string()));
+        assert!(!collected.contains(&secret[0].to_string()));
+        assert!(!collected.contains(&other[0].to_string()));
+
         let too_large = f
             .read(reader, json!({"setting": "snippet", "limit": 50}))
             .await;
-        assert_eq!(too_large["snippets"].as_array().unwrap().len(), 46);
+        page_is_bounded(&too_large);
+        assert_eq!(snippet_ids(&too_large), expected);
+        assert_eq!(too_large["page"]["count"], 46);
+        assert_eq!(too_large["page"]["total"], 46);
+        assert_eq!(too_large["page"]["has_more"], false);
+        assert!(too_large["next_cursor"].is_null());
+        assert!(!too_large.to_string().contains("Секрет"));
+        assert!(!too_large.to_string().contains("Чужой"));
 
-        for hidden in [other[0]] {
-            let missing = f
-                .call_as(
-                    reader,
-                    "settings.read",
-                    json!({"setting": "snippet", "snippet_id": Uuid::now_v7()}),
-                )
-                .await
-                .unwrap_err();
+        let missing = f
+            .call_as(
+                reader,
+                "settings.read",
+                json!({"setting": "snippet", "snippet_id": Uuid::now_v7()}),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(missing.code, ToolErrorCode::InvalidArguments);
+        for hidden in [secret[0], other[0]] {
             let refused = f
                 .call_as(
                     reader,
@@ -616,29 +681,53 @@ async fn snippet_list_filters_before_page_and_keeps_old_shape() {
         assert_eq!(detail["value"]["body"], "Свой 1");
     }
 
-    // Скрытое изменение не ломает курсор, видимое — обязано.
+    // Скрытая правка и скрытая заготовка не меняют видимый курсор; видимая правка отзывает его.
     let first = f.read(f.root, json!({"setting": "snippet"})).await;
     let cursor = first["next_cursor"].as_str().unwrap().to_owned();
-    sqlx::query("update message_snippets set body=$2 where owner_id=$1 and title='Секрет'")
-        .bind(f.owner)
-        .bind(MARKER_2)
-        .execute(&f.pool)
-        .await
-        .unwrap();
+    assert_eq!(snippet_ids(&first).as_slice(), &expected[..20]);
+    let updated = sqlx::query(
+        "update message_snippets set body=$2, revision=revision+1
+          where owner_id=$1 and id=$3",
+    )
+    .bind(f.owner)
+    .bind(MARKER_2)
+    .bind(secret[0])
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
+    let (secret_title, secret_body, secret_revision): (String, String, i64) = sqlx::query_as(
+        "select title, body, revision from message_snippets where id=$1 and owner_id=$2",
+    )
+    .bind(secret[0])
+    .bind(f.owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(secret_title, "Секрет 1");
+    assert_eq!(secret_body, MARKER_2);
+    assert_eq!(secret_revision, 2);
     f.seed_snippets(&ids(1), "project", "/tmp/other", "Ещё чужой", "Чужой")
         .await;
+
     let resume = f
         .read(
             f.root,
             json!({"setting": "snippet", "cursor": cursor.clone()}),
         )
         .await;
-    assert_eq!(resume["snippets"].as_array().unwrap().len(), 20);
+    page_is_bounded(&resume);
+    assert_eq!(snippet_ids(&resume).as_slice(), &expected[20..40]);
+    assert_eq!(resume["page"]["total"], 46);
+    assert_eq!(resume["page"]["has_more"], true);
+    assert!(!resume.to_string().contains(MARKER_2));
+    assert!(!resume.to_string().contains("Секрет"));
+    assert!(!resume.to_string().contains("Чужой"));
     let mismatch = f
         .call_as(
             f.root,
             "settings.read",
-            json!({"setting": "snippet", "cursor": cursor, "limit": 5}),
+            json!({"setting": "snippet", "cursor": cursor.clone(), "limit": 5}),
         )
         .await
         .unwrap_err();
@@ -825,13 +914,13 @@ async fn long_snippet_body_is_losslessly_paged_and_bound_to_revision() {
         .read(f.root, json!({"setting": "snippet", "snippet_id": id}))
         .await;
     page_is_bounded(&first);
-    assert_eq!(first["value"]["title"], "Длинная");
+    assert_eq!(first["value"]["title"], "Длинная 1");
     assert!(first["value"].get("body").is_none());
     assert_eq!(first["value_complete"], false);
     assert_eq!(first["text_read"]["complete"], false);
     assert_eq!(first["text_read"]["offset"], 0);
     assert!(first["text_read"]["content"].as_str().unwrap().len() < body.len());
-    assert!(first["text_read"]["sha256"].as_str().unwrap().len() == 64);
+    assert_eq!(first["text_read"]["sha256"].as_str().unwrap().len(), 64);
     assert!(!first.to_string().contains("Последний лист"));
     let revision = first["revision"].as_i64().unwrap();
     let mut cursor = first["next_cursor"].as_str().unwrap().to_owned();
