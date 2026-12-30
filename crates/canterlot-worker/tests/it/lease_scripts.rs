@@ -8,6 +8,8 @@ use std::{
     process::{Command, Stdio},
 };
 
+use canterlot_worker::admission::{AdmissionFence, FENCE_ENV, FenceIdentity};
+
 fn repo() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -462,4 +464,77 @@ fn lease_wrapper_elsewhere_and_decoys_are_not_worker_activity() {
     let (code, output) = worker_activity(root.path());
     assert_eq!(code, Some(1), "unexpected activity: {output}");
     assert!(output.is_empty(), "{output}");
+}
+
+/// Управляемый запрет закрывает и обычную обёртку, и запасные пути без бинарника или
+/// со старым бинарником; повреждённый файл тоже отказ, а не тихий запуск без аренды.
+#[test]
+fn managed_fence_blocks_wrapper_and_binary_fallbacks() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let installation = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000301").unwrap();
+    let participant = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000302").unwrap();
+    let fence = AdmissionFence::managed(&data, installation, participant);
+    fence.initialize().unwrap();
+    let old = fake_worker(dir.path(), false);
+    let marker = dir.path().join("ran");
+    let lib = repo().join("scripts/lease.sh");
+    let make = |bin: Option<&Path>| {
+        let mut command = Command::new("bash");
+        command
+            .arg("-c")
+            .arg(format!(
+                "set -e; source {lib:?}; lease_self_wrap build label true; touch '{}'",
+                marker.display()
+            ))
+            .env_remove("CANTERLOT_LEASE_HELD")
+            .env_remove("CANTERLOT_NO_LEASE")
+            .env_remove("CANTERLOT_LEASE_DRY")
+            .env_remove("CANTERLOT_WORKER_BIN")
+            .env(FENCE_ENV, fence.path())
+            .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+            .env("HOME", empty_home())
+            .stdin(Stdio::null());
+        if let Some(bin) = bin {
+            command.env("CANTERLOT_WORKER_BIN", bin);
+        }
+        command
+    };
+
+    // Неактивный управляемый файл сохраняет прежний путь без воркера: обёртка вернулась,
+    // и скрипт продолжил работу после неё.
+    let open = make(None).output().unwrap();
+    assert!(
+        open.status.success(),
+        "{}",
+        String::from_utf8_lossy(&open.stderr)
+    );
+    assert!(marker.exists(), "inactive fence blocked fallback");
+    std::fs::remove_file(&marker).unwrap();
+
+    let identity = FenceIdentity::new(
+        installation,
+        participant,
+        uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000303").unwrap(),
+        1,
+    );
+    fence.begin(&identity).unwrap();
+    for bin in [
+        Some(Path::new(env!("CARGO_BIN_EXE_canterlot-worker"))),
+        Some(old.as_path()),
+        None,
+    ] {
+        let out = make(bin).output().unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(75), "{bin:?}: {stderr}");
+        assert!(!marker.exists(), "{bin:?}: command ran under fence");
+        assert!(stderr.contains("admission"), "{bin:?}: {stderr}");
+    }
+    std::fs::write(fence.path(), b"{broken").unwrap();
+    let out = make(None).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(75), "{stderr}");
+    assert!(!marker.exists());
+    assert!(stderr.contains("admission"), "{stderr}");
 }

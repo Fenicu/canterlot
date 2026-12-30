@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use canterlot_worker::admission::{AdmissionFence, FENCE_ENV, FenceIdentity};
 use canterlot_worker::containment::LEASE_SOCKET_ENV;
 use canterlot_worker::lease::{
     self, Snapshot,
@@ -902,4 +903,50 @@ async fn holder_exits_promptly_while_worker_is_down() {
         "{:?}",
         started.elapsed()
     );
+}
+
+/// Обычная обёртка без сокета не уходит в запасной запуск вне аренды, если включён
+/// управляемый запрет; повреждённый запрет тоже закрывает запуск.
+#[test]
+fn ordinary_lease_run_refuses_active_or_corrupt_fence_instead_of_running_unleased() {
+    for corrupt in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path().join("data");
+        std::fs::create_dir(&data).unwrap();
+        let installation = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000401").unwrap();
+        let participant = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000402").unwrap();
+        let fence = AdmissionFence::managed(&data, installation, participant);
+        fence.initialize().unwrap();
+        if corrupt {
+            std::fs::write(fence.path(), b"{broken").unwrap();
+        } else {
+            fence
+                .begin(&FenceIdentity::new(
+                    installation,
+                    participant,
+                    uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000403").unwrap(),
+                    1,
+                ))
+                .unwrap();
+        }
+        let marker = dir.path().join("ran");
+        let script = format!("touch '{}'", marker.display());
+        let mut command = Command::new(WORKER);
+        command
+            .args(["lease", "run", "--kind", "build", "--", "sh", "-c"])
+            .arg(script)
+            .env(LEASE_SOCKET_ENV, dir.path().join("missing.sock"))
+            .env(FENCE_ENV, fence.path())
+            .env_remove(lease::HELD_ENV)
+            .stdin(Stdio::null())
+            .stderr(Stdio::piped());
+        let (status, stdout, stderr) = output(command);
+        assert_eq!(status.code(), Some(75), "{stderr}");
+        assert!(stdout.is_empty(), "{stdout}");
+        assert!(
+            !marker.exists(),
+            "the command ran under fence (corrupt={corrupt})"
+        );
+        assert!(stderr.contains("admission"), "{stderr}");
+    }
 }
