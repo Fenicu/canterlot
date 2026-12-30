@@ -25,7 +25,7 @@ use sqlx::{PgConnection, PgPool};
 use uuid::Uuid;
 
 use super::{
-    Job, Outcome, State, dispatch_machine_in_tx, emit_changed, finish_in_tx, load,
+    Job, Outcome, State, dispatch_machine_in_tx, emit_changed, finish_in_tx, load, lock_admission,
     lock_dispatch_admissions, lock_machine, lock_row, notify_outbox, place::repo_key,
 };
 use crate::session::{Availability, Registry};
@@ -669,8 +669,8 @@ pub async fn collect_timeout_sweep(
     timeout: Duration,
     now: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
-    let rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
-        "select id, machine_id from jobs
+    let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
+        "select id, machine_id, conversation_id from jobs
          where state='collecting' and collecting_at + make_interval(secs => $1) < $2
          order by collecting_at, id",
     )
@@ -679,11 +679,14 @@ pub async fn collect_timeout_sweep(
     .fetch_all(pool)
     .await?;
     let mut done = 0;
-    for (id, machine) in rows {
+    for (id, machine, conversation_id) in rows {
         let ended = crate::db::in_tx(pool, move |conn| {
             Box::pin(async move {
                 if let Some(machine) = machine {
                     lock_machine(conn, machine).await?;
+                }
+                if let Some(conversation_id) = conversation_id {
+                    lock_admission(conn, &[conversation_id]).await?;
                 }
                 let Some(job) = lock_row(conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);
@@ -719,8 +722,8 @@ pub async fn stage_timeout_sweep(
     timeout: Duration,
     now: DateTime<Utc>,
 ) -> Result<usize, sqlx::Error> {
-    let rows: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "select id, machine_id from jobs
+    let rows: Vec<(Uuid, Uuid, Option<Uuid>)> = sqlx::query_as(
+        "select id, machine_id, conversation_id from jobs
          where state='staging'
            and coalesce(last_fact_at, created_at) + make_interval(secs => $1) < $2
          order by created_at, id",
@@ -730,11 +733,12 @@ pub async fn stage_timeout_sweep(
     .fetch_all(pool)
     .await?;
     let mut done = 0;
-    for (id, machine) in rows {
+    for (id, machine, conversation_id) in rows {
         let ended = crate::db::in_tx(pool, move |conn| {
             Box::pin(async move {
                 lock_machine(conn, machine).await?;
-                lock_dispatch_admissions(conn, machine, &[]).await?;
+                let extra: Vec<Uuid> = conversation_id.into_iter().collect();
+                lock_dispatch_admissions(conn, machine, &extra).await?;
                 let Some(job) = lock_row(conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);
                 };

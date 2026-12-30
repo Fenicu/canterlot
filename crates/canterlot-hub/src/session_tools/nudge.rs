@@ -368,6 +368,24 @@ fn last_answer_sql() -> String {
     )
 }
 
+fn default_markers() -> Vec<String> {
+    vec!["STATUS: DONE".to_owned(), "STATUS: BLOCKED".to_owned()]
+}
+
+/// Явный финал или вопрос в последнем ответе: такой простой не промежуточный.
+async fn answer_signals_in_tx(
+    conn: &mut PgConnection,
+    target_id: Uuid,
+    markers: &[String],
+) -> Result<(bool, bool), sqlx::Error> {
+    let answer: Option<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(last_answer_sql()))
+        .bind(target_id)
+        .fetch_optional(&mut *conn)
+        .await?;
+    let answer = answer.unwrap_or_default();
+    Ok((!marker_seen(&answer, markers), asks_in_text(&answer)))
+}
+
 /// Собирает факты последнего законченного хода: ответ, git, инструменты, метрики.
 async fn facts_in_tx(
     conn: &mut PgConnection,
@@ -738,12 +756,94 @@ pub async fn gate_in_tx(
     now: DateTime<Utc>,
     enabled: bool,
 ) -> Result<bool, sqlx::Error> {
-    let Some(mut rule) = rule_in_tx(conn, target_id).await? else {
+    let mut loaded = rule_in_tx(conn, target_id).await?;
+    let markers = loaded
+        .as_ref()
+        .map(|rule| rule.done_markers.clone())
+        .unwrap_or_else(default_markers);
+    let (no_marker, question) = answer_signals_in_tx(conn, target_id, &markers).await?;
+    let intermediate = state == Settled::Idle && no_marker && !question;
+    if state == Settled::Idle {
+        if intermediate {
+            let wait = crate::inplace_jobs::wait::status_in_tx(conn, target_id, now, true).await?;
+            if wait.blocking {
+                if let Some(owner) = wait.owner_id {
+                    crate::inplace_jobs::wait::ensure_held_reservation_in_tx(
+                        conn,
+                        target_id,
+                        owner,
+                        fingerprint,
+                        now,
+                    )
+                    .await?;
+                }
+                // Ожидание задачи не тратит попытку и не оставляет резерв пинка:
+                // снимаем прежнее удержание/задание толчка без отпускания старого итога.
+                if let Some(rule) = loaded.as_mut()
+                    && (rule.state == "pending" || rule.held_fingerprint.is_some())
+                {
+                    cancel_pending_jobs_in_tx(conn, target_id, None, "job_wait").await?;
+                    let row: RuleRow = sqlx::query_as(
+                        "update nudge_rules set
+                             state=case when state='pending' then 'watching' else state end,
+                             held_fingerprint=null, updated_at=$2
+                         where conversation_id=$1 returning *",
+                    )
+                    .bind(target_id)
+                    .bind(now)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                    *rule = row;
+                    changed_in_tx(conn, rule, Uuid::now_v7(), Some("job_wait")).await?;
+                }
+                return Ok(true);
+            }
+            if wait.closed_reason.is_some() {
+                crate::inplace_jobs::wait::delete_reservation_in_tx(conn, target_id).await?;
+            } else if let Some((held, res_state)) =
+                crate::inplace_jobs::wait::reservation_in_tx(conn, target_id).await?
+            {
+                if held == fingerprint {
+                    if res_state != "drained" {
+                        crate::inplace_jobs::wait::set_reservation_drained_in_tx(
+                            conn, target_id, now,
+                        )
+                        .await?;
+                    }
+                    if let Some(rule) = loaded.as_mut()
+                        && (rule.state == "pending" || rule.held_fingerprint.is_some())
+                    {
+                        cancel_pending_jobs_in_tx(conn, target_id, None, "old_idle").await?;
+                        let row: RuleRow = sqlx::query_as(
+                            "update nudge_rules set
+                                 state=case when state='pending' then 'watching' else state end,
+                                 held_fingerprint=null, updated_at=$2
+                             where conversation_id=$1 returning *",
+                        )
+                        .bind(target_id)
+                        .bind(now)
+                        .fetch_one(&mut *conn)
+                        .await?;
+                        *rule = row;
+                        changed_in_tx(conn, rule, Uuid::now_v7(), Some("old_idle")).await?;
+                    }
+                    return Ok(true);
+                }
+                crate::inplace_jobs::wait::delete_reservation_in_tx(conn, target_id).await?;
+            }
+        } else {
+            // Явный финал или вопрос: удержание задачи не подавляет его.
+            crate::inplace_jobs::wait::delete_reservation_in_tx(conn, target_id).await?;
+        }
+    } else {
+        crate::inplace_jobs::wait::delete_reservation_in_tx(conn, target_id).await?;
+    }
+    let Some(mut rule) = loaded else {
         return Ok(false);
     };
     if !enabled || !rule.enabled {
-        // Выключатель: удержание снимается здесь же, до обычной доставки. Иначе
-        // уборка на старте увидела бы уже закрытую подписку и добавила заметку-дубль.
+        // Выключатель: удержание снимается здесь же, до обычной доставки. Ожидание
+        // задачи уже не отпустит старый итог: release_held проверяет ожидание.
         if rule.held_fingerprint.is_some() || rule.state == "pending" {
             let row: RuleRow = sqlx::query_as(
                 "update nudge_rules set held_fingerprint=null,
@@ -913,20 +1013,32 @@ async fn warn_context_in_tx(
 pub async fn would_hold_in_tx(
     conn: &mut PgConnection,
     target_id: Uuid,
+    fingerprint: &str,
     now: DateTime<Utc>,
     enabled: bool,
 ) -> Result<bool, sqlx::Error> {
+    let rule = rule_in_tx(conn, target_id).await?;
+    let markers = rule
+        .as_ref()
+        .map(|rule| rule.done_markers.clone())
+        .unwrap_or_else(default_markers);
+    let (no_marker, question) = answer_signals_in_tx(conn, target_id, &markers).await?;
+    if !no_marker || question {
+        return Ok(false);
+    }
+    if crate::inplace_jobs::wait::suppresses_idle_in_tx(conn, target_id, fingerprint, now).await? {
+        return Ok(true);
+    }
     if !enabled {
         return Ok(false);
     }
-    let Some(rule) = rule_in_tx(conn, target_id).await? else {
+    let Some(rule) = rule else {
         return Ok(false);
     };
     if !rule.enabled || !matches!(rule.state.as_str(), "watching" | "pending") {
         return Ok(false);
     }
-    let facts = facts_in_tx(conn, target_id, &rule, now, None).await?;
-    Ok(facts.signals.no_marker && !facts.signals.question_in_text)
+    Ok(true)
 }
 
 // ---------------------------------------------------------------------------
@@ -989,6 +1101,44 @@ pub async fn run_job_in_tx(
     let Some(mut rule) = rule_locked_in_tx(conn, target).await? else {
         return Ok(JobOutcome::Cancelled("rule_gone"));
     };
+    if let Some(reason) = crate::inplace_jobs::wait::blocks_nudge_in_tx(
+        conn,
+        target,
+        rule.owner_id,
+        &payload.fingerprint,
+        now,
+    )
+    .await?
+    {
+        // Уже взведённый таймер перепроверяет ожидание: попытка не тратится,
+        // прежний резерв пинка снимается один раз.
+        record_event_in_tx(
+            conn,
+            &rule,
+            0,
+            &payload.signals,
+            "cancelled_state_changed",
+            None,
+            now,
+        )
+        .await?;
+        if rule.state == "pending" || rule.held_fingerprint.is_some() {
+            cancel_pending_jobs_in_tx(conn, target, Some(job.id), reason).await?;
+            let row: RuleRow = sqlx::query_as(
+                "update nudge_rules set
+                     state=case when state='pending' then 'watching' else state end,
+                     held_fingerprint=null, updated_at=$2
+                 where conversation_id=$1 returning *",
+            )
+            .bind(target)
+            .bind(now)
+            .fetch_one(&mut *conn)
+            .await?;
+            rule = row;
+            changed_in_tx(conn, &rule, correlation_id, Some(reason)).await?;
+        }
+        return Ok(JobOutcome::Cancelled(reason));
+    }
     if !settle_config.nudge_enabled {
         disable_locked_in_tx(conn, &mut rule, Some(job.id), now, correlation_id).await?;
         return Ok(JobOutcome::Done(json!({"state":"disabled"})));
@@ -1119,7 +1269,10 @@ pub async fn run_job_in_tx(
         "kind": "nudge",
         "rule_id": target,
         "attempt": attempt,
-        "max": rule.max_consecutive,
+        "max": rule.max_total,
+        "max_total": rule.max_total,
+        "consecutive": consecutive,
+        "max_consecutive": rule.max_consecutive,
         "signals": facts.signals,
         "chain_depth": depth,
         "event": event,
@@ -1201,6 +1354,12 @@ pub async fn rescue_nudge_in_tx(
     if !rule.enabled || !matches!(rule.state.as_str(), "watching" | "pending") {
         return Ok(RescueNudge::NotEligible);
     }
+    if crate::inplace_jobs::wait::status_in_tx(conn, target, now, true)
+        .await?
+        .blocking
+    {
+        return Ok(RescueNudge::NotEligible);
+    }
     let mut sessions = Vec::new();
     if let Some(session) = access::session_any_in_tx(conn, rule.owner_id, target).await? {
         sessions.push(session);
@@ -1265,7 +1424,10 @@ pub async fn rescue_nudge_in_tx(
         "kind": "nudge",
         "rule_id": target,
         "attempt": attempt,
-        "max": rule.max_consecutive,
+        "max": rule.max_total,
+        "max_total": rule.max_total,
+        "consecutive": consecutive,
+        "max_consecutive": rule.max_consecutive,
         "signals": {"hung_generation": true, "no_marker": true},
         "chain_depth": depth,
         "event": event,
@@ -1647,6 +1809,17 @@ async fn release_held_in_tx(
     let Some(fingerprint) = held else {
         return Ok(());
     };
+    if crate::inplace_jobs::wait::withhold_nudge_release_in_tx(
+        conn,
+        rule.conversation_id,
+        rule.owner_id,
+        fingerprint,
+        now,
+    )
+    .await?
+    {
+        return Ok(());
+    }
     // Порядок блокировок: разговоры подписчиков по возрастанию ID, затем подписки,
     // затем задания. Удаление разговора держит строку разговора и удаляет подписку;
     // обратный порядок давал цикл. Ждём, а не пропускаем: иначе отпускание решило бы,
@@ -1696,13 +1869,15 @@ async fn release_held_in_tx(
                 kind: "nudge_exhausted".to_owned(),
                 session_id: Some(rule.conversation_id),
                 detail: Some(detail.unwrap_or("exhausted").to_owned()),
+                reason: Some(detail.unwrap_or("exhausted").to_owned()),
                 ..origin::HubEvent::default()
             };
             event.outcome = Some("nudge_exhausted".to_owned());
             let text = format!(
-                "[canterlot] Auto-nudge gave up on session {} after {} nudges. {}",
+                "[canterlot] Auto-nudge gave up on session {} after {} nudges ({}). {}",
                 rule.conversation_id,
                 rule.total,
+                detail.unwrap_or("exhausted"),
                 signals.text()
             );
             subs::insert_job(
@@ -1758,6 +1933,7 @@ async fn release_held_in_tx(
             "boundary": boundary,
             "nudge_exhausted": true,
             "nudges": rule.total,
+            "reason": detail.unwrap_or("exhausted"),
             "signals": signals,
             "signals_text": signals.text(),
         });

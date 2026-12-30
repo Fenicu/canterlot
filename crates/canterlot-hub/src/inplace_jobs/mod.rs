@@ -19,6 +19,7 @@ pub mod place;
 pub mod retry;
 pub mod spec;
 pub mod sweep;
+pub mod wait;
 
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -189,6 +190,13 @@ pub struct Job {
     pub outputs_dir: Option<String>,
     pub outputs_note: Option<String>,
     pub outputs_files: Option<Value>,
+    /// Вход, которым доставлен итог сообщением (миграция 0253).
+    pub result_input_id: Option<Uuid>,
+    /// Итог обработан разговором; ожидание снято.
+    pub result_handled_at: Option<DateTime<Utc>>,
+    /// Окончательная недоставка итога и её причина.
+    pub result_closed_at: Option<DateTime<Utc>>,
+    pub result_close_reason: Option<String>,
     pub owner_job: bool,
     /// Названная в заявке машина, пока задача ждёт на ней свободного места.
     pub requested_machine_id: Option<Uuid>,
@@ -278,6 +286,8 @@ pub struct JobView {
     /// Каталог на несущей, куда собраны результаты.
     pub outputs_dir: Option<String>,
     pub outputs_note: Option<String>,
+    /// Причина окончательной недоставки итога сообщением.
+    pub result_error: Option<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub finished_at: Option<DateTime<Utc>>,
@@ -524,6 +534,7 @@ pub fn view_with(job: &Job, machine_name: String, conversation_title: Option<Str
         },
         outputs_dir: job.outputs_dir.clone(),
         outputs_note: job.outputs_note.clone(),
+        result_error: job.result_close_reason.clone(),
         created_at: job.created_at,
         started_at: job.started_at,
         finished_at: job.finished_at,
@@ -660,6 +671,9 @@ pub fn result_json(job: &Job, machine: &str) -> Value {
     if let Some(note) = &job.outputs_note {
         value["outputs_note"] = json!(note);
     }
+    if let Some(reason) = &job.result_close_reason {
+        value["result_error"] = json!(reason);
+    }
     value
 }
 
@@ -676,6 +690,9 @@ pub fn state_json(job: &Job, machine: &str) -> Value {
     }
     if job.cancel_requested_at.is_some() && !job.is_terminal() {
         value["cancel_requested"] = json!(true);
+    }
+    if let Some(reason) = &job.result_close_reason {
+        value["result_error"] = json!(reason);
     }
     value
 }
@@ -814,6 +831,14 @@ pub async fn fallback_to_message_in_tx(
     conn: &mut PgConnection,
     id: Uuid,
 ) -> Result<(), sqlx::Error> {
+    let conversation: Option<Option<Uuid>> =
+        sqlx::query_scalar("select conversation_id from jobs where id=$1")
+            .bind(id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    if let Some(Some(conversation)) = conversation {
+        lock_admission(conn, &[conversation]).await?;
+    }
     let Some(job) = lock_row(conn, id).await? else {
         return Ok(());
     };

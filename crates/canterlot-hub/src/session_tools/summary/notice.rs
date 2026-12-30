@@ -180,7 +180,10 @@ impl SessionSummary {
             let exhausted =
                 self.nudge_exhausted || event.is_some_and(|e| e.nudge_exhausted == Some(true));
             let suffix = if exhausted { " (exhausted)" } else { "" };
-            let _ = writeln!(out, "Auto-nudge: {count}{suffix}.");
+            let reason = event
+                .and_then(|e| e.reason.as_deref())
+                .map_or(String::new(), |reason| format!(": {reason}"));
+            let _ = writeln!(out, "Auto-nudge: {count}{suffix}{reason}.");
         }
         // Факультативные строки не вытесняют ни короткий ответ, ни адрес полного блока.
         let reserve = self

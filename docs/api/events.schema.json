@@ -11491,6 +11491,12 @@
             "null"
           ]
         },
+        "result_error": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "created_at": {
           "$ref": "#/$defs/Time"
         },
@@ -11541,6 +11547,7 @@
         "source",
         "outputs_dir",
         "outputs_note",
+        "result_error",
         "created_at",
         "started_at",
         "finished_at"

@@ -116,22 +116,28 @@ async fn check_visible(
 }
 
 async fn poll(context: &ToolContext, owner_id: Uuid, target: Uuid) -> Result<Poll, ToolError> {
-    let mut conn = context.pool.acquire().await?;
+    let mut tx = crate::db::begin(&context.pool).await?;
+    // Очередь цели сериализует оценку простоя с заявкой и обработкой job_run.
+    sqlx::query("select conversation_id from queue_state where conversation_id=$1 for update")
+        .bind(target)
+        .execute(&mut *tx)
+        .await?;
     let exists: Option<Uuid> =
         sqlx::query_scalar("select id from conversations where id=$1 and owner_id=$2")
             .bind(target)
             .bind(owner_id)
-            .fetch_optional(&mut *conn)
+            .fetch_optional(&mut *tx)
             .await?;
     if exists.is_none() {
+        tx.commit().await?;
         return Ok(Poll::Deleted);
     }
-    Ok(
-        match subs::current_in_tx(&mut conn, target, Utc::now(), &context.settle).await? {
-            Some(current) => Poll::Settled(current),
-            None => Poll::Pending(activity_state(&mut conn, target).await?),
-        },
-    )
+    let result = match subs::current_in_tx(&mut tx, target, Utc::now(), &context.settle).await? {
+        Some(current) => Poll::Settled(current),
+        None => Poll::Pending(activity_state(&mut tx, target).await?),
+    };
+    tx.commit().await?;
+    Ok(result)
 }
 
 async fn activity_state(conn: &mut PgConnection, target: Uuid) -> Result<String, sqlx::Error> {

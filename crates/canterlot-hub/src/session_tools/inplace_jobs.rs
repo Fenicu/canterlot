@@ -490,6 +490,17 @@ async fn settle(
     deadline: Instant,
 ) -> Result<Settled, ToolError> {
     let mut tx = crate::db::begin(pool).await?;
+    let conversation: Option<Option<Uuid>> =
+        sqlx::query_scalar("select conversation_id from jobs where id=$1")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let Some(conversation) = conversation else {
+        return Err(ToolError::new(ToolErrorCode::JobNotFound));
+    };
+    if let Some(conversation) = conversation {
+        jobs::lock_admission(&mut tx, &[conversation]).await?;
+    }
     let Some(job) = jobs::lock_row(&mut tx, id).await? else {
         return Err(ToolError::new(ToolErrorCode::JobNotFound));
     };
@@ -1121,6 +1132,7 @@ pub async fn list(
             "duration_ms": job.duration_ms,
             "created_at": job.created_at,
             "machine_offline": machine_offline(&context.registry, job),
+            "result_error": job.result_close_reason,
         }));
     }
     Ok(json!({"jobs": out, "count": out.len()}))

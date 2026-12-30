@@ -331,6 +331,10 @@ impl Fx {
             .execute(&self.pool)
             .await
             .unwrap();
+        self.mark_evidence(input_id, text).await;
+    }
+
+    async fn mark_evidence(&self, input_id: Uuid, text: &str) {
         let command_id: Uuid = sqlx::query_scalar("select command_id from inputs where id=$1")
             .bind(input_id)
             .fetch_one(&self.pool)
@@ -792,4 +796,38 @@ async fn counters_pair_total_attempts_with_max_total_and_series_with_max_consecu
     assert_eq!(origin["max_total"], 20, "{origin}");
     assert_eq!(origin["consecutive"], 2, "{origin}");
     assert_eq!(origin["max_consecutive"], 3, "{origin}");
+}
+#[tokio::test]
+async fn ambiguous_and_late_result_acceptance_holds_the_gap_and_never_replays_old_idle() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let now = Utc::now();
+    fx.prime_idle(now).await;
+    fx.answer("Still working.", now - TimeDelta::minutes(10))
+        .await;
+    fx.subscribe_parent().await;
+    let job = fx.run_job().await;
+    fx.finish_job(job, ProtoJobOutcome::Succeeded).await;
+    assert!(matches!(fx.deliver_result(job).await, JobOutcome::Done(_)));
+    let (input, _, _) = fx.result_input(job).await.unwrap();
+    sqlx::query("update inputs set state='acceptance_unconfirmed' where id=$1")
+        .bind(input)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    fx.refresh_at(now).await;
+    assert_eq!(fx.parent_events().await, 0, "ambiguous receipt holds");
+    sqlx::query("update inputs set state='accepted' where id=$1")
+        .bind(input)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    fx.refresh_at(now + TimeDelta::seconds(5)).await;
+    assert_eq!(fx.parent_events().await, 0, "gap after acceptance holds");
+    fx.mark_evidence(input, "processed late").await;
+    fx.refresh_at(now + TimeDelta::seconds(10)).await;
+    assert_eq!(fx.parent_events().await, 0, "old idle is not replayed");
+    fx.finished_turn_at(now + TimeDelta::seconds(20)).await;
+    fx.refresh_at(now + TimeDelta::seconds(30)).await;
+    assert_eq!(fx.parent_events().await, 1, "new activity resumes");
 }

@@ -5635,6 +5635,8 @@ export interface components {
             /** @description Каталог на несущей, куда собраны результаты. */
             outputs_dir?: string | null;
             outputs_note?: string | null;
+            /** @description Причина окончательной недоставки итога сообщением. */
+            result_error?: string | null;
             shell: string;
             source?: components["schemas"]["SourceView"] | null;
             /** Format: date-time */

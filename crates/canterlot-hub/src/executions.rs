@@ -1283,6 +1283,21 @@ async fn set_state_in_tx_inner(
         to,
         ExecutionState::Stopped | ExecutionState::Failed | ExecutionState::OwnerLost
     ) {
+        if let RunSlot::Running { input_id } = &slot {
+            crate::inplace_jobs::wait::mark_handled_for_input_in_tx(
+                conn,
+                queue.conversation_id,
+                *input_id,
+                chrono::Utc::now(),
+            )
+            .await?;
+        }
+        crate::inplace_jobs::wait::mark_accepted_results_handled_in_tx(
+            conn,
+            queue.conversation_id,
+            chrono::Utc::now(),
+        )
+        .await?;
         crate::requests::close_for_ended_execution_in_tx(
             conn,
             queue.conversation_id,

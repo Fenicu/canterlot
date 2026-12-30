@@ -712,6 +712,13 @@ async fn submit_owner_message_in_tx(
         queue
             .save(&mut *conn, &slot, None, attempt.correlation_id)
             .await?;
+        crate::inplace_jobs::wait::close_unconfirmed_in_tx(
+            &mut *conn,
+            req.conversation_id,
+            retry_of,
+            attempt.correlation_id,
+        )
+        .await?;
     }
     sqlx::query(
         "update conversations
