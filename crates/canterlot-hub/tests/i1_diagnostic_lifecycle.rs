@@ -6,6 +6,8 @@ mod history;
 mod hub_process;
 #[path = "i1_diagnostic_lifecycle/projection.rs"]
 mod projection;
+#[path = "i1_diagnostic_lifecycle/reader.rs"]
+mod reader;
 #[path = "it/support/task3.rs"]
 mod wire;
 
