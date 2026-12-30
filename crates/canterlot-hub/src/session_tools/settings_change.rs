@@ -3101,6 +3101,36 @@ async fn apply(
         SettingsProposal::Preset {
             preset_id, after, ..
         } => {
+            let locked: Option<i64> = sqlx::query_scalar(
+                "select revision from instruction_presets
+                  where owner_id=$1 and id=$2 and purpose=$3 and deleted_at is null
+                  for update",
+            )
+            .bind(owner)
+            .bind(preset_id)
+            .bind(presets::PresetPurpose::Instructions.as_str())
+            .fetch_optional(&mut *conn)
+            .await?;
+            if locked.is_some() {
+                if !matches!(
+                    revalidate_live_binding_live(
+                        conn,
+                        &caller,
+                        &role,
+                        &expected_binding,
+                        limits,
+                        cloud_configured,
+                        config,
+                    )
+                    .await?,
+                    Revalidation::Fresh
+                ) {
+                    return Ok(stale());
+                }
+                if request_expired_in_tx(conn, request).await? {
+                    return Ok(expired_after_wait(request));
+                }
+            }
             let update = presets::update_in_tx(
                 conn,
                 owner,

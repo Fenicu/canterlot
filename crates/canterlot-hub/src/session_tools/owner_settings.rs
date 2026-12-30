@@ -695,6 +695,19 @@ fn snippet_invalid(error: MessageSnippetError) -> Applied {
     }
 }
 
+async fn request_expired_in_tx(
+    conn: &mut PgConnection,
+    request: Uuid,
+) -> Result<bool, sqlx::Error> {
+    let expired: bool = sqlx::query_scalar(
+        "select coalesce((select expires_at <= clock_timestamp() from requests where id=$1), false)",
+    )
+    .bind(request)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(expired)
+}
+
 /// Применение карточки: под замком перечитывает значение, сверяет ревизию и пишет
 /// тем же кодом, что экран PWA.
 #[allow(clippy::too_many_arguments)]
@@ -771,6 +784,22 @@ pub async fn apply(
                         "snippet: base_revision must be 0 for a new snippet".to_owned(),
                     ));
                 }
+                sqlx::query("select id from owners where id=$1 for update")
+                    .bind(owner)
+                    .fetch_one(&mut *conn)
+                    .await?;
+                let mut live = json!({"new_object": "snippet"});
+                let keys = vec![role_dependency_key(conversation_id)];
+                settings_evidence::attach_dependencies(&mut *conn, &mut live, &keys).await?;
+                if stored_basis.basis.0 != live
+                    || stored_basis.visible_revision != 0
+                    || change.base_revision != 0
+                {
+                    return Ok(Applied::SettingChanged { current: 0 });
+                }
+                if request_expired_in_tx(&mut *conn, request).await? {
+                    return Ok(Applied::Expired);
+                }
                 match message_snippets::create_in_tx(
                     &mut *conn,
                     owner,
@@ -792,7 +821,7 @@ pub async fn apply(
             Some(snippet_id) => {
                 let row: Option<(String, String, String, String, i64)> = sqlx::query_as(
                     "select scope,project_key,title,body,revision from message_snippets
-                      where owner_id=$1 and id=$2 and deleted_at is null",
+                      where owner_id=$1 and id=$2 and deleted_at is null for update",
                 )
                 .bind(owner)
                 .bind(snippet_id)
@@ -819,6 +848,9 @@ pub async fn apply(
                     || revision != change.base_revision
                 {
                     return Ok(Applied::SettingChanged { current: revision });
+                }
+                if request_expired_in_tx(&mut *conn, request).await? {
+                    return Ok(Applied::Expired);
                 }
                 match message_snippets::update_in_tx(
                     &mut *conn,
@@ -877,7 +909,32 @@ pub async fn apply(
             current: current.revision,
         });
     }
-    if id != SettingId::DictationTerms {
+    if id == SettingId::DictationTerms {
+        let projected = project_dictation(current.clone());
+        let mut live = json!({
+            "raw_value": &current.value,
+            "raw_revision": current.revision,
+            "hidden": projected.hidden,
+        });
+        let keys = vec![
+            role_dependency_key(conversation_id),
+            simple_setting_dependency_key(SettingId::DictationTerms, owner),
+        ];
+        settings_evidence::attach_dependencies(&mut *conn, &mut live, &keys).await?;
+        if stored_basis.basis.0 != live
+            || stored_basis.visible_revision != projected.current.revision
+            || change.base_revision != projected.current.revision
+        {
+            return Ok(Applied::SettingChanged {
+                current: projected.current.revision,
+            });
+        }
+        if projected.hidden {
+            return Ok(Applied::Invalid(
+                "this setting can only be changed in the app right now".to_owned(),
+            ));
+        }
+    } else {
         let (source, saved) =
             source_and_saved(&mut *conn, owner, id, None, None, cloud_configured).await?;
         let mut live = json!({
@@ -906,14 +963,7 @@ pub async fn apply(
             return Ok(Applied::Invalid(message));
         }
     }
-    let expires_at = sqlx::query_scalar::<_, Option<DateTime<Utc>>>(
-        "select expires_at from requests where id=$1",
-    )
-    .bind(request)
-    .fetch_optional(&mut *conn)
-    .await?
-    .flatten();
-    if expires_at.is_some_and(|at| at <= Utc::now()) {
+    if request_expired_in_tx(&mut *conn, request).await? {
         return Ok(Applied::Expired);
     }
     write(&mut *conn, owner, config, id, &after, correlation).await?;
