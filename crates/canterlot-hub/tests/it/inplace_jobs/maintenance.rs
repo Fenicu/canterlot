@@ -1423,3 +1423,124 @@ async fn begin_fails_closed_when_membership_changes_while_waiting_for_locks() {
     assert_eq!(retried.members.len(), 3);
     assert!(retried.members.iter().any(|m| m.machine_id == added));
 }
+
+#[tokio::test]
+async fn maintenance_fence_does_not_collide_with_maintenance_singleton() {
+    use canterlot_hub::singleton::Singleton;
+
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    let first_request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+
+    let mut singleton = tokio::time::timeout(
+        Duration::from_secs(2),
+        Singleton::acquire(&fx.pool.connect_options(), "maintenance"),
+    )
+    .await
+    .expect("acquiring maintenance singleton lock timed out")
+    .expect("acquiring maintenance singleton lock failed")
+    .expect("maintenance singleton lock was unexpectedly already held");
+    assert!(
+        singleton.still_held().await,
+        "maintenance singleton lock is not held on its dedicated connection"
+    );
+
+    let first = tokio::time::timeout(
+        Duration::from_secs(2),
+        maintenance::begin(&fx.pool, &first_request, "upgrade"),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("maintenance begin round 1 blocked behind singleton maintenance service lock")
+    })
+    .unwrap();
+    assert_eq!(first.state, MaintenanceState::Held);
+    assert_eq!(first.owner.round, 1);
+    assert!(
+        singleton.still_held().await,
+        "maintenance singleton lock was lost during round 1 begin"
+    );
+
+    let repeated = tokio::time::timeout(
+        Duration::from_secs(2),
+        maintenance::begin(&fx.pool, &first_request, "upgrade"),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("same-round maintenance replay blocked behind singleton maintenance service lock")
+    })
+    .unwrap();
+    assert_eq!(repeated.owner.round, 1);
+    assert_eq!(repeated.owner.operation_id, first.owner.operation_id);
+    assert_eq!(repeated.created_at, first.created_at);
+    assert_eq!(repeated.scope_digest, first.scope_digest);
+    assert!(
+        singleton.still_held().await,
+        "maintenance singleton lock was lost during same-round replay"
+    );
+
+    let aborted = tokio::time::timeout(
+        Duration::from_secs(2),
+        maintenance::abort_pre_handoff(&fx.pool, &first_request, "cancel"),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("pre-handoff maintenance abort blocked behind singleton maintenance service lock")
+    })
+    .unwrap();
+    assert_eq!(aborted.state, MaintenanceState::Aborted);
+    assert_eq!(aborted.abort_reason.as_deref(), Some("cancel"));
+    assert!(
+        singleton.still_held().await,
+        "maintenance singleton lock was lost during pre-handoff abort"
+    );
+
+    let next_request = owner(&fx, 2, Uuid::now_v7(), Uuid::now_v7()).await;
+    let next = tokio::time::timeout(
+        Duration::from_secs(2),
+        maintenance::begin(&fx.pool, &next_request, "upgrade 2"),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("maintenance begin round 2 blocked behind singleton maintenance service lock")
+    })
+    .unwrap();
+    assert_eq!(next.state, MaintenanceState::Held);
+    assert_eq!(next.owner.round, 2);
+    assert!(
+        singleton.still_held().await,
+        "maintenance singleton lock was lost during round 2 begin"
+    );
+
+    let unknown = tokio::time::timeout(
+        Duration::from_secs(2),
+        maintenance::mark_handoff_unknown(&fx.pool, &next_request),
+    )
+    .await
+    .unwrap_or_else(|_| {
+        panic!("maintenance handoff unknown blocked behind singleton maintenance service lock")
+    })
+    .unwrap();
+    assert_eq!(unknown.state, MaintenanceState::Held);
+    assert_eq!(unknown.handoff, HandoffState::Unknown);
+    assert!(
+        singleton.still_held().await,
+        "maintenance singleton lock was lost during unknown handoff marking"
+    );
+
+    singleton.release().await;
+    let mut reacquired = tokio::time::timeout(
+        Duration::from_secs(2),
+        Singleton::acquire(&fx.pool.connect_options(), "maintenance"),
+    )
+    .await
+    .expect("reacquiring maintenance singleton lock after release timed out")
+    .expect("reacquiring maintenance singleton lock after release failed")
+    .expect("maintenance singleton lock remained held after release");
+    assert!(
+        reacquired.still_held().await,
+        "reacquired maintenance singleton lock is not held"
+    );
+    reacquired.release().await;
+}
