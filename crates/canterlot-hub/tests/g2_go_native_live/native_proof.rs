@@ -1290,3 +1290,6 @@ mod manual_choices;
 
 #[path = "go_profiles_live.rs"]
 mod go_profiles_live;
+
+#[path = "go_native_pair.rs"]
+mod go_native_pair;

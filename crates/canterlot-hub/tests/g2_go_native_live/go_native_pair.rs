@@ -1,0 +1,935 @@
+//! Явное подтверждение нативной пары Go через настройки и карточку владельца.
+//! Только синтетические данные; настоящие подписки и процессы не затрагиваются.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use axum::http::Method;
+use canterlot_hub::{
+    activity::Thresholds,
+    config::{ActivityConfig, LimitsConfig, MemoryConfig, SchedulerConfig, SessionToolsConfig},
+    executions,
+    http::router,
+    scheduler::{ClaimedJob, JobKind},
+    session_tools::{self, Caller, ToolContext, ToolErrorCode, settle::SettleConfig},
+    testkit::{self, TestClient},
+};
+use canterlot_proto::worker::v1::worker_data_client::WorkerDataClient;
+use serde_json::{Value, json};
+use tokio_util::sync::CancellationToken;
+use tonic::{
+    Request,
+    transport::{Certificate, ClientTlsConfig, Endpoint},
+};
+use uuid::Uuid;
+
+use super::*;
+
+fn long_scheduler() -> SchedulerConfig {
+    SchedulerConfig {
+        idle_poll: Duration::from_secs(3600),
+        ..Default::default()
+    }
+}
+
+async fn active_fixture(
+    pool: PgPool,
+) -> (Fixture, mpsc::Sender<pb::DataUp>, Streaming<pb::DataDown>) {
+    let (f, data_tx, data_down) =
+        Fixture::with_start_data_scheduler(pool, catalog(), long_scheduler()).await;
+    activate(&f).await;
+    reading_now(&f).await;
+    (f, data_tx, data_down)
+}
+
+async fn reader(f: &Fixture, owner: Uuid, mode: &str, parent: Option<Uuid>) -> (Uuid, Uuid, i64) {
+    let conversation = testkit::seed_conversation(&f.pool, owner, f.machine.machine_id).await;
+    sqlx::query(
+        "update conversations set permission_mode=$2, parent_conversation_id=$3,
+            spawn_depth=case when $3::uuid is null then 0 else 1 end,
+            harness='claude_code', workdir='/tmp/project', memory_domain='work'
+          where id=$1",
+    )
+    .bind(conversation)
+    .bind(mode)
+    .bind(parent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let execution = executions::start(&f.pool, owner, conversation, Uuid::now_v7())
+        .await
+        .unwrap();
+    (conversation, execution.execution_id, execution.generation)
+}
+
+async fn call_tool(
+    f: &Fixture,
+    execution: Uuid,
+    generation: i64,
+    tool: &str,
+    args: &Value,
+) -> pb::AgentCallResponse {
+    let channel = Endpoint::from_shared(format!("https://{}", f.hub.addr))
+        .unwrap()
+        .tls_config(
+            ClientTlsConfig::new()
+                .ca_certificate(Certificate::from_pem(&f.hub.pki.ca_pem))
+                .domain_name("localhost"),
+        )
+        .unwrap()
+        .connect()
+        .await
+        .unwrap();
+    let mut request = Request::new(pb::AgentCallRequest {
+        execution_id: execution.to_string(),
+        generation: u64::try_from(generation).unwrap(),
+        call_id: Uuid::now_v7().to_string(),
+        tool: tool.to_owned(),
+        arguments_json: args.to_string(),
+    });
+    let mut token: tonic::metadata::MetadataValue<_> =
+        format!("Bearer {}", f.machine.token).parse().unwrap();
+    token.set_sensitive(true);
+    request.metadata_mut().insert("authorization", token);
+    WorkerDataClient::new(channel)
+        .agent_call(request)
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+async fn read_ok(f: &Fixture, execution: Uuid, generation: i64, args: Value) -> Value {
+    let response = call_tool(f, execution, generation, "settings.read", &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    serde_json::from_str(&response.result_json).expect("settings.read json")
+}
+
+fn selector(f: &Fixture, profile: &str, harness: &str, usage_source: &str) -> Value {
+    json!({
+        "machine_id": f.machine.machine_id.to_string(),
+        "harness": harness,
+        "profile": profile,
+        "usage_source": usage_source,
+    })
+}
+
+fn main_selector(f: &Fixture) -> Value {
+    selector(f, MAIN.0, "opencode", MAIN.1)
+}
+
+fn pwa_client(f: &Fixture) -> TestClient {
+    TestClient::in_process(router(f.hub.app().clone())).as_owner()
+}
+
+async fn pwa_pair(client: &TestClient, profile: &str) -> Value {
+    let response = client
+        .send(Method::GET, "/api/v1/go-accounts", None, None)
+        .await;
+    assert_eq!(response.status.as_u16(), 200);
+    let view: Value = response.json();
+    view["native_pairs"]
+        .as_array()
+        .expect("owner native pairs")
+        .iter()
+        .find(|row| row["profile"] == profile)
+        .unwrap_or_else(|| panic!("pair {profile}: {view}"))
+        .clone()
+}
+
+async fn pwa_confirm(client: &TestClient, pair: &Value, key: &str) -> u16 {
+    let live_revision = pair["live_revision"].as_str().expect("live revision");
+    client
+        .send(
+            Method::PUT,
+            "/api/v1/go-accounts/native-pair",
+            Some(key),
+            Some(json!({"action": "confirm", "revision": live_revision})),
+        )
+        .await
+        .status
+        .as_u16()
+}
+
+async fn decide_with_key(
+    f: &Fixture,
+    conversation: Uuid,
+    request: Uuid,
+    behavior: &str,
+    key: &str,
+) -> u16 {
+    let client = pwa_client(f);
+    client
+        .send(
+            Method::POST,
+            &format!("/api/v1/conversations/{conversation}/requests/{request}/decision"),
+            Some(key),
+            Some(json!({"kind": "permission", "behavior": behavior, "message": null})),
+        )
+        .await
+        .status
+        .as_u16()
+}
+
+async fn decide(f: &Fixture, conversation: Uuid, request: Uuid, behavior: &str) -> u16 {
+    let key = format!("go-pair-{request}-{behavior}");
+    decide_with_key(f, conversation, request, behavior, &key).await
+}
+
+async fn request_state(f: &Fixture, request: Uuid) -> String {
+    sqlx::query_scalar("select state from requests where id=$1")
+        .bind(request)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+async fn run_settings_change_job(f: &Fixture, conversation: Uuid) {
+    let row: Option<(Uuid, Value)> = sqlx::query_as(
+        "select id,payload from scheduled_jobs
+          where kind='session_task' and state='pending' and conversation_id=$1
+            and payload->>'action'='settings_change'
+          order by id limit 1",
+    )
+    .bind(conversation)
+    .fetch_optional(&f.pool)
+    .await
+    .unwrap();
+    let (id, payload) = row.expect("pending settings_change job");
+    let job = ClaimedJob {
+        id,
+        kind: JobKind::SessionTask,
+        owner_id: f.scope().owner,
+        conversation_id: Some(conversation),
+        run_at: Utc::now(),
+        payload,
+        attempts: 0,
+    };
+    let mut tx = f.pool.begin().await.unwrap();
+    let _ = session_tools::jobs::run_in_tx_with_cloud(
+        &mut tx,
+        &job,
+        Utc::now(),
+        Uuid::now_v7(),
+        Some(&f.hub.registry),
+        &SettleConfig::default(),
+        &Thresholds::from(&ActivityConfig::default()),
+        None,
+        None,
+        None,
+        &LimitsConfig::default(),
+        Duration::from_secs(60),
+    )
+    .await
+    .expect("settings job");
+    tx.commit().await.unwrap();
+    sqlx::query("delete from scheduled_jobs where id=$1")
+        .bind(id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+}
+
+async fn active_approvals(f: &Fixture, profile: &str) -> i64 {
+    sqlx::query_scalar(
+        "select count(*) from go_native_owner_approvals
+          where owner_id=$1 and profile_name=$2 and state='active'",
+    )
+    .bind(f.scope().owner)
+    .bind(profile)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap()
+}
+
+struct ApprovalFacts {
+    state: String,
+    harness: String,
+    profile: String,
+    usage_source: String,
+    attempt_floor: i64,
+    owner_auto: Option<Uuid>,
+    delegate_auto: Option<Uuid>,
+    delegation: Option<Uuid>,
+    auto_revision: i64,
+    delegation_revision: i64,
+    request_id: Uuid,
+}
+
+async fn approval_facts(f: &Fixture, profile: &str) -> ApprovalFacts {
+    let row: (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<Uuid>,
+        i64,
+        i64,
+        Uuid,
+    ) = sqlx::query_as(
+        "select state,harness,profile_name,usage_source,attempt_floor,
+                    owner_auto_grant_id,delegate_auto_grant_id,delegation_grant_id,
+                    auto_revision,delegation_revision,request_id
+               from go_native_owner_approvals
+              where owner_id=$1 and profile_name=$2 and state='active'",
+    )
+    .bind(f.scope().owner)
+    .bind(profile)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    ApprovalFacts {
+        state: row.0,
+        harness: row.1,
+        profile: row.2,
+        usage_source: row.3,
+        attempt_floor: row.4,
+        owner_auto: row.5,
+        delegate_auto: row.6,
+        delegation: row.7,
+        auto_revision: row.8,
+        delegation_revision: row.9,
+        request_id: row.10,
+    }
+}
+
+async fn scope_snapshot(f: &Fixture) -> (i64, i64, i64, i64, i64) {
+    sqlx::query_as(
+        "select
+           (select count(*) from schedules where owner_id=$1),
+           (select coalesce((select routing_policy_revision from owners where id=$1), 0)),
+           (select count(*) from inputs where owner_id=$1),
+           (select count(*) from go_usage_snapshots where owner_id=$1),
+           (select count(*) from quota_turn_assignments where owner_id=$1)",
+    )
+    .bind(f.scope().owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap()
+}
+
+fn private_markers(f: &Fixture, live_revision: &str) -> Vec<String> {
+    let scope = f.scope();
+    let mut markers = vec![
+        live_revision.to_owned(),
+        scope.owner.to_string(),
+        scope.control.to_string(),
+        scope.restore.to_string(),
+        f.machine.token.clone(),
+    ];
+    for entry in catalog().entries {
+        markers.push(entry.native_profile_id);
+        markers.push(entry.native_revision);
+    }
+    for (_, profile_id, binding_revision) in source_pins() {
+        markers.push(profile_id.to_string());
+        markers.push(binding_revision.to_string());
+    }
+    markers
+}
+
+fn assert_no_markers(text: &str, markers: &[String]) {
+    for marker in markers {
+        assert!(
+            !text.contains(marker),
+            "leaked private marker {marker}: {text}"
+        );
+    }
+}
+
+fn generic_context(f: &Fixture) -> ToolContext {
+    ToolContext {
+        pool: f.pool.clone(),
+        config: Arc::new(SessionToolsConfig::default()),
+        memory: Arc::new(MemoryConfig::default()),
+        limits: Arc::new(LimitsConfig::default()),
+        settle: SettleConfig::default(),
+        alarms_enabled: true,
+        nudge_enabled: true,
+        routing_enabled: true,
+        routing_stale: Duration::from_secs(1800),
+        routing_queue_horizon: Duration::from_secs(6 * 3600),
+        spawn_queue: Default::default(),
+        guards: Default::default(),
+        dispatcher: None,
+        cloud: None,
+        registry: f.hub.registry.clone(),
+        shutdown: CancellationToken::new(),
+    }
+}
+
+fn generic_caller(f: &Fixture, conversation: Uuid, execution: Uuid) -> Caller {
+    Caller {
+        owner_id: f.scope().owner,
+        conversation_id: conversation,
+        execution_id: execution,
+        machine_id: f.machine.machine_id,
+        call_id: Uuid::now_v7(),
+    }
+}
+
+async fn proposal_request(f: &Fixture, execution: Uuid, generation: i64) -> (Uuid, Value, Value) {
+    let read = read_ok(
+        f,
+        execution,
+        generation,
+        json!({"setting": "go_native_pair", "go_pair": main_selector(f)}),
+    )
+    .await;
+    let args = json!({
+        "setting": "go_native_pair",
+        "go_pair": main_selector(f),
+        "after": {"action": "confirm"},
+        "reason": "synthetic owner link",
+        "base_revision": read["revision"],
+        "read_proof": read["read_proof"],
+        "operation_key": format!("go-pair-{}", Uuid::now_v7()),
+    });
+    let response = call_tool(f, execution, generation, "settings.propose", &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    assert_eq!(pending["status"], "pending_approval", "{pending}");
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    (request, args, read)
+}
+
+#[tokio::test]
+async fn go_native_pair_confirm_exact_through_authenticated_agent_call() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let pwa = pwa_client(&f);
+    let before_pair = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(before_pair["approved"], false);
+    let live_revision = before_pair["live_revision"].as_str().unwrap().to_owned();
+
+    let read = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({"setting": "go_native_pair", "go_pair": main_selector(&f)}),
+    )
+    .await;
+    let markers = private_markers(&f, &live_revision);
+    assert_no_markers(&read.to_string(), &markers);
+    assert_eq!(read["setting"], "go_native_pair");
+    assert_eq!(read["value_complete"], true);
+    assert_eq!(read["value"]["linked"], false);
+    assert_eq!(read["value"]["owner_chats"], false);
+    assert_eq!(
+        read["value"]["machine_id"],
+        f.machine.machine_id.to_string()
+    );
+    assert_eq!(read["value"]["machine_name"], "synthetic");
+    assert_eq!(read["value"]["harness"], "opencode");
+    assert_eq!(read["value"]["profile"], MAIN.0);
+    assert_eq!(read["value"]["usage_source"], MAIN.1);
+    assert_eq!(read["value"]["delegates_allowed"], false);
+    assert_eq!(read["value"]["owner_auto_allowed"], false);
+    assert_eq!(read["value"]["delegate_auto_allowed"], false);
+    assert_eq!(
+        read["value"]["affected"],
+        json!({
+            "conversations": "unchanged",
+            "routes": "unchanged",
+            "pending_work": "unchanged",
+            "schedules": "unchanged"
+        })
+    );
+    assert_eq!(read["value"]["paid_readiness"], "not_established");
+    assert!(read["revision"].is_i64());
+    let proof = read["read_proof"]
+        .as_str()
+        .expect("complete proof")
+        .to_owned();
+    assert!(!proof.is_empty());
+
+    let before_scope = scope_snapshot(&f).await;
+    let proposal = json!({
+        "setting": "go_native_pair",
+        "go_pair": main_selector(&f),
+        "after": {"action": "confirm"},
+        "reason": "synthetic owner link",
+        "base_revision": read["revision"],
+        "read_proof": proof,
+        "operation_key": "go-pair-exact-1",
+    });
+    let response = call_tool(&f, execution, generation, "settings.propose", &proposal).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    assert_no_markers(&response.result_json, &markers);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    assert_eq!(pending["status"], "pending_approval");
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(active_approvals(&f, MAIN.0).await, 0);
+    assert_eq!(f.eligible(MAIN.0).await, Eligibility::Unapproved);
+
+    let payload: Value = sqlx::query_scalar("select request_payload from requests where id=$1")
+        .bind(request)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    let payload_text = payload.to_string();
+    assert_no_markers(&payload_text, &markers);
+    assert_eq!(payload["setting"], "go_native_pair");
+    assert_eq!(payload["before"], read["value"]);
+    assert_eq!(payload["after"]["linked"], true);
+    assert_eq!(payload["after"]["owner_chats"], true);
+    assert_eq!(payload["after"]["machine_id"], read["value"]["machine_id"]);
+    assert_eq!(
+        payload["after"]["machine_name"],
+        read["value"]["machine_name"]
+    );
+    assert_eq!(payload["after"]["harness"], "opencode");
+    assert_eq!(payload["after"]["profile"], MAIN.0);
+    assert_eq!(payload["after"]["usage_source"], MAIN.1);
+    assert_eq!(payload["after"]["delegates_allowed"], false);
+    assert_eq!(payload["after"]["owner_auto_allowed"], false);
+    assert_eq!(payload["after"]["delegate_auto_allowed"], false);
+    assert_eq!(payload["after"]["affected"], read["value"]["affected"]);
+    assert_eq!(payload["after"]["paid_readiness"], "not_established");
+    let event_payload: Value = sqlx::query_scalar(
+        "select payload from events
+          where kind='request_opened' and conversation_id=$1
+            and payload->>'request_id'=$2
+          order by scope_seq desc limit 1",
+    )
+    .bind(conversation)
+    .bind(request.to_string())
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_no_markers(&event_payload.to_string(), &markers);
+
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    assert_eq!(active_approvals(&f, MAIN.0).await, 0);
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "decision_applied");
+
+    let facts = approval_facts(&f, MAIN.0).await;
+    assert_eq!(facts.state, "active");
+    assert_eq!(facts.harness, "opencode");
+    assert_eq!(facts.profile, MAIN.0);
+    assert_eq!(facts.usage_source, MAIN.1);
+    assert!(facts.attempt_floor >= 0);
+    assert_eq!(facts.owner_auto, None);
+    assert_eq!(facts.delegate_auto, None);
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.auto_revision, 0);
+    assert_eq!(facts.delegation_revision, 0);
+    let markers_with_approval = {
+        let mut all = markers.clone();
+        all.push(facts.request_id.to_string());
+        all
+    };
+    assert_no_markers(&read.to_string(), &markers_with_approval);
+    assert_no_markers(&payload_text, &markers_with_approval);
+    assert_no_markers(&response.result_json, &markers_with_approval);
+    assert!(matches!(
+        f.eligible(MAIN.0).await,
+        Eligibility::AwaitingFreshPoll(_)
+    ));
+    assert_eq!(scope_snapshot(&f).await, before_scope);
+
+    let after_pair = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(after_pair["approved"], true);
+    assert_eq!(after_pair["delegates_allowed"], false);
+    assert_eq!(after_pair["owner_auto_allowed"], false);
+    assert_eq!(after_pair["delegate_auto_allowed"], false);
+
+    let retry = call_tool(&f, execution, generation, "settings.propose", &proposal).await;
+    assert_eq!(retry.error_code, "", "{}", retry.error_message);
+    let replay: Value = serde_json::from_str(&retry.result_json).unwrap();
+    assert_eq!(replay["request_id"], request.to_string());
+    assert_eq!(replay["state"], "decision_applied");
+    assert_eq!(replay["replayed"], true);
+    let requests_after_retry: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(requests_after_retry, 1);
+
+    let mut conflict = proposal.clone();
+    conflict["reason"] = json!("another synthetic reason");
+    let refused = call_tool(&f, execution, generation, "settings.propose", &conflict).await;
+    assert_eq!(refused.error_code, "invalid_arguments");
+    assert!(refused.error_message.contains("operation_key_conflict"));
+    let requests_after_conflict: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(requests_after_conflict, 1);
+
+    sqlx::query("update conversations set permission_mode='read_only' where id=$1")
+        .bind(conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let denied_retry = call_tool(&f, execution, generation, "settings.propose", &proposal).await;
+    assert_eq!(denied_retry.error_code, "read_only_session");
+    assert!(!denied_retry.result_json.contains(MAIN.1));
+    sqlx::query("update conversations set permission_mode='ask' where id=$1")
+        .bind(conversation)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let after_approved = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.read",
+        &json!({"setting": "go_native_pair", "go_pair": main_selector(&f)}),
+    )
+    .await;
+    assert_eq!(after_approved.error_code, "invalid_arguments");
+    assert!(after_approved.error_message.contains("not_confirmable"));
+}
+
+#[tokio::test]
+async fn go_native_pair_owner_denial_is_idempotent_and_distinct_keys_work() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let (request, args, _read) = proposal_request(&f, execution, generation).await;
+    let key = format!("go-pair-denial-{request}");
+    assert_eq!(
+        decide_with_key(&f, conversation, request, "deny", &key).await,
+        200
+    );
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "declined");
+    assert_eq!(active_approvals(&f, MAIN.0).await, 0);
+    assert_eq!(f.eligible(MAIN.0).await, Eligibility::Unapproved);
+    assert_eq!(
+        decide_with_key(&f, conversation, request, "deny", &key).await,
+        200
+    );
+    assert_eq!(request_state(&f, request).await, "declined");
+    assert_eq!(active_approvals(&f, MAIN.0).await, 0);
+    let requests_after_repeat: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(requests_after_repeat, 1);
+
+    let mut distinct = args;
+    distinct["operation_key"] = json!("go-pair-distinct-key");
+    let distinct_read = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({"setting": "go_native_pair", "go_pair": main_selector(&f)}),
+    )
+    .await;
+    distinct["base_revision"] = distinct_read["revision"].clone();
+    distinct["read_proof"] = distinct_read["read_proof"].clone();
+    let response = call_tool(&f, execution, generation, "settings.propose", &distinct).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let second: Value = serde_json::from_str(&response.result_json).unwrap();
+    let second_request = Uuid::parse_str(second["request_id"].as_str().unwrap()).unwrap();
+    assert_ne!(second_request, request);
+}
+
+#[tokio::test]
+async fn go_native_pair_refuses_forged_inputs_missing_context_and_roles() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (root_conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let read = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({"setting": "go_native_pair", "go_pair": main_selector(&f)}),
+    )
+    .await;
+    let revision = read["revision"].clone();
+    let proof = read["read_proof"].clone();
+    let base = json!({
+        "setting": "go_native_pair",
+        "go_pair": main_selector(&f),
+        "after": {"action": "confirm"},
+        "reason": "synthetic owner link",
+        "base_revision": revision,
+        "read_proof": proof,
+    });
+    let before_requests: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+
+    let context = generic_context(&f);
+    let caller = generic_caller(&f, root_conversation, execution);
+    let error = session_tools::call(
+        &context,
+        &caller,
+        "settings.read",
+        json!({"setting": "go_native_pair", "go_pair": main_selector(&f)}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(error.code, ToolErrorCode::CapabilityMissing);
+    let error = session_tools::call(&context, &caller, "settings.propose", base.clone())
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ToolErrorCode::CapabilityMissing);
+
+    for (mode, parent) in [("ask", Some(root_conversation)), ("read_only", None)] {
+        let (_, other_execution, other_generation) =
+            reader(&f, f.scope().owner, mode, parent).await;
+        let denied_read = call_tool(
+            &f,
+            other_execution,
+            other_generation,
+            "settings.read",
+            &json!({"setting": "go_native_pair", "go_pair": main_selector(&f)}),
+        )
+        .await;
+        assert_eq!(denied_read.error_code, "read_only_session");
+        assert!(!denied_read.result_json.contains(MAIN.1));
+        let denied_propose = call_tool(
+            &f,
+            other_execution,
+            other_generation,
+            "settings.propose",
+            &base,
+        )
+        .await;
+        assert_eq!(denied_propose.error_code, "read_only_session");
+        assert!(!denied_propose.error_message.contains(MAIN.1));
+    }
+
+    let unknown = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.read",
+        &json!({
+            "setting": "go_native_pair",
+            "go_pair": selector(&f, "missing-profile", "opencode", MAIN.1)
+        }),
+    )
+    .await;
+    assert_eq!(unknown.error_code, "invalid_arguments");
+    assert!(unknown.error_message.contains("not_found"));
+
+    for forged in [
+        {
+            let mut value = base.clone();
+            value["after"] = json!({"action": "grant"});
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["after"] = json!({"action": "confirm", "owner_auto_allowed": true});
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["after"] = json!({"action": "confirm", "revision": "secret"});
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["revision"] = json!("g2secret");
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["actor"] = json!(f.scope().owner.to_string());
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["gate_enabled"] = json!(true);
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["go_pair"] = json!({
+                "machine_id": f.machine.machine_id.to_string(),
+                "harness": "opencode",
+                "profile": MAIN.0,
+                "usage_source": MAIN.1,
+                "native_profile_id": Uuid::now_v7().to_string()
+            });
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["base_revision"] = json!(revision.as_i64().unwrap() + 1);
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["reason"] = json!("sk-abcdefghijklmnop1234");
+            value
+        },
+        {
+            let mut value = base.clone();
+            value["snippet_id"] = json!(Uuid::now_v7().to_string());
+            value
+        },
+    ] {
+        let response = call_tool(&f, execution, generation, "settings.propose", &forged).await;
+        assert_eq!(response.error_code, "invalid_arguments", "{forged}");
+    }
+    for missing_proof in [None, Some(Value::Null), Some(json!("unknown-proof"))] {
+        let mut value = base.clone();
+        match missing_proof {
+            None => {
+                value.as_object_mut().unwrap().remove("read_proof");
+            }
+            Some(proof) => value["read_proof"] = proof,
+        }
+        let response = call_tool(&f, execution, generation, "settings.propose", &value).await;
+        assert_eq!(response.error_code, "invalid_arguments", "{value}");
+        assert!(
+            response.error_message.contains("refresh_selection"),
+            "{}",
+            response.error_message
+        );
+    }
+    let unrelated = read_ok(&f, execution, generation, json!({"setting": "hibernate"})).await;
+    let mut value = base.clone();
+    value["read_proof"] = unrelated["read_proof"].clone();
+    let response = call_tool(&f, execution, generation, "settings.propose", &value).await;
+    assert_eq!(response.error_code, "invalid_arguments");
+    assert!(response.error_message.contains("refresh_selection"));
+
+    let requests: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(requests, before_requests);
+    assert_eq!(active_approvals(&f, MAIN.0).await, 0);
+}
+
+#[tokio::test]
+async fn go_native_pair_disabled_gate_and_restore_mismatch_fail_closed() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let (_, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let response = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.read",
+        &json!({"setting": "go_native_pair", "go_pair": main_selector(&f)}),
+    )
+    .await;
+    assert_eq!(response.error_code, "capability_missing");
+    assert!(!response.error_message.contains(MAIN.1));
+    let requests: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(requests, 0);
+
+    let pool2 = testkit::db().await;
+    let (f2, _data_tx, _data_down) = active_fixture(pool2).await;
+    let (_, execution, generation) = reader(&f2, f2.scope().owner, "ask", None).await;
+    sqlx::query("update installation set restore_generation=$1")
+        .bind(Uuid::now_v7())
+        .execute(&f2.pool)
+        .await
+        .unwrap();
+    let response = call_tool(
+        &f2,
+        execution,
+        generation,
+        "settings.read",
+        &json!({"setting": "go_native_pair", "go_pair": main_selector(&f2)}),
+    )
+    .await;
+    assert_eq!(response.error_code, "capability_missing");
+    assert_eq!(active_approvals(&f2, MAIN.0).await, 0);
+}
+
+#[tokio::test]
+async fn go_native_pair_stale_target_and_role_drift_do_not_mutate() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let (request, _args, _read) = proposal_request(&f, execution, generation).await;
+    sqlx::query(
+        "update go_native_pair_generations set generation=generation+1
+          where owner_id=$1 and machine_id=$2 and harness='opencode' and profile_name=$3",
+    )
+    .bind(f.scope().owner)
+    .bind(f.scope().machine)
+    .bind(MAIN.0)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    let rejection: Option<String> =
+        sqlx::query_scalar("select reason from settings_consent_rejections where request_id=$1")
+            .bind(request)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(rejection.as_deref(), Some("setting_changed"));
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    assert_eq!(active_approvals(&f, MAIN.0).await, 0);
+
+    let pool2 = testkit::db().await;
+    let (f2, _data_tx, _data_down) = active_fixture(pool2).await;
+    let (conversation, execution, generation) = reader(&f2, f2.scope().owner, "ask", None).await;
+    let (request, _args, _read) = proposal_request(&f2, execution, generation).await;
+    assert_eq!(decide(&f2, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f2, request).await, "decision_saved");
+    sqlx::query("update conversations set permission_mode='read_only' where id=$1")
+        .bind(conversation)
+        .execute(&f2.pool)
+        .await
+        .unwrap();
+    sqlx::query("update conversations set permission_mode='ask' where id=$1")
+        .bind(conversation)
+        .execute(&f2.pool)
+        .await
+        .unwrap();
+    run_settings_change_job(&f2, conversation).await;
+    assert_eq!(request_state(&f2, request).await, "setting_changed");
+    assert_eq!(active_approvals(&f2, MAIN.0).await, 0);
+    assert_eq!(f2.eligible(MAIN.0).await, Eligibility::Unapproved);
+}
+
+#[tokio::test]
+async fn go_native_pair_delayed_expiry_and_restore_change_block_write() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    let (request, _args, _read) = proposal_request(&f, execution, generation).await;
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    sqlx::query(
+        "update requests set expires_at=clock_timestamp() - interval '1 second' where id=$1",
+    )
+    .bind(request)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    run_settings_change_job(&f, conversation).await;
+    assert_eq!(request_state(&f, request).await, "expired");
+    assert_eq!(active_approvals(&f, MAIN.0).await, 0);
+
+    let pool2 = testkit::db().await;
+    let (f2, _data_tx, _data_down) = active_fixture(pool2).await;
+    let (conversation, execution, generation) = reader(&f2, f2.scope().owner, "ask", None).await;
+    let (request, _args, _read) = proposal_request(&f2, execution, generation).await;
+    assert_eq!(decide(&f2, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f2, request).await, "decision_saved");
+    sqlx::query("update installation set restore_generation=$1")
+        .bind(Uuid::now_v7())
+        .execute(&f2.pool)
+        .await
+        .unwrap();
+    run_settings_change_job(&f2, conversation).await;
+    assert_eq!(request_state(&f2, request).await, "setting_changed");
+    assert_eq!(active_approvals(&f2, MAIN.0).await, 0);
+    assert_eq!(f2.eligible(MAIN.0).await, Eligibility::Unapproved);
+}

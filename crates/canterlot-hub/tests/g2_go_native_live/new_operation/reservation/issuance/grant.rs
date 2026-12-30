@@ -217,11 +217,25 @@ impl Fixture {
         pool: PgPool,
         catalog: pb::GoNativeCatalog,
     ) -> (Self, mpsc::Sender<pb::DataUp>, Streaming<pb::DataDown>) {
-        let mut g = GrantFixture::new(
+        Self::with_start_data_scheduler(
+            pool,
+            catalog,
+            canterlot_hub::config::SchedulerConfig::default(),
+        )
+        .await
+    }
+
+    pub(crate) async fn with_start_data_scheduler(
+        pool: PgPool,
+        catalog: pb::GoNativeCatalog,
+        scheduler: canterlot_hub::config::SchedulerConfig,
+    ) -> (Self, mpsc::Sender<pb::DataUp>, Streaming<pb::DataDown>) {
+        let mut g = GrantFixture::new_with_scheduler(
             pool,
             &[canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1],
             None,
             |_| {},
+            scheduler,
         )
         .await;
         g.f.report("initial", declarations(), catalog).await;
@@ -231,11 +245,29 @@ impl Fixture {
 
 impl GrantFixture {
     async fn new(pool: PgPool, extra: &[&str], replay: Option<Uuid>, setup: HelloSetup) -> Self {
+        Self::new_with_scheduler(
+            pool,
+            extra,
+            replay,
+            setup,
+            canterlot_hub::config::SchedulerConfig::default(),
+        )
+        .await
+    }
+
+    async fn new_with_scheduler(
+        pool: PgPool,
+        extra: &[&str],
+        replay: Option<Uuid>,
+        setup: HelloSetup,
+        scheduler: canterlot_hub::config::SchedulerConfig,
+    ) -> Self {
         let hub = testkit::spawn_test_hub_with(
             pool.clone(),
             TestHubOptions {
                 test_go_native_execution: true,
                 http: Some(testkit::test_http_config()),
+                scheduler,
                 ..Default::default()
             },
         )

@@ -120,6 +120,7 @@ mod go_catalog_discovery;
 #[cfg(feature = "opencode-live")]
 mod go_catalog_live;
 mod go_declarations;
+mod go_native_pair_settings;
 mod go_profiles;
 mod go_profiles_settings;
 mod hub_dial;
