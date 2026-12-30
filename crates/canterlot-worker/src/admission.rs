@@ -104,6 +104,26 @@ impl FenceIdentity {
     }
 }
 
+/// Привязка обслуживания, которую воркер сохраняет при BEGIN и сверяет при
+/// STATUS/RELEASE, включая переподключение. Локальный путь без wire-полей
+/// оставляет привязку пустой и не выдаёт доказательство тишины.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FenceBinding {
+    pub restore_generation: Uuid,
+    pub admission_generation: i64,
+    pub scope_digest: String,
+}
+
+fn validate_binding(binding: &FenceBinding) -> Result<(), FenceError> {
+    if binding.restore_generation.is_nil()
+        || binding.admission_generation < 0
+        || !canterlot_proto::job_quiet::valid_scope_digest(&binding.scope_digest)
+    {
+        return Err(FenceError::BindingMismatch);
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FenceRelease {
     pub identity: FenceIdentity,
@@ -159,6 +179,7 @@ pub struct FenceStatus {
     /// Операция последнего раунда, в том числе уже снятого: нужна для идемпотентного
     /// повтора точного освобождения после переподключения.
     pub last_operation_id: Option<Uuid>,
+    pub binding: Option<FenceBinding>,
     pub pending_jobs: Vec<IssuedAttempt>,
     pub unknown_jobs: usize,
     pub pending_leases: usize,
@@ -175,6 +196,10 @@ pub enum FenceError {
     WrongOwner,
     #[error("admission fence round is stale or conflicts with the current one")]
     Stale,
+    #[error("admission fence binding does not match the current one")]
+    BindingMismatch,
+    #[error("admission fence release proof does not match the bound scope")]
+    ProofMismatch,
     #[error("release generations do not match the current worker")]
     GenerationMismatch,
     #[error("issued attempts are not drained yet")]
@@ -241,6 +266,8 @@ struct FenceFile {
     participant_id: Uuid,
     active: bool,
     last_operation_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<FenceBinding>,
     last_round: u64,
     process_generation: Option<Uuid>,
     lease_generation: Option<Uuid>,
@@ -263,6 +290,7 @@ impl FenceFile {
             participant_id,
             active: false,
             last_operation_id: None,
+            binding: None,
             last_round: 0,
             process_generation: None,
             lease_generation: None,
@@ -287,6 +315,12 @@ impl FenceFile {
             || self.issued_leases.len() > MAX_ISSUED
             || self.issued_fallbacks.len() > MAX_ISSUED
         {
+            return Err(FenceError::Corrupt);
+        }
+        if let Some(binding) = &self.binding {
+            validate_binding(binding).map_err(|_| FenceError::Corrupt)?;
+        }
+        if self.last_round == 0 && self.binding.is_some() {
             return Err(FenceError::Corrupt);
         }
         FallbackFile {
@@ -581,6 +615,23 @@ impl AdmissionFence {
     }
 
     pub fn begin(&self, identity: &FenceIdentity) -> Result<FenceStatus, FenceError> {
+        self.begin_inner(identity, None)
+    }
+
+    pub fn begin_with_binding(
+        &self,
+        identity: &FenceIdentity,
+        binding: &FenceBinding,
+    ) -> Result<FenceStatus, FenceError> {
+        validate_binding(binding)?;
+        self.begin_inner(identity, Some(binding.clone()))
+    }
+
+    fn begin_inner(
+        &self,
+        identity: &FenceIdentity,
+        binding: Option<FenceBinding>,
+    ) -> Result<FenceStatus, FenceError> {
         if identity.installation_id.is_nil()
             || identity.participant_id.is_nil()
             || identity.operation_id.is_nil()
@@ -594,6 +645,9 @@ impl AdmissionFence {
         {
             return Err(FenceError::WrongOwner);
         }
+        if let Some(binding) = &binding {
+            validate_binding(binding)?;
+        }
         let _guard = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _file_lock = FileLock::acquire(&self.inner.path, true)?;
         let mut file = self.read_scoped_locked()?.ok_or(FenceError::Corrupt)?;
@@ -602,6 +656,9 @@ impl AdmissionFence {
         }
         if identity.round == file.last_round {
             if file.active && file.last_operation_id == Some(identity.operation_id) {
+                if file.binding.as_ref() != binding.as_ref() {
+                    return Err(FenceError::BindingMismatch);
+                }
                 return Ok(self.status_for(Some(&file)));
             }
             return Err(FenceError::Stale);
@@ -642,6 +699,7 @@ impl AdmissionFence {
         }
         file.active = true;
         file.last_operation_id = Some(identity.operation_id);
+        file.binding = binding;
         file.last_round = identity.round;
         file.process_generation = Some(self.inner.process_generation);
         file.lease_generation = Some(self.lease_generation());
@@ -670,6 +728,7 @@ impl AdmissionFence {
                 bound_process_generation: None,
                 bound_lease_generation: None,
                 last_operation_id: None,
+                binding: None,
                 pending_jobs: Vec::new(),
                 unknown_jobs: 0,
                 pending_leases: 0,
@@ -695,6 +754,104 @@ impl AdmissionFence {
             Ok(file) => self.status_for(file.as_ref()),
             Err(_) => self.corrupt_status(),
         }
+    }
+
+    pub fn status_bound(
+        &self,
+        identity: &FenceIdentity,
+        binding: &FenceBinding,
+    ) -> Result<FenceStatus, FenceError> {
+        if identity.installation_id.is_nil()
+            || identity.participant_id.is_nil()
+            || identity.operation_id.is_nil()
+            || identity.round == 0
+            || !self.inner.managed
+            || identity.installation_id != self.inner.installation_id
+            || identity.participant_id != self.inner.participant_id
+        {
+            return Err(FenceError::WrongOwner);
+        }
+        validate_binding(binding)?;
+        let _guard = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let file = self.read_scoped_locked()?.ok_or(FenceError::Corrupt)?;
+        if file.last_round != identity.round
+            || file.last_operation_id != Some(identity.operation_id)
+        {
+            return Err(FenceError::Stale);
+        }
+        if file.binding.as_ref() != Some(binding) {
+            return Err(FenceError::BindingMismatch);
+        }
+        Ok(self.status_for(Some(&file)))
+    }
+
+    pub fn release_bound(
+        &self,
+        release: &FenceRelease,
+        binding: &FenceBinding,
+        proof: &str,
+    ) -> Result<FenceStatus, FenceError> {
+        let identity = &release.identity;
+        if identity.installation_id.is_nil()
+            || identity.participant_id.is_nil()
+            || identity.operation_id.is_nil()
+            || identity.round == 0
+        {
+            return Err(FenceError::WrongOwner);
+        }
+        if !self.inner.managed
+            || identity.installation_id != self.inner.installation_id
+            || identity.participant_id != self.inner.participant_id
+        {
+            return Err(FenceError::WrongOwner);
+        }
+        validate_binding(binding)?;
+        if !canterlot_proto::job_quiet::release_proof_matches_scope(proof, &binding.scope_digest) {
+            return Err(FenceError::ProofMismatch);
+        }
+        let _guard = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
+        let _file_lock = FileLock::acquire(&self.inner.path, true)?;
+        let mut file = self.read_scoped_locked()?.ok_or(FenceError::Corrupt)?;
+        if file.last_operation_id != Some(identity.operation_id)
+            || file.last_round != identity.round
+        {
+            return Err(FenceError::Stale);
+        }
+        let Some(stored) = &file.binding else {
+            return Err(FenceError::BindingMismatch);
+        };
+        if stored != binding {
+            return Err(FenceError::BindingMismatch);
+        }
+        if !canterlot_proto::job_quiet::release_proof_matches_scope(proof, &stored.scope_digest) {
+            return Err(FenceError::ProofMismatch);
+        }
+        if release.process_generation != self.inner.process_generation
+            || release.lease_generation != self.lease_generation()
+        {
+            return Err(FenceError::GenerationMismatch);
+        }
+        if !file.active {
+            return Ok(self.status_for(Some(&file)));
+        }
+        let current = self.status_for(Some(&file));
+        if current.drain == DrainState::Unknown {
+            return Err(FenceError::Corrupt);
+        }
+        if current.drain != DrainState::Drained {
+            return Err(FenceError::NotDrained);
+        }
+        file.active = false;
+        file.process_generation = None;
+        file.lease_generation = None;
+        file.issued.clear();
+        file.unknown_jobs.clear();
+        file.issued_leases.clear();
+        file.issued_fallbacks.clear();
+        file.lease_observer_expected = false;
+        file.lease_observation_lost = false;
+        self.write_locked(&file)?;
+        Ok(self.status_for(Some(&file)))
     }
 
     pub fn release(&self, release: &FenceRelease) -> Result<FenceStatus, FenceError> {
@@ -796,6 +953,7 @@ impl AdmissionFence {
             bound_process_generation: None,
             bound_lease_generation: None,
             last_operation_id: None,
+            binding: None,
             pending_jobs: Vec::new(),
             unknown_jobs: 0,
             pending_leases: 0,
@@ -817,6 +975,7 @@ impl AdmissionFence {
                 bound_process_generation: None,
                 bound_lease_generation: None,
                 last_operation_id: None,
+                binding: None,
                 pending_jobs: Vec::new(),
                 unknown_jobs: 0,
                 pending_leases: 0,
@@ -834,6 +993,7 @@ impl AdmissionFence {
                 bound_process_generation: None,
                 bound_lease_generation: None,
                 last_operation_id: file.last_operation_id,
+                binding: file.binding.clone(),
                 pending_jobs: Vec::new(),
                 unknown_jobs: 0,
                 pending_leases: 0,
@@ -923,6 +1083,7 @@ impl AdmissionFence {
             bound_process_generation: file.process_generation,
             bound_lease_generation: file.lease_generation,
             last_operation_id: file.last_operation_id,
+            binding: file.binding.clone(),
             pending_jobs,
             unknown_jobs: unknown,
             pending_leases,
