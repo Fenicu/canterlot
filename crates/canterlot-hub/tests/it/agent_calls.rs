@@ -2020,3 +2020,144 @@ async fn preset_catalog_cursor_rejects_restore_generation_change() {
         stale.error_message
     );
 }
+
+/// Курсоры пресетов не принимаются чтением настроек и чужим режимом списка пресетов;
+/// после отказов исходные курсоры продолжают работать без пропуска страниц.
+#[tokio::test]
+async fn preset_cursors_rejected_by_settings_read_and_remain_usable() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let text = "a".repeat(40_000);
+    let preset = fx.create_preset("Длинный курсор", &text).await;
+    let preset_id = preset["id"].as_str().unwrap().to_owned();
+
+    let catalog_first = fx
+        .agent("presets.list", json!({"limit": 1}), &Uuid::now_v7())
+        .await;
+    assert_eq!(
+        catalog_first.error_code, "",
+        "{}",
+        catalog_first.error_message
+    );
+    let catalog_first: Value = serde_json::from_str(&catalog_first.result_json).unwrap();
+    let catalog_cursor = catalog_first["next_cursor"].as_str().unwrap().to_owned();
+    let first_catalog_id = catalog_first["presets"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let catalog_total = catalog_first["page"]["total"].as_u64().unwrap();
+
+    let detail_first = fx
+        .agent("presets.list", json!({"id": preset_id}), &Uuid::now_v7())
+        .await;
+    assert_eq!(
+        detail_first.error_code, "",
+        "{}",
+        detail_first.error_message
+    );
+    let detail_first: Value = serde_json::from_str(&detail_first.result_json).unwrap();
+    assert_eq!(detail_first["read_proof"], Value::Null);
+    let detail_cursor = detail_first["next_cursor"].as_str().unwrap().to_owned();
+    let first_end = detail_first["text_read"]["end"].as_u64().unwrap() as usize;
+
+    for cursor in [&catalog_cursor, &detail_cursor] {
+        let response = fx
+            .agent(
+                "settings.read",
+                json!({"setting": "snippet", "cursor": cursor}),
+                &Uuid::now_v7(),
+            )
+            .await;
+        assert_eq!(response.error_code, "invalid_arguments", "{response:?}");
+        assert!(
+            response.error_message.contains("refresh_selection"),
+            "{}",
+            response.error_message
+        );
+        assert!(
+            response.result_json.is_empty(),
+            "no data or proof leaked: {}",
+            response.result_json
+        );
+    }
+
+    let wrong_swapped_detail = fx
+        .agent(
+            "presets.list",
+            json!({"id": preset_id, "cursor": &catalog_cursor}),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(wrong_swapped_detail.error_code, "invalid_arguments");
+    assert!(
+        wrong_swapped_detail
+            .error_message
+            .contains("refresh_selection"),
+        "{}",
+        wrong_swapped_detail.error_message
+    );
+    let wrong_swapped_catalog = fx
+        .agent(
+            "presets.list",
+            json!({"cursor": &detail_cursor}),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(wrong_swapped_catalog.error_code, "invalid_arguments");
+    assert!(
+        wrong_swapped_catalog
+            .error_message
+            .contains("refresh_selection"),
+        "{}",
+        wrong_swapped_catalog.error_message
+    );
+
+    let catalog_second = fx
+        .agent(
+            "presets.list",
+            json!({"limit": 1, "cursor": &catalog_cursor}),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(
+        catalog_second.error_code, "",
+        "{}",
+        catalog_second.error_message
+    );
+    let catalog_second: Value = serde_json::from_str(&catalog_second.result_json).unwrap();
+    assert_eq!(catalog_second["page"]["offset"], 1);
+    assert_eq!(catalog_second["page"]["count"], 1);
+    assert_eq!(
+        catalog_second["page"]["total"].as_u64().unwrap(),
+        catalog_total
+    );
+    let second_catalog_id = catalog_second["presets"][0]["id"].as_str().unwrap();
+    assert_ne!(
+        second_catalog_id, first_catalog_id,
+        "next entry, not duplicate or skip"
+    );
+
+    let detail_second = fx
+        .agent(
+            "presets.list",
+            json!({"id": preset_id, "cursor": &detail_cursor}),
+            &Uuid::now_v7(),
+        )
+        .await;
+    assert_eq!(
+        detail_second.error_code, "",
+        "{}",
+        detail_second.error_message
+    );
+    let detail_second: Value = serde_json::from_str(&detail_second.result_json).unwrap();
+    assert_eq!(detail_second["read_proof"], Value::Null);
+    let second_read = &detail_second["text_read"];
+    let second_offset = second_read["offset"].as_u64().unwrap() as usize;
+    let second_end = second_read["end"].as_u64().unwrap() as usize;
+    assert_eq!(second_offset, first_end, "no skipped bytes");
+    assert!(second_end > second_offset, "page makes progress");
+    assert_eq!(
+        second_read["content"].as_str().unwrap(),
+        &text[second_offset..second_end]
+    );
+}
