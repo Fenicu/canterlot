@@ -62,6 +62,65 @@ async fn reader(f: &Fixture, owner: Uuid, mode: &str, parent: Option<Uuid>) -> (
     (conversation, execution.execution_id, execution.generation)
 }
 
+async fn observe_started_delegated_execution(
+    f: &mut Fixture,
+    conversation: Uuid,
+    execution: Uuid,
+    generation: i64,
+) -> pb::StartExecution {
+    let machine = f.scope().machine;
+    assert!(
+        f.hub
+            .registry
+            .has_capability(machine, canterlot_hub::session::CAPABILITY_INSTRUCTIONS_V1),
+        "fixture must negotiate instructions_v1"
+    );
+    assert!(
+        f.hub
+            .registry
+            .has_capability(machine, canterlot_hub::session::CAPABILITY_SESSION_TOOLS_V1),
+        "delegated execution requires negotiated session_tools_v1"
+    );
+    let expected_conversation = conversation.to_string();
+    let expected_execution = execution.to_string();
+    let expected_generation = u64::try_from(generation).unwrap();
+    let start = tokio::time::timeout(WAIT, async {
+        loop {
+            let frame = f
+                .peer
+                .down
+                .message()
+                .await
+                .expect("Control stream error")
+                .expect("Control stream closed");
+            let Some(pb::control_down::Msg::Command(command)) = frame.msg else {
+                continue;
+            };
+            if command.execution_id != expected_execution
+                || command.execution_generation != expected_generation
+            {
+                continue;
+            }
+            let Some(pb::command::Kind::StartExecution(start)) = command.kind else {
+                continue;
+            };
+            return start;
+        }
+    })
+    .await
+    .expect("expected delegated StartExecution on authenticated Control");
+    assert_eq!(start.conversation_id, expected_conversation);
+    assert!(start.isolate_mcp);
+    assert!(
+        start
+            .capabilities
+            .iter()
+            .any(|cap| cap == canterlot_hub::session::CAPABILITY_SESSION_TOOLS_V1),
+        "StartExecution must offer session_tools_v1 to the worker"
+    );
+    start
+}
+
 async fn call_tool(
     f: &Fixture,
     execution: Uuid,
@@ -402,7 +461,7 @@ async fn go_native_pair_direct_pwa_confirm_matches_settings_semantics() {
     let pwa = pwa_client(&f);
     let pair = pwa_pair(&pwa, MAIN.0).await;
     let before_scope = scope_snapshot(&f).await;
-    assert_eq!(pwa_confirm(&pwa, &pair, "pwa-direct-confirm").await, 200);
+    assert_eq!(pwa_confirm(&pwa, &pair, "pwa-direct-confirm").await, 204);
     let facts = approval_facts(&f, MAIN.0).await;
     assert_eq!(facts.state, "active");
     assert_eq!(facts.harness, "opencode");
@@ -667,7 +726,7 @@ async fn go_native_pair_owner_denial_is_idempotent_and_distinct_keys_work() {
 #[tokio::test]
 async fn go_native_pair_refuses_forged_inputs_missing_context_and_roles() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (mut f, _data_tx, _data_down) = active_fixture(pool).await;
     let (root_conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     let read = read_ok(
         &f,
@@ -708,8 +767,17 @@ async fn go_native_pair_refuses_forged_inputs_missing_context_and_roles() {
     assert_eq!(error.code, ToolErrorCode::CapabilityMissing);
 
     for (mode, parent) in [("ask", Some(root_conversation)), ("read_only", None)] {
-        let (_, other_execution, other_generation) =
+        let (other_conversation, other_execution, other_generation) =
             reader(&f, f.scope().owner, mode, parent).await;
+        if parent.is_some() {
+            let _ = observe_started_delegated_execution(
+                &mut f,
+                other_conversation,
+                other_execution,
+                other_generation,
+            )
+            .await;
+        }
         let denied_read = call_tool(
             &f,
             other_execution,
