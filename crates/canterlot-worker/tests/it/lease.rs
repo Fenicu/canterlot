@@ -2,13 +2,16 @@
 //! каталоге и обёртки `canterlot-worker lease run`.
 
 use std::{
+    io::{BufRead, BufReader, Write},
     os::unix::process::ExitStatusExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 
-use canterlot_worker::admission::{AdmissionFence, FENCE_ENV, FenceIdentity};
+use canterlot_worker::admission::{
+    AdmissionFence, DrainState, FENCE_ENV, FenceIdentity, FenceRelease, FenceState,
+};
 use canterlot_worker::containment::LEASE_SOCKET_ENV;
 use canterlot_worker::lease::{
     self, Snapshot,
@@ -949,4 +952,111 @@ fn ordinary_lease_run_refuses_active_or_corrupt_fence_instead_of_running_unlease
         );
         assert!(stderr.contains("admission"), "{stderr}");
     }
+}
+
+fn release_for(fence: &AdmissionFence, identity: FenceIdentity) -> FenceRelease {
+    FenceRelease {
+        identity,
+        process_generation: fence.process_generation(),
+        lease_generation: fence.lease_generation(),
+    }
+}
+
+/// Запасной запуск на управляемом пути учитывается от регистрации до выхода команды:
+/// закрытие допуска во время его жизни видит незавершённую работу и не даёт тишину.
+#[test]
+fn managed_unleased_fallback_is_accounted_until_command_exits() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let installation = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000404").unwrap();
+    let participant = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000405").unwrap();
+    let fence = AdmissionFence::managed(&data, installation, participant);
+    fence.initialize().unwrap();
+    let identity = FenceIdentity::new(
+        installation,
+        participant,
+        uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000406").unwrap(),
+        1,
+    );
+    let marker = dir.path().join("fallback-done");
+    let script = format!("echo ready; read line; touch '{}'", marker.display());
+    let mut command = Command::new(WORKER);
+    command
+        .args(["lease", "run", "--kind", "build", "--", "sh", "-c"])
+        .arg(script)
+        .env(FENCE_ENV, fence.path())
+        .env("HOME", dir.path())
+        .env_remove(LEASE_SOCKET_ENV)
+        .env_remove(lease::HELD_ENV)
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+
+    let begun = fence.begin(&identity).unwrap();
+    assert_eq!(begun.drain, DrainState::Pending, "{begun:?}");
+    assert_eq!(begun.pending_fallbacks, 1, "{begun:?}");
+    assert!(
+        fence
+            .release(&release_for(&fence, identity.clone()))
+            .is_err()
+    );
+    assert!(!marker.exists());
+
+    writeln!(child.stdin.as_mut().unwrap(), "go").unwrap();
+    drop(child.stdin.take());
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(status.success(), "{stderr}");
+    assert!(marker.exists());
+    assert_eq!(fence.drain().unwrap().drain, DrainState::Drained);
+    assert_eq!(
+        fence.release(&release_for(&fence, identity)).unwrap().state,
+        FenceState::Open
+    );
+}
+
+/// Поддельная метка `CANTERLOT_LEASE_HELD` без доказанного происхождения не открывает
+/// вложенный запуск под закрытым запретом.
+#[test]
+fn active_fence_refuses_forged_held_without_prior_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let installation = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000407").unwrap();
+    let participant = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000408").unwrap();
+    let fence = AdmissionFence::managed(&data, installation, participant);
+    fence.initialize().unwrap();
+    fence
+        .begin(&FenceIdentity::new(
+            installation,
+            participant,
+            uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000409").unwrap(),
+            1,
+        ))
+        .unwrap();
+    let marker = dir.path().join("forged");
+    let mut command = Command::new(WORKER);
+    command
+        .args(["lease", "run", "--kind", "build", "--", "sh", "-c"])
+        .arg(format!("touch '{}'", marker.display()))
+        .env(FENCE_ENV, fence.path())
+        .env(lease::HELD_ENV, "forged-lease")
+        .env("HOME", dir.path())
+        .env_remove(LEASE_SOCKET_ENV)
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .stderr(Stdio::piped());
+    let (status, stdout, stderr) = output(command);
+    assert_eq!(status.code(), Some(75), "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(!marker.exists());
+    assert!(stderr.contains("admission"), "{stderr}");
 }

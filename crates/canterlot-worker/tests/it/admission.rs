@@ -242,3 +242,112 @@ fn corrupt_or_deleted_fence_fails_closed_and_corrupt_is_not_rewritten() {
         Err(FenceError::Corrupt)
     ));
 }
+
+fn write_spec(data: &std::path::Path, job_id: Uuid, command_id: Uuid, attempt: u32) {
+    let work = data.parent().unwrap().join("work");
+    std::fs::create_dir_all(&work).unwrap();
+    let attempt_dir = state::attempt_dir(data, &job_id.to_string(), attempt);
+    std::fs::create_dir_all(&attempt_dir).unwrap();
+    let spec = Spec {
+        job_id: job_id.to_string(),
+        attempt,
+        command_id: command_id.to_string(),
+        dispatch_attempt: 1,
+        workdir: work.display().to_string(),
+        allowed_roots: vec![work],
+        shell: "true".into(),
+        env: Vec::new(),
+        timeout_seconds: 60,
+        lease: "none".into(),
+        lease_socket: None,
+        log_max_bytes: 1024,
+        label: "issued".into(),
+    };
+    state::write_json(&attempt_dir.join(state::SPEC), &spec).unwrap();
+}
+
+const FINISHED_RESULT: &str = r#"{"outcome":"succeeded","exit_code":0,"duration_ms":1,"log_bytes":0,"truncated":false,"finished_at_ms":2}"#;
+
+#[test]
+fn malformed_or_truncated_result_before_begin_is_never_drained() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let job_id = Uuid::now_v7();
+    let command_id = Uuid::now_v7();
+    write_spec(&data, job_id, command_id, 1);
+    let attempt_dir = state::attempt_dir(&data, &job_id.to_string(), 1);
+    fs::write(attempt_dir.join(state::RESULT), b"{truncated").unwrap();
+
+    let fence = managed(&data);
+    let identity = identity(1);
+    let begun = fence.begin(&identity).unwrap();
+    assert_eq!(begun.drain, DrainState::Unknown, "{begun:?}");
+    assert_eq!(begun.unknown_jobs, 1, "{begun:?}");
+    assert!(fence.release(&release(&fence, identity.clone())).is_err());
+
+    fs::write(attempt_dir.join(state::RESULT), FINISHED_RESULT).unwrap();
+    assert_eq!(fence.drain().unwrap().drain, DrainState::Drained);
+    assert_eq!(
+        fence.release(&release(&fence, identity)).unwrap().state,
+        FenceState::Open
+    );
+}
+
+#[test]
+fn new_round_keeps_malformed_or_vanished_attempt_evidence() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let job_id = Uuid::now_v7();
+    let command_id = Uuid::now_v7();
+    write_spec(&data, job_id, command_id, 1);
+    let attempt_dir = state::attempt_dir(&data, &job_id.to_string(), 1);
+    let fence = managed(&data);
+    let first = identity(1);
+    assert_eq!(fence.begin(&first).unwrap().drain, DrainState::Pending);
+
+    fs::write(attempt_dir.join(state::RESULT), b"{truncated").unwrap();
+    let second = identity(2);
+    let next = fence.begin(&second).unwrap();
+    assert_eq!(next.drain, DrainState::Unknown, "{next:?}");
+    assert!(next.unknown_jobs >= 1, "{next:?}");
+    assert!(fence.release(&release(&fence, second)).is_err());
+    let reloaded = managed(&data);
+    assert_eq!(reloaded.status().state, FenceState::Closed);
+    assert_eq!(reloaded.drain().unwrap().drain, DrainState::Unknown);
+
+    let vanished = tempfile::tempdir().unwrap();
+    let data = vanished.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let job_id = Uuid::now_v7();
+    write_spec(&data, job_id, Uuid::now_v7(), 1);
+    let fence = managed(&data);
+    let first = identity(3);
+    assert_eq!(fence.begin(&first).unwrap().drain, DrainState::Pending);
+    fs::remove_dir_all(state::attempt_dir(&data, &job_id.to_string(), 1)).unwrap();
+    let second = identity(4);
+    let next = fence.begin(&second).unwrap();
+    assert_eq!(next.drain, DrainState::Unknown, "{next:?}");
+    assert!(fence.release(&release(&fence, second)).is_err());
+    let reloaded = managed(&data);
+    assert_eq!(reloaded.status().state, FenceState::Closed);
+    assert_eq!(reloaded.drain().unwrap().drain, DrainState::Unknown);
+}
+
+#[test]
+fn oversized_capture_is_rejected_without_overwriting_fence() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let fence = managed(&data);
+    let before = fs::read(fence.path()).unwrap();
+    let job = data.join("jobs").join(Uuid::now_v7().to_string());
+    for attempt in 1..=4097 {
+        std::fs::create_dir_all(job.join(attempt.to_string())).unwrap();
+    }
+    let identity = identity(1);
+    assert!(matches!(fence.begin(&identity), Err(FenceError::Corrupt)));
+    assert_eq!(fs::read(fence.path()).unwrap(), before);
+    assert_eq!(managed(&data).status().state, FenceState::Open);
+}

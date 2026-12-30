@@ -3,6 +3,7 @@
 //! `CANTERLOT_LEASE_DRY=1`, перезапуск ловит поддельный бинарник воркера.
 
 use std::{
+    io::{BufRead, BufReader, Read, Write},
     os::unix::{fs::PermissionsExt, process::CommandExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -533,6 +534,129 @@ fn managed_fence_blocks_wrapper_and_binary_fallbacks() {
     }
     std::fs::write(fence.path(), b"{broken").unwrap();
     let out = make(None).output().unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(75), "{stderr}");
+    assert!(!marker.exists());
+    assert!(stderr.contains("admission"), "{stderr}");
+}
+
+/// Запасной запуск управляемого скрипта регистрирует процесс-оболочку до продолжения
+/// работы: begin видит его живым и не объявляет слив, а команда стартует только после
+/// разрешённого продолжения.
+#[test]
+fn managed_script_fallback_is_registered_before_begin_and_drained_after_exit() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let installation = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000304").unwrap();
+    let participant = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000305").unwrap();
+    let fence = AdmissionFence::managed(&data, installation, participant);
+    fence.initialize().unwrap();
+    let identity = FenceIdentity::new(
+        installation,
+        participant,
+        uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000306").unwrap(),
+        1,
+    );
+    let marker = dir.path().join("script-done");
+    let old = fake_worker(dir.path(), false);
+    let lib = repo().join("scripts/lease.sh");
+    let mut child = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -e; source {lib:?}; lease_self_wrap build label true; echo ready; IFS= read -r line; touch '{}'; echo finished",
+            marker.display()
+        ))
+        .env_remove("CANTERLOT_LEASE_HELD")
+        .env_remove("CANTERLOT_NO_LEASE")
+        .env_remove("CANTERLOT_LEASE_DRY")
+        .env("CANTERLOT_WORKER_BIN", &old)
+        .env(FENCE_ENV, fence.path())
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", empty_home())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    stdout.read_line(&mut line).unwrap();
+    assert_eq!(line.trim(), "ready");
+
+    let begun = fence.begin(&identity).unwrap();
+    assert_eq!(
+        begun.drain,
+        canterlot_worker::admission::DrainState::Pending,
+        "{begun:?}"
+    );
+    assert_eq!(begun.pending_fallbacks, 1, "{begun:?}");
+    assert!(
+        fence
+            .release(&canterlot_worker::admission::FenceRelease {
+                identity: identity.clone(),
+                process_generation: fence.process_generation(),
+                lease_generation: fence.lease_generation(),
+            })
+            .is_err()
+    );
+    assert!(!marker.exists());
+
+    writeln!(child.stdin.as_mut().unwrap(), "go").unwrap();
+    drop(child.stdin.take());
+    let mut rest = String::new();
+    stdout.read_to_string(&mut rest).unwrap();
+    let status = child.wait().unwrap();
+    let mut stderr = String::new();
+    std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut stderr).unwrap();
+    assert!(status.success(), "{stderr}");
+    assert!(marker.exists());
+    assert!(rest.contains("finished"), "{rest}");
+    assert_eq!(
+        fence.drain().unwrap().drain,
+        canterlot_worker::admission::DrainState::Drained
+    );
+}
+
+/// Поддельная `CANTERLOT_LEASE_HELD` в постороннем процессе не обходит закрытый запрет.
+#[test]
+fn managed_fence_refuses_forged_held_script() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    std::fs::create_dir(&data).unwrap();
+    let installation = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000307").unwrap();
+    let participant = uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000308").unwrap();
+    let fence = AdmissionFence::managed(&data, installation, participant);
+    fence.initialize().unwrap();
+    fence
+        .begin(&FenceIdentity::new(
+            installation,
+            participant,
+            uuid::Uuid::parse_str("00000000-0000-7000-8000-000000000309").unwrap(),
+            1,
+        ))
+        .unwrap();
+    let marker = dir.path().join("forged-script");
+    let lib = repo().join("scripts/lease.sh");
+    let out = Command::new("bash")
+        .arg("-c")
+        .arg(format!(
+            "set -e; source {lib:?}; lease_self_wrap build label true; touch '{}'",
+            marker.display()
+        ))
+        .env("CANTERLOT_LEASE_HELD", "forged-lease")
+        .env_remove("CANTERLOT_NO_LEASE")
+        .env_remove("CANTERLOT_LEASE_DRY")
+        .env(
+            "CANTERLOT_WORKER_BIN",
+            env!("CARGO_BIN_EXE_canterlot-worker"),
+        )
+        .env(FENCE_ENV, fence.path())
+        .env("PATH", "/usr/local/bin:/usr/bin:/bin")
+        .env("HOME", empty_home())
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(75), "{stderr}");
     assert!(!marker.exists());

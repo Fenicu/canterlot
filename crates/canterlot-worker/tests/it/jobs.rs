@@ -6,7 +6,7 @@
 
 use std::{
     fs,
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command as Process, Stdio},
     sync::{Arc, Mutex},
@@ -1681,6 +1681,174 @@ async fn combined_fence_drains_prior_shim_and_blocks_new_work_across_socket_rest
     let _ = manager_stop.send(true);
     let _ = stop.send(true);
     let _ = stop2.send(true);
+}
+
+/// Ранее выданная ожидающая попытка выполняет настоящий скрипт репозитория и вложенный
+/// Rust-вызов аренды под закрытым запретом после потери сокета и рестарта: это продолжение
+/// прежней работы по доказанному происхождению, а не новая выдача.
+#[tokio::test(flavor = "multi_thread")]
+async fn prior_issued_shim_runs_real_wrapper_and_rust_nested_call_under_closed_fence() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let runtime_dir = root.path().join("runtime");
+    let work = root.path().join("work");
+    let home = root.path().join("home");
+    for path in [&data, &runtime_dir, &work, &home] {
+        fs::create_dir(path).unwrap();
+    }
+    let work = work.canonicalize().unwrap();
+    let fence = managed_fence(&data);
+    let (installation, participant) = admission_ids();
+    let identity = FenceIdentity::new(
+        installation,
+        participant,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000206").unwrap(),
+        1,
+    );
+    let mut config = ServerConfig::new(Some(&runtime_dir), &data, 1).with_fence(fence.clone());
+    config.restore_grace = Duration::ZERO;
+    let socket = config.socket.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let server = LeaseServer::start(config.clone(), shutdown);
+    let mut holder = HeldLease::take("gate", &socket, root.path());
+    snapshot_until(&server, "holder gate", |s| s.holders.len() == 1).await;
+
+    let (manager_stop, manager_shutdown) = watch::channel(false);
+    let sink = Arc::new(Recorder::default());
+    let rt = runtime(
+        &data,
+        &work,
+        &home,
+        &JobsConfig::default(),
+        Some(socket.clone()),
+        WORKER,
+    )
+    .with_fence(fence.clone());
+    let manager = JobManager::new(rt, sink.clone(), manager_shutdown);
+    manager.set_enabled(true);
+
+    let lib = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/lease.sh")
+        .canonicalize()
+        .unwrap();
+    let script_marker = root.path().join("script-marker");
+    let rust_marker = root.path().join("rust-marker");
+    let shell = format!(
+        "set -euo pipefail; source '{}'; lease_self_wrap build nested true; touch '{}'; \"$CANTERLOT_WORKER_BIN\" lease run --kind build -- touch '{}'; echo wrapped",
+        lib.display(),
+        script_marker.display(),
+        rust_marker.display()
+    );
+    let issued_id = Uuid::now_v7().to_string();
+    let mut issued_command = command_for(&work, &issued_id, &shell, JobLease::Build);
+    if let Some(Kind::StartInPlaceJob(start)) = issued_command.kind.as_mut() {
+        start.env.push(JobEnvVar {
+            name: "CANTERLOT_WORKER_BIN".into(),
+            value: WORKER.into(),
+        });
+    }
+    manager.start(&issued_command).await.unwrap();
+    snapshot_until(&server, "issued shim waiting behind holder", |s| {
+        s.holders.len() == 1 && s.waiters.len() == 1
+    })
+    .await;
+    until(manager.progress(), "waiting lease fact", || {
+        sink.kinds(&issued_id).contains(&"waiting_lease")
+    })
+    .await;
+
+    assert_eq!(fence.begin(&identity).unwrap().drain, DrainState::Pending);
+    server.stop().await;
+    let _ = fs::remove_file(&socket);
+    let (stop2, shutdown2) = watch::channel(false);
+    let restarted = LeaseServer::start(config.clone(), shutdown2);
+    snapshot_until(
+        &restarted,
+        "holder restored and issued shim reconnected",
+        |s| s.holders.len() == 1 && s.waiters.len() == 1,
+    )
+    .await;
+
+    holder.release();
+    until(manager.progress(), "issued shim finished", || {
+        sink.finished(&issued_id).is_some()
+    })
+    .await;
+    let finished = sink.finished(&issued_id).unwrap();
+    assert_eq!(
+        finished.outcome,
+        JobOutcome::Succeeded as i32,
+        "{}",
+        String::from_utf8_lossy(&finished.tail)
+    );
+    assert!(
+        script_marker.exists(),
+        "real script wrapper did not continue"
+    );
+    assert!(
+        rust_marker.exists(),
+        "nested Rust lease run did not continue"
+    );
+    assert!(String::from_utf8_lossy(&finished.tail).contains("wrapped"));
+    assert_eq!(
+        fence.drain().unwrap().drain,
+        DrainState::Drained,
+        "prior issued work did not drain under closed fence"
+    );
+    assert_eq!(
+        fence.release(&release_for(&fence, identity)).unwrap().state,
+        FenceState::Open
+    );
+
+    restarted.stop().await;
+    let _ = manager_stop.send(true);
+    let _ = stop.send(true);
+    let _ = stop2.send(true);
+}
+
+/// Потеря настроенного наблюдателя аренды закрывает тишину: новый раунд не может
+/// объявить слив, пока нет положительного наблюдения.
+#[tokio::test(flavor = "multi_thread")]
+async fn closed_fence_does_not_drain_without_configured_lease_observer() {
+    let root = tempfile::tempdir().unwrap();
+    let data = root.path().join("data");
+    let runtime_dir = root.path().join("runtime");
+    for path in [&data, &runtime_dir] {
+        fs::create_dir(path).unwrap();
+    }
+    let fence = managed_fence(&data);
+    let (installation, participant) = admission_ids();
+    let first = FenceIdentity::new(
+        installation,
+        participant,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000207").unwrap(),
+        1,
+    );
+    let mut config = ServerConfig::new(Some(&runtime_dir), &data, 1).with_fence(fence.clone());
+    config.restore_grace = Duration::ZERO;
+    let socket = config.socket.clone();
+    let (stop, shutdown) = watch::channel(false);
+    let server = LeaseServer::start(config, shutdown);
+    snapshot_until(&server, "lease server ready", |_| true).await;
+    assert_eq!(fence.begin(&first).unwrap().drain, DrainState::Drained);
+    server.stop().await;
+    let _ = fs::remove_file(&socket);
+
+    let lost = fence.drain().unwrap();
+    assert_ne!(lost.drain, DrainState::Drained, "{lost:?}");
+    assert!(fence.release(&release_for(&fence, first)).is_err());
+
+    let second = FenceIdentity::new(
+        installation,
+        participant,
+        Uuid::parse_str("00000000-0000-7000-8000-000000000208").unwrap(),
+        2,
+    );
+    let next = fence.begin(&second).unwrap();
+    assert_ne!(next.drain, DrainState::Drained, "{next:?}");
+    assert!(fence.release(&release_for(&fence, second)).is_err());
+    assert_eq!(managed_fence(&data).status().state, FenceState::Closed);
+    let _ = stop.send(true);
 }
 
 /// Сервер аренды отказывает новой заявке под запретом, даже если клиент не знает путь файла.
