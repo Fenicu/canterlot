@@ -606,3 +606,189 @@ async fn go_profiles_live_paging_and_cursors_bind_live_context() {
     assert_eq!(stale_live.error_code, "invalid_arguments");
     assert!(stale_live.error_message.contains("refresh_selection"));
 }
+
+async fn wait_data_detached(f: &Fixture) {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            if f.hub
+                .registry
+                .session_info(f.machine.machine_id)
+                .is_none_or(|info| !info.data_attached)
+            {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("data detach observed");
+}
+
+#[tokio::test]
+async fn go_profiles_live_data_detach_refuses_old_cursor_and_drops_measured_free() {
+    let pool = testkit::db().await;
+    let (f, data_tx, _data_down) = Fixture::with_start_data(pool, live_catalog()).await;
+    activate(&f).await;
+    f.approve(MAIN.0).await;
+    reading_now(&f).await;
+    let (_, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+
+    let before = read_account(&f, execution, generation, MAIN.1).await;
+    assert_eq!(choice_pair(&before["choice_status"], "measured"), (2, 1));
+    assert_eq!(choice_pair(&before["choice_status"], "known_free"), (1, 1));
+    let first = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({"setting": "go_profiles", "limit": 1}),
+    )
+    .await;
+    assert_eq!(
+        first["value"]["accounts"][0]["account"].as_str(),
+        Some("usage-changed")
+    );
+    let old_cursor = first["next_cursor"].as_str().unwrap().to_owned();
+
+    drop(data_tx);
+    wait_data_detached(&f).await;
+    assert!(
+        f.hub
+            .registry
+            .session_info(f.machine.machine_id)
+            .is_some_and(|info| !info.data_attached)
+    );
+
+    let after = read_account(&f, execution, generation, MAIN.1).await;
+    assert_eq!(
+        profile_of(&after, MAIN.0)["live"],
+        json!({"known": true, "preview_available": true, "reason": null})
+    );
+    assert_choice_schema(&after["choice_status"]);
+    assert_eq!(choice_pair(&after["choice_status"], "measured"), (0, 0));
+    assert_eq!(choice_pair(&after["choice_status"], "known_free"), (0, 0));
+    assert_eq!(
+        choice_pair(&after["choice_status"], "source_unavailable"),
+        (3, 2)
+    );
+    assert_eq!(after["choice_status"]["entries_total"], 3);
+    assert_eq!(after["choice_status"]["models_total"], 2);
+
+    let stale = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.read",
+        &json!({"setting": "go_profiles", "limit": 1, "cursor": old_cursor}),
+    )
+    .await;
+    assert_eq!(stale.error_code, "invalid_arguments");
+    assert!(stale.error_message.contains("refresh_selection"));
+}
+
+#[tokio::test]
+async fn go_profiles_live_data_detach_during_read_refuses_stale_positive_counts() {
+    let pool = testkit::db().await;
+    let (f, data_tx, _data_down) = Fixture::with_start_data(pool, live_catalog()).await;
+    activate(&f).await;
+    f.approve(MAIN.0).await;
+    reading_now(&f).await;
+    let (_, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+
+    let mut lock_tx = f.pool.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *lock_tx)
+        .await
+        .unwrap();
+    sqlx::query("lock table go_confirmed_source_pins in access exclusive mode")
+        .execute(&mut *lock_tx)
+        .await
+        .unwrap();
+    let args = json!({"setting": "go_profiles", "go_account": MAIN.1});
+    let read = call_tool(&f, execution, generation, "settings.read", &args);
+    let fixture = &f;
+    let release = async move {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let waiting: bool = sqlx::query_scalar(
+                    "select exists(
+                       select 1 from pg_locks l
+                        where l.locktype='relation'
+                          and l.relation='go_confirmed_source_pins'::regclass
+                          and not l.granted
+                          and $1 = any(pg_blocking_pids(l.pid)))",
+                )
+                .bind(holder)
+                .fetch_one(&fixture.pool)
+                .await
+                .unwrap();
+                if waiting {
+                    return;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("read reaches snapshot boundary");
+        drop(data_tx);
+        wait_data_detached(fixture).await;
+        lock_tx.rollback().await.unwrap();
+    };
+    let (response, ()) = tokio::join!(read, release);
+    assert_eq!(response.error_code, "invalid_arguments");
+    assert!(response.error_message.contains("refresh_selection"));
+    assert!(!response.result_json.contains("measured"));
+}
+
+#[tokio::test]
+async fn go_profiles_live_choice_status_distinguishes_no_evidence_and_verified_zero() {
+    let pool = testkit::db().await;
+    let empty_catalog = canterlot_proto::go_native_catalog::empty_native_catalog();
+    let (f, data_tx, _data_down) = Fixture::with_start_data(pool, empty_catalog).await;
+    let (_, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
+    sqlx::query(
+        "insert into go_account_permissions
+           (owner_id,provider,account,auto_enabled,delegates_allowed,revision)
+         values($1,'opencode','go-permissions-only',false,false,1)",
+    )
+    .bind(f.scope().owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let no_evidence = read_account(&f, execution, generation, "go-permissions-only").await;
+    assert_eq!(
+        no_evidence["choice_status"],
+        json!({"known": false, "reason": "choice_evidence_unavailable"})
+    );
+
+    let zero = read_account(&f, execution, generation, MAIN.1).await;
+    assert_choice_schema(&zero["choice_status"]);
+    assert_eq!(zero["choice_status"]["entries_total"], 0);
+    assert_eq!(zero["choice_status"]["models_total"], 0);
+
+    let first = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({"setting": "go_profiles", "limit": 1}),
+    )
+    .await;
+    let old_cursor = first["next_cursor"].as_str().unwrap().to_owned();
+    drop(data_tx);
+    wait_data_detached(&f).await;
+    let stale = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.read",
+        &json!({"setting": "go_profiles", "limit": 1, "cursor": old_cursor}),
+    )
+    .await;
+    assert_eq!(stale.error_code, "invalid_arguments");
+    assert!(stale.error_message.contains("refresh_selection"));
+
+    let zero_after = read_account(&f, execution, generation, MAIN.1).await;
+    assert_choice_schema(&zero_after["choice_status"]);
+    assert_eq!(zero_after["choice_status"]["entries_total"], 0);
+    assert_eq!(zero_after["choice_status"]["models_total"], 0);
+}
