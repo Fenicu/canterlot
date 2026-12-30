@@ -1170,7 +1170,6 @@ async fn upgrade_backfill_keeps_open_acceptance_and_closes_known_delivery_errors
     let finished_job = make_job("succeeded").await;
     let failed_job = make_job("succeeded").await;
     let pending_job = make_job("succeeded").await;
-    let mut inputs = Vec::new();
     for (seq, job, finished) in [(1i64, open_job, false), (2, finished_job, true)] {
         let command = Uuid::now_v7();
         sqlx::query(
@@ -1209,7 +1208,6 @@ async fn upgrade_backfill_keeps_open_acceptance_and_closes_known_delivery_errors
         .bind(finished.then_some(Utc::now()))
         .execute(&pool)
         .await?;
-        inputs.push(input);
     }
     let task = |state: &'static str, result: Value, job: Uuid| {
         let pool = pool.clone();
@@ -1286,6 +1284,5 @@ async fn upgrade_backfill_keeps_open_acceptance_and_closes_known_delivery_errors
             .await?,
         task_count
     );
-    let _ = inputs;
     Ok(())
 }
