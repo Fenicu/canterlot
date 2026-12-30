@@ -1605,6 +1605,14 @@ async fn job_changed_events(fx: &Fx, job: Uuid) -> i64 {
     .unwrap()
 }
 
+async fn job_updated_at(fx: &Fx, job: Uuid) -> chrono::DateTime<chrono::Utc> {
+    sqlx::query_scalar("select updated_at from jobs where id=$1")
+        .bind(job)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn park_actual_pending_start_withdraws_exactly_and_replays() {
     let pool = canterlot_hub::testkit::db().await;
@@ -1646,6 +1654,7 @@ async fn park_actual_pending_start_withdraws_exactly_and_replays() {
         (0, 0, "pending")
     );
     let before = fx.job(job).await;
+    let updated_before = job_updated_at(&fx, job).await;
     let events_before = job_changed_events(&fx, job).await;
 
     let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
@@ -1704,10 +1713,8 @@ async fn park_actual_pending_start_withdraws_exactly_and_replays() {
     assert_eq!(after.carrier_id, before.carrier_id);
     assert_eq!(after.admission_generation, before.admission_generation);
     assert_eq!(after.created_at, before.created_at);
-    assert_ne!(
-        after.updated_at, before.updated_at,
-        "park must emit a change"
-    );
+    let updated_after = job_updated_at(&fx, job).await;
+    assert_ne!(updated_after, updated_before, "park must emit a change");
     assert!(after.dispatched_at.is_none());
     assert!(after.last_fact_at.is_none());
     assert!(after.started_at.is_none());
@@ -1804,7 +1811,7 @@ async fn park_actual_pending_start_withdraws_exactly_and_replays() {
     assert_eq!(replay.unresolved_attempts, 0);
     assert_eq!(withdrawal_rows(&fx).await.len(), 1);
     assert_eq!(job_changed_events(&fx, job).await, events_before + 1);
-    assert_eq!(fx.job(job).await.updated_at, after.updated_at);
+    assert_eq!(job_updated_at(&fx, job).await, updated_after);
     let completed_again: Option<chrono::DateTime<chrono::Utc>> =
         sqlx::query_scalar("select completed_at from commands where id=$1")
             .bind(command.id)
@@ -2320,7 +2327,8 @@ async fn park_rejects_missing_replaced_duplicate_claimed_cancelled_or_contradict
     .await
     .unwrap();
     sqlx::query(
-        "update commands set payload = payload || jsonb_build_object('job_id', $2) where id=$1",
+        "update commands set payload = payload || jsonb_build_object('job_id', $2::text)
+          where id=$1",
     )
     .bind(starts[5].command_id)
     .bind(Uuid::now_v7().to_string())
