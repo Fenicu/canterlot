@@ -13,7 +13,7 @@ use canterlot_proto::{
         JobQuietAction, JobQuietDrainState, JobQuietFenceState, JobQuietReply, JobQuietRequest,
     },
 };
-use sqlx::PgPool;
+use sqlx::{PgConnection, PgPool};
 use tokio::sync::oneshot;
 use uuid::Uuid;
 
@@ -24,6 +24,7 @@ use crate::{
 
 pub use canterlot_proto::job_quiet::CAPABILITY_JOB_QUIET_V1 as CAPABILITY;
 const REPLY_TIMEOUT: Duration = Duration::from_secs(2);
+const READ_SNAPSHOT: &str = "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY";
 
 /// Приватное живое свидетельство соединения: объявление поколений из Hello и
 /// текущая граница журнала. Хранится только в памяти записи реестра.
@@ -438,7 +439,7 @@ fn reply_matches_boundary(
 }
 
 async fn journal_boundary(
-    pool: &PgPool,
+    conn: &mut PgConnection,
     machine_id: Uuid,
     journal_id: Uuid,
     expected_seq: u64,
@@ -446,32 +447,42 @@ async fn journal_boundary(
     let current_journal: Option<Uuid> =
         sqlx::query_scalar("select cj_journal_id from machines where id=$1")
             .bind(machine_id)
-            .fetch_one(pool)
+            .fetch_one(&mut *conn)
             .await?;
     if current_journal != Some(journal_id) {
         return Ok(Some(QuietBlocker::JournalNotCurrent { machine_id }));
     }
-    let stopped: bool = sqlx::query_scalar(
-        "select exists(select 1 from journal_stops where machine_id=$1 and journal_id=$2)",
+    let duplicate_current: bool = sqlx::query_scalar(
+        "select exists(select 1 from machines where id<>$1 and cj_journal_id=$2)",
     )
     .bind(machine_id)
     .bind(journal_id)
-    .fetch_one(pool)
+    .fetch_one(&mut *conn)
     .await?;
+    if duplicate_current {
+        return Ok(Some(QuietBlocker::JournalNotCurrent { machine_id }));
+    }
+    let stopped: bool =
+        sqlx::query_scalar("select exists(select 1 from journal_stops where journal_id=$1)")
+            .bind(journal_id)
+            .fetch_one(&mut *conn)
+            .await?;
     if stopped {
         return Ok(Some(QuietBlocker::JournalStopped { machine_id }));
     }
-    let row: Option<(String, i64, bool, bool)> = sqlx::query_as(
-        "select kind, committed_seq, discarded, closed
+    let row: Option<(Uuid, String, i64, bool, bool)> = sqlx::query_as(
+        "select machine_id, kind, committed_seq, discarded, closed
            from journal_cursors
-          where machine_id=$1 and journal_id=$2",
+          where journal_id=$1",
     )
-    .bind(machine_id)
     .bind(journal_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *conn)
     .await?;
     let committed = match row {
-        Some((kind, seq, discarded, closed)) => {
+        Some((owner, kind, seq, discarded, closed)) => {
+            if owner != machine_id {
+                return Ok(Some(QuietBlocker::JournalNotCurrent { machine_id }));
+            }
             if kind != "cj" || discarded || closed || seq < 0 {
                 return Ok(Some(QuietBlocker::JournalInvalid { machine_id }));
             }
@@ -495,7 +506,117 @@ async fn journal_boundary(
 async fn load_view(
     pool: &PgPool,
 ) -> Result<Option<maintenance::MaintenanceView>, MaintenanceError> {
-    maintenance::inspect(pool).await
+    let mut tx = crate::db::begin_with(pool, READ_SNAPSHOT)
+        .await
+        .map_err(MaintenanceError::Db)?;
+    let view = maintenance::inspect_in_tx(&mut *tx).await;
+    match view {
+        Ok(view) => {
+            tx.commit().await.map_err(MaintenanceError::Db)?;
+            Ok(view)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(MaintenanceError::Db(error))
+        }
+    }
+}
+
+async fn validate_boundary_snapshot(
+    pool: &PgPool,
+    boundary: &QuietBoundary,
+    purpose: BoundaryPurpose,
+) -> Result<Vec<QuietBlocker>, MaintenanceError> {
+    let mut tx = crate::db::begin_with(pool, READ_SNAPSHOT)
+        .await
+        .map_err(MaintenanceError::Db)?;
+    let result: Result<Vec<QuietBlocker>, MaintenanceError> = async {
+        let Some(view) = maintenance::inspect_in_tx(&mut *tx)
+            .await
+            .map_err(MaintenanceError::Db)?
+        else {
+            return Ok(vec![QuietBlocker::NoActiveFence]);
+        };
+        let mut blockers = boundary_view_blockers(&view, boundary, purpose);
+        if !blockers.is_empty() {
+            return Ok(blockers);
+        }
+        for expectation in &boundary.expectations {
+            let reply = &expectation.reply;
+            if !reply_matches_boundary(reply, expectation, boundary) {
+                blockers.push(QuietBlocker::EvidenceChanged {
+                    machine_id: expectation.machine_id,
+                });
+                continue;
+            }
+            if purpose == BoundaryPurpose::HeldQuiet {
+                if reply.fence_process_generation != reply.process_generation
+                    || reply.fence_lease_generation != reply.lease_generation
+                {
+                    blockers.push(QuietBlocker::GenerationMismatch {
+                        machine_id: expectation.machine_id,
+                    });
+                    continue;
+                }
+                if reply.code != CODE_OK {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "error_code",
+                    });
+                    continue;
+                }
+                if reply.state != JobQuietFenceState::Closed as i32 {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "not_closed",
+                    });
+                    continue;
+                }
+                if reply.drain != JobQuietDrainState::Drained as i32 {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "not_drained",
+                    });
+                    continue;
+                }
+                if !quiet_reply_is_ready(reply) {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "pending_evidence",
+                    });
+                    continue;
+                }
+                if let Some(blocker) = journal_boundary(
+                    &mut tx,
+                    expectation.machine_id,
+                    expectation.journal_id,
+                    reply.cj_last_seq,
+                )
+                .await
+                .map_err(MaintenanceError::Db)?
+                {
+                    blockers.push(blocker);
+                }
+            } else if reply.code != CODE_OK || reply.state != JobQuietFenceState::Open as i32 {
+                blockers.push(QuietBlocker::WorkerNotQuiet {
+                    machine_id: expectation.machine_id,
+                    reason: "not_released",
+                });
+            }
+        }
+        Ok(blockers)
+    }
+    .await;
+    match result {
+        Ok(blockers) => {
+            tx.commit().await.map_err(MaintenanceError::Db)?;
+            Ok(blockers)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(error)
+        }
+    }
 }
 
 async fn validate_boundary(
@@ -504,83 +625,13 @@ async fn validate_boundary(
     boundary: &QuietBoundary,
     purpose: BoundaryPurpose,
 ) -> Result<Vec<QuietBlocker>, MaintenanceError> {
-    let Some(view) = maintenance::inspect(pool).await? else {
-        return Ok(vec![QuietBlocker::NoActiveFence]);
-    };
-    let mut blockers = boundary_view_blockers(&view, boundary, purpose);
+    let blockers = validate_boundary_snapshot(pool, boundary, purpose).await?;
     if !blockers.is_empty() {
         return Ok(blockers);
     }
-    for expectation in &boundary.expectations {
-        let reply = &expectation.reply;
-        if !reply_matches_boundary(reply, expectation, boundary) {
-            blockers.push(QuietBlocker::EvidenceChanged {
-                machine_id: expectation.machine_id,
-            });
-            continue;
-        }
-        if purpose == BoundaryPurpose::HeldQuiet {
-            if reply.fence_process_generation != reply.process_generation
-                || reply.fence_lease_generation != reply.lease_generation
-            {
-                blockers.push(QuietBlocker::GenerationMismatch {
-                    machine_id: expectation.machine_id,
-                });
-                continue;
-            }
-            if reply.code != CODE_OK {
-                blockers.push(QuietBlocker::WorkerNotQuiet {
-                    machine_id: expectation.machine_id,
-                    reason: "error_code",
-                });
-                continue;
-            }
-            if reply.state != JobQuietFenceState::Closed as i32 {
-                blockers.push(QuietBlocker::WorkerNotQuiet {
-                    machine_id: expectation.machine_id,
-                    reason: "not_closed",
-                });
-                continue;
-            }
-            if reply.drain != JobQuietDrainState::Drained as i32 {
-                blockers.push(QuietBlocker::WorkerNotQuiet {
-                    machine_id: expectation.machine_id,
-                    reason: "not_drained",
-                });
-                continue;
-            }
-            if !quiet_reply_is_ready(reply) {
-                blockers.push(QuietBlocker::WorkerNotQuiet {
-                    machine_id: expectation.machine_id,
-                    reason: "pending_evidence",
-                });
-                continue;
-            }
-            if let Some(blocker) = journal_boundary(
-                pool,
-                expectation.machine_id,
-                expectation.journal_id,
-                reply.cj_last_seq,
-            )
-            .await?
-            {
-                blockers.push(blocker);
-            }
-        } else if reply.code != CODE_OK || reply.state != JobQuietFenceState::Open as i32 {
-            blockers.push(QuietBlocker::WorkerNotQuiet {
-                machine_id: expectation.machine_id,
-                reason: "not_released",
-            });
-        }
-    }
-    if !blockers.is_empty() {
-        return Ok(blockers);
-    }
-    // Повторная сверка постоянного состава/раунда/поколения после чтения журналов.
-    let Some(view) = maintenance::inspect(pool).await? else {
-        return Ok(vec![QuietBlocker::NoActiveFence]);
-    };
-    let blockers = boundary_view_blockers(&view, boundary, purpose);
+    // Свежая финальная сверка после чтения журналов: изменения запрета или
+    // журналов во время проверки не маскируются старым снимком.
+    let blockers = validate_boundary_snapshot(pool, boundary, purpose).await?;
     if !blockers.is_empty() {
         return Ok(blockers);
     }

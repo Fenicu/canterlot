@@ -830,11 +830,12 @@ fn classify_issue(job_state: &str, command: Option<&CapturedCommandRow>) -> Atte
     }
 }
 
-/// Наблюдаемое последнее состояние запрета установки. Это не доказательство тишины и
-/// не разрешение объявить передачу завершённой.
-pub async fn inspect(pool: &PgPool) -> Result<Option<MaintenanceView>, MaintenanceError> {
-    let mut conn = pool.acquire().await?;
-    let Some((installation_id, _)) = installation_in_tx(&mut conn).await? else {
+/// Наблюдение запрета в переданном соединении: все запросы идут в одной
+/// транзакции или одном снимке вызывающего.
+pub(crate) async fn inspect_in_tx(
+    conn: &mut PgConnection,
+) -> Result<Option<MaintenanceView>, sqlx::Error> {
+    let Some((installation_id, _)) = installation_in_tx(conn).await? else {
         return Ok(None);
     };
     let fence: Option<FenceRow> = sqlx::query_as(
@@ -850,9 +851,16 @@ pub async fn inspect(pool: &PgPool) -> Result<Option<MaintenanceView>, Maintenan
     .fetch_optional(&mut *conn)
     .await?;
     match fence {
-        Some(fence) => Ok(Some(build_view(&mut conn, &fence).await?)),
+        Some(fence) => Ok(Some(build_view(&mut *conn, &fence).await?)),
         None => Ok(None),
     }
+}
+
+/// Наблюдаемое последнее состояние запрета установки. Это не доказательство тишины и
+/// не разрешение объявить передачу завершённой.
+pub async fn inspect(pool: &PgPool) -> Result<Option<MaintenanceView>, MaintenanceError> {
+    let mut conn = pool.acquire().await?;
+    Ok(inspect_in_tx(&mut conn).await?)
 }
 
 /// Пометить передачу как неопределённую. Запрет при этом остаётся закрытым навсегда до
