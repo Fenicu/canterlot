@@ -878,6 +878,14 @@ async fn result_handled(fx: &Fx, job: Uuid) -> bool {
         .unwrap()
 }
 
+async fn result_close(fx: &Fx, job: Uuid) -> (Option<String>, Option<DateTime<Utc>>) {
+    sqlx::query_as("select result_close_reason, result_closed_at from jobs where id=$1")
+        .bind(job)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap()
+}
+
 #[tokio::test]
 async fn a_normal_acceptance_slot_and_unfinished_run_are_not_processing() {
     let pool = canterlot_hub::testkit::db().await;
@@ -1111,14 +1119,23 @@ async fn a_closed_result_is_not_delivered_after_unarchive() {
         .await
         .unwrap();
     fx.refresh_at(now + TimeDelta::seconds(5)).await;
-    let reason: Option<String> =
-        sqlx::query_scalar("select result_close_reason from jobs where id=$1")
-            .bind(job)
-            .fetch_one(&fx.pool)
-            .await
-            .unwrap();
-    assert_eq!(reason.as_deref(), Some("archived"));
-    sqlx::query("update conversations set archived_at=null where id=$1")
+    let closed = result_close(&fx, job).await;
+    assert_eq!(closed.0.as_deref(), Some("archived"));
+    assert!(closed.1.is_some());
+    sqlx::query("update conversations set archived_at=null, memory_domain='work' where id=$1")
+        .bind(fx.child)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let outcome = fx.deliver_result(job).await;
+    assert!(
+        matches!(outcome, JobOutcome::Cancelled("domain_mismatch")),
+        "{outcome:?}"
+    );
+    assert!(fx.result_input(job).await.is_none(), "no result input");
+    assert_eq!(result_close(&fx, job).await, closed);
+
+    sqlx::query("update conversations set memory_domain='personal' where id=$1")
         .bind(fx.child)
         .execute(&fx.pool)
         .await
@@ -1132,6 +1149,7 @@ async fn a_closed_result_is_not_delivered_after_unarchive() {
         fx.result_input(job).await.is_none(),
         "no output resubmission"
     );
+    assert_eq!(result_close(&fx, job).await, closed);
     assert_eq!(
         sqlx::query_scalar::<_, i64>(
             "select count(*) from inputs where conversation_id=$1 and idempotency_key='note:job:'||$2",
@@ -1143,6 +1161,20 @@ async fn a_closed_result_is_not_delivered_after_unarchive() {
         .unwrap(),
         0
     );
+
+    // Отвязанный заказчик: отказ по принадлежности, а не раскрытие закрытого состояния.
+    sqlx::query("update jobs set conversation_id=null where id=$1")
+        .bind(job)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let outcome = fx.deliver_result(job).await;
+    assert!(
+        matches!(outcome, JobOutcome::Cancelled("not_the_caller")),
+        "{outcome:?}"
+    );
+    assert!(fx.result_input(job).await.is_none(), "no result input");
+    assert_eq!(result_close(&fx, job).await, closed);
 }
 
 #[sqlx::test(migrations = false)]
