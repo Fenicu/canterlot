@@ -160,6 +160,7 @@ pub struct NewRunnerJob {
     pub owner_job: bool,
     pub call_id: Option<Uuid>,
     pub idempotency_key: Option<String>,
+    pub request_intent_sha256: Option<Vec<u8>>,
     pub delivery: Option<&'static str>,
     pub waiter_instance: Option<Uuid>,
     pub waiter_seconds: f64,
@@ -175,11 +176,11 @@ pub async fn insert_runner_job(
                            shell, env, title, timeout_seconds, lease, call_id, idempotency_key,
                            delivery, waiter_instance, waiter_deadline, state, labels,
                            expected_minutes, placement, source_repo, source_rev, source_domain,
-                           outputs, carrier_id, owner_job)
+                           outputs, carrier_id, owner_job, request_intent_sha256)
          values ($1,$2,$3,$4,null,false,null,$5,$6,$7,$8,$9,$10,$11,$12,$13,
                  case when $13::uuid is null then null
                       else clock_timestamp() + make_interval(secs => $14) end,
-                 'waiting_runner',$15,$16,$17,$18,$19,$20,$21,$22,$23)
+                 'waiting_runner',$15,$16,$17,$18,$19,$20,$21,$22,$23,$24)
          on conflict do nothing",
     )
     .bind(job.id)
@@ -205,6 +206,7 @@ pub async fn insert_runner_job(
     .bind(&job.outputs)
     .bind(job.carrier_id)
     .bind(job.owner_job)
+    .bind(job.request_intent_sha256.as_deref())
     .execute(conn)
     .await?
     .rows_affected()

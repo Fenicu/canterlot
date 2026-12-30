@@ -4,7 +4,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::{PgConnection, PgPool};
 use tokio::time::Instant;
@@ -66,6 +66,256 @@ impl RunArgs {
     fn is_auto(&self) -> bool {
         self.machine.as_deref() == Some(AUTO)
     }
+}
+
+/// Нормализованное намерение исполнения для повтора `job_run`. Наблюдение
+/// (`wait_seconds`) и ключ сюда не входят: первый можно менять в повторе, второй — его
+/// идентичность. Значения env хешируются, а не пишутся в новую колонку.
+#[derive(Serialize)]
+struct JobIntent {
+    machine: Option<Uuid>,
+    workdir: Option<String>,
+    shell: String,
+    title: Option<String>,
+    timeout_seconds: i32,
+    lease: String,
+    env: BTreeMap<String, String>,
+    labels: Vec<String>,
+    expected_minutes: i32,
+    placement: Vec<String>,
+    source: Option<IntentSource>,
+    outputs: Vec<String>,
+    carrier_id: Option<Uuid>,
+}
+
+#[derive(Serialize)]
+struct IntentSource {
+    repo: String,
+    rev: String,
+}
+
+fn job_intent_hash(
+    caller: &Caller,
+    args: &RunArgs,
+    machine: Option<Uuid>,
+) -> Result<Vec<u8>, ToolError> {
+    let source = match &args.source {
+        Some(source) => Some(
+            spec::check_source(&source.repo, &source.rev)
+                .map_err(|message| invalid(&format!("job_run: {message}")))?,
+        ),
+        None => None,
+    };
+    let has_source = source.is_some();
+    let (labels, expected_minutes, placement, outputs) = if has_source {
+        (
+            spec::check_labels(args.labels.as_deref().unwrap_or_default()).map_err(invalid)?,
+            spec::check_expected_minutes(args.expected_minutes).map_err(invalid)?,
+            spec::check_placement(args.placement.as_deref()).map_err(invalid)?,
+            spec::check_outputs(args.outputs.as_deref().unwrap_or_default()).map_err(invalid)?,
+        )
+    } else {
+        (
+            Vec::new(),
+            i32::try_from(spec::DEFAULT_EXPECTED_MINUTES).unwrap_or(30),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let timeout_seconds =
+        i32::try_from(args.timeout_minutes.unwrap_or(DEFAULT_TIMEOUT_MINUTES) * 60).unwrap_or(1800);
+    let lease = args.lease.clone().unwrap_or_else(|| "none".to_owned());
+    let intent = JobIntent {
+        machine,
+        workdir: if has_source {
+            None
+        } else {
+            args.workdir.clone()
+        },
+        shell: args.shell.clone(),
+        title: args.title.clone(),
+        timeout_seconds,
+        lease,
+        env: args.env.clone().unwrap_or_default(),
+        labels,
+        expected_minutes,
+        placement,
+        source: source.map(|source| IntentSource {
+            repo: source.repo,
+            rev: source.rev,
+        }),
+        outputs,
+        carrier_id: has_source.then_some(caller.machine_id),
+    };
+    Ok(crate::idempotency::request_hash("job_run", &intent))
+}
+
+fn legacy_env(env: &Value) -> Option<BTreeMap<String, String>> {
+    let mut out = BTreeMap::new();
+    for item in env.as_array()? {
+        let name = item.get("name")?.as_str()?;
+        let value = item.get("value")?.as_str()?;
+        if out.insert(name.to_owned(), value.to_owned()).is_some() {
+            return None;
+        }
+    }
+    Some(out)
+}
+
+/// Сверка строки до миграции 0247 по сохранённым полям. Исходный вид `machine` у старых
+/// строк с исходниками не различим между `auto` и названной машиной, поэтому цель
+/// сверяется по фактической привязке; новые строки сравниваются по хешу намерения.
+fn legacy_intent_matches(
+    job: &Job,
+    caller: &Caller,
+    args: &RunArgs,
+    machine: Option<Uuid>,
+    domain: &str,
+) -> Result<bool, ToolError> {
+    let source = match &args.source {
+        Some(source) => Some(
+            spec::check_source(&source.repo, &source.rev)
+                .map_err(|message| invalid(&format!("job_run: {message}")))?,
+        ),
+        None => None,
+    };
+    let has_source = source.is_some();
+    let (labels, expected_minutes, placement, outputs) = if has_source {
+        (
+            spec::check_labels(args.labels.as_deref().unwrap_or_default()).map_err(invalid)?,
+            spec::check_expected_minutes(args.expected_minutes).map_err(invalid)?,
+            spec::check_placement(args.placement.as_deref()).map_err(invalid)?,
+            spec::check_outputs(args.outputs.as_deref().unwrap_or_default()).map_err(invalid)?,
+        )
+    } else {
+        (
+            Vec::new(),
+            i32::try_from(spec::DEFAULT_EXPECTED_MINUTES).unwrap_or(30),
+            Vec::new(),
+            Vec::new(),
+        )
+    };
+    let timeout_seconds =
+        i32::try_from(args.timeout_minutes.unwrap_or(DEFAULT_TIMEOUT_MINUTES) * 60).unwrap_or(1800);
+    let lease = args.lease.clone().unwrap_or_else(|| "none".to_owned());
+    let env = args.env.clone().unwrap_or_default();
+    let mut ok = job.shell == args.shell
+        && job.title == args.title
+        && job.timeout_seconds == timeout_seconds
+        && job.lease == lease
+        && legacy_env(&job.env).as_ref() == Some(&env);
+    if !ok {
+        return Ok(false);
+    }
+    if has_source {
+        let source = source.expect("source checked above");
+        ok &= job.source_repo.as_deref() == Some(source.repo.as_str())
+            && job.source_rev.as_deref() == Some(source.rev.as_str())
+            && job.source_domain.as_deref() == Some(domain)
+            && job.carrier_id == Some(caller.machine_id)
+            && job.labels == labels
+            && job.expected_minutes == expected_minutes
+            && job.placement == placement
+            && job.outputs == outputs;
+        if let Some(target) = machine {
+            ok &= job.requested_machine_id.or(job.machine_id) == Some(target);
+        } else {
+            ok &= job.requested_machine_id.is_none();
+        }
+    } else {
+        let Some(target) = machine else {
+            return Ok(false);
+        };
+        let default_placement = spec::check_placement(None).map_err(invalid)?;
+        ok &= job.source_repo.is_none()
+            && job.source_rev.is_none()
+            && job.source_domain.is_none()
+            && job.workdir == args.workdir
+            && job.machine_id == Some(target)
+            && job.carrier_id.is_none()
+            && job.labels.is_empty()
+            && job.expected_minutes == i32::try_from(spec::DEFAULT_EXPECTED_MINUTES).unwrap_or(30)
+            && job.placement == default_placement
+            && job.outputs.is_empty();
+    }
+    Ok(ok)
+}
+
+fn replay_conflict() -> ToolError {
+    ToolError::with_message(
+        ToolErrorCode::InvalidArguments,
+        "job_run: retry has different execution arguments or is no longer visible; use a new call",
+    )
+}
+
+/// Повтор по вызову или ключу: ищет строки этого владельца и разговора без фильтра домена,
+/// чтобы конфликт старого домена не стал новой задачей. Возвращает строку только при
+/// нынешней видимости и совпадении намерения; иначе отказ без итога.
+async fn resolve_replay(
+    conn: &mut PgConnection,
+    caller: &Caller,
+    facts: &jobs::CallerFacts,
+    args: &RunArgs,
+    machine: Option<Uuid>,
+    intent_sha: &[u8],
+) -> Result<Option<Job>, ToolError> {
+    let key = args.idempotency_key.as_deref();
+    let rows: Vec<Job> = sqlx::query_as(
+        "select * from jobs
+         where owner_id=$1 and conversation_id=$2
+           and (call_id=$3 or ($4::text is not null and idempotency_key=$4))
+         order by created_at, id",
+    )
+    .bind(caller.owner_id)
+    .bind(caller.conversation_id)
+    .bind(caller.call_id)
+    .bind(key)
+    .fetch_all(&mut *conn)
+    .await?;
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let mut candidate: Option<Job> = None;
+    for row in rows {
+        if let Some(first) = &candidate {
+            if first.id != row.id {
+                return Err(replay_conflict());
+            }
+            continue;
+        }
+        if let Some(requested) = key
+            && row.idempotency_key.as_deref() != Some(requested)
+        {
+            return Err(replay_conflict());
+        }
+        let Some(domain) = facts.memory_domain.as_deref() else {
+            return Err(replay_conflict());
+        };
+        if row.domain != domain {
+            return Err(replay_conflict());
+        }
+        let visible: bool = sqlx::query_scalar(
+            "select exists(select 1 from conversations
+              where id=$1 and owner_id=$2 and trashed_at is null and memory_domain=$3)",
+        )
+        .bind(caller.conversation_id)
+        .bind(caller.owner_id)
+        .bind(domain)
+        .fetch_one(&mut *conn)
+        .await?;
+        if !visible {
+            return Err(replay_conflict());
+        }
+        let matches = match row.request_intent_sha256.as_deref() {
+            Some(stored) => stored == intent_sha,
+            None => legacy_intent_matches(&row, caller, args, machine, domain)?,
+        };
+        if !matches {
+            return Err(replay_conflict());
+        }
+        candidate = Some(row);
+    }
+    Ok(candidate)
 }
 
 #[derive(Deserialize)]
@@ -294,32 +544,6 @@ fn refusal(error: jobs::Refusal) -> ToolError {
     }
 }
 
-/// Повтор: задача этого же разговора и его нынешнего домена, найденная по идентификатору
-/// вызова или по ключу. Чужая задача и задача старого домена не видны.
-async fn replay_by_keys(
-    conn: &mut PgConnection,
-    caller: &Caller,
-    domain: Option<&str>,
-    key: Option<&str>,
-) -> Result<Option<Job>, sqlx::Error> {
-    let Some(domain) = domain else {
-        return Ok(None);
-    };
-    sqlx::query_as(
-        "select * from jobs
-         where owner_id=$1 and conversation_id=$2 and domain=$3
-           and (call_id=$4 or ($5::text is not null and idempotency_key=$5))
-         order by created_at limit 1",
-    )
-    .bind(caller.owner_id)
-    .bind(caller.conversation_id)
-    .bind(domain)
-    .bind(caller.call_id)
-    .bind(key)
-    .fetch_optional(conn)
-    .await
-}
-
 fn machine_offline(registry: &Registry, job: &Job) -> bool {
     !job.is_terminal()
         && !matches!(
@@ -379,13 +603,19 @@ pub async fn run(
     let facts = jobs::caller_facts(&mut tx, caller.conversation_id)
         .await?
         .ok_or_else(|| ToolError::new(ToolErrorCode::SessionNotFound))?;
-    if let Some(job) = replay_by_keys(
-        &mut tx,
-        caller,
-        facts.memory_domain.as_deref(),
-        args.idempotency_key.as_deref(),
-    )
-    .await?
+    // Названная машина (не `auto`) разрешается до повтора: смена цели — конфликт намерения.
+    let named_target = if args.is_auto() {
+        None
+    } else {
+        Some(
+            spawn::resolve_machine(&mut tx, caller, args.machine.as_deref())
+                .await?
+                .unwrap_or(caller.machine_id),
+        )
+    };
+    let intent_sha = job_intent_hash(caller, &args, named_target)?;
+    if let Some(job) =
+        resolve_replay(&mut tx, caller, &facts, &args, named_target, &intent_sha).await?
     {
         // Повтор только читает: доставку выбирает прежний ждущий вызов, его страж или подбор.
         // Если он умер вместе со своим ответом, итог придёт сообщением или через `jobs_list`.
@@ -394,11 +624,10 @@ pub async fn run(
         return Ok(value);
     }
     if args.source.is_some() {
-        return run_source(context, caller, args, tx, wait).await;
+        return run_source(context, caller, args, named_target, intent_sha, tx, wait).await;
     }
     let workdir = args.workdir.clone().unwrap_or_default();
-    let target = spawn::resolve_machine(&mut tx, caller, args.machine.as_deref()).await?;
-    let machine_id = target.unwrap_or(caller.machine_id);
+    let machine_id = named_target.unwrap_or(caller.machine_id);
     let remote = machine_id != facts.machine_id;
     if remote {
         // Владелец раньше строки машины: тот же порядок, что у запуска удалённого делегата.
@@ -457,11 +686,12 @@ pub async fn run(
     let inserted = sqlx::query(
         "insert into jobs (id, owner_id, conversation_id, domain, machine_id, remote, workdir,
                            shell, env, title, timeout_seconds, lease, call_id, idempotency_key,
-                           delivery, waiter_instance, waiter_deadline, admission_generation)
+                           delivery, waiter_instance, waiter_deadline, admission_generation,
+                           request_intent_sha256)
          values ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,
                  case when $16::uuid is null then null
                       else clock_timestamp() + make_interval(secs => $17) end,
-                 $18)
+                 $18,$19)
          on conflict do nothing",
     )
     .bind(id)
@@ -486,19 +716,15 @@ pub async fn run(
     .bind((wait > 0).then(jobs::hub_instance))
     .bind((wait + jobs::WAITER_SLACK_SECONDS) as f64)
     .bind(admission_generation)
+    .bind(intent_sha.as_slice())
     .execute(&mut *tx)
     .await?
     .rows_affected();
     if inserted == 0 {
-        // Гонка двух повторов с одним ключом: выигравший уже зафиксирован.
-        let job = replay_by_keys(
-            &mut tx,
-            caller,
-            facts.memory_domain.as_deref(),
-            args.idempotency_key.as_deref(),
-        )
-        .await?
-        .ok_or_else(|| ToolError::new(ToolErrorCode::Internal))?;
+        // Гонка повторов с тем же ключом или вызовом: отвечает та же проверка намерения.
+        let job = resolve_replay(&mut tx, caller, &facts, &args, named_target, &intent_sha)
+            .await?
+            .ok_or_else(replay_conflict)?;
         let value = answer(context, &mut tx, &job).await?;
         tx.commit().await?;
         return Ok(value);
@@ -592,6 +818,8 @@ async fn run_source(
     context: &ToolContext,
     caller: &Caller,
     args: RunArgs,
+    named_target: Option<Uuid>,
+    intent_sha: Vec<u8>,
     mut tx: sqlx::Transaction<'static, sqlx::Postgres>,
     wait: i64,
 ) -> Result<Value, ToolError> {
@@ -608,16 +836,7 @@ async fn run_source(
     let placement = spec::check_placement(args.placement.as_deref()).map_err(invalid)?;
     let expected_minutes = spec::check_expected_minutes(args.expected_minutes).map_err(invalid)?;
     let carrier = caller.machine_id;
-    // Названная машина (не `auto`) и её отношение к несущей.
-    let named_target = if args.is_auto() {
-        None
-    } else {
-        Some(
-            spawn::resolve_machine(&mut tx, caller, args.machine.as_deref())
-                .await?
-                .unwrap_or(carrier),
-        )
-    };
+    // Названная машина (не `auto`) уже разрешена до повтора.
     if let Some(target) = named_target {
         if target != carrier {
             crate::conversations::lock_owner(&mut tx, caller.owner_id).await?;
@@ -753,19 +972,15 @@ async fn run_source(
         owner_job: false,
         call_id: Some(caller.call_id),
         idempotency_key: args.idempotency_key.clone(),
+        request_intent_sha256: Some(intent_sha.clone()),
         delivery: (wait == 0).then_some("message"),
         waiter_instance: (wait > 0).then(jobs::hub_instance),
         waiter_seconds: (wait + jobs::WAITER_SLACK_SECONDS) as f64,
     };
     if !spec::insert_runner_job(&mut tx, &new).await? {
-        let job = replay_by_keys(
-            &mut tx,
-            caller,
-            Some(domain),
-            args.idempotency_key.as_deref(),
-        )
-        .await?
-        .ok_or_else(|| ToolError::new(ToolErrorCode::Internal))?;
+        let job = resolve_replay(&mut tx, caller, &facts, &args, named_target, &intent_sha)
+            .await?
+            .ok_or_else(replay_conflict)?;
         let value = answer(context, &mut tx, &job).await?;
         tx.commit().await?;
         return Ok(value);

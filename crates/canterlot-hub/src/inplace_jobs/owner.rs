@@ -272,6 +272,7 @@ pub async fn submit_with_cloud(
                 owner_job: true,
                 call_id: None,
                 idempotency_key: None,
+                request_intent_sha256: None,
                 // Итог уходит терминалу командой; сообщения заказчику у задачи нет.
                 delivery: Some("message"),
                 waiter_instance: None,

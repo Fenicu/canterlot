@@ -154,6 +154,8 @@ pub struct Job {
     pub delivery: Option<String>,
     pub call_id: Option<Uuid>,
     pub idempotency_key: Option<String>,
+    /// sha256 нормализованного намерения `job_run`; пусто у задач до миграции 0247.
+    pub request_intent_sha256: Option<Vec<u8>>,
     pub cancel_requested_at: Option<DateTime<Utc>>,
     pub cancel_reason: Option<String>,
     pub end_reason: Option<String>,
