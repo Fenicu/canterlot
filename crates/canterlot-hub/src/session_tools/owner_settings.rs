@@ -1670,7 +1670,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "read_tool": "canterlot_settings",
             "read_rpc": "settings.read",
             "actions": ["read"],
-            "note": "Только чтение живой корневой сессии: видимые аккаунты, источники, окна, права; без записи.",
+            "note": "Профили, лимиты и права. Только чтение.",
         }));
         references.push(json!({
             "id": "go_native_pair",
@@ -1680,7 +1680,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_rpc": "settings.propose",
             "propose_tool": "settings_propose",
             "actions": ["read", "propose"],
-            "note": "go_pair: machine_id, harness, profile, usage_source; чтение и confirm/go_action grant/revoke, grant_owner_auto/revoke_owner_auto, grant_delegate_auto/revoke_delegate_auto; согласие владельца.",
+            "note": "Владелец подтверждает go_pair и смену прав через go_action.",
         }));
         references.push(json!({
             "id": "go_conversion",
@@ -1688,7 +1688,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "read_tool": "canterlot_settings",
             "read_rpc": "settings.read",
             "actions": ["read"],
-            "note": "Только чтение живой корневой сессии: go_conversion {kind: fresh|conversion|recovery, account, polling_machine_id}; безопасный предпросмотр без доказательства и предложения.",
+            "note": "Только просмотр fresh, conversion и recovery.",
         }));
         references.push(json!({
             "id": "go_registration",
@@ -1698,7 +1698,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_tool": "settings_propose",
             "propose_rpc": "settings.propose",
             "actions": ["read", "propose"],
-            "note": "go_registration {kind:\"fresh\", account, polling_machine_id}: доказательство готовой пары, after register с согласием владельца; без Авто, делегатов, нативной привязки и платной готовности.",
+            "note": "fresh → register с согласия владельца. Без выдачи прав.",
         }));
         references.push(json!({
             "id": "go_legacy_conversion",
@@ -1708,7 +1708,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_tool": "settings_propose",
             "propose_rpc": "settings.propose",
             "actions": ["read", "propose"],
-            "note": "go_legacy_conversion {kind:\"conversion\", account, polling_machine_id}: видимый охват, перенос запретов, приостановка расписаний после convert с согласием владельца; без восстановления, остановки опроса, замеров, Авто, делегатов и платной готовности.",
+            "note": "conversion → convert. Владелец одобряет перевод и приостановку расписаний.",
         }));
     }
     json!(references)
