@@ -2518,7 +2518,7 @@ async fn park_rolls_back_command_job_and_evidence_when_event_commit_fails() {
     let start = captured_start(&fx, job).await;
     let events_before = job_changed_events(&fx, job).await;
 
-    sqlx::raw_sql(&format!(
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "create function fail_park_event() returns trigger language plpgsql as $$
          begin
            if new.kind = 'job_changed'
@@ -2530,7 +2530,7 @@ async fn park_rolls_back_command_job_and_evidence_when_event_commit_fails() {
          create trigger fail_park_event before insert on events
            for each row execute function fail_park_event();",
         job
-    ))
+    )))
     .execute(&fx.pool)
     .await
     .unwrap();
@@ -2653,7 +2653,7 @@ async fn park_waits_for_concurrent_claim_and_fails_closed_when_claim_wins() {
 #[derive(Debug)]
 enum ParkRace {
     Blocked(i32),
-    Returned(Result<maintenance::MaintenanceView, MaintenanceError>),
+    Returned(Box<Result<maintenance::MaintenanceView, MaintenanceError>>),
 }
 
 async fn blocked_pid_by(fx: &Fx, blocker: i32) -> i32 {
@@ -2685,7 +2685,7 @@ async fn wait_park_race(
     tokio::time::timeout(Duration::from_secs(10), async {
         tokio::select! {
             pid = blocked_pid_by(fx, blocker) => ParkRace::Blocked(pid),
-            result = &mut park => ParkRace::Returned(result.unwrap()),
+            result = &mut *park => ParkRace::Returned(Box::new(result.unwrap())),
         }
     })
     .await
