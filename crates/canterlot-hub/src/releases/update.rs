@@ -441,8 +441,8 @@ pub(crate) async fn stage(
                     current.as_str()
                 )));
             }
-            let members = load_members(&mut *tx, release.id).await?;
-            let readiness = compute_readiness(&mut *tx, &release, &members).await?;
+            let members = load_members(&mut tx, release.id).await?;
+            let readiness = compute_readiness(&mut tx, &release, &members).await?;
             if readiness["ready"] != json!(true) {
                 return Err(conflict(format!(
                     "Release is not ready: {}",
@@ -479,8 +479,8 @@ pub(crate) async fn stage(
             let Some(build_id) = build_id else {
                 return Err(invalid("build_id is required to publish"));
             };
-            let members = load_members(&mut *tx, release.id).await?;
-            let readiness = compute_readiness(&mut *tx, &release, &members).await?;
+            let members = load_members(&mut tx, release.id).await?;
+            let readiness = compute_readiness(&mut tx, &release, &members).await?;
             if readiness["ready"] != json!(true) {
                 return Err(conflict(format!(
                     "Release is not ready: {}",
@@ -488,7 +488,7 @@ pub(crate) async fn stage(
                 )));
             }
             let evidence = latest_publication(
-                &mut *tx,
+                &mut tx,
                 release.id,
                 release.revision,
                 release.project_id,
@@ -714,7 +714,7 @@ pub(crate) async fn evidence(
         ) {
             return Err(conflict("Readiness evidence is closed for this release"));
         }
-        let members = load_members(&mut *tx, release.id).await?;
+        let members = load_members(&mut tx, release.id).await?;
         let position = args.member_position.expect("validated");
         let member = members
             .iter()
@@ -829,8 +829,8 @@ pub(crate) async fn readiness(
     let mut tx = crate::db::begin(&ctx.pool).await?;
     let scope = authority::scope(&mut tx, caller, false).await?;
     let release = load_release(&mut tx, caller, &scope, args.release_id, false).await?;
-    let members = load_members(&mut *tx, release.id).await?;
-    let result = compute_readiness(&mut *tx, &release, &members).await?;
+    let members = load_members(&mut tx, release.id).await?;
+    let result = compute_readiness(&mut tx, &release, &members).await?;
     tx.commit().await?;
     Ok(result)
 }
@@ -861,7 +861,7 @@ pub async fn ingest_trusted_publication(
     let state = store::release_state(&release)?;
     if state == ReleaseState::Published {
         let existing = latest_publication(
-            &mut *tx,
+            &mut tx,
             release.id,
             release.revision,
             release.project_id,
@@ -879,8 +879,8 @@ pub async fn ingest_trusted_publication(
     if state != ReleaseState::Ready {
         return Err(conflict("Release is not ready for publication"));
     }
-    let members = load_members(&mut *tx, release.id).await?;
-    let readiness = compute_readiness(&mut *tx, &release, &members).await?;
+    let members = load_members(&mut tx, release.id).await?;
+    let readiness = compute_readiness(&mut tx, &release, &members).await?;
     if readiness["ready"] != json!(true) {
         return Err(conflict("Release is not ready for publication"));
     }
