@@ -658,7 +658,13 @@ async fn begin_captures_exact_pending_and_claimed_start_commands() {
     let pending_row = command_for_job(&fx, fx.b, pending_job).await;
     assert_eq!(pending_row.id, pending.id);
     assert_eq!(pending_row.dispatch_attempt, 1);
-    assert_eq!(pending_row.delivery_state, "pending");
+    let pending_delivery: String =
+        sqlx::query_scalar("select delivery_state from commands where id=$1")
+            .bind(pending.id)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(pending_delivery, "pending");
     assert!(
         outbox::claim_for_send(&fx.pool, &claimed)
             .await

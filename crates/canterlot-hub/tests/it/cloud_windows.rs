@@ -5414,3 +5414,145 @@ async fn fenced_preempted_cleanup_releases_retry_job_without_replacement() {
         rig.alert_codes().await
     );
 }
+
+async fn rig_with_fixed_cloud(pool: PgPool) -> (Rig, Uuid, FakeSession) {
+    let rig = rig(pool).await;
+    enable_pushes(&rig.pool).await;
+    rig.set_budget(10_000_000).await;
+    let carrier_session = rig.carrier_session();
+    let cloud_id = Uuid::parse_str("ffffffff-ffff-7fff-bfff-ffffffffffff").unwrap();
+    assert!(rig.carrier < cloud_id);
+    sqlx::query(
+        "insert into machines(id, owner_id, name, role, parent_machine_id, root_dir,
+                              accepts_remote_work)
+         values($1, $2, 'cloud', 'runner', $3, '/tmp', true)",
+    )
+    .bind(cloud_id)
+    .bind(rig.owner)
+    .bind(rig.carrier)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    sqlx::query("update cloud_budget set cloud_machine_id=$1 where singleton")
+        .bind(cloud_id)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    (rig, cloud_id, carrier_session)
+}
+
+#[tokio::test]
+async fn gone_cleanup_waits_on_lower_carrier_before_locking_window() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (rig, _cloud_id, _carrier_session) = rig_with_fixed_cloud(pool).await;
+    let t0 = now_micros();
+    let (id, session, at) = rig.drive_to_ready(120, t0).await;
+    let instance_id = rig.window(id).await.instance_id.unwrap();
+    rig.fake.control().leave_disk(&instance_id);
+    rig.fake.control().remove_instance(&instance_id);
+    rig.fake.control().list_fail_page = Some(FailPage {
+        list: "disks",
+        page: 0,
+        status: 500,
+        times: None,
+    });
+    drop(session);
+    let mut blocker = rig.pool.begin().await.unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('canterlot:jobs:'||$1::text,0))")
+        .bind(rig.carrier)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let service = rig.service.clone();
+    let seen = at + TimeDelta::seconds(30);
+    let tick = tokio::spawn(async move { service.tick(seen).await });
+    let cleanup_pid = backend_blocked_by(&rig.pool, holder_pid).await;
+    assert_ne!(cleanup_pid, holder_pid);
+    let mut probe = rig.pool.begin().await.unwrap();
+    let window_free =
+        sqlx::query_scalar::<_, Uuid>("select id from cloud_windows where id=$1 for update nowait")
+            .bind(id)
+            .fetch_optional(&mut *probe)
+            .await;
+    assert!(
+        window_free.is_ok(),
+        "gone cleanup holds the window row while waiting on lower carrier: {window_free:?}"
+    );
+    probe.rollback().await.unwrap();
+    blocker.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), tick)
+        .await
+        .unwrap()
+        .unwrap();
+    let window = rig.window(id).await;
+    assert_eq!(window.state, "deleting");
+    assert_eq!(window.delete_reason.as_deref(), Some("gone"));
+    assert_eq!(window.server_gone_at, Some(seen));
+}
+
+#[tokio::test]
+async fn prepare_failed_cleanup_waits_on_lower_carrier_before_locking_window() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (rig, cloud_id, _carrier_session) = rig_with_fixed_cloud(pool).await;
+    let id = rig.create(120).await;
+    let t0 = now_micros();
+    rig.tick(t0).await;
+    assert_eq!(rig.state(id).await, "identified");
+    let mut blocker = rig.pool.begin().await.unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('canterlot:jobs:'||$1::text,0))")
+        .bind(rig.carrier)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let task_pool = rig.pool.clone();
+    let carrier = rig.carrier;
+    let task = tokio::spawn(async move {
+        canterlot_hub::db::in_tx(&task_pool, move |tx| {
+            Box::pin(async move {
+                windows::apply_prepare_failed_in_tx(
+                    tx,
+                    id,
+                    carrier,
+                    cloud_id,
+                    3,
+                    "boom",
+                    Utc::now(),
+                )
+                .await
+            })
+        })
+        .await
+    });
+    let cleanup_pid = backend_blocked_by(&rig.pool, holder_pid).await;
+    assert_ne!(cleanup_pid, holder_pid);
+    let mut probe = rig.pool.begin().await.unwrap();
+    let window_free =
+        sqlx::query_scalar::<_, Uuid>("select id from cloud_windows where id=$1 for update nowait")
+            .bind(id)
+            .fetch_optional(&mut *probe)
+            .await;
+    assert!(
+        window_free.is_ok(),
+        "prepare_failed cleanup holds the window row while waiting on lower carrier: {window_free:?}"
+    );
+    probe.rollback().await.unwrap();
+    blocker.commit().await.unwrap();
+    let applied = tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(applied);
+    let window = rig.window(id).await;
+    assert_eq!(window.state, "deleting");
+    assert_eq!(window.delete_reason.as_deref(), Some("prepare_failed"));
+    assert_eq!(window.prepare_output.as_deref(), Some("boom"));
+}
