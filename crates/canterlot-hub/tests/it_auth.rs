@@ -43,6 +43,8 @@ mod credential_pushes;
 mod credentials;
 #[path = "it/enroll.rs"]
 mod enroll;
+#[path = "it/go_profiles_read.rs"]
+mod go_profiles_read;
 #[path = "it/go_sources.rs"]
 mod go_sources;
 #[path = "it/go_subscription_read.rs"]

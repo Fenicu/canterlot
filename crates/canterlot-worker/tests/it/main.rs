@@ -121,6 +121,7 @@ mod go_catalog_discovery;
 mod go_catalog_live;
 mod go_declarations;
 mod go_profiles;
+mod go_profiles_settings;
 mod hub_dial;
 mod instructions;
 mod jobs;
