@@ -8,6 +8,7 @@ use canterlot_hub::{
     config::{ActivityConfig, LimitsConfig, SchedulerConfig, SessionToolsConfig},
     crunch::JobOutcome,
     db,
+    delivery::receipts::{InputReceipt, apply_input_receipt},
     dispatcher::Dispatcher,
     executions,
     inplace_jobs::{self, facts},
@@ -829,4 +830,462 @@ async fn ambiguous_and_late_result_acceptance_holds_the_gap_and_never_replays_ol
     fx.finished_turn_at(now + TimeDelta::seconds(20)).await;
     fx.refresh_at(now + TimeDelta::seconds(30)).await;
     assert_eq!(fx.parent_events().await, 1, "new activity resumes");
+}
+async fn gate_idle(fx: &Fx, fingerprint: &str, now: DateTime<Utc>) -> bool {
+    let mut tx = db::begin(&fx.pool).await.unwrap();
+    let held =
+        session_tools::nudge::gate_in_tx(&mut tx, fx.child, Settled::Idle, fingerprint, now, true)
+            .await
+            .unwrap();
+    tx.commit().await.unwrap();
+    held
+}
+
+async fn input_command(fx: &Fx, input: Uuid) -> (Uuid, Option<Uuid>) {
+    sqlx::query_as(
+        "select i.command_id, c.execution_id
+         from inputs i join commands c on c.id=i.command_id where i.id=$1",
+    )
+    .bind(input)
+    .fetch_one(&fx.pool)
+    .await
+    .unwrap()
+}
+
+async fn insert_open_run(fx: &Fx, input: Uuid, at: DateTime<Utc>) {
+    let (command, execution) = input_command(fx, input).await;
+    sqlx::query(
+        "insert into runs(input_command_id,execution_id,conversation_id,started_at,finished_at)
+         values($1,$2,$3,$4,null) on conflict (input_command_id) do nothing",
+    )
+    .bind(command)
+    .bind(execution.unwrap_or(fx.execution.execution_id))
+    .bind(fx.child)
+    .bind(at)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+}
+
+async fn result_handled(fx: &Fx, job: Uuid) -> bool {
+    sqlx::query_scalar("select result_handled_at is not null from jobs where id=$1")
+        .bind(job)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_normal_acceptance_slot_and_unfinished_run_are_not_processing() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let now = Utc::now();
+    fx.prime_idle(now).await;
+    fx.answer("Still working.", now - TimeDelta::minutes(10))
+        .await;
+    fx.subscribe_parent().await;
+    let job = fx.run_job().await;
+    fx.finish_job(job, ProtoJobOutcome::Succeeded).await;
+    assert!(matches!(fx.deliver_result(job).await, JobOutcome::Done(_)));
+    let (input, _, _) = fx.result_input(job).await.unwrap();
+    let (command, _) = input_command(&fx, input).await;
+    sqlx::query(
+        "update commands set execution_id=$2, execution_generation=$3, dispatch_attempt=1,
+                delivery_state='completed', last_status='accepted', last_status_rank=3
+         where id=$1",
+    )
+    .bind(command)
+    .bind(fx.execution.execution_id)
+    .bind(fx.execution.generation)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query("update inputs set state='accepted', agent_confirmed_at=$2 where id=$1")
+        .bind(input)
+        .bind(now)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update queue_state set run_slot='running', run_slot_input_id=$2,
+                run_slot_attempt=null, run_slot_since=$3 where conversation_id=$1",
+    )
+    .bind(fx.child)
+    .bind(input)
+    .bind(now)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    insert_open_run(&fx, input, now).await;
+    assert!(gate_idle(&fx, "accepted-open-run", now).await);
+    assert!(
+        !result_handled(&fx, job).await,
+        "acceptance alone is not processing"
+    );
+    assert_eq!(fx.parent_events().await, 0);
+    assert_eq!(fx.nudge_inputs().await, 0);
+}
+
+#[tokio::test]
+async fn a_late_receipt_with_started_unfinished_run_is_not_processing_either() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let now = Utc::now();
+    fx.prime_idle(now).await;
+    fx.answer("Still working.", now - TimeDelta::minutes(10))
+        .await;
+    fx.subscribe_parent().await;
+    let job = fx.run_job().await;
+    fx.finish_job(job, ProtoJobOutcome::Succeeded).await;
+    assert!(matches!(fx.deliver_result(job).await, JobOutcome::Done(_)));
+    let (input, _, _) = fx.result_input(job).await.unwrap();
+    let (command, _) = input_command(&fx, input).await;
+    sqlx::query(
+        "update commands set execution_id=$2, execution_generation=$3, dispatch_attempt=1,
+                delivery_state='pending' where id=$1",
+    )
+    .bind(command)
+    .bind(fx.execution.execution_id)
+    .bind(fx.execution.generation)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update queue_state set run_slot='dispatching', run_slot_input_id=$2,
+                run_slot_attempt=1, run_slot_since=$3 where conversation_id=$1",
+    )
+    .bind(fx.child)
+    .bind(input)
+    .bind(now)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    apply_input_receipt(
+        &fx.pool,
+        command,
+        1,
+        InputReceipt::AcceptanceUndetermined,
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    apply_input_receipt(&fx.pool, command, 1, InputReceipt::Accepted, Uuid::now_v7())
+        .await
+        .unwrap();
+    let state: String = sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(input)
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap();
+    assert_eq!(state, "accepted");
+    insert_open_run(&fx, input, now).await;
+    assert!(gate_idle(&fx, "late-open-run", now).await);
+    assert!(
+        !result_handled(&fx, job).await,
+        "late acceptance alone is not processing"
+    );
+    assert_eq!(fx.parent_events().await, 0);
+    assert_eq!(fx.nudge_inputs().await, 0);
+}
+
+#[tokio::test]
+async fn only_the_input_commands_own_terminal_execution_counts_as_turn_failure() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let now = Utc::now();
+    fx.prime_idle(now).await;
+    fx.answer("Still working.", now - TimeDelta::minutes(10))
+        .await;
+    let job = fx.run_job().await;
+    fx.finish_job(job, ProtoJobOutcome::Succeeded).await;
+    assert!(matches!(fx.deliver_result(job).await, JobOutcome::Done(_)));
+    let (input, _, _) = fx.result_input(job).await.unwrap();
+    let (command, _) = input_command(&fx, input).await;
+    sqlx::query(
+        "update commands set execution_id=$2, execution_generation=$3, dispatch_attempt=1,
+                delivery_state='completed', last_status='accepted', last_status_rank=3
+         where id=$1",
+    )
+    .bind(command)
+    .bind(fx.execution.execution_id)
+    .bind(fx.execution.generation)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query("update inputs set state='accepted', agent_confirmed_at=$2 where id=$1")
+        .bind(input)
+        .bind(now)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "update queue_state set run_slot='free', run_slot_input_id=null,
+                run_slot_attempt=null, run_slot_since=null where conversation_id=$1",
+    )
+    .bind(fx.child)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    // Чужое терминальное исполнение того же разговора не закрывает ожидание.
+    let other = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state,outcome,updated_at)
+         values($1,$2,(select coalesce(max(generation),0)+1 from executions where conversation_id=$2),
+                'failed','other_failure',$3)",
+    )
+    .bind(other)
+    .bind(fx.child)
+    .bind(now + TimeDelta::seconds(1))
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    assert!(gate_idle(&fx, "foreign-terminal", now).await);
+    assert!(
+        !result_handled(&fx, job).await,
+        "other execution does not count"
+    );
+    // Собственное исполнение команды сорвалось — ожидание закрыто как ошибка хода.
+    sqlx::query(
+        "update executions set state='failed', outcome='turn_failed', updated_at=$2 where id=$1",
+    )
+    .bind(fx.execution.execution_id)
+    .bind(now + TimeDelta::seconds(2))
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    assert!(gate_idle(&fx, "own-terminal", now + TimeDelta::seconds(3)).await);
+    assert!(
+        result_handled(&fx, job).await,
+        "matching turn failure counts"
+    );
+    assert!(!gate_idle(&fx, "new-idle", now + TimeDelta::seconds(4)).await);
+}
+
+#[tokio::test]
+async fn a_closed_result_is_not_delivered_after_unarchive() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    let now = Utc::now();
+    fx.prime_idle(now).await;
+    fx.answer("Still working.", now - TimeDelta::minutes(10))
+        .await;
+    fx.subscribe_parent().await;
+    let job = fx.run_job().await;
+    fx.finish_job(job, ProtoJobOutcome::Succeeded).await;
+    sqlx::query("update conversations set archived_at=$2 where id=$1")
+        .bind(fx.child)
+        .bind(now)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    fx.refresh_at(now + TimeDelta::seconds(5)).await;
+    let reason: Option<String> =
+        sqlx::query_scalar("select result_close_reason from jobs where id=$1")
+            .bind(job)
+            .fetch_one(&fx.pool)
+            .await
+            .unwrap();
+    assert_eq!(reason.as_deref(), Some("archived"));
+    sqlx::query("update conversations set archived_at=null where id=$1")
+        .bind(fx.child)
+        .execute(&fx.pool)
+        .await
+        .unwrap();
+    let outcome = fx.deliver_result(job).await;
+    assert!(
+        matches!(outcome, JobOutcome::Cancelled("result_wait_closed")),
+        "{outcome:?}"
+    );
+    assert!(
+        fx.result_input(job).await.is_none(),
+        "no output resubmission"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(
+            "select count(*) from inputs where conversation_id=$1 and idempotency_key='note:job:'||$2",
+        )
+        .bind(fx.child)
+        .bind(job.to_string())
+        .fetch_one(&fx.pool)
+        .await
+        .unwrap(),
+        0
+    );
+}
+
+#[sqlx::test(migrations = false)]
+async fn upgrade_backfill_keeps_open_acceptance_and_closes_known_delivery_errors(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let old = sqlx::migrate::Migrator {
+        migrations: canterlot_hub::db::MIGRATOR
+            .iter()
+            .filter(|migration| migration.version < 253)
+            .cloned()
+            .collect::<Vec<_>>()
+            .into(),
+        ..sqlx::migrate::Migrator::DEFAULT
+    };
+    old.run(&pool).await?;
+    let seed = testkit::seed(&pool).await;
+    let conversation = seed.conversation_id;
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,$3,'running')",
+    )
+    .bind(Uuid::now_v7())
+    .bind(conversation)
+    .bind(1i64)
+    .execute(&pool)
+    .await?;
+    let execution: Uuid = sqlx::query_scalar(
+        "select id from executions where conversation_id=$1 order by generation desc limit 1",
+    )
+    .bind(conversation)
+    .fetch_one(&pool)
+    .await?;
+    let make_job = |state: &'static str| {
+        let pool = pool.clone();
+        let owner = seed.owner_id;
+        let machine = seed.machine_id;
+        async move {
+            let id = Uuid::now_v7();
+            sqlx::query(
+                "insert into jobs(id,owner_id,conversation_id,domain,machine_id,workdir,shell,
+                                  timeout_seconds,state,delivery,call_id)
+                 values($1,$2,$3,'personal',$4,'/tmp/w','make',60,$5,'message',$6)",
+            )
+            .bind(id)
+            .bind(owner)
+            .bind(conversation)
+            .bind(machine)
+            .bind(state)
+            .bind(Uuid::now_v7())
+            .execute(&pool)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    let open_job = make_job("succeeded").await;
+    let finished_job = make_job("succeeded").await;
+    let failed_job = make_job("succeeded").await;
+    let pending_job = make_job("succeeded").await;
+    let mut inputs = Vec::new();
+    for (seq, job, finished) in [(1i64, open_job, false), (2, finished_job, true)] {
+        let command = Uuid::now_v7();
+        sqlx::query(
+            "insert into commands(id,machine_id,conversation_id,execution_id,execution_generation,
+                                  kind,payload,delivery_state)
+             values($1,$2,$3,$4,1,'deliver_input','{}','completed')",
+        )
+        .bind(command)
+        .bind(seed.machine_id)
+        .bind(conversation)
+        .bind(execution)
+        .execute(&pool)
+        .await?;
+        let input = Uuid::now_v7();
+        sqlx::query(
+            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,content,
+                                state,command_id,received_at)
+             values($1,$2,$3,$4,$5,'[]','accepted',$6,clock_timestamp())",
+        )
+        .bind(input)
+        .bind(conversation)
+        .bind(seed.owner_id)
+        .bind(seq)
+        .bind(format!("note:job:{job}"))
+        .bind(command)
+        .execute(&pool)
+        .await?;
+        sqlx::query(
+            "insert into runs(input_command_id,execution_id,conversation_id,started_at,finished_at)
+             values($1,$2,$3,$4,$5)",
+        )
+        .bind(command)
+        .bind(execution)
+        .bind(conversation)
+        .bind(Utc::now())
+        .bind(finished.then_some(Utc::now()))
+        .execute(&pool)
+        .await?;
+        inputs.push(input);
+    }
+    let task = |state: &'static str, result: Value, job: Uuid| {
+        let pool = pool.clone();
+        let owner = seed.owner_id;
+        async move {
+            sqlx::query(
+                "insert into scheduled_jobs(id,kind,owner_id,conversation_id,run_at,payload,state,result)
+                 values($1,'session_task',$2,$3,clock_timestamp(),$4,$5,$6)",
+            )
+            .bind(Uuid::now_v7())
+            .bind(owner)
+            .bind(conversation)
+            .bind(json!({"action":"job_result","job_id":job}))
+            .bind(state)
+            .bind(result)
+            .execute(&pool)
+            .await
+            .unwrap();
+        }
+    };
+    task("failed", json!({"error":"invalid_content"}), failed_job).await;
+    task("pending", json!(null), pending_job).await;
+    let input_count: i64 = sqlx::query_scalar("select count(*) from inputs")
+        .fetch_one(&pool)
+        .await?;
+    let task_count: i64 = sqlx::query_scalar("select count(*) from scheduled_jobs")
+        .fetch_one(&pool)
+        .await?;
+    canterlot_hub::db::MIGRATOR.run(&pool).await?;
+    let row = |job: Uuid| {
+        let pool = pool.clone();
+        async move {
+            sqlx::query_as::<_, (Option<chrono::DateTime<Utc>>, Option<chrono::DateTime<Utc>>, Option<String>)>(
+                "select result_handled_at, result_closed_at, result_close_reason from jobs where id=$1",
+            )
+            .bind(job)
+            .fetch_one(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    let (handled, closed, _) = row(open_job).await;
+    assert!(
+        handled.is_none() && closed.is_none(),
+        "open accepted stays open"
+    );
+    let (handled, closed, _) = row(finished_job).await;
+    assert!(
+        handled.is_some() && closed.is_none(),
+        "finished run is handled"
+    );
+    let (handled, closed, reason) = row(failed_job).await;
+    assert!(
+        handled.is_none() && closed.is_some(),
+        "known failure closes"
+    );
+    let reason = reason.unwrap_or_default();
+    assert!(reason.contains("invalid_content"), "{reason}");
+    assert!(reason.len() <= 200, "bounded reason: {reason}");
+    let (handled, closed, _) = row(pending_job).await;
+    assert!(
+        handled.is_none() && closed.is_none(),
+        "pending delivery stays open"
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from inputs")
+            .fetch_one(&pool)
+            .await?,
+        input_count
+    );
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>("select count(*) from scheduled_jobs")
+            .fetch_one(&pool)
+            .await?,
+        task_count
+    );
+    let _ = inputs;
+    Ok(())
 }
