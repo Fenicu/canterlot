@@ -5246,3 +5246,171 @@ async fn neither_the_account_key_nor_the_token_nor_the_host_key_reach_the_logs()
     );
     Ok(())
 }
+
+async fn backend_blocked_by(pool: &PgPool, blocker: i32) -> i32 {
+    let pool = pool.clone();
+    tokio::time::timeout(Duration::from_secs(10), async move {
+        loop {
+            let pid: Option<i32> = sqlx::query_scalar(
+                "select a.pid
+                   from pg_stat_activity a
+                  where a.datname = current_database()
+                    and $1 = any(pg_blocking_pids(a.pid))
+                  order by a.pid
+                  limit 1",
+            )
+            .bind(blocker)
+            .fetch_optional(&pool)
+            .await
+            .unwrap();
+            if let Some(pid) = pid {
+                return pid;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn preempted_cloud_with_retry(
+    pool: PgPool,
+) -> (Rig, WindowId, Uuid, Uuid, DateTime<Utc>, FakeSession) {
+    let rig = rig(pool).await;
+    enable_pushes(&rig.pool).await;
+    rig.set_budget(10_000_000).await;
+    let carrier_session = rig.carrier_session();
+    let cloud_id = Uuid::parse_str("ffffffff-ffff-7fff-bfff-ffffffffffff").unwrap();
+    assert!(rig.carrier < cloud_id);
+    sqlx::query(
+        "insert into machines(id, owner_id, name, role, parent_machine_id, root_dir,
+                              accepts_remote_work)
+         values($1, $2, 'cloud', 'runner', $3, '/tmp', true)",
+    )
+    .bind(cloud_id)
+    .bind(rig.owner)
+    .bind(rig.carrier)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    sqlx::query("update cloud_budget set cloud_machine_id=$1 where singleton")
+        .bind(cloud_id)
+        .execute(&rig.pool)
+        .await
+        .unwrap();
+    let t0 = now_micros();
+    let (id, session, at) = rig.drive_to_ready(120, t0).await;
+    let parent = rig.window(id).await;
+    let instance_id = parent.instance_id.clone().unwrap();
+    let job = rig.seed_running_sourced(cloud_id, 0).await;
+    rig.fake.control().preempt(&instance_id);
+    let seen = at + TimeDelta::seconds(30);
+    rig.tick(seen).await;
+    assert_eq!(rig.job_triple(job).await.0, "retry_pending");
+    drop(session);
+    let end = seen + TimeDelta::seconds(10);
+    (rig, id, cloud_id, job, end, carrier_session)
+}
+
+#[tokio::test]
+async fn preempted_cleanup_waits_on_lower_carrier_before_holding_cloud_lock_or_job() {
+    let pool = canterlot_hub::testkit::db().await;
+    let (rig, id, cloud_id, job, end, _carrier_session) = preempted_cloud_with_retry(pool).await;
+    let mut blocker = rig.pool.begin().await.unwrap();
+    let holder_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
+        .fetch_one(&mut *blocker)
+        .await
+        .unwrap();
+    sqlx::query("select pg_advisory_xact_lock(hashtextextended('canterlot:jobs:'||$1::text,0))")
+        .bind(rig.carrier)
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let service = rig.service.clone();
+    let tick = tokio::spawn(async move { service.tick(end).await });
+    let cleanup_pid = backend_blocked_by(&rig.pool, holder_pid).await;
+    assert_ne!(cleanup_pid, holder_pid);
+
+    let mut probe = rig.pool.begin().await.unwrap();
+    let cloud_free: bool = sqlx::query_scalar(
+        "select pg_try_advisory_xact_lock(hashtextextended('canterlot:jobs:'||$1::text,0))",
+    )
+    .bind(cloud_id)
+    .fetch_one(&mut *probe)
+    .await
+    .unwrap();
+    assert!(
+        cloud_free,
+        "cleanup already holds the higher cloud machine lock while waiting on lower carrier"
+    );
+    let job_free =
+        sqlx::query_scalar::<_, Uuid>("select id from jobs where id=$1 for update nowait")
+            .bind(job)
+            .fetch_optional(&mut *probe)
+            .await;
+    assert!(
+        job_free.is_ok(),
+        "cleanup already holds the retry_pending job row while waiting on lower carrier: {job_free:?}"
+    );
+    probe.rollback().await.unwrap();
+    blocker.commit().await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), tick)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rig.window(id).await.state, "ended");
+    assert_eq!(
+        rig.job_triple(job).await,
+        ("waiting_runner".to_owned(), 2, 1)
+    );
+    assert_eq!(rig.replacements_of(id).await.len(), 1);
+}
+
+#[tokio::test]
+async fn fenced_preempted_cleanup_releases_retry_job_without_replacement() {
+    use canterlot_hub::maintenance::{self, MaintenanceOwner};
+
+    let pool = canterlot_hub::testkit::db().await;
+    let (rig, id, _cloud_id, job, end, _carrier_session) = preempted_cloud_with_retry(pool).await;
+    let installation_id = Uuid::parse_str("00000000-0000-7000-8000-000000000801").unwrap();
+    let restore_generation = Uuid::parse_str("00000000-0000-7000-8000-000000000802").unwrap();
+    sqlx::query(
+        "insert into installation(singleton, installation_id, restore_generation, owner_id)
+         values(true, $1, $2, $3)
+         on conflict (singleton) do nothing",
+    )
+    .bind(installation_id)
+    .bind(restore_generation)
+    .bind(rig.owner)
+    .execute(&rig.pool)
+    .await
+    .unwrap();
+    let owner = MaintenanceOwner {
+        installation_id,
+        operation_id: Uuid::now_v7(),
+        round: 1,
+        coordinator_id: Uuid::now_v7(),
+        coordinator_generation: Uuid::now_v7(),
+        carrier_id: rig.carrier,
+    };
+    maintenance::begin(&rig.pool, &owner, "upgrade")
+        .await
+        .unwrap();
+    rig.tick(end).await;
+    assert_eq!(rig.window(id).await.state, "ended");
+    assert_eq!(
+        rig.job_triple(job).await,
+        ("waiting_runner".to_owned(), 2, 1)
+    );
+    assert!(
+        rig.replacements_of(id).await.is_empty(),
+        "no fresh cloud reservation under maintenance fence"
+    );
+    assert!(
+        rig.alert_codes()
+            .await
+            .contains(&"replacement_skipped".to_owned()),
+        "{:?}",
+        rig.alert_codes().await
+    );
+}
