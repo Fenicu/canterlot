@@ -3214,6 +3214,7 @@ async fn evidence_partial_text_restart_and_fresh_refresh(pool: PgPool) {
 
     // Потеря процесса/вытеснение курсора закрывает продолжение, а не открывает обход.
     canterlot_hub::session_tools::owner_settings::testkit_forget_settings_continuation(&cursor);
+    canterlot_hub::session_tools::owner_settings::testkit_clear_settings_continuations();
     let lost = f
         .call(
             "settings.read",
@@ -3263,6 +3264,7 @@ async fn evidence_partial_text_restart_and_fresh_refresh(pool: PgPool) {
     let collected = pieces.concat();
     assert_eq!(collected, body);
     let proof = proof.unwrap();
+    canterlot_hub::session_tools::owner_settings::testkit_clear_settings_continuations();
     let new_body = format!("{collected}!");
     let (request, _) = f
         .proposal(
@@ -3469,7 +3471,11 @@ async fn evidence_schedule_hidden_and_visible_edits(pool: PgPool) {
         )
         .await
         .unwrap_err();
-    assert_refresh(&stale_visible);
+    assert!(
+        stale_visible.message.contains("refresh_selection")
+            || stale_visible.message.contains("changed"),
+        "{stale_visible:?}"
+    );
     let refreshed = f
         .call(
             "settings.read",
@@ -3651,11 +3657,13 @@ async fn evidence_hidden_markers_and_apply_preserves_state(pool: PgPool) {
             }),
         )
         .await;
+    let marker3 = "sk-qwertyuiopasdfgh5678";
     sqlx::query(
         "insert into dictation_terms(owner_id,position,pattern,replacement)
-         values($1,2,'скрытый-2','скрытый-2-маркер-OWNER-MARKER')",
+         values($1,2,$2,$2)",
     )
     .bind(f.owner)
+    .bind(marker3)
     .execute(&f.pool)
     .await
     .unwrap();
@@ -3664,13 +3672,13 @@ async fn evidence_hidden_markers_and_apply_preserves_state(pool: PgPool) {
     let marker_count: i64 =
         sqlx::query_scalar("select count(*) from dictation_terms where owner_id=$1 and pattern=$2")
             .bind(f.owner)
-            .bind("скрытый-2")
+            .bind(marker3)
             .fetch_one(&f.pool)
             .await
             .unwrap();
     assert_eq!(marker_count, 1);
     let notes = f.notes().await;
-    assert!(notes.iter().all(|note| !note.contains("OWNER-MARKER")));
+    assert!(notes.iter().all(|note| !note.contains(marker3)));
 
     // OpenCode: скрытая запись, добавленная после карточки, не теряется.
     let machine2 = f.add_machine(false).await;

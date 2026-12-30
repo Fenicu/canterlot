@@ -23,8 +23,9 @@ use crate::{
 };
 
 use super::{
-    Caller, ToolContext, ToolError, ToolErrorCode, origin, owner_settings, routing, send, subs,
-    whitelist,
+    Caller, ToolContext, ToolError, ToolErrorCode, origin, owner_settings, routing, send,
+    settings_evidence::{self, EvidenceBinding, ProofArg},
+    subs, whitelist,
 };
 
 /// Карточка живёт сутки; просроченное предложение закрывается без применения.
@@ -181,6 +182,11 @@ struct RoutingArgs {
     policy: Option<routing::Policy>,
     reason: String,
     base_revision: i64,
+    #[serde(
+        default,
+        deserialize_with = "settings_evidence::deserialize_read_proof"
+    )]
+    read_proof: ProofArg,
 }
 
 /// `null` — сброс ко встроенному списку; пропущенное поле не сбрасывает молча.
@@ -197,6 +203,11 @@ struct WhitelistArgs {
     entries: Option<Vec<whitelist::WhitelistEntry>>,
     reason: String,
     base_revision: i64,
+    #[serde(
+        default,
+        deserialize_with = "settings_evidence::deserialize_read_proof"
+    )]
+    read_proof: ProofArg,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +217,17 @@ struct PresetArgs {
     text: String,
     reason: String,
     base_revision: i64,
+    #[serde(
+        default,
+        deserialize_with = "settings_evidence::deserialize_read_proof"
+    )]
+    read_proof: ProofArg,
+}
+
+struct ProposalBasis {
+    binding: EvidenceBinding,
+    role_fingerprint: String,
+    proof_token: Option<String>,
 }
 
 /// Создать карточку, событие в ленте, push владельцу и задание на суточный срок.
@@ -213,6 +235,7 @@ async fn open_proposal(
     context: &ToolContext,
     caller: &Caller,
     proposal: SettingsProposal,
+    basis: ProposalBasis,
 ) -> Result<Value, ToolError> {
     let mut tx = crate::db::begin(&context.pool).await?;
     send::lock_queue(&mut tx, caller.conversation_id).await?;
@@ -226,6 +249,18 @@ async fn open_proposal(
     .await?;
     if generation.is_none() {
         return Err(ToolError::new(ToolErrorCode::ConversationClosed));
+    }
+    let live_role = owner_settings::current_role(&mut *tx, caller).await?;
+    if !live_role.can_propose {
+        return Err(ToolError::with_message(
+            ToolErrorCode::ReadOnlySession,
+            "this session cannot propose settings changes",
+        ));
+    }
+    if live_role.rights_fingerprint(caller.owner_id, caller.conversation_id)
+        != basis.role_fingerprint
+    {
+        return Err(settings_evidence::refresh_error());
     }
     let id = Uuid::now_v7();
     let deadline = Utc::now() + EXPIRY;
@@ -284,6 +319,15 @@ async fn open_proposal(
             request_payload: payload.clone(),
             expires_at: Some(deadline),
         },
+    )
+    .await?;
+    settings_evidence::save_proposal_basis(
+        &mut *tx,
+        id,
+        caller,
+        &basis.role_fingerprint,
+        &basis.binding,
+        basis.proof_token.as_deref(),
     )
     .await?;
     if let SettingsProposal::Schedule(change) = &proposal {
@@ -373,15 +417,215 @@ async fn open_proposal(
     Ok(pending(id))
 }
 
+const MAX_PAGE_BYTES: usize = owner_settings::MAX_SETTINGS_PAGE_BYTES;
+const MAX_CALL_BYTES: usize = canterlot_proto::limits::MAX_AGENT_CALL_BYTES;
+
+fn proposal_bytes(id: &str, after: &Value, base_revision: i64) -> usize {
+    serde_json::to_vec(&json!({
+        "setting": id,
+        "after": after,
+        "reason": "",
+        "base_revision": base_revision,
+    }))
+    .map_or(usize::MAX, |bytes| bytes.len())
+}
+
+fn ensure_can_propose(role: &owner_settings::RoleProjection) -> Result<(), ToolError> {
+    if role.can_propose {
+        Ok(())
+    } else {
+        Err(ToolError::with_message(
+            ToolErrorCode::ReadOnlySession,
+            "this session cannot propose settings changes",
+        ))
+    }
+}
+
+struct RoutingSnapshot {
+    policy: Option<routing::Policy>,
+    revision: i64,
+    basis: Value,
+    projection_hash: String,
+    access_fingerprint: String,
+    response: Value,
+    fits: bool,
+}
+
+async fn routing_snapshot(
+    conn: &mut PgConnection,
+    owner: Uuid,
+) -> Result<RoutingSnapshot, sqlx::Error> {
+    let row: Option<(Option<Value>, i64)> =
+        sqlx::query_as("select routing_policy,routing_policy_revision from owners where id=$1")
+            .bind(owner)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let (stored, revision) = row.unwrap_or((None, 0));
+    let policy = stored
+        .as_ref()
+        .map(|value| serde_json::from_value::<routing::Policy>(value.clone()).unwrap_or_default());
+    let response = json!({
+        "policy": &policy,
+        "revision": revision,
+        "builtin": routing::builtin(),
+    });
+    let basis = json!({"raw_stored": stored, "revision": revision});
+    let projection_hash = settings_evidence::hash_json(&response);
+    let access_fingerprint =
+        settings_evidence::access_hash(json!({"owner": owner, "setting": "routing"}));
+    let fits = serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() + 128 <= MAX_PAGE_BYTES);
+    Ok(RoutingSnapshot {
+        policy,
+        revision,
+        basis,
+        projection_hash,
+        access_fingerprint,
+        response,
+        fits,
+    })
+}
+
+struct WhitelistSnapshot {
+    entries: Vec<whitelist::WhitelistEntry>,
+    is_default: bool,
+    revision: i64,
+    basis: Value,
+    projection_hash: String,
+    access_fingerprint: String,
+    response: Value,
+    fits: bool,
+}
+
+async fn whitelist_snapshot(
+    conn: &mut PgConnection,
+    owner: Uuid,
+) -> Result<WhitelistSnapshot, sqlx::Error> {
+    let (view, revision) = whitelist::view_with_revision(&mut *conn, owner).await?;
+    let response = json!({
+        "entries": &view.entries,
+        "is_default": view.is_default,
+        "default_entries": &view.default_entries,
+        "revision": revision,
+    });
+    let basis = json!({"view": &view, "revision": revision});
+    let projection_hash = settings_evidence::hash_json(&response);
+    let access_fingerprint =
+        settings_evidence::access_hash(json!({"owner": owner, "setting": "whitelist"}));
+    let fits = serde_json::to_vec(&response).is_ok_and(|bytes| bytes.len() + 128 <= MAX_PAGE_BYTES);
+    Ok(WhitelistSnapshot {
+        entries: view.entries,
+        is_default: view.is_default,
+        revision,
+        basis,
+        projection_hash,
+        access_fingerprint,
+        response,
+        fits,
+    })
+}
+
+pub(crate) fn preset_evidence_binding(
+    owner: Uuid,
+    preset_id: Uuid,
+    title: &str,
+    text: &str,
+    revision: i64,
+) -> EvidenceBinding {
+    let basis = json!({
+        "id": preset_id,
+        "title": title,
+        "text": text,
+        "revision": revision,
+        "purpose": "instructions",
+    });
+    let projection = json!({
+        "id": preset_id,
+        "title": title,
+        "text": text,
+        "revision": revision,
+    });
+    EvidenceBinding {
+        kind: "preset".to_owned(),
+        resource_id: Some(preset_id),
+        projection_hash: settings_evidence::hash_json(&projection),
+        visible_revision: revision,
+        basis,
+        access_fingerprint: settings_evidence::access_hash(
+            json!({"owner": owner, "preset": preset_id, "purpose": "instructions"}),
+        ),
+    }
+}
+
+fn too_large_routing(snapshot: &RoutingSnapshot, bytes: usize) -> Value {
+    json!({
+        "policy": Value::Null,
+        "revision": snapshot.revision,
+        "builtin": routing::builtin(),
+        "value_complete": false,
+        "read_proof": Value::Null,
+        "too_large": {
+            "serialized_bytes": bytes,
+            "page_limit_bytes": MAX_PAGE_BYTES,
+        },
+        "manual_path": "/settings?c=routing",
+        "manual_edit": {
+            "path": "/settings?c=routing",
+            "reason": "value_too_large",
+            "limit_bytes": MAX_PAGE_BYTES,
+        },
+    })
+}
+
+fn too_large_whitelist(snapshot: &WhitelistSnapshot, bytes: usize) -> Value {
+    json!({
+        "entries": Value::Null,
+        "is_default": snapshot.is_default,
+        "default_entries": Value::Null,
+        "revision": snapshot.revision,
+        "value_complete": false,
+        "read_proof": Value::Null,
+        "too_large": {
+            "serialized_bytes": bytes,
+            "page_limit_bytes": MAX_PAGE_BYTES,
+        },
+        "manual_path": "/settings?c=delegation",
+        "manual_edit": {
+            "path": "/settings?c=delegation",
+            "reason": "value_too_large",
+            "limit_bytes": MAX_PAGE_BYTES,
+        },
+    })
+}
+
 /// Текущая политика владельца и её ревизия — тот же чтение, что у экрана настроек.
 pub async fn routing_policy(
     context: &ToolContext,
-    _caller: &Caller,
+    caller: &Caller,
     _arguments: Value,
 ) -> Result<Value, ToolError> {
     let mut conn = context.pool.acquire().await?;
-    let (policy, revision) = routing::policy_view(&mut conn, _caller.owner_id).await?;
-    Ok(json!({"policy": policy, "revision": revision, "builtin": routing::builtin()}))
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    let snapshot = routing_snapshot(&mut conn, caller.owner_id).await?;
+    let bytes = serde_json::to_vec(&snapshot.response).map_or(usize::MAX, |bytes| bytes.len());
+    if !snapshot.fits || bytes + 128 > MAX_PAGE_BYTES {
+        settings_evidence::mark_read_incomplete(&mut conn, caller, "routing", None).await?;
+        return Ok(too_large_routing(&snapshot, bytes));
+    }
+    let mut answer = snapshot.response.clone();
+    answer["value_complete"] = json!(true);
+    let binding = EvidenceBinding {
+        kind: "routing".to_owned(),
+        resource_id: None,
+        projection_hash: snapshot.projection_hash.clone(),
+        visible_revision: snapshot.revision,
+        basis: snapshot.basis.clone(),
+        access_fingerprint: snapshot.access_fingerprint.clone(),
+    };
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let token =
+        settings_evidence::issue_read_proof(&mut conn, caller, &role_fingerprint, &binding).await?;
+    answer["read_proof"] = json!(token);
+    Ok(answer)
 }
 
 /// Текущий список делегирования и его ревизия — тот же чтение, что у экрана настроек.
@@ -391,13 +635,28 @@ pub async fn whitelist(
     _arguments: Value,
 ) -> Result<Value, ToolError> {
     let mut conn = context.pool.acquire().await?;
-    let (view, revision) = whitelist::view_with_revision(&mut conn, caller.owner_id).await?;
-    Ok(json!({
-        "entries": view.entries,
-        "is_default": view.is_default,
-        "default_entries": view.default_entries,
-        "revision": revision,
-    }))
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    let snapshot = whitelist_snapshot(&mut conn, caller.owner_id).await?;
+    let bytes = serde_json::to_vec(&snapshot.response).map_or(usize::MAX, |bytes| bytes.len());
+    if !snapshot.fits || bytes + 128 > MAX_PAGE_BYTES {
+        settings_evidence::mark_read_incomplete(&mut conn, caller, "whitelist", None).await?;
+        return Ok(too_large_whitelist(&snapshot, bytes));
+    }
+    let mut answer = snapshot.response.clone();
+    answer["value_complete"] = json!(true);
+    let binding = EvidenceBinding {
+        kind: "whitelist".to_owned(),
+        resource_id: None,
+        projection_hash: snapshot.projection_hash.clone(),
+        visible_revision: snapshot.revision,
+        basis: snapshot.basis.clone(),
+        access_fingerprint: snapshot.access_fingerprint.clone(),
+    };
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let token =
+        settings_evidence::issue_read_proof(&mut conn, caller, &role_fingerprint, &binding).await?;
+    answer["read_proof"] = json!(token);
+    Ok(answer)
 }
 
 pub async fn propose_routing(
@@ -412,24 +671,55 @@ pub async fn propose_routing(
         return Err(invalid(format!("routing_policy_invalid: {message}")));
     }
     let mut conn = context.pool.acquire().await?;
-    let (before, revision) = routing::policy_view(&mut conn, caller.owner_id).await?;
-    drop(conn);
-    if args.base_revision != revision {
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    let snapshot = routing_snapshot(&mut conn, caller.owner_id).await?;
+    let binding = EvidenceBinding {
+        kind: "routing".to_owned(),
+        resource_id: None,
+        projection_hash: snapshot.projection_hash.clone(),
+        visible_revision: snapshot.revision,
+        basis: snapshot.basis.clone(),
+        access_fingerprint: snapshot.access_fingerprint.clone(),
+    };
+    let legacy_safe = snapshot.fits
+        && serde_json::to_vec(&json!({
+            "policy": &args.policy,
+            "reason": &args.reason,
+            "base_revision": args.base_revision,
+        }))
+        .is_ok_and(|bytes| bytes.len() <= MAX_CALL_BYTES.saturating_sub(256));
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let proof_token = settings_evidence::authorize_replacement(
+        &mut conn,
+        caller,
+        &role_fingerprint,
+        &args.read_proof,
+        &binding,
+        legacy_safe,
+    )
+    .await?;
+    if args.base_revision != snapshot.revision {
         return Err(invalid(
             "the routing policy changed; read settings.routing again",
         ));
     }
-    if args.policy == before {
+    if args.policy == snapshot.policy {
         return Err(identical());
     }
+    drop(conn);
     open_proposal(
         context,
         caller,
         SettingsProposal::Routing {
-            before,
+            before: snapshot.policy,
             after: args.policy,
             reason: args.reason,
             base_revision: args.base_revision,
+        },
+        ProposalBasis {
+            binding,
+            role_fingerprint,
+            proof_token,
         },
     )
     .await
@@ -449,17 +739,44 @@ pub async fn propose_whitelist(
         return Err(invalid("spawn_whitelist_invalid: invalid entries"));
     }
     let mut conn = context.pool.acquire().await?;
-    let (view, revision) = whitelist::view_with_revision(&mut conn, caller.owner_id).await?;
-    drop(conn);
-    if args.base_revision != revision {
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    let snapshot = whitelist_snapshot(&mut conn, caller.owner_id).await?;
+    let binding = EvidenceBinding {
+        kind: "whitelist".to_owned(),
+        resource_id: None,
+        projection_hash: snapshot.projection_hash.clone(),
+        visible_revision: snapshot.revision,
+        basis: snapshot.basis.clone(),
+        access_fingerprint: snapshot.access_fingerprint.clone(),
+    };
+    let legacy_safe = snapshot.fits
+        && serde_json::to_vec(&json!({
+            "entries": &args.entries,
+            "reason": &args.reason,
+            "base_revision": args.base_revision,
+        }))
+        .is_ok_and(|bytes| bytes.len() <= MAX_CALL_BYTES.saturating_sub(256));
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let proof_token = settings_evidence::authorize_replacement(
+        &mut conn,
+        caller,
+        &role_fingerprint,
+        &args.read_proof,
+        &binding,
+        legacy_safe,
+    )
+    .await?;
+    ensure_can_propose(&role)?;
+    if args.base_revision != snapshot.revision {
         return Err(invalid(
             "the spawn whitelist changed; read settings.whitelist again",
         ));
     }
-    let before = (!view.is_default).then_some(view.entries);
+    let before = (!snapshot.is_default).then_some(snapshot.entries);
     if args.entries == before {
         return Err(identical());
     }
+    drop(conn);
     open_proposal(
         context,
         caller,
@@ -468,6 +785,11 @@ pub async fn propose_whitelist(
             after: args.entries,
             reason: args.reason,
             base_revision: args.base_revision,
+        },
+        ProposalBasis {
+            binding,
+            role_fingerprint,
+            proof_token,
         },
     )
     .await
@@ -494,6 +816,7 @@ pub async fn propose_preset(
         )));
     }
     let mut conn = context.pool.acquire().await?;
+    let role = owner_settings::current_role(&mut conn, caller).await?;
     let preset = presets::get_for(
         &mut conn,
         caller.owner_id,
@@ -503,16 +826,42 @@ pub async fn propose_preset(
     .await
     .map_err(|_| invalid("preset_not_found"))?;
     let revision = preset.summary.revision.unwrap_or(1);
-    drop(conn);
+    let before = preset.text.unwrap_or_default();
+    let binding = preset_evidence_binding(
+        caller.owner_id,
+        id,
+        &preset.summary.title,
+        &before,
+        revision,
+    );
+    let legacy_safe = before.len() + 2048 <= MAX_PAGE_BYTES
+        && serde_json::to_vec(&json!({
+            "id": &args.id,
+            "text": &args.text,
+            "reason": &args.reason,
+            "base_revision": args.base_revision,
+        }))
+        .is_ok_and(|bytes| bytes.len() <= MAX_CALL_BYTES.saturating_sub(256));
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let proof_token = settings_evidence::authorize_replacement(
+        &mut conn,
+        caller,
+        &role_fingerprint,
+        &args.read_proof,
+        &binding,
+        legacy_safe,
+    )
+    .await?;
+    ensure_can_propose(&role)?;
     if args.base_revision != revision {
         return Err(invalid(
             "the preset changed; read canterlot_presets_list again",
         ));
     }
-    let before = preset.text.unwrap_or_default();
     if args.text == before {
         return Err(identical());
     }
+    drop(conn);
     open_proposal(
         context,
         caller,
@@ -523,6 +872,11 @@ pub async fn propose_preset(
             after: args.text,
             reason: args.reason,
             base_revision: args.base_revision,
+        },
+        ProposalBasis {
+            binding,
+            role_fingerprint,
+            proof_token,
         },
     )
     .await
@@ -554,6 +908,11 @@ struct OpenCodeProposeArgs {
     setting: Option<OpenCodeSetting>,
     reason: String,
     base_revision: i64,
+    #[serde(
+        default,
+        deserialize_with = "settings_evidence::deserialize_read_proof"
+    )]
+    read_proof: ProofArg,
 }
 
 struct OpenCodeMachine {
@@ -872,6 +1231,7 @@ fn opencode_manual(
     answer["local"] = Value::Null;
     answer["providers"] = json!(providers);
     answer["value_complete"] = json!(false);
+    answer["read_proof"] = Value::Null;
     answer["next_cursor"] = Value::Null;
     let editor = format!("/machines?machine={machine_id}");
     answer["manual_path"] = json!(editor);
@@ -903,6 +1263,100 @@ enum OpenCodeUnit {
     LiveProvider(Value),
 }
 
+struct OpenCodeSnapshot {
+    projected: OpenCodeProjection,
+    base: Value,
+    binding: EvidenceBinding,
+    hidden: bool,
+}
+
+fn opencode_raw_catalog(
+    reply: &Result<
+        canterlot_proto::worker::v1::OpenCodeCatalogOverview,
+        crate::session::OwnerReadError,
+    >,
+) -> Value {
+    match reply {
+        Ok(overview) => {
+            let providers: Vec<Value> = overview
+                .providers
+                .iter()
+                .map(|provider| {
+                    json!({"id": provider.id, "models": provider.models, "free": provider.free})
+                })
+                .collect();
+            let agent_catalog = overview.agent_catalog.as_ref().map(|catalog| {
+                let models: Vec<Value> = catalog
+                    .models
+                    .iter()
+                    .map(|model| json!({"id": model.id, "free": model.free}))
+                    .collect();
+                json!({"models": models})
+            });
+            let local = overview.local.as_ref().map(|filter| {
+                serde_json::to_value(OpenCodeSetting::from_message(filter)).unwrap_or(Value::Null)
+            });
+            json!({
+                "error": overview.error,
+                "providers": providers,
+                "models": overview.models,
+                "local": local,
+                "agent_catalog": agent_catalog,
+            })
+        }
+        Err(_) => json!({"unavailable": true}),
+    }
+}
+
+fn opencode_snapshot(
+    owner: Uuid,
+    machine: &OpenCodeMachine,
+    reply: &Result<
+        canterlot_proto::worker::v1::OpenCodeCatalogOverview,
+        crate::session::OwnerReadError,
+    >,
+) -> OpenCodeSnapshot {
+    let projected =
+        project_opencode_observation(machine.id, &machine.name, machine.setting.as_ref(), reply);
+    let base = json!({
+        "machine_id": machine.id,
+        "machine_name": &projected.machine_name,
+        "setting": &projected.setting,
+        "revision": projected.revision,
+        "unavailable_reason": &projected.unavailable_reason,
+        "providers": &projected.providers,
+        "local": &projected.local,
+        "models": projected.selected_models,
+    });
+    let (_, hidden) = project_opencode_setting(machine.setting.as_ref());
+    let raw_setting = serde_json::to_value(&machine.setting).unwrap_or(Value::Null);
+    let raw_catalog = opencode_raw_catalog(reply);
+    let basis = json!({
+        "raw_setting": raw_setting,
+        "raw_setting_incomplete": hidden,
+        "machine_id": machine.id,
+        "machine_name": machine.name,
+        "catalog": raw_catalog,
+    });
+    let projection_hash = settings_evidence::hash_json(&base);
+    let access_fingerprint =
+        settings_evidence::access_hash(json!({"owner": owner, "machine": machine.id}));
+    let binding = EvidenceBinding {
+        kind: "opencode".to_owned(),
+        resource_id: Some(machine.id),
+        projection_hash,
+        visible_revision: projected.revision,
+        basis,
+        access_fingerprint,
+    };
+    OpenCodeSnapshot {
+        projected,
+        base,
+        binding,
+        hidden,
+    }
+}
+
 pub async fn read_opencode(
     context: &ToolContext,
     caller: &Caller,
@@ -921,8 +1375,13 @@ pub async fn read_opencode(
     drop(conn);
     let machine = opencode_machine(context, caller, args.machine_id.as_deref()).await?;
     let reply = opencode_preview(context, machine.id, machine.setting.as_ref()).await;
-    let projected =
-        project_opencode_observation(machine.id, &machine.name, machine.setting.as_ref(), &reply);
+    let snapshot = opencode_snapshot(caller.owner_id, &machine, &reply);
+    let OpenCodeSnapshot {
+        projected,
+        base,
+        binding,
+        hidden: _,
+    } = snapshot;
     let OpenCodeProjection {
         machine_name,
         setting,
@@ -932,16 +1391,6 @@ pub async fn read_opencode(
         selected_models,
         unavailable_reason,
     } = projected;
-    let base = json!({
-        "machine_id": machine.id,
-        "machine_name": machine_name,
-        "setting": setting.clone(),
-        "revision": revision,
-        "unavailable_reason": unavailable_reason.clone(),
-        "providers": providers.clone(),
-        "local": local.clone(),
-        "models": selected_models,
-    });
     let fingerprint = owner_settings::items_fingerprint(std::slice::from_ref(&base));
     let rights_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
     let (offset, limit) = if let Some(token) = args.cursor.as_deref() {
@@ -992,12 +1441,23 @@ pub async fn read_opencode(
         units.push(OpenCodeUnit::LiveProvider(provider));
     }
     let total = units.len();
+    let base_bytes = serde_json::to_vec(&base).map_or(usize::MAX, |bytes| bytes.len());
+    let mut state_conn = context.pool.acquire().await?;
     if args.cursor.is_none()
         && total <= limit
-        && serde_json::to_vec(&base).map_or(usize::MAX, |bytes| bytes.len())
-            <= owner_settings::MAX_SETTINGS_PAGE_BYTES
+        && base_bytes + 128 <= owner_settings::MAX_SETTINGS_PAGE_BYTES
     {
-        return Ok(base);
+        let token = settings_evidence::issue_read_proof(
+            &mut state_conn,
+            caller,
+            &rights_fingerprint,
+            &binding,
+        )
+        .await?;
+        let mut answer = base.clone();
+        answer["value_complete"] = json!(true);
+        answer["read_proof"] = json!(token);
+        return Ok(answer);
     }
     let editor = format!("/machines?machine={}", machine.id);
     let replacement_bytes = opencode_proposal_bytes(
@@ -1009,8 +1469,14 @@ pub async fn read_opencode(
     let call_guidance = (replacement_bytes > canterlot_proto::limits::MAX_AGENT_CALL_BYTES)
         .then_some(replacement_bytes);
     let start = offset.min(total);
-    let base_bytes = serde_json::to_vec(&base).map_or(usize::MAX, |bytes| bytes.len());
     if total == 0 || start >= total {
+        settings_evidence::mark_read_incomplete(
+            &mut state_conn,
+            caller,
+            "opencode",
+            Some(machine.id),
+        )
+        .await?;
         return Ok(opencode_manual(&base, &[], base_bytes, machine.id));
     }
     let remaining = total - start;
@@ -1084,6 +1550,7 @@ pub async fn read_opencode(
             "local": partial_local,
             "models": selected_models,
             "value_complete": !has_more,
+            "read_proof": json!("x".repeat(32)),
             "next_cursor": placeholder,
             "page": {"limit": limit, "count": take, "total": total,
                      "has_more": has_more, "next_cursor": placeholder},
@@ -1094,6 +1561,13 @@ pub async fn read_opencode(
         let bytes = serde_json::to_vec(&answer).map_or(usize::MAX, |bytes| bytes.len());
         if bytes <= owner_settings::MAX_SETTINGS_PAGE_BYTES {
             if has_more {
+                settings_evidence::mark_read_incomplete(
+                    &mut state_conn,
+                    caller,
+                    "opencode",
+                    Some(machine.id),
+                )
+                .await?;
                 let token =
                     owner_settings::make_named_list_cursor(owner_settings::NamedListState {
                         owner_id: caller.owner_id,
@@ -1107,10 +1581,27 @@ pub async fn read_opencode(
                     });
                 answer["next_cursor"] = json!(token);
                 answer["page"]["next_cursor"] = json!(token);
+                answer["read_proof"] = Value::Null;
+            } else {
+                let token = settings_evidence::issue_read_proof(
+                    &mut state_conn,
+                    caller,
+                    &rights_fingerprint,
+                    &binding,
+                )
+                .await?;
+                answer["read_proof"] = json!(token);
             }
             return Ok(answer);
         }
         if take == 1 {
+            settings_evidence::mark_read_incomplete(
+                &mut state_conn,
+                caller,
+                "opencode",
+                Some(machine.id),
+            )
+            .await?;
             let mut manual = opencode_manual(&base, &live_providers, bytes, machine.id);
             if serde_json::to_vec(&manual).map_or(usize::MAX, |bytes| bytes.len())
                 > owner_settings::MAX_SETTINGS_PAGE_BYTES
@@ -1146,8 +1637,9 @@ pub async fn propose_opencode(
         ));
     }
     let machine = opencode_machine(context, caller, args.machine_id.as_deref()).await?;
-    let revision = opencode_catalog::revision(machine.setting.as_ref());
-    if args.base_revision != revision {
+    let (projected_before, _) = project_opencode_setting(machine.setting.as_ref());
+    let projected_revision = opencode_catalog::revision(projected_before.as_ref());
+    if args.base_revision != projected_revision {
         return Err(invalid(
             "the setting changed; read canterlot_opencode_catalog again",
         ));
@@ -1156,6 +1648,47 @@ pub async fn propose_opencode(
         return Err(identical());
     }
     let before_reply = opencode_preview(context, machine.id, machine.setting.as_ref()).await;
+    let snapshot = opencode_snapshot(caller.owner_id, &machine, &before_reply);
+    let mut conn = context.pool.acquire().await?;
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    let base_bytes = serde_json::to_vec(&snapshot.base).map_or(usize::MAX, |bytes| bytes.len());
+    let mut visible_units = snapshot.projected.providers.len();
+    for value in [
+        snapshot.projected.setting.as_ref(),
+        snapshot.projected.local.as_ref(),
+    ] {
+        if let Some(value) = value {
+            visible_units += value.providers.len();
+            visible_units += value.provider_models.values().map(Vec::len).sum::<usize>();
+        }
+    }
+    let legacy_safe = !snapshot.hidden
+        && visible_units <= owner_settings::DEFAULT_SETTINGS_PAGE
+        && base_bytes + 128 <= MAX_PAGE_BYTES
+        && serde_json::to_vec(&json!({
+            "machine_id": machine.id,
+            "setting": &after,
+            "reason": &args.reason,
+            "base_revision": args.base_revision,
+        }))
+        .is_ok_and(|bytes| bytes.len() <= MAX_CALL_BYTES.saturating_sub(256));
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let proof_token = settings_evidence::authorize_replacement(
+        &mut conn,
+        caller,
+        &role_fingerprint,
+        &args.read_proof,
+        &snapshot.binding,
+        legacy_safe,
+    )
+    .await?;
+    ensure_can_propose(&role)?;
+    drop(conn);
+    if snapshot.hidden {
+        return Err(invalid(
+            "this setting can only be changed in the app right now",
+        ));
+    }
     let after_reply = opencode_preview(context, machine.id, after.as_ref()).await;
     // Машине не на связи предложить можно, а старому воркеру и машине без OpenCode — нет.
     match crate::http::opencode_catalog::unavailable_reason(&after_reply).as_deref() {
@@ -1173,27 +1706,34 @@ pub async fn propose_opencode(
         reply
             .as_ref()
             .ok()
-            .filter(|overview| overview.error.is_empty())
-            .and_then(|overview| u32::try_from(overview.models.len()).ok())
+            .filter(|overview| overview.error.is_empty() && overview.agent_catalog.is_some())
+            .map(opencode_visible_models_count)
     };
     let local = after_reply
         .as_ref()
         .ok()
         .and_then(|overview| overview.local.as_ref())
         .map(OpenCodeSetting::from_message);
+    let (local, _) = project_opencode_setting(local.as_ref());
+    let (before_projected, _) = project_opencode_setting(machine.setting.as_ref());
     open_proposal(
         context,
         caller,
         SettingsProposal::OpencodeCatalog {
             machine_id: machine.id,
-            machine_name: machine.name,
-            before: machine.setting,
+            machine_name: project_machine_display(machine.id, &machine.name),
+            before: before_projected,
             models_before: count(&before_reply),
             models_after: count(&after_reply),
             after,
             local,
             reason: args.reason,
             base_revision: args.base_revision,
+        },
+        ProposalBasis {
+            binding: snapshot.binding,
+            role_fingerprint,
+            proof_token,
         },
     )
     .await
@@ -1208,6 +1748,11 @@ struct SettingProposeArgs {
     base_revision: i64,
     snippet_id: Option<String>,
     schedule_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "settings_evidence::deserialize_read_proof"
+    )]
+    read_proof: ProofArg,
 }
 
 fn setting_id(raw: &str) -> Result<owner_settings::SettingId, ToolError> {
@@ -1249,13 +1794,6 @@ fn schedule_id(
     .transpose()
 }
 
-fn unknown_setting(error: sqlx::Error) -> ToolError {
-    match error {
-        sqlx::Error::RowNotFound => invalid("not_found"),
-        error => error.into(),
-    }
-}
-
 fn schedule_tool_error(error: crate::schedules::ScheduleError) -> ToolError {
     match error {
         crate::schedules::ScheduleError::Db(error) => error.into(),
@@ -1270,6 +1808,47 @@ pub async fn read_setting(
     arguments: Value,
 ) -> Result<Value, ToolError> {
     owner_settings::read_settings_tool(context, caller, arguments).await
+}
+
+fn legacy_setting_safe(
+    id: owner_settings::SettingId,
+    snippet: Option<Uuid>,
+    schedule: Option<Uuid>,
+    evidence: &owner_settings::SettingEvidence,
+    after: &Value,
+) -> bool {
+    if evidence.hidden {
+        return false;
+    }
+    let base_revision = evidence.current.revision;
+    if proposal_bytes(id.as_str(), after, base_revision) > MAX_CALL_BYTES.saturating_sub(256) {
+        return false;
+    }
+    let visible_bytes =
+        serde_json::to_vec(&evidence.current.value).map_or(usize::MAX, |bytes| bytes.len());
+    let creating = matches!(
+        id,
+        owner_settings::SettingId::Snippet | owner_settings::SettingId::Schedule
+    ) && snippet.is_none()
+        && schedule.is_none();
+    if creating {
+        return true;
+    }
+    if matches!(
+        id,
+        owner_settings::SettingId::Snippet | owner_settings::SettingId::Schedule
+    ) {
+        if visible_bytes > 3_000 {
+            return false;
+        }
+        if id == owner_settings::SettingId::Schedule {
+            let raw_revision = evidence.basis["raw_revision"].as_i64();
+            if raw_revision != Some(base_revision) {
+                return false;
+            }
+        }
+    }
+    visible_bytes + 2048 <= MAX_PAGE_BYTES
 }
 
 pub async fn propose_setting(
@@ -1309,13 +1888,6 @@ pub async fn propose_setting(
     let mut conn = context.pool.acquire().await?;
     let agent_session =
         owner_settings::agent_caller(&mut conn, caller.owner_id, caller.conversation_id).await?;
-    let domain = if id == owner_settings::SettingId::Schedule {
-        agent_session
-            .as_ref()
-            .and_then(|caller| caller.domain.as_deref())
-    } else {
-        None
-    };
     let mut schedule_value_opt: Option<crate::schedules::agent::ScheduleValue> = None;
     let mut after = if id == owner_settings::SettingId::Schedule {
         let value = crate::schedules::agent::canonical_value(
@@ -1333,17 +1905,11 @@ pub async fn propose_setting(
     } else {
         owner_settings::canonical(id, &args.after).map_err(invalid)?
     };
-    let current = owner_settings::current(
-        &mut conn,
-        caller.owner_id,
-        &context.limits,
-        id,
-        snippet,
-        schedule,
-        domain,
-    )
-    .await
-    .map_err(unknown_setting)?;
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    let evidence =
+        owner_settings::setting_evidence(context, caller, &role, id, snippet, schedule, &mut conn)
+            .await?;
+    let current = evidence.current.clone();
     if id == owner_settings::SettingId::Schedule {
         let agent_session = agent_session.ok_or_else(|| invalid("conversation_closed"))?;
         let schedule_context = agent_session.context(
@@ -1431,7 +1997,6 @@ pub async fn propose_setting(
     if id == owner_settings::SettingId::CloudBudget {
         after["spent_kopecks"] = current.value["spent_kopecks"].clone();
     }
-    drop(conn);
     if args.base_revision != current.revision {
         return Err(invalid(format!(
             "the setting changed (base revision {}, current {}); read canterlot_settings again",
@@ -1460,6 +2025,25 @@ pub async fn propose_setting(
     if same {
         return Err(identical());
     }
+    let binding = owner_settings::setting_evidence_binding(id, snippet, schedule, &evidence);
+    let legacy_safe = legacy_setting_safe(id, snippet, schedule, &evidence, &after);
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let proof_token = settings_evidence::authorize_replacement(
+        &mut conn,
+        caller,
+        &role_fingerprint,
+        &args.read_proof,
+        &binding,
+        legacy_safe,
+    )
+    .await?;
+    ensure_can_propose(&role)?;
+    if evidence.hidden {
+        return Err(invalid(
+            "this setting can only be changed in the app right now",
+        ));
+    }
+    drop(conn);
     open_proposal(
         context,
         caller,
@@ -1474,10 +2058,14 @@ pub async fn propose_setting(
                 schedule_id: schedule,
             },
         ),
+        ProposalBasis {
+            binding,
+            role_fingerprint,
+            proof_token,
+        },
     )
     .await
 }
-
 /// Вместо команды машине: решение выполнит задание хаба.
 pub(crate) async fn queue_decision_in_tx(
     conn: &mut PgConnection,
@@ -1554,6 +2142,17 @@ async fn apply(
         reason: "invalid_value",
         text: outcome_text(request, "not applied", &message),
     };
+    let Some(stored_basis) = settings_evidence::load_proposal_basis(&mut *conn, request).await?
+    else {
+        return Ok(invalid(
+            "the proposal basis is unavailable; read the setting again".to_owned(),
+        ));
+    };
+    if stored_basis.basis_hash != settings_evidence::hash_json(&stored_basis.basis.0) {
+        return Ok(invalid(
+            "the proposal basis is invalid; read the setting again".to_owned(),
+        ));
+    }
     if !crate::go_policy::request_permission_pin_valid_in_tx(conn, owner, request).await? {
         return Ok(invalid("go_permission_revoked".to_owned()));
     }
@@ -1830,20 +2429,30 @@ async fn apply(
             machine_id, after, ..
         } => {
             // Тот же замок строки машины, что у проверки ревизии параллельного решения.
-            let owned: Option<Uuid> = sqlx::query_scalar(
-                "select id from machines where id=$1 and owner_id=$2 for update",
+            let owned: Option<(Uuid, String)> = sqlx::query_as(
+                "select id,name from machines where id=$1 and owner_id=$2 for update",
             )
             .bind(machine_id)
             .bind(owner)
             .fetch_optional(&mut *conn)
             .await?;
-            if owned.is_none() {
+            let Some((_, live_name)) = owned else {
                 return Ok(invalid("the machine no longer exists".to_owned()));
-            }
-            let current = opencode_catalog::revision(
-                opencode_catalog::load(conn, machine_id).await?.as_ref(),
-            );
-            if current != base {
+            };
+            let raw_setting = opencode_catalog::load(conn, machine_id).await?;
+            let raw_value = serde_json::to_value(&raw_setting).unwrap_or(Value::Null);
+            let (projected_setting, live_hidden) = project_opencode_setting(raw_setting.as_ref());
+            let current = opencode_catalog::revision(projected_setting.as_ref());
+            let stored = &stored_basis;
+            let live_matches = stored.setting_kind == "opencode"
+                && stored.resource_id == Some(machine_id)
+                && stored.basis.0["raw_setting"] == raw_value
+                && stored.basis.0["machine_name"] == json!(live_name)
+                && stored.basis.0["raw_setting_incomplete"] == json!(live_hidden)
+                && !live_hidden
+                && stored.visible_revision == current
+                && current == base;
+            if !live_matches {
                 return Ok(changed(current));
             }
             let after = match after.map(OpenCodeSetting::canonical).transpose() {

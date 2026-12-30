@@ -34,6 +34,7 @@ pub mod search;
 pub mod secret;
 pub mod send;
 pub mod settings_change;
+pub(crate) mod settings_evidence;
 pub mod settle;
 pub mod spawn;
 pub mod spawn_queue;

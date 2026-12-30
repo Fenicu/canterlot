@@ -443,10 +443,10 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
             "Full-text search over the history of the sessions you may see: agent answers and feed messages (the owner's, other sessions', spawn briefs and session results), newest first. Whole words match in any Russian or English form; quotes search a phrase, -word excludes, or matches either. Substrings, partial identifiers, tool output and thinking are not searched. Narrow with session_id, since/until (RFC 3339), harness or kind; page with cursor. Each hit names session_id and block_id (read the whole block with session_inspect) or input_id. Read-only. Do not use it to wait for a session or to poll; do not repeat the same query."
         }
         "canterlot_settings" => {
-            "Read the owner's setting and its revision: pass `setting` (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget or cloud_block); for `snippet` an optional `snippet_id` reads one snippet, for `schedule` an optional `schedule_id` reads one schedule, and without it you get the list plus the empty value for a new one. Without `setting` it lists the permitted kinds with scope, effect and actions. The value has exactly the shape settings_propose takes as `after`; pass the revision as base_revision. Reads carry `source`, `saved` and `effective`; long texts and lists are bounded to 32 KiB and paginate with `limit` (default 20, max 50) and opaque `cursor`, which is bound to the visible revision, role and object. A stale or mixed cursor answers `refresh_selection`: read the setting again. For `schedule`, `go_intent` is `{\"kind\":\"explicit\",\"account\":\"…\"}`, `{\"kind\":\"auto\"} ` (managed) or `{\"kind\":\"native_auto\"} ` (prepared profiles on a new routed session, chosen at fire time) (null is the legacy path, never automatic Auto), and `go_account` is the owner's explicit choice, not worker confirmation. Read-only."
+            "Read the owner's setting and its revision: pass `setting` (provider_billing, limit_display, limit_thresholds, owner_reserve, hibernate, prompt_suggestions, agent_reminders, claude_auto_memory, dictation_terms, snippet, schedule, cloud_budget or cloud_block); for `snippet` an optional `snippet_id` reads one snippet, for `schedule` an optional `schedule_id` reads one schedule, and without it you get the list plus the empty value for a new one. Without `setting` it lists the permitted kinds with scope, effect and actions. The value has exactly the shape settings_propose takes as `after`; pass the revision as base_revision. Reads carry `source`, `saved` and `effective`; long texts and lists are bounded to 32 KiB and paginate with `limit` (default 20, max 50) and opaque `cursor`, which is bound to the visible revision, role and object. A stale or mixed cursor answers `refresh_selection`: read the setting again. A complete read returns a `read_proof` string; pass it to the propose tool after paged, filtered or hidden-capable reads. For `schedule`, `go_intent` is `{\"kind\":\"explicit\",\"account\":\"…\"}`, `{\"kind\":\"auto\"} ` (managed) or `{\"kind\":\"native_auto\"} ` (prepared profiles on a new routed session, chosen at fire time) (null is the legacy path, never automatic Auto), and `go_account` is the owner's explicit choice, not worker confirmation. Read-only."
         }
         "settings_propose" => {
-            "Propose a change to an owner setting: pass `setting`, `after` (the full new value in the shape canterlot_settings returns), a `reason` and the base_revision from canterlot_settings; for `snippet` an optional `snippet_id` edits that snippet, for `schedule` an optional `schedule_id` edits that schedule, and without it a new one is created with base_revision 0. The hub validates the value like the settings screen and refuses an identical or stale value. For `schedule`, `after.go_intent` omitted keeps the existing choice when editing and means the legacy path when creating; explicit `null` clears the choice; a new schedule never becomes Auto by omission. With {kind: native_auto}, the approved route and exact delegated profiles are saved and the subscription is chosen at each occurrence. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
+            "Propose a change to an owner setting: pass `setting`, `after` (the full new value in the shape canterlot_settings returns), a `reason` and the base_revision from canterlot_settings; for `snippet` an optional `snippet_id` edits that snippet, for `schedule` an optional `schedule_id` edits that schedule, and without it a new one is created with base_revision 0. The hub validates the value like the settings screen and refuses an identical or stale value. Pass the `read_proof` returned by a complete `canterlot_settings` read when present. For `schedule`, `after.go_intent` omitted keeps the existing choice when editing and means the legacy path when creating; explicit `null` clears the choice; a new schedule never becomes Auto by omission. With {kind: native_auto}, the approved route and exact delegated profiles are saved and the subscription is chosen at each occurrence. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
         }
         "canterlot_routing_policy" => {
             "Read the owner's current routing policy and its revision with the routing.preview-compatible built-in policy. Pass the revision as base_revision to settings_propose_routing. Read-only."
@@ -458,16 +458,16 @@ fn session_tool_description(mcp_name: &str) -> &'static str {
             "Propose a new routing policy to the owner: pass the full policy (or null for the built-in), a reason and the base_revision from canterlot_routing_policy. The hub validates it like the settings screen and refuses an identical or stale value. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
         }
         "settings_propose_whitelist" => {
-            "Propose a new delegation whitelist to the owner: pass the full entries (or null for the built-in), a reason and the base_revision from canterlot_spawn_whitelist. The hub validates it like the settings screen and refuses an identical or stale value. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
+            "Propose a new delegation whitelist to the owner: pass the full entries (or null for the built-in), a reason and the base_revision from canterlot_spawn_whitelist. The hub validates it like the settings screen and refuses an identical or stale value. Pass the `read_proof` returned by a complete `canterlot_spawn_whitelist` read. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
         }
         "settings_propose_preset" => {
-            "Propose new text for one shared instruction preset to the owner: pass its id and text from canterlot_presets_list, a reason and that preset's base_revision. The hub validates the text like the settings screen and refuses an identical or stale value. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
+            "Propose new text for one shared instruction preset to the owner: pass its id and text from canterlot_presets_list, a reason and that preset's base_revision. The hub validates the text like the settings screen and refuses an identical or stale value. Pass the `read_proof` returned by a complete `canterlot_presets_list` detail read. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
         }
         "canterlot_opencode_catalog" => {
             "Read which OpenCode models a machine offers: the setting from the app (null while worker.toml rules) with its revision, the providers OpenCode can use there with model and free-model counts, the worker.toml values and how many models are shown now. Older workers without full-catalog evidence report provider counts as null (unknown), not zero. The visible setting and catalog are projected before counting; pages are bounded to 32 KiB with `limit` (default 20, max 50) and opaque `cursor` bound to the visible revision, role and machine. `machine_id` defaults to this session's machine. Pass the revision as base_revision to settings_propose_opencode. Read-only."
         }
         "settings_propose_opencode" => {
-            "Propose to the owner which OpenCode models a machine offers, for example only the free ones: `setting` is the full new value {providers, provider_models, only_free, default_model} or null to return to worker.toml, plus a `reason` and the base_revision from canterlot_opencode_catalog; `machine_id` defaults to this session's machine. `providers` lists providers besides opencode-go, which is always included; `provider_models` maps a provider to id patterns with `*` only at the ends. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
+            "Propose to the owner which OpenCode models a machine offers, for example only the free ones: `setting` is the full new value {providers, provider_models, only_free, default_model} or null to return to worker.toml, plus a `reason` and the base_revision from canterlot_opencode_catalog; `machine_id` defaults to this session's machine. `providers` lists providers besides opencode-go, which is always included; `provider_models` maps a provider to id patterns with `*` only at the ends. Pass the `read_proof` returned by a complete `canterlot_opencode_catalog` read. Only the owner can allow or decline; the outcome arrives as a [canterlot] message. Do not repeat the call while the card is open."
         }
         "job_run" => {
             "Run a shell command in place in a directory on a machine with a worker (yours by default, or another one named by `machine`, which must allow remote work): `bash -lc` in `workdir`, which must lie in your own memory domain. Needs bypass mode. Answers within `wait_seconds` (default 20, max 60) with {job_id, state, exit_code, duration_ms, output_tail, output_bytes, truncated}; otherwise answers {job_id, state, machine} at once and the result arrives later as one [canterlot] message, so end your turn instead of polling. `timeout_minutes` 1..1440 (default 30); `lease` none, build or gate queues the command behind the machine's resource lease; `env` takes at most 32 non-secret pairs. `idempotency_key` makes a repeat return the same job. Full gates and long builds go through job_run with machine \"auto\" and `source` {repo, rev}: the hub places the job on a free runner (or this carrier) that has every `labels` entry, the carrier stages that exact commit, `outputs` paths are collected afterwards, and the answer names the machine or says waiting_runner. `source.repo` must lie in your memory domain; without `source` the job needs `workdir`. A job survives your session: cancel it with job_cancel. Do not use it for work a delegate should do, and do not put secrets in `shell` or `env`."
@@ -887,6 +887,7 @@ fn session_input_schema(mcp_name: &str) -> Value {
                 "base_revision": {"type": "integer", "description": "Revision from canterlot_settings."},
                 "snippet_id": {"type": "string", "description": "Only for `snippet`: edit this snippet (UUID); omit to create one."},
                 "schedule_id": {"type": "string", "description": "Only for `schedule`: edit this schedule (UUID); omit to create one."},
+                "read_proof": {"type": "string", "description": "Opaque complete-read proof from canterlot_settings; required after partial or filtered reads."},
             },
             "required": ["setting", "after", "reason", "base_revision"],
             "additionalProperties": false,
@@ -900,6 +901,7 @@ fn session_input_schema(mcp_name: &str) -> Value {
                 },
                 "reason": {"type": "string", "description": "Why the change is needed."},
                 "base_revision": {"type": "integer", "description": "Revision read from canterlot_routing_policy."},
+                "read_proof": {"type": "string", "description": "Opaque complete-read proof from canterlot_routing_policy."},
             },
             "required": ["policy", "reason", "base_revision"],
             "additionalProperties": false,
@@ -910,6 +912,7 @@ fn session_input_schema(mcp_name: &str) -> Value {
                 "entries": {"type": "array", "nullable": true, "description": "Full new whitelist, or null for the built-in."},
                 "reason": {"type": "string", "description": "Why the change is needed."},
                 "base_revision": {"type": "integer", "description": "Revision read from canterlot_spawn_whitelist."},
+                "read_proof": {"type": "string", "description": "Opaque complete-read proof from canterlot_spawn_whitelist."},
             },
             "required": ["entries", "reason", "base_revision"],
             "additionalProperties": false,
@@ -949,6 +952,7 @@ fn session_input_schema(mcp_name: &str) -> Value {
                 },
                 "reason": {"type": "string", "description": "Why the change is needed."},
                 "base_revision": {"type": "integer", "description": "Revision from canterlot_opencode_catalog."},
+                "read_proof": {"type": "string", "description": "Opaque complete-read proof from canterlot_opencode_catalog."},
             },
             "required": ["setting", "reason", "base_revision"],
             "additionalProperties": false,
@@ -960,6 +964,7 @@ fn session_input_schema(mcp_name: &str) -> Value {
                 "text": {"type": "string", "description": "Full new preset text."},
                 "reason": {"type": "string", "description": "Why the change is needed."},
                 "base_revision": {"type": "integer", "description": "Revision of that preset."},
+                "read_proof": {"type": "string", "description": "Opaque complete-read proof from canterlot_presets_list."},
             },
             "required": ["id", "text", "reason", "base_revision"],
             "additionalProperties": false,
@@ -1096,6 +1101,7 @@ fn preset_input_schema(mcp_name: &str) -> Value {
                 "description": {"type": "string"},
                 "text": {"type": "string"},
                 "base_revision": {"type": "integer"},
+                "read_proof": {"type": "string", "description": "Opaque complete-read proof for an existing preset."},
             },
             "required": ["title", "text"],
             "additionalProperties": false,
