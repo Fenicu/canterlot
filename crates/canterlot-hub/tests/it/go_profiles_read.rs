@@ -495,10 +495,20 @@ fn detail<'a>(answer: &'a Value, account: &str) -> &'a Value {
     panic!("missing detail account for {account}: {answer}");
 }
 
+async fn read_account_detail(f: &Fixture, account: &str) -> Value {
+    let answer = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": account}),
+        )
+        .await;
+    detail(&answer, account).clone()
+}
+
 async fn seed_mixed_accounts(f: &Fixture) -> (Uuid, Uuid) {
     let second_machine = f.add_machine(f.owner, "second-mill").await;
 
-    // go-primary: named fresh published pair with independent managed permissions.
+    // go-primary: именованная свежая опубликованная пара с независимыми управляемыми правами.
     let (primary_profile, primary_binding) =
         add_source(&f.pool, f.machine, "go-primary", "ready").await;
     add_lifecycle(&f.pool, f.owner, Some(f.machine), "go-primary", "named").await;
@@ -533,7 +543,7 @@ async fn seed_mixed_accounts(f: &Fixture) -> (Uuid, Uuid) {
     set_permissions(&f.pool, f.owner, "go-primary", true, false, 3).await;
     add_snapshot(&f.pool, f.owner, f.machine, "go-primary", 1, None).await;
 
-    // go-trial: legacy trial reading with a fresh snapshot still cannot look ready.
+    // go-trial: пробное чтение прежнего входа со свежим снимком всё равно не выглядит готовым.
     let (trial_profile, trial_binding) = add_source(&f.pool, f.machine, "go-trial", "ready").await;
     add_lifecycle(&f.pool, f.owner, None, "go-trial", "legacy").await;
     add_consumer(
@@ -552,7 +562,7 @@ async fn seed_mixed_accounts(f: &Fixture) -> (Uuid, Uuid) {
     .await;
     add_snapshot(&f.pool, f.owner, f.machine, "go-trial", 1, None).await;
 
-    // go-stale: published evidence with retained old windows and a later failure.
+    // go-stale: опубликованное свидетельство со старыми сохранёнными окнами и последующим сбоем.
     let (stale_profile, stale_binding) = add_source(&f.pool, f.machine, "go-stale", "ready").await;
     add_lifecycle(&f.pool, f.owner, Some(f.machine), "go-stale", "named").await;
     add_consumer(
@@ -576,7 +586,7 @@ async fn seed_mixed_accounts(f: &Fixture) -> (Uuid, Uuid) {
     )
     .await;
 
-    // go-conflict: the same account declared on two machines.
+    // go-conflict: один аккаунт объявлен на двух машинах.
     let (conflict_profile, conflict_binding) =
         add_source(&f.pool, f.machine, "go-conflict", "ready").await;
     add_source(&f.pool, second_machine, "go-conflict", "ready").await;
@@ -596,10 +606,10 @@ async fn seed_mixed_accounts(f: &Fixture) -> (Uuid, Uuid) {
     )
     .await;
 
-    // go-missing: named lifecycle without any source declaration or catalog.
+    // go-missing: именованный жизненный цикл без объявления источника и каталога.
     add_lifecycle(&f.pool, f.owner, Some(f.machine), "go-missing", "named").await;
 
-    // go-redact: secret-like marker in a machine name and a failure code.
+    // go-redact: похожий на секрет маркер в имени машины и коде сбоя.
     let redacted_machine = f.add_machine(f.owner, MARKER).await;
     let (redacted_profile, redacted_binding) =
         add_source(&f.pool, redacted_machine, "go-redact", "ready").await;
@@ -718,7 +728,7 @@ async fn go_profiles_catalog_is_read_only_and_access_is_role_and_owner_scoped() 
         );
     }
 
-    // Lost proposal authority removes both the catalog reference and the read.
+    // Потеря права предлагать убирает и ссылку в каталоге, и чтение.
     sqlx::query("update conversations set permission_mode='read_only' where id=$1")
         .bind(f.root.conversation_id)
         .execute(&f.pool)
@@ -743,7 +753,7 @@ async fn go_profiles_catalog_is_read_only_and_access_is_role_and_owner_scoped() 
         .await
         .unwrap();
 
-    // Another owner sees only its own empty projection and no existence oracle.
+    // Другой владелец видит только свою пустую проекцию и не получает оракула существования.
     let other = f
         .read(f.other_root, json!({"setting": "go_profiles"}))
         .await;
@@ -782,7 +792,7 @@ async fn go_profiles_catalog_is_read_only_and_access_is_role_and_owner_scoped() 
         .unwrap_err();
     assert_eq!(malformed.message, unknown_root.message);
 
-    // `settings.propose` must not accept the read-only selection or open a card.
+    // settings.propose не должен принимать выбор только для чтения или открывать карточку.
     let before_requests: i64 = sqlx::query_scalar("select count(*) from requests")
         .fetch_one(&f.pool)
         .await
@@ -1065,7 +1075,7 @@ async fn go_profiles_projects_mixed_evidence_permissions_and_redacts_nested_fiel
     assert!(redacted["sources"][0]["machine_name"].is_null());
     assert_no_forbidden_keys(&redacted);
 
-    // Invalid argument combinations and limits do not silently fall back.
+    // Недопустимые сочетания аргументов и пределы не откатываются молча.
     let error = f
         .call_as(
             f.root,
@@ -1176,8 +1186,8 @@ async fn go_profiles_paging_is_stable_bounded_and_bound_to_caller_role_and_state
         .collect();
     assert_eq!(first_names, vec!["go-00", "go-01"]);
 
-    // Same visible state and another call do not invalidate the cursor just by
-    // recomputing ages or a service timestamp.
+    // То же видимое состояние и повторный вызов не портят курсор из-за пересчёта
+    // возраста или служебной отметки времени.
     sqlx::query(
         "update go_account_permissions set updated_at=now()
           where owner_id=$1 and account='go-00'",
@@ -1222,7 +1232,7 @@ async fn go_profiles_paging_is_stable_bounded_and_bound_to_caller_role_and_state
     assert!(last_page["next_cursor"].is_null());
     assert_eq!(last_page["value_complete"], true);
 
-    // Cursor misuse is rejected without revealing data.
+    // Неверное использование курсора отклоняется без раскрытия данных.
     let first = f
         .read(f.root, json!({"setting": "go_profiles", "limit": 3}))
         .await;
@@ -1303,7 +1313,7 @@ async fn go_profiles_paging_is_stable_bounded_and_bound_to_caller_role_and_state
     assert_eq!(cross_caller.code, ToolErrorCode::InvalidArguments);
     assert!(cross_caller.message.contains("refresh_selection"));
 
-    // Changing relevant visible state invalidates the old cursor.
+    // Изменение значимого видимого состояния делает старый курсор недействительным.
     sqlx::query(
         "update go_account_permissions set revision=revision+1, auto_enabled=true,
                 updated_at=now()
@@ -1324,7 +1334,7 @@ async fn go_profiles_paging_is_stable_bounded_and_bound_to_caller_role_and_state
     assert_eq!(stale_state.code, ToolErrorCode::InvalidArguments);
     assert!(stale_state.message.contains("refresh_selection"));
 
-    // Max page size and the 32 KiB bound hold for a full page.
+    // Предел страницы и граница 32 КиБ соблюдаются для полной страницы.
     let mut many = Vec::new();
     for index in 25..60 {
         many.push(format!("go-{index:02}"));
@@ -1477,7 +1487,7 @@ async fn go_profiles_shows_saved_native_grants_separately_without_identity_proof
     .await
     .unwrap();
 
-    // Another profile on the same account is saved as uncertain and has no active grant.
+    // Ещё один профиль того же аккаунта сохранён неопределённым и не имеет активного разрешения.
     sqlx::query(
         "insert into go_native_pair_generations
            (owner_id,machine_id,harness,profile_name,generation,state,restore_generation,
@@ -1493,7 +1503,7 @@ async fn go_profiles_shows_saved_native_grants_separately_without_identity_proof
     .await
     .unwrap();
 
-    // Approval with a mismatched pair generation is ignored for a third profile.
+    // У третьего профиля нет активного разрешения.
     let stale_profile_id = Uuid::now_v7();
     let stale_binding = Uuid::now_v7();
     sqlx::query(
@@ -1512,7 +1522,7 @@ async fn go_profiles_shows_saved_native_grants_separately_without_identity_proof
     .execute(&f.pool)
     .await
     .unwrap();
-    // A second source/approval pair on an independent account must not inherit grants.
+    // Независимый аккаунт не наследует чужие разрешения.
     add_source(&f.pool, second_machine, "go-other", "ready").await;
     add_lifecycle(&f.pool, f.owner, Some(second_machine), "go-other", "named").await;
     set_permissions(&f.pool, f.owner, "go-other", true, false, 1).await;
@@ -1666,4 +1676,654 @@ async fn go_profiles_detail_is_bounded_with_explicit_incomplete_flags() {
     assert_eq!(account["profiles"][15]["profile"], "profile-15");
     assert_eq!(account["profiles"][0]["native_grants"]["approved"], false);
     assert_eq!(answer["value_complete"], false);
+}
+
+#[tokio::test]
+async fn go_profiles_detail_response_stays_within_page_budget_when_envelope_crosses_limit() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let restore = restore_generation(&f.pool).await;
+    let mut machines = vec![f.machine];
+    for index in 1..16 {
+        machines.push(f.add_machine(f.owner, &format!("mill-{index}")).await);
+    }
+    for machine in &machines {
+        let source = add_source(&f.pool, *machine, "go-big", "ready").await;
+        for harness in ["opencode", "pi"] {
+            sqlx::query(
+                "insert into machine_harnesses(machine_id,harness,provider,title,account)
+                 values($1,$2,'opencode','Синтетика','go-big')",
+            )
+            .bind(*machine)
+            .bind(harness)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+            add_consumer(&f.pool, *machine, "go-big", source, harness, "ready", &[]).await;
+        }
+    }
+    add_lifecycle(&f.pool, f.owner, Some(f.machine), "go-big", "named").await;
+    for index in 0..16 {
+        sqlx::query(
+            "insert into go_native_pair_generations
+               (owner_id,machine_id,harness,profile_name,generation,state,restore_generation,
+                native_profile_id,native_revision,usage_source,source_profile_id,
+                source_binding_revision,account_revision)
+             values($1,$2,'opencode',$3,1,'ready',$4,gen_random_uuid(),gen_random_uuid(),
+                    'go-big',gen_random_uuid(),gen_random_uuid(),1)",
+        )
+        .bind(f.owner)
+        .bind(f.machine)
+        .bind(format!("p{index:02}"))
+        .bind(restore)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    }
+    let mut saw_shrunk = false;
+    for pad in 1..=80 {
+        let name = "😀".repeat(pad);
+        sqlx::query("update machines set name=$2 where id = any($1::uuid[])")
+            .bind(machines.clone())
+            .bind(name.as_str())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let answer = f
+            .read(
+                f.root,
+                json!({"setting": "go_profiles", "go_account": "go-big"}),
+            )
+            .await;
+        let bytes = serde_json::to_vec(&answer).expect("json").len();
+        assert!(
+            bytes <= PAGE_BYTES,
+            "pad {pad}: response is {bytes} bytes, limit {PAGE_BYTES}"
+        );
+        let account = detail(&answer, "go-big");
+        assert_eq!(account["totals"]["sources"], 16);
+        assert_eq!(account["totals"]["consumers"], 32);
+        assert_eq!(account["totals"]["profiles"], 16);
+        assert_eq!(account["totals"]["legacy_scopes"], 32);
+        let incomplete = account["incomplete"].as_array().unwrap();
+        if account["profiles"].as_array().unwrap().len() < 16 {
+            assert!(!incomplete.is_empty(), "pad {pad}: truncated without flag");
+        }
+        if !incomplete.is_empty() {
+            saw_shrunk = true;
+        }
+    }
+    assert!(saw_shrunk, "boundary never shrank the detail");
+}
+
+#[tokio::test]
+async fn go_profiles_profile_relation_binds_binding_and_account_revision() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let restore = restore_generation(&f.pool).await;
+
+    let (shift_profile, shift_binding) = add_source(&f.pool, f.machine, "go-shift", "ready").await;
+    add_lifecycle(&f.pool, f.owner, Some(f.machine), "go-shift", "named").await;
+    add_consumer(
+        &f.pool,
+        f.machine,
+        "go-shift",
+        (shift_profile, shift_binding),
+        "opencode",
+        "ready",
+        &[(
+            "opencode-go/deepseek-v4.1-flash",
+            &["low"] as &[&str],
+            "low",
+        )],
+    )
+    .await;
+
+    let bad_binding = Uuid::now_v7();
+    let bad_native_profile = Uuid::now_v7();
+    let bad_native_revision = Uuid::now_v7();
+    sqlx::query(
+        "insert into go_native_pair_generations
+           (owner_id,machine_id,harness,profile_name,generation,state,restore_generation,
+            native_profile_id,native_revision,usage_source,source_profile_id,
+            source_binding_revision,account_revision)
+         values($1,$2,'opencode','bad-bind',1,'ready',$3,$4,$5,'go-shift',$6,$7,1)",
+    )
+    .bind(f.owner)
+    .bind(f.machine)
+    .bind(restore)
+    .bind(bad_native_profile)
+    .bind(bad_native_revision)
+    .bind(shift_profile)
+    .bind(bad_binding)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_native_pair_generations
+           (owner_id,machine_id,harness,profile_name,generation,state,restore_generation,
+            native_profile_id,native_revision,usage_source,source_profile_id,
+            source_binding_revision,account_revision)
+         values($1,$2,'opencode','bad-rev',1,'ready',$3,gen_random_uuid(),gen_random_uuid(),
+                'go-shift',$4,$5,2)",
+    )
+    .bind(f.owner)
+    .bind(f.machine)
+    .bind(restore)
+    .bind(shift_profile)
+    .bind(shift_binding)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let request_id = Uuid::now_v7();
+    let owner_grant = Uuid::now_v7();
+    let delegation_grant = Uuid::now_v7();
+    sqlx::query(
+        "insert into go_native_owner_approvals
+           (request_id,owner_id,machine_id,control_id,control_incarnation,restore_generation,
+            harness,profile_name,native_profile_id,native_revision,usage_source,
+            source_profile_id,source_binding_revision,account_revision,pair_generation,
+            attempt_floor,state,applied_at,delegation_revision,delegation_grant_id,
+            auto_revision,owner_auto_grant_id,delegate_auto_grant_id)
+         values($1,$2,$3,$4,$5,$6,'opencode','bad-bind',$7,$8,'go-shift',$9,$10,1,1,0,
+                'active',now(),1,$11,1,$12,null)",
+    )
+    .bind(request_id)
+    .bind(f.owner)
+    .bind(f.machine)
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(restore)
+    .bind(bad_native_profile)
+    .bind(bad_native_revision)
+    .bind(shift_profile)
+    .bind(bad_binding)
+    .bind(delegation_grant)
+    .bind(owner_grant)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let (good_profile, good_binding) =
+        add_source(&f.pool, f.machine, "go-shift-good", "ready").await;
+    add_lifecycle(&f.pool, f.owner, Some(f.machine), "go-shift-good", "named").await;
+    add_consumer(
+        &f.pool,
+        f.machine,
+        "go-shift-good",
+        (good_profile, good_binding),
+        "opencode",
+        "ready",
+        &[(
+            "opencode-go/deepseek-v4.1-flash",
+            &["low"] as &[&str],
+            "low",
+        )],
+    )
+    .await;
+    sqlx::query(
+        "insert into go_native_pair_generations
+           (owner_id,machine_id,harness,profile_name,generation,state,restore_generation,
+            native_profile_id,native_revision,usage_source,source_profile_id,
+            source_binding_revision,account_revision)
+         values($1,$2,'opencode','good',1,'ready',$3,gen_random_uuid(),gen_random_uuid(),
+                'go-shift-good',$4,$5,1)",
+    )
+    .bind(f.owner)
+    .bind(f.machine)
+    .bind(restore)
+    .bind(good_profile)
+    .bind(good_binding)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let shifted = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": "go-shift"}),
+        )
+        .await;
+    page_is_bounded(&shifted);
+    assert_no_forbidden_keys(&shifted);
+    let shifted = detail(&shifted, "go-shift");
+    assert!(shifted["sources"][0]["profile"].is_null());
+    assert!(shifted["consumers"][0]["profile"].is_null());
+    let profiles = shifted["profiles"].as_array().expect("profiles");
+    let bad_bind = profiles
+        .iter()
+        .find(|profile| profile["profile"] == "bad-bind")
+        .expect("bad-bind profile");
+    assert_eq!(bad_bind["native_grants"]["approved"], true);
+    assert_eq!(bad_bind["native_grants"]["owner_auto_allowed"], true);
+    assert_eq!(bad_bind["native_grants"]["delegates_allowed"], true);
+    let bad_rev = profiles
+        .iter()
+        .find(|profile| profile["profile"] == "bad-rev")
+        .expect("bad-rev profile");
+    assert_eq!(bad_rev["native_grants"]["approved"], false);
+    for id in [
+        shift_profile,
+        shift_binding,
+        bad_binding,
+        bad_native_profile,
+        bad_native_revision,
+        request_id,
+        owner_grant,
+        delegation_grant,
+    ] {
+        assert!(
+            !shifted.to_string().contains(&id.to_string()),
+            "shifted detail leaked internal id {id}"
+        );
+    }
+
+    let good = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": "go-shift-good"}),
+        )
+        .await;
+    let good = detail(&good, "go-shift-good");
+    assert_eq!(good["sources"][0]["profile"], "good");
+    assert_eq!(good["consumers"][0]["profile"], "good");
+    assert_eq!(good["profiles"][0]["profile"], "good");
+}
+
+#[tokio::test]
+async fn go_profiles_models_count_is_unknown_until_catalog_ready() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    for (account, state) in [
+        ("go-ready-empty", "ready"),
+        ("go-ready-models", "ready"),
+        ("go-stale-catalog", "stale"),
+        ("go-missing-catalog", "missing"),
+        ("go-uncertain-catalog", "uncertain"),
+    ] {
+        let source = add_source(&f.pool, f.machine, account, "ready").await;
+        add_lifecycle(&f.pool, f.owner, Some(f.machine), account, "named").await;
+        if account == "go-ready-models" {
+            add_consumer(
+                &f.pool,
+                f.machine,
+                account,
+                source,
+                "opencode",
+                state,
+                &[(
+                    "opencode-go/deepseek-v4.1-flash",
+                    &["low"] as &[&str],
+                    "low",
+                )],
+            )
+            .await;
+        } else {
+            add_consumer(&f.pool, f.machine, account, source, "opencode", state, &[]).await;
+        }
+        let answer = f
+            .read(
+                f.root,
+                json!({"setting": "go_profiles", "go_account": account}),
+            )
+            .await;
+        let account_view = detail(&answer, account);
+        match account {
+            "go-ready-empty" => assert_eq!(account_view["consumers"][0]["models_count"], 0),
+            "go-ready-models" => assert_eq!(account_view["consumers"][0]["models_count"], 1),
+            _ => assert!(
+                account_view["consumers"][0]["models_count"].is_null(),
+                "{account}: models_count must stay unknown, got {}",
+                account_view["consumers"][0]["models_count"]
+            ),
+        }
+    }
+}
+
+#[tokio::test]
+async fn go_profiles_measurement_distinguishes_retention_age_and_rate_limit() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    for (account, legacy) in [
+        ("go-retained-failure", false),
+        ("go-rate-current", false),
+        ("go-old", false),
+        ("go-future", false),
+        ("go-trial-rate", true),
+    ] {
+        let source = add_source(&f.pool, f.machine, account, "ready").await;
+        if legacy {
+            add_lifecycle(&f.pool, f.owner, None, account, "legacy").await;
+        } else {
+            add_lifecycle(&f.pool, f.owner, Some(f.machine), account, "named").await;
+        }
+        add_consumer(
+            &f.pool,
+            f.machine,
+            account,
+            source,
+            "opencode",
+            "ready",
+            &[(
+                "opencode-go/deepseek-v4.1-flash",
+                &["low"] as &[&str],
+                "low",
+            )],
+        )
+        .await;
+    }
+    add_snapshot(
+        &f.pool,
+        f.owner,
+        f.machine,
+        "go-retained-failure",
+        1,
+        Some((0, "wire_unauthorized", None)),
+    )
+    .await;
+    add_snapshot(&f.pool, f.owner, f.machine, "go-rate-current", 1, None).await;
+    sqlx::query(
+        "update go_usage_snapshots set weekly_status='rate_limited'
+          where owner_id=$1 and account='go-rate-current'",
+    )
+    .bind(f.owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    add_snapshot(&f.pool, f.owner, f.machine, "go-old", 2880, None).await;
+    add_snapshot(&f.pool, f.owner, f.machine, "go-future", 1, None).await;
+    sqlx::query(
+        "update go_usage_snapshots
+            set hub_started_at=now()+interval '5 minutes',
+                worker_fetched_at=now()+interval '5 minutes 10 seconds',
+                hub_received_at=now()+interval '5 minutes 20 seconds'
+          where owner_id=$1 and account='go-future'",
+    )
+    .bind(f.owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    add_snapshot(&f.pool, f.owner, f.machine, "go-trial-rate", 1, None).await;
+    sqlx::query(
+        "update go_usage_snapshots set weekly_status='rate_limited'
+          where owner_id=$1 and account='go-trial-rate'",
+    )
+    .bind(f.owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let retained = read_account_detail(&f, "go-retained-failure").await;
+    assert_eq!(retained["status"], "stale");
+    assert_eq!(retained["evidence"], "published");
+    assert_eq!(retained["poll"]["last_good_retained"], true);
+    assert_eq!(retained["measurement"]["fresh"], false);
+    for window in ["five_hour", "weekly", "monthly"] {
+        assert_eq!(
+            retained["windows"][window]["historical"], true,
+            "retained {window} must be historical"
+        );
+    }
+
+    let current = read_account_detail(&f, "go-rate-current").await;
+    assert_eq!(current["status"], "stale");
+    assert_eq!(current["poll"]["last_good_retained"], false);
+    assert_eq!(current["measurement"]["fresh"], true);
+    assert_eq!(current["windows"]["weekly"]["status"], "rate_limited");
+    assert_eq!(current["windows"]["weekly"]["historical"], false);
+    assert_eq!(current["windows"]["five_hour"]["historical"], false);
+    assert_eq!(
+        current["paid_readiness"],
+        json!({"known": false, "reason": "release_gate_unavailable"})
+    );
+
+    let old = read_account_detail(&f, "go-old").await;
+    assert_eq!(old["measurement"]["fresh"], false);
+    assert_eq!(old["windows"]["five_hour"]["historical"], true);
+    assert_eq!(old["poll"]["last_good_retained"], false);
+    assert!(old["measurement"]["age_seconds"].as_i64().unwrap() > 0);
+
+    let future = read_account_detail(&f, "go-future").await;
+    assert_eq!(future["status"], "stale");
+    assert_eq!(future["measurement"]["fresh"], false);
+    assert!(future["measurement"]["age_seconds"].is_null());
+    assert!(future["poll"]["age_seconds"].is_null());
+    assert_eq!(future["windows"]["five_hour"]["historical"], true);
+
+    let trial = read_account_detail(&f, "go-trial-rate").await;
+    assert_eq!(trial["evidence"], "trial");
+    assert_eq!(trial["status"], "missing");
+    assert_eq!(trial["measurement"]["fresh"], true);
+    assert_eq!(trial["windows"]["weekly"]["status"], "rate_limited");
+    assert_eq!(trial["windows"]["weekly"]["historical"], false);
+    assert_eq!(
+        trial["paid_readiness"],
+        json!({"known": false, "reason": "release_gate_unavailable"})
+    );
+}
+#[tokio::test]
+async fn go_profiles_next_steps_resolve_conflicts_before_registration() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let second_machine = f.add_machine(f.owner, "other-mill").await;
+
+    add_source(&f.pool, f.machine, "go-trial-legacy", "ready").await;
+    add_lifecycle(&f.pool, f.owner, None, "go-trial-legacy", "legacy").await;
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,account)
+         values($1,'opencode','opencode','Синтетика','go-trial-legacy')",
+    )
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    add_snapshot(&f.pool, f.owner, f.machine, "go-trial-legacy", 1, None).await;
+    let legacy = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": "go-trial-legacy"}),
+        )
+        .await;
+    let legacy = detail(&legacy, "go-trial-legacy");
+    assert_eq!(legacy["evidence"], "trial");
+    assert!(
+        legacy["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker["code"] == "legacy_source_conflict")
+    );
+    let legacy_steps = legacy["next_steps"].as_array().unwrap();
+    assert!(
+        legacy_steps
+            .iter()
+            .all(|step| step != "register_named_pair"),
+        "legacy conflict suggests direct registration: {legacy_steps:?}"
+    );
+    assert!(
+        legacy_steps
+            .iter()
+            .any(|step| step == "check_pair_lifecycle")
+    );
+
+    add_source(&f.pool, f.machine, "go-trial-sources", "ready").await;
+    add_lifecycle(&f.pool, f.owner, None, "go-trial-sources", "legacy").await;
+    add_snapshot(&f.pool, f.owner, f.machine, "go-trial-sources", 1, None).await;
+    add_source(&f.pool, second_machine, "go-trial-sources", "ready").await;
+    let conflict = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": "go-trial-sources"}),
+        )
+        .await;
+    let conflict = detail(&conflict, "go-trial-sources");
+    assert_eq!(conflict["evidence"], "trial");
+    assert!(
+        conflict["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker["code"] == "source_conflict")
+    );
+    let conflict_steps = conflict["next_steps"].as_array().unwrap();
+    assert!(
+        conflict_steps
+            .iter()
+            .all(|step| step != "register_named_pair"),
+        "source conflict suggests direct registration: {conflict_steps:?}"
+    );
+    assert!(
+        conflict_steps
+            .iter()
+            .any(|step| step == "fix_source_declaration")
+    );
+}
+
+#[tokio::test]
+async fn go_profiles_omits_path_like_machine_labels_in_nested_fields() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    let restore = restore_generation(&f.pool).await;
+    let path_machine = f.add_machine(f.owner, "/srv/private/mill").await;
+    let (profile, binding) = add_source(&f.pool, path_machine, "go-path", "ready").await;
+    add_lifecycle(&f.pool, f.owner, Some(path_machine), "go-path", "named").await;
+    add_consumer(
+        &f.pool,
+        path_machine,
+        "go-path",
+        (profile, binding),
+        "opencode",
+        "ready",
+        &[(
+            "opencode-go/deepseek-v4.1-flash",
+            &["low"] as &[&str],
+            "low",
+        )],
+    )
+    .await;
+    sqlx::query(
+        "insert into machine_harnesses(machine_id,harness,provider,title,account)
+         values($1,'opencode','opencode','Синтетика','go-path')",
+    )
+    .bind(path_machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_native_pair_generations
+           (owner_id,machine_id,harness,profile_name,generation,state,restore_generation,
+            native_profile_id,native_revision,usage_source,source_profile_id,
+            source_binding_revision,account_revision)
+         values($1,$2,'opencode','main',1,'ready',$3,gen_random_uuid(),gen_random_uuid(),
+                'go-path',$4,$5,1)",
+    )
+    .bind(f.owner)
+    .bind(path_machine)
+    .bind(restore)
+    .bind(profile)
+    .bind(binding)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let answer = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": "go-path"}),
+        )
+        .await;
+    page_is_bounded(&answer);
+    assert!(
+        !answer.to_string().contains("/srv/private"),
+        "path leaked: {answer}"
+    );
+    let account = detail(&answer, "go-path");
+    assert!(account["lifecycle"]["polling_machine_name"].is_null());
+    assert!(account["sources"][0]["machine_name"].is_null());
+    assert!(account["consumers"][0]["machine_name"].is_null());
+    assert!(account["profiles"][0]["machine_name"].is_null());
+    assert!(
+        account["legacy_scopes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|scope| scope["machine_name"].is_null())
+    );
+}
+
+#[tokio::test]
+async fn go_profiles_cursor_rejects_stable_conflict_change_without_native_profiles() {
+    let pool = testkit::db().await;
+    let f = Fixture::new(pool).await;
+    for account in ["go-a", "go-b"] {
+        let source = add_source(&f.pool, f.machine, account, "ready").await;
+        add_lifecycle(&f.pool, f.owner, Some(f.machine), account, "named").await;
+        add_consumer(
+            &f.pool,
+            f.machine,
+            account,
+            source,
+            "opencode",
+            "ready",
+            &[(
+                "opencode-go/deepseek-v4.1-flash",
+                &["low"] as &[&str],
+                "low",
+            )],
+        )
+        .await;
+        add_snapshot(&f.pool, f.owner, f.machine, account, 1, None).await;
+    }
+    let before = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": "go-a"}),
+        )
+        .await;
+    let before = detail(&before, "go-a").clone();
+    assert_eq!(before["status"], "ready");
+
+    let first = f
+        .read(f.root, json!({"setting": "go_profiles", "limit": 1}))
+        .await;
+    let cursor = first["next_cursor"].as_str().unwrap().to_owned();
+
+    sqlx::query(
+        "update go_launch_declarations set binding_revision=gen_random_uuid()
+          where machine_id=$1 and account='go-a' and harness='opencode'",
+    )
+    .bind(f.machine)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let after = f
+        .read(
+            f.root,
+            json!({"setting": "go_profiles", "go_account": "go-a"}),
+        )
+        .await;
+    let after = detail(&after, "go-a");
+    assert_eq!(after["status"], "conflicted");
+    assert!(
+        after["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker["code"] == "source_mismatch")
+    );
+    assert_eq!(before["sources"], after["sources"]);
+    assert_eq!(before["consumers"], after["consumers"]);
+    assert_eq!(before["profiles"], after["profiles"]);
+
+    let error = f
+        .call_as(
+            f.root,
+            "settings.read",
+            json!({"setting": "go_profiles", "cursor": cursor, "limit": 1}),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, ToolErrorCode::InvalidArguments);
+    assert!(error.message.contains("refresh_selection"));
 }

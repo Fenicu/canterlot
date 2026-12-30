@@ -839,3 +839,74 @@ pub(super) async fn read_go_profiles(
         take -= 1;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+    use uuid::Uuid;
+
+    use super::*;
+
+    fn sample_detail(blockers: Vec<Value>) -> Value {
+        let blocker_count = blockers.len();
+        json!({
+            "account": "go-test",
+            "status": "stale",
+            "evidence": "none",
+            "measurement": {"fresh": false, "observed_at": null, "age_seconds": null},
+            "paid_readiness": native_live(),
+            "managed_permissions": {
+                "auto_enabled": false,
+                "delegates_allowed": false,
+                "revision": 0
+            },
+            "lifecycle": {
+                "mode": "named",
+                "origin": "fresh",
+                "polling_machine_id": null,
+                "polling_machine_name": null,
+                "converted_at": null,
+                "updated_at": null
+            },
+            "sources": [],
+            "consumers": [],
+            "profiles": [],
+            "legacy_scopes": [],
+            "windows": null,
+            "poll": {
+                "started_at": null,
+                "fetched_at": null,
+                "received_at": null,
+                "age_seconds": null,
+                "last_failure_at": null,
+                "last_failure": null,
+                "retry_after_seconds": null,
+                "in_flight": false,
+                "last_good_retained": false
+            },
+            "blockers": blockers,
+            "next_steps": [],
+            "incomplete": [],
+            "totals": {
+                "sources": 0,
+                "consumers": 0,
+                "profiles": 0,
+                "legacy_scopes": 0,
+                "blockers": blocker_count
+            }
+        })
+    }
+
+    #[test]
+    fn stable_account_keeps_stable_blockers_and_ignores_time_derived_ones() {
+        let base = stable_account(sample_detail(vec![]));
+        let time_only = stable_account(sample_detail(vec![json!({"code": "snapshot_stale"})]));
+        assert_eq!(base, time_only);
+        let conflict = stable_account(sample_detail(vec![json!({
+            "code": "source_mismatch",
+            "machine_id": Uuid::from_u128(1),
+            "harness": "opencode"
+        })]));
+        assert_ne!(base, conflict);
+    }
+}
