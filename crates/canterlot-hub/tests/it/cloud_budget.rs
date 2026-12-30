@@ -3260,3 +3260,110 @@ async fn the_creation_returns_the_committed_reservation() -> TestResult {
     assert_eq!(reservation, stored);
     Ok(())
 }
+
+#[tokio::test]
+async fn fenced_carrier_demand_does_not_open_window_or_block_other_machine() -> TestResult {
+    use canterlot_hub::inplace_jobs::place;
+    use canterlot_hub::maintenance::{self, MaintenanceOwner};
+
+    let pool = canterlot_hub::testkit::db().await;
+    let rig = Rig::new(pool).await;
+    rig.set_budget(1_000_000, true).await;
+    let _carrier = testkit::fake_session(&rig.registry, rig.carrier, &["runners_v1"], true);
+    let job = Uuid::now_v7();
+    sqlx::query(
+        "insert into jobs (id, owner_id, domain, remote, shell, timeout_seconds, state, labels,
+                           placement, carrier_id, expected_minutes)
+         values ($1, $2, 'personal', true, 'true', 600, 'waiting_runner',
+                 array['cloud','kernel-6.12'], array['cloud'], $3, 60)",
+    )
+    .bind(job)
+    .bind(rig.owner)
+    .bind(rig.carrier)
+    .execute(&rig.pool)
+    .await?;
+    let spec = place::CloudSpec {
+        rank: 20,
+        labels: vec!["cloud".into(), "kernel-6.12".into()],
+    };
+    let now = Utc::now();
+    let mut conn = rig.pool.acquire().await?;
+    let before = place::cloud_demand(&mut conn, &rig.registry, rig.carrier, &spec, now).await?;
+    assert_eq!(before.minutes, 60, "{before:?}");
+    assert!(before.opens_window());
+    drop(conn);
+
+    let (installation_id, _): (Uuid, Uuid) =
+        sqlx::query_as("select installation_id, restore_generation from installation")
+            .fetch_one(&rig.pool)
+            .await?;
+    let owner = MaintenanceOwner {
+        installation_id,
+        operation_id: Uuid::now_v7(),
+        round: 1,
+        coordinator_id: Uuid::now_v7(),
+        coordinator_generation: Uuid::now_v7(),
+        carrier_id: rig.carrier,
+    };
+    maintenance::begin(&rig.pool, &owner, "upgrade").await?;
+
+    let mut conn = rig.pool.acquire().await?;
+    let fenced = place::cloud_demand(&mut conn, &rig.registry, rig.carrier, &spec, now).await?;
+    assert_eq!(fenced.minutes, 0, "{fenced:?}");
+    assert!(!fenced.opens_window());
+    let pricing = rig
+        .service
+        .pricing()
+        .await
+        .map_err(|error| error.to_string())?;
+    let (config, registry) = (rig.config.clone(), rig.registry.clone());
+    let refused = canterlot_hub::db::in_tx(&rig.pool, move |tx| {
+        Box::pin(async move {
+            windows::create_detailed_in_tx(
+                tx,
+                &config,
+                pricing,
+                CreateRequest {
+                    trigger: Trigger::Auto,
+                    proposal_id: None,
+                    replaces_window_id: None,
+                    hard_cap_minutes: 90,
+                    consent_over_budget_kopecks: None,
+                    prepare: None,
+                },
+                Some(windows::AutoGuard {
+                    registry: &registry,
+                    now,
+                }),
+            )
+            .await
+        })
+    })
+    .await;
+    assert!(
+        matches!(refused, Err(CreateRefusal::AutoConditionsChanged)),
+        "stale earlier demand must not reserve a cloud window under the fence: {refused:?}"
+    );
+    assert!(no_windows(&rig.pool).await?);
+
+    // Независимая несущая не попадает под чужой состав и её спрос остаётся.
+    let other = machines::add(&rig.pool, rig.owner, "carrier-2").await?;
+    machines::set_carrier(&rig.pool, other.machine_id, true).await?;
+    let other_job = Uuid::now_v7();
+    sqlx::query(
+        "insert into jobs (id, owner_id, domain, remote, shell, timeout_seconds, state, labels,
+                           placement, carrier_id, expected_minutes)
+         values ($1, $2, 'personal', true, 'true', 600, 'waiting_runner',
+                 array['cloud','kernel-6.12'], array['cloud'], $3, 30)",
+    )
+    .bind(other_job)
+    .bind(rig.owner)
+    .bind(other.machine_id)
+    .execute(&rig.pool)
+    .await?;
+    let independent =
+        place::cloud_demand(&mut conn, &rig.registry, other.machine_id, &spec, now).await?;
+    assert_eq!(independent.minutes, 30, "{independent:?}");
+    assert!(independent.opens_window());
+    Ok(())
+}
