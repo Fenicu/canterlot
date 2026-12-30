@@ -54,7 +54,7 @@ impl WorkerData for HubGrpc {
         let state = self.clone();
         let output = async_stream::try_stream! {
             let mut session_log = super::revocation::SessionLog { machine_id, connection_id: uuid::Uuid::nil(), stream: "data",
-                reason: "handshake_incomplete", cancelled: state.shutdown.clone(), accepted: false };
+                reason: "handshake_incomplete", cancelled: state.shutdown.clone(), accepted: false, diagnostic: None };
             let first = tokio::select! {
                 biased;
                 _ = state.shutdown.cancelled() => return,

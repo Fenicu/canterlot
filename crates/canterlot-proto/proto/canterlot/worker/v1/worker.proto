@@ -98,6 +98,34 @@ message Rejected {
   bool retryable = 3;
 }
 
+// diagnostic_batches_v1: один агрегат с отдельным от журналов номером.
+// Повтор после смены Control меняет только connection_id, но не origin и seq.
+message DiagnosticBatch {
+  string connection_id = 1;
+  string origin = 2;
+  uint64 seq = 3;
+  DiagnosticCode code = 4;
+  uint32 count = 5;
+  uint32 lost = 6;
+  uint64 observed_at_ms = 7;
+}
+
+enum DiagnosticCode {
+  DIAGNOSTIC_CODE_UNSPECIFIED = 0;
+  DIAGNOSTIC_CODE_CONNECTED = 1;
+  DIAGNOSTIC_CODE_JOURNAL_WITHHELD = 2;
+  DIAGNOSTIC_CODE_JOURNAL_REFUSED = 3;
+  DIAGNOSTIC_CODE_GAP = 4;
+}
+
+// Оба исхода окончательны: отказ по содержимому оставляет отметку о пробеле.
+// При сбое хранения квитанции нет.
+message DiagnosticAck {
+  string connection_id = 1;
+  uint64 seq = 2;
+  bool accepted = 3;
+}
+
 message ControlUp {
   oneof msg {
     Hello hello = 1;
@@ -182,6 +210,7 @@ message ControlUp {
     // Только формат сообщения. Получатель пока игнорирует этот вариант.
     GoNativeInputReadinessReply go_native_input_readiness_reply = 34;
     GoNativeInputReconcileReply go_native_input_reconcile_reply = 35;
+    DiagnosticBatch diagnostic_batch = 36;
   }
 }
 
@@ -543,6 +572,7 @@ message ControlDown {
     GoNativeInputProbe go_native_input_probe = 31;
     GoNativeInputDelivery go_native_input_delivery = 32;
     GoNativeInputReconcileRequest go_native_input_reconcile_request = 33;
+    DiagnosticAck diagnostic_ack = 34;
   }
 }
 

@@ -79,6 +79,7 @@ pub(super) struct SessionLog {
     pub reason: &'static str,
     pub cancelled: CancellationToken,
     pub accepted: bool,
+    pub diagnostic: Option<(PgPool, crate::diagnostics::history::Source)>,
 }
 
 impl SessionLog {
@@ -119,6 +120,9 @@ impl Drop for SessionLog {
         } else {
             self.reason
         };
+        if let Some((pool, source)) = self.diagnostic.take() {
+            super::diagnostics::finish(pool, source, reason);
+        }
         tracing::info!(kind = "session_closed", reason, machine_id = %self.machine_id,
             connection_id = %self.connection_id, stream = self.stream, "session closed");
     }

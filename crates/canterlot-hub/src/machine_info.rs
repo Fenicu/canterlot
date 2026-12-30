@@ -1546,6 +1546,9 @@ pub async fn run_status_projection_with(
         shutdown,
         || async {
             let first = first_acquire.load(std::sync::atomic::Ordering::Relaxed);
+            if crate::diagnostics::history::sweep(&pool).await.is_err(){
+                tracing::warn!(kind="diagnostic_sweep_failed","diagnostic history sweep failed");
+            }
             if project(
                 &pool,
                 if first { None } else { Some(&registry) },
@@ -1567,8 +1570,14 @@ pub async fn run_status_projection_with(
             }
             let mut changes = registry.subscribe_changes();
             let mut tick = tokio::time::interval(timers.tick);
+            let mut sweep = tokio::time::interval(Duration::from_secs(300));
+            sweep.tick().await;
             loop {
-                tokio::select! {_=tick.tick()=>{},_=changes.recv()=>{}}
+                tokio::select! {_=tick.tick()=>{},_=changes.recv()=>{},_=sweep.tick()=>{
+                    if crate::diagnostics::history::sweep(&pool).await.is_err() {
+                        tracing::warn!(kind="diagnostic_sweep_failed","diagnostic history sweep failed");
+                    }
+                }}
                 if project_availability(&pool, &registry, Uuid::now_v7())
                     .await
                     .is_err()

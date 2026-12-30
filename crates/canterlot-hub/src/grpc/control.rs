@@ -38,7 +38,9 @@ fn compatible_with_worker(frame: &control_down::Msg, caps: &[String]) -> bool {
     match frame {
         Down::Command(_) => true,
         // Эти кадры выдаёт сам поток, вне очереди.
-        Down::HelloReply(_) | Down::CjAck(_) | Down::HeartbeatAck(_) => false,
+        Down::HelloReply(_) | Down::CjAck(_) | Down::HeartbeatAck(_) | Down::DiagnosticAck(_) => {
+            false
+        }
         Down::PollLimits(_) | Down::LimitsSnapshot(_) => has(CAPABILITY_PILOT_V1),
         Down::SuggestWorkdirs(_) => has(CAPABILITY_WORKDIR_SUGGEST_V1),
         Down::ReadOwner(_) => has(CAPABILITY_OWNER_INSTRUCTIONS_V1),
@@ -587,6 +589,7 @@ const FAST_ACK: u8 = 1;
 const FAST_INBOUND: u8 = 2;
 const FAST_NOTICE: u8 = 4;
 const FAST_COMMAND: u8 = 8;
+const FAST_DIAGNOSTIC: u8 = 16;
 
 struct DeferredLegacy {
     command: ControlDown,
@@ -715,6 +718,7 @@ async fn settle_command(
 // Команды растут с аддитивными полями; ожидание живёт на стеке один шаг.
 #[allow(clippy::large_enum_variant)]
 enum Next {
+    Diagnostic(Option<DiagnosticAck>),
     Ack(Option<super::IngestReply>),
     Inbound(Result<Option<ControlUp>, Status>),
     Command(Option<(ControlDown, crate::session::CommandFrameKind)>),
@@ -871,7 +875,7 @@ impl WorkerControl for HubGrpc {
         let state = self.clone();
         let output = async_stream::try_stream! {
             let mut session_log = super::revocation::SessionLog { machine_id, connection_id: uuid::Uuid::nil(), stream: "control",
-                reason: "handshake_incomplete", cancelled: state.shutdown.clone(), accepted: false };
+                reason: "handshake_incomplete", cancelled: state.shutdown.clone(), accepted: false, diagnostic: None };
             let first = tokio::select! {
                 biased;
                 _ = state.shutdown.cancelled() => return,
@@ -963,6 +967,21 @@ impl WorkerControl for HubGrpc {
                 #[cfg(feature = "fault-injection")]
                 state.faults.pause(crate::fault_injection::Point::AfterControlTruncationCommit).await;
             }
+            if accepted.capabilities.iter().any(|c| c==canterlot_proto::diagnostics::CAPABILITY) {
+                let source=crate::diagnostics::history::Source {
+                    machine:machine_id,connection:connection_id,restore:state.installation.restore_generation,
+                    journal:Uuid::parse_str(&hello.cj_journal_id).expect("validated journal"),
+                    credential:authenticated.credential.clone(),live:Some((state.registry.clone(),lease.report_link())),
+                };
+                if matches!(tokio::time::timeout(std::time::Duration::from_secs(2), source.open(&state.pool)).await,Ok(Ok(()))) {
+                    session_log.diagnostic=Some((state.pool.clone(),source));
+                }else{
+                    // Отказ только дополнительной возможности не лишает машину управления.
+                    accepted.capabilities.retain(|c|c!=canterlot_proto::diagnostics::CAPABILITY);
+                    tracing::warn!(kind="diagnostic_open_failed","diagnostic origin unavailable");
+                }
+            }
+            let mut diagnostic_lane=super::diagnostics::Lane::default();
             let Some(acceptance) = state.registry.accept_control(&lease, &accepted.capabilities) else {
                 return;
             };
@@ -1099,12 +1118,17 @@ impl WorkerControl for HubGrpc {
                     next = inbound.message(), if served_fast & FAST_INBOUND == 0 => Next::Inbound(next),
                     notice = legacy_suppression_notice(&mut go_suppression_notices, &go_suppression_scope), if served_fast & FAST_NOTICE == 0 => notice,
                     command = commands.recv(), if served_fast & FAST_COMMAND == 0 => Next::Command(command),
+                    ack = diagnostic_lane.next(), if served_fast & FAST_DIAGNOSTIC == 0 => Next::Diagnostic(ack),
                     _ = tokio::time::sleep_until(next_deferred), if !force_service && !deferred_legacy.is_empty() => Next::DrainDeferred,
                     _ = tokio::time::sleep_until(next_periodic), if !force_service && periodic_enabled => Next::Periodic,
                     _ = tokio::time::sleep_until(next_go_retry), if !force_service && go_retry_cond => Next::GoRetry,
                     _ = tokio::task::yield_now(), if served_fast != 0 => Next::ResetRound,
                 };
                 match &next {
+                    Next::Diagnostic(_) => {
+                        served_fast |= FAST_DIAGNOSTIC;
+                        fast_turns = fast_turns.saturating_add(1);
+                    }
                     Next::Ack(_) => {
                         served_fast |= FAST_ACK;
                         fast_turns = fast_turns.saturating_add(1);
@@ -1152,6 +1176,11 @@ impl WorkerControl for HubGrpc {
                 }
                 match next {
                     Next::ResetRound => {}
+                    Next::Diagnostic(ack) => {
+                        if let Some(ack)=ack {
+                            yield session_log.checked(ControlDown { msg:Some(control_down::Msg::DiagnosticAck(ack)) })?;
+                        }
+                    }
                     Next::GoSync { invalidated } => {
                         if go_suppression_enabled {
                             if invalidated || go_suppression_sent.status != Some(false) {
@@ -1311,6 +1340,13 @@ impl WorkerControl for HubGrpc {
                             Some(control_up::Msg::MachineReport(report)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error("control_cap_machine_report", Status::invalid_argument("capability_missing")))?;}
                                 lane.submit_report(report).map_err(|error|session_log.error("control_machine_report_queue", error))?;
+                            }
+                            Some(control_up::Msg::DiagnosticBatch(batch)) => {
+                                if let Some((pool,source))=&session_log.diagnostic {
+                                    diagnostic_lane.offer(pool,source,batch);
+                                }else{
+                                    Err(session_log.error("control_cap_diagnostic", Status::invalid_argument("capability_missing")))?;
+                                }
                             }
                             Some(control_up::Msg::MachineMetrics(metrics)) => {
                                 if !state.registry.has_capability(machine_id,crate::session::CAPABILITY_PILOT_V1){Err(session_log.error("control_cap_machine_metrics", Status::invalid_argument("capability_missing")))?;}

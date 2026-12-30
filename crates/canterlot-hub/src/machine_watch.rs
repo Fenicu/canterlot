@@ -185,6 +185,7 @@ pub async fn apply(
             if stored == 0 {
                 return Ok(ignored("stale_watch"));
             }
+            crate::diagnostics::history::record_watch(&mut *conn,machine_id).await?;
             emit_changed(&mut *conn, owner_id, machine_id, correlation_id).await?;
             Ok(WatchOutcome::Stored)
         })

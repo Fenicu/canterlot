@@ -1205,6 +1205,14 @@ impl HubGrpc {
             }
         }
 
+        if hello.stream_kind == StreamKind::Control as i32
+            && hello
+                .optional_capabilities
+                .iter()
+                .any(|c| c == canterlot_proto::diagnostics::CAPABILITY)
+        {
+            capabilities.push(canterlot_proto::diagnostics::CAPABILITY.into());
+        }
         capabilities
     }
 

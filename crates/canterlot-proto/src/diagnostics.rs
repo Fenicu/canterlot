@@ -3,6 +3,9 @@
 
 use crate::worker::v1::AdapterDiagnostic;
 
+pub const CAPABILITY: &str = "diagnostic_batches_v1";
+pub const MAX_BATCH_BYTES: usize = 160;
+
 pub const FIELDS: &[&str] = &[
     "code",
     "content",
