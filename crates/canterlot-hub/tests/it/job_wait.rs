@@ -1020,9 +1020,10 @@ async fn only_the_input_commands_own_terminal_execution_counts_as_turn_failure()
         .unwrap();
     sqlx::query(
         "update queue_state set run_slot='free', run_slot_input_id=null,
-                run_slot_attempt=null, run_slot_since=null where conversation_id=$1",
+                run_slot_attempt=null, run_slot_since=$2 where conversation_id=$1",
     )
     .bind(fx.child)
+    .bind(now)
     .execute(&fx.pool)
     .await
     .unwrap();
@@ -1053,12 +1054,28 @@ async fn only_the_input_commands_own_terminal_execution_counts_as_turn_failure()
     .execute(&fx.pool)
     .await
     .unwrap();
-    assert!(gate_idle(&fx, "own-terminal", now + TimeDelta::seconds(3)).await);
+    assert!(gate_idle(&fx, "foreign-terminal", now + TimeDelta::seconds(3)).await);
     assert!(
         result_handled(&fx, job).await,
         "matching turn failure counts"
     );
-    assert!(!gate_idle(&fx, "new-idle", now + TimeDelta::seconds(4)).await);
+    let reservation: Option<(String, String)> = sqlx::query_as(
+        "select fingerprint, state from job_wait_reservations where conversation_id=$1",
+    )
+    .bind(fx.child)
+    .fetch_optional(&fx.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        reservation,
+        Some(("foreign-terminal".to_owned(), "drained".to_owned())),
+        "the old idle fingerprint stays suppressed and is drained"
+    );
+    assert!(gate_idle(&fx, "foreign-terminal", now + TimeDelta::seconds(4)).await);
+    assert!(
+        !gate_idle(&fx, "new-idle", now + TimeDelta::seconds(5)).await,
+        "a distinct new idle passes after the reservation is drained"
+    );
 }
 
 #[tokio::test]
