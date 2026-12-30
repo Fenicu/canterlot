@@ -50,6 +50,16 @@ pub struct MaintenanceMember {
     pub admission_generation: i64,
 }
 
+/// Точная ссылка на захваченный невыданный старт задачи для явного отзыва до передачи.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaintenanceStart {
+    pub job_id: Uuid,
+    pub attempt: i32,
+    pub machine_id: Uuid,
+    pub command_id: Uuid,
+    pub dispatch_attempt: i32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MaintenanceState {
     Held,
@@ -170,6 +180,10 @@ pub enum MaintenanceError {
     CarrierNotFound,
     #[error("maintenance fence was not found")]
     NotFound,
+    #[error("maintenance start is not a provably undelivered pending command")]
+    NotWithdrawable,
+    #[error("maintenance withdrawal evidence conflicts with this request")]
+    WithdrawalConflict,
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
 }
@@ -1012,6 +1026,19 @@ pub async fn abort_pre_handoff(
         })
     })
     .await
+}
+
+/// Явно отозвать доказанно невыданную команду старта и вернуть задачу в очередь.
+pub async fn park_undelivered_start(
+    pool: &PgPool,
+    owner: &MaintenanceOwner,
+    start: &MaintenanceStart,
+    reason: &str,
+) -> Result<MaintenanceView, MaintenanceError> {
+    let _ = (pool, owner, start, reason);
+    Err(MaintenanceError::Db(sqlx::Error::Protocol(
+        "maintenance withdrawal is not implemented".into(),
+    )))
 }
 
 /// Проверка под замком машины: закрыт ли путь для этой машины сейчас. Учитывает и

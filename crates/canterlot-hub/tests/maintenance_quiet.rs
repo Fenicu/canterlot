@@ -1854,3 +1854,213 @@ async fn validation_uses_consistent_journal_snapshot_for_mixed_state() {
     peer.close(&hub, machine.machine_id).await;
     finish_hub(hub).await;
 }
+
+#[tokio::test]
+async fn mixed_pending_and_claimed_work_withdraws_exact_pending_then_finishes_claimed() {
+    let pool = testkit::db().await;
+    let (hub, carrier, runner, carrier_journal, runner_journal) = setup_two_members(&pool).await;
+    let owner = owner_for(&hub, carrier.machine_id, 1).await;
+    let (pending_job, pending_command) =
+        insert_unresolved_job(&pool, hub.installation.owner_id, carrier.machine_id, false).await;
+    let (claimed_job, claimed_command) =
+        insert_unresolved_job(&pool, hub.installation.owner_id, runner.machine_id, true).await;
+    sqlx::query(
+        "update commands
+            set payload = payload || jsonb_build_object(
+                'workdir','/tmp/w','shell','true','env','[]'::jsonb,
+                'timeout_seconds',60,'lease','none')
+          where id=$1",
+    )
+    .bind(pending_command)
+    .execute(&pool)
+    .await
+    .unwrap();
+
+    let view = maintenance::begin(&pool, &owner, "upgrade mixed work")
+        .await
+        .unwrap();
+    assert_eq!(view.unresolved_attempts, 2, "{view:?}");
+    assert_eq!(view.pending_undelivered_starts, 1, "{view:?}");
+    let pending_attempt = view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == pending_job)
+        .expect("pending attempt captured")
+        .clone();
+    let claimed_attempt = view
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == claimed_job)
+        .expect("claimed attempt captured")
+        .clone();
+    assert_eq!(pending_attempt.issue, AttemptKind::PendingUndeliveredStart);
+    assert_eq!(claimed_attempt.issue, AttemptKind::ClaimedStart);
+    let start = maintenance::MaintenanceStart {
+        job_id: pending_attempt.job_id,
+        attempt: pending_attempt.attempt,
+        machine_id: pending_attempt.machine_id,
+        command_id: pending_attempt
+            .command_id
+            .expect("pending command identity"),
+        dispatch_attempt: pending_attempt
+            .command_dispatch_attempt
+            .expect("pending dispatch generation"),
+    };
+
+    let process_a = Uuid::now_v7();
+    let lease_a = Uuid::now_v7();
+    let process_b = Uuid::now_v7();
+    let lease_b = Uuid::now_v7();
+    let peer_a = QuietPeer::connect(
+        &hub,
+        &carrier,
+        peer_spec(carrier_journal, process_a, lease_a, 4),
+    )
+    .await;
+    let peer_b = QuietPeer::connect(
+        &hub,
+        &runner,
+        peer_spec(runner_journal, process_b, lease_b, 4),
+    )
+    .await;
+
+    let blocked = maintenance_quiet::begin_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(!blocked.ready);
+    assert!(blocked.token.is_none());
+    assert_eq!(
+        blocked.blockers,
+        vec![
+            QuietBlocker::UnresolvedAttempts { count: 2 },
+            QuietBlocker::PendingStarts { count: 1 },
+        ]
+    );
+    sync_heartbeat_without_start(&peer_a, 1).await;
+    sync_heartbeat_without_start(&peer_b, 1).await;
+    assert_bound_begin(&peer_a, carrier.machine_id, &view, process_a, lease_a);
+    assert_bound_begin(&peer_b, runner.machine_id, &view, process_b, lease_b);
+
+    let evidence_before: i64 =
+        sqlx::query_scalar("select count(*) from maintenance_fence_withdrawals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(evidence_before, 0);
+    let inspected = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(inspected.unresolved_attempts, 2, "{inspected:?}");
+    assert_eq!(inspected.pending_undelivered_starts, 1, "{inspected:?}");
+    let still_blocked = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(!still_blocked.ready);
+    assert!(still_blocked.token.is_none());
+    assert_eq!(
+        still_blocked.blockers,
+        vec![
+            QuietBlocker::UnresolvedAttempts { count: 2 },
+            QuietBlocker::PendingStarts { count: 1 },
+        ]
+    );
+    assert_eq!(peer_a.requests().len(), 1);
+    assert_eq!(peer_b.requests().len(), 1);
+    let evidence_after_probe: i64 =
+        sqlx::query_scalar("select count(*) from maintenance_fence_withdrawals")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(evidence_after_probe, 0);
+
+    let parked = maintenance::park_undelivered_start(&pool, &owner, &start, "proven never sent")
+        .await
+        .unwrap();
+    assert_eq!(parked.pending_undelivered_starts, 0, "{parked:?}");
+    assert_eq!(parked.unresolved_attempts, 1, "{parked:?}");
+    let pending_after = parked
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == pending_job)
+        .expect("pending attempt still recorded");
+    assert!(pending_after.resolved, "{pending_after:?}");
+    assert_eq!(pending_after.current_job_state.as_deref(), Some("queued"));
+    let claimed_after = parked
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == claimed_job)
+        .expect("claimed attempt still recorded");
+    assert!(!claimed_after.resolved, "{claimed_after:?}");
+    let pending_state: String = sqlx::query_scalar("select state from jobs where id=$1")
+        .bind(pending_job)
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert_eq!(pending_state, "queued");
+    let pending_command_state: String =
+        sqlx::query_scalar("select delivery_state from commands where id=$1")
+            .bind(pending_command)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(pending_command_state, "completed");
+
+    let waiting = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(!waiting.ready);
+    assert!(waiting.token.is_none());
+    assert_eq!(
+        waiting.blockers,
+        vec![QuietBlocker::UnresolvedAttempts { count: 1 }],
+        "{:?}",
+        waiting.blockers
+    );
+    assert_eq!(peer_a.requests().len(), 1);
+    assert_eq!(peer_b.requests().len(), 1);
+    assert!(peer_a.start_commands().is_empty());
+    assert!(peer_b.start_commands().is_empty());
+
+    finish_claimed_job(&pool, runner.machine_id, claimed_job).await;
+    let claimed_command_after: String =
+        sqlx::query_scalar("select delivery_state from commands where id=$1")
+            .bind(claimed_command)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    assert_eq!(claimed_command_after, "completed");
+    let resolved = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(resolved.unresolved_attempts, 0, "{resolved:?}");
+    assert_eq!(resolved.pending_undelivered_starts, 0, "{resolved:?}");
+    assert!(resolved.attempts.iter().all(|attempt| attempt.resolved));
+
+    let fresh = maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(
+        fresh.ready,
+        "blockers after completion: {:?}",
+        fresh.blockers
+    );
+    let token = fresh.token.as_ref().expect("fresh verified token");
+    assert!(
+        maintenance_quiet::verify_quiet_token(&pool, &hub.registry, token)
+            .await
+            .unwrap()
+    );
+    sync_heartbeat_without_start(&peer_a, 2).await;
+    sync_heartbeat_without_start(&peer_b, 2).await;
+    let requests_a = peer_a.requests();
+    assert_eq!(requests_a.len(), 2, "{requests_a:?}");
+    assert_eq!(
+        JobQuietAction::try_from(requests_a[1].action).ok(),
+        Some(JobQuietAction::Status)
+    );
+    let requests_b = peer_b.requests();
+    assert_eq!(requests_b.len(), 2, "{requests_b:?}");
+    assert_eq!(
+        JobQuietAction::try_from(requests_b[1].action).ok(),
+        Some(JobQuietAction::Status)
+    );
+    peer_a.close(&hub, carrier.machine_id).await;
+    peer_b.close(&hub, runner.machine_id).await;
+    finish_hub(hub).await;
+}
