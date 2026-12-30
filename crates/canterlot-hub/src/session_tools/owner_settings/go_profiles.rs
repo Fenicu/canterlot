@@ -80,7 +80,6 @@ fn choice_status_key(status: GoNativeChoiceStatus) -> &'static str {
 struct LiveMachineFacts {
     catalog_ready: bool,
     choice_eligible: bool,
-    #[allow(dead_code)]
     start_ready: bool,
     choice_labels: BTreeSet<String>,
 }
@@ -266,6 +265,20 @@ fn choice_status_value(
             return json!({"known": false, "reason": "live_catalog_unavailable"});
         }
         if !facts.choice_eligible {
+            return json!({"known": false, "reason": "choice_inventory_unavailable"});
+        }
+        // Без текущего Start Data допустимы только не зависящие от него статусы;
+        // положительные строки могли остаться от промежуточного подключения Data.
+        if !facts.start_ready
+            && live.choices.iter().any(|choice| {
+                choice.label == account
+                    && choice.machine_id == *machine
+                    && !matches!(
+                        choice.status,
+                        GoNativeChoiceStatus::Unsupported | GoNativeChoiceStatus::SourceUnavailable
+                    )
+            })
+        {
             return json!({"known": false, "reason": "choice_inventory_unavailable"});
         }
     }
