@@ -412,7 +412,7 @@ fn observed_wire(now: DateTime<Utc>) -> String {
     now.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-pub(crate) async fn read_go_native_pair(
+pub(super) async fn read_go_native_pair(
     context: &ToolContext,
     caller: &Caller,
     args: SettingReadArgs,
