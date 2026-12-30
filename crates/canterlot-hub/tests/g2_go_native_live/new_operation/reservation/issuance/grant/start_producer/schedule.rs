@@ -1162,6 +1162,7 @@ async fn native_auto_schedule_upgrade_preserves_populated_explicit_choice(pool: 
 async fn schedule_claim_due_prepared_plan_survives_visible_revision_migration(pool: PgPool) {
     use canterlot_hub::db::MIGRATOR;
     use chrono::{DateTime, Utc};
+    use sqlx::Acquire as _;
     use sqlx::migrate::Migrator;
     let old = Migrator {
         migrations: MIGRATOR
@@ -1179,8 +1180,11 @@ async fn schedule_claim_due_prepared_plan_survives_visible_revision_migration(po
         .fetch_one(&mut *conn)
         .await
         .unwrap();
-    let before = schedules::claim_due(&mut conn, now, 32).await.unwrap();
+    // В тике claim_due вызывается в транзакции: вне неё sqlx повторяет запрос после 0A000.
+    let mut tx = conn.begin().await.unwrap();
+    let before = schedules::claim_due(&mut tx, now, 32).await.unwrap();
     assert!(before.is_empty());
+    tx.commit().await.unwrap();
     let has_visible_revision: bool = sqlx::query_scalar(
         "select exists(select 1 from information_schema.columns
           where table_name='schedules' and column_name='visible_revision')",
@@ -1193,8 +1197,10 @@ async fn schedule_claim_due_prepared_plan_survives_visible_revision_migration(po
         "old schema already has visible_revision"
     );
     MIGRATOR.run(&pool).await.unwrap();
-    let after = schedules::claim_due(&mut conn, now, 32).await.unwrap();
+    let mut tx = conn.begin().await.unwrap();
+    let after = schedules::claim_due(&mut tx, now, 32).await.unwrap();
     assert!(after.is_empty());
+    tx.commit().await.unwrap();
     let same_pid: i32 = sqlx::query_scalar("select pg_backend_pid()")
         .fetch_one(&mut *conn)
         .await
