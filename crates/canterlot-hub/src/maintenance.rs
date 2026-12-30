@@ -577,7 +577,7 @@ async fn lock_start_command_in_tx(
     .await
 }
 
-pub(crate) fn retired_start_sql() -> String {
+pub(crate) fn retired_start_sql() -> &'static str {
     "exists (
        select 1
          from maintenance_fence_withdrawals w
@@ -611,7 +611,6 @@ pub(crate) fn retired_start_sql() -> String {
           and jsonb_typeof(c.payload->'attempt') = 'number'
           and c.payload->>'attempt' = w.attempt::text
      )"
-    .to_owned()
 }
 
 fn parsed_start_attempt(value: Option<&str>) -> Option<i32> {
@@ -773,7 +772,7 @@ async fn active_start_rows_in_tx(
             and not {retired}
           order by c.id"
     );
-    sqlx::query_as(&sql)
+    sqlx::query_as(sqlx::AssertSqlSafe(sql))
         .bind(job_id.to_string())
         .fetch_all(conn)
         .await
@@ -964,7 +963,7 @@ async fn staging_resolved(conn: &mut PgConnection, row: &AttemptRow) -> Result<b
                           and c.payload->>'attempt'=$2
                           and not {retired})"
     );
-    let started: bool = sqlx::query_scalar(&sql)
+    let started: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(row.job_id.to_string())
         .bind(row.attempt.to_string())
         .fetch_one(&mut *conn)
@@ -1274,7 +1273,7 @@ async fn capture_attempts(
                         and not {retired}
                       order by c.created_at desc, c.id desc for share"
             );
-            sqlx::query_as(&sql)
+            sqlx::query_as(sqlx::AssertSqlSafe(sql))
                 .bind(machine_id)
                 .bind(job_id.to_string())
                 .bind(attempt.to_string())

@@ -387,7 +387,7 @@ async fn lose_unknown_in_tx(
                           and not {retired})
           order by j.id"
     );
-    let unknown: Vec<Uuid> = sqlx::query_scalar(&unknown_sql)
+    let unknown: Vec<Uuid> = sqlx::query_scalar(sqlx::AssertSqlSafe(unknown_sql))
         .bind(machine_id)
         .bind(&ids)
         .bind(&attempts)
