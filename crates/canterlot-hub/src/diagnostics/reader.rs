@@ -870,15 +870,20 @@ async fn journals(
     machine_id: Uuid,
     row: &MachineRow,
 ) -> Result<DiagnosticsJournalsView, sqlx::Error> {
-    let cj_row = sqlx::query(
-        "select committed_seq,updated_at,closed,discarded
-         from journal_cursors where machine_id=$1 and kind='cj'
-         order by (journal_id = $2) desc nulls last,updated_at desc limit 1",
-    )
-    .bind(machine_id)
-    .bind(row.cj_journal_id)
-    .fetch_optional(&mut *conn)
-    .await?;
+    let cj_row = match row.cj_journal_id {
+        Some(journal) => {
+            sqlx::query(
+                "select committed_seq,updated_at,closed,discarded
+                 from journal_cursors
+                 where machine_id=$1 and kind='cj' and journal_id=$2",
+            )
+            .bind(machine_id)
+            .bind(journal)
+            .fetch_optional(&mut *conn)
+            .await?
+        }
+        None => None,
+    };
     let sessions_row = sqlx::query(
         "select count(*) filter (where not closed and not discarded) as open,
                 count(*) filter (where closed) as closed,
@@ -917,22 +922,45 @@ async fn journals(
             explanation: journal_explanation(reason).into(),
         });
     }
-    let cj_sealed = stops
-        .iter()
-        .any(|stop| stop.journal == "cj" && stop.reason == "storage_lost_data");
-    let cj_stopped = stops.iter().any(|stop| stop.journal == "cj");
-    let (state, committed_seq, updated_at) = match cj_row {
+    // Сводка стопов считается отдельно от усечённого списка и только для текущего CJ.
+    let (cj_sealed, cj_stopped) = match row.cj_journal_id {
+        Some(journal) => {
+            let summary = sqlx::query(
+                "select
+                   exists(select 1 from journal_stops s
+                     left join journal_cursors c on c.journal_id=s.journal_id
+                     where s.machine_id=$1 and s.journal_id=$2 and s.kind='cj'
+                       and s.reason=$3 and not coalesce(c.discarded,false)) as sealed,
+                   exists(select 1 from journal_stops s
+                     left join journal_cursors c on c.journal_id=s.journal_id
+                     where s.machine_id=$1 and s.journal_id=$2 and s.kind='cj'
+                       and (s.reason=$3 or s.seq > coalesce(c.committed_seq,0))
+                       and not coalesce(c.discarded,false)) as stopped",
+            )
+            .bind(machine_id)
+            .bind(journal)
+            .bind(crate::ingest::STORAGE_LOST_DATA)
+            .fetch_one(&mut *conn)
+            .await?;
+            (
+                summary.try_get::<bool, _>("sealed")?,
+                summary.try_get::<bool, _>("stopped")?,
+            )
+        }
+        None => (false, false),
+    };
+    let (state, committed_seq, updated_at): (&str, Option<i64>, Option<String>) = match cj_row {
         Some(crs) => {
             let committed: i64 = crs.try_get("committed_seq")?;
             let updated: DateTime<Utc> = crs.try_get("updated_at")?;
             let closed: bool = crs.try_get("closed")?;
             let discarded: bool = crs.try_get("discarded")?;
-            let state = if cj_sealed {
+            let state = if discarded {
+                "discarded"
+            } else if cj_sealed {
                 "sealed"
             } else if cj_stopped {
                 "stopped"
-            } else if discarded {
-                "discarded"
             } else if closed {
                 "closed"
             } else {
@@ -940,12 +968,12 @@ async fn journals(
             };
             (state, Some(committed), Some(format_time(updated)))
         }
-        None if cj_sealed => ("sealed".into(), None, None),
-        None if cj_stopped => ("stopped".into(), None, None),
-        None if row.cj_journal_id.is_some() => ("open".into(), None, None),
-        None => ("unknown".into(), None, None),
+        None if cj_sealed => ("sealed", None, None),
+        None if cj_stopped => ("stopped", None, None),
+        None if row.cj_journal_id.is_some() => ("open", None, None),
+        None => ("unknown", None, None),
     };
-    let explanation = match state.as_str() {
+    let explanation = match state {
         "sealed" => {
             "The command journal is sealed after storage lost records below the hub cursor."
         }
@@ -959,7 +987,7 @@ async fn journals(
     };
     Ok(DiagnosticsJournalsView {
         cj: DiagnosticsJournalView {
-            state,
+            state: state.into(),
             committed_seq,
             lag: None,
             updated_at,
