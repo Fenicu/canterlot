@@ -191,23 +191,23 @@ pub enum MaintenanceError {
 }
 
 #[derive(Clone, Debug, FromRow)]
-struct FenceRow {
-    installation_id: Uuid,
-    round: i64,
-    operation_id: Uuid,
-    coordinator_id: Uuid,
-    coordinator_generation: Uuid,
-    restore_generation: Uuid,
-    carrier_id: Uuid,
-    scope_digest: Vec<u8>,
-    state: String,
-    handoff: String,
-    reason: String,
-    abort_reason: Option<String>,
-    created_at: DateTime<Utc>,
-    updated_at: DateTime<Utc>,
-    aborted_at: Option<DateTime<Utc>>,
-    handoff_unknown_at: Option<DateTime<Utc>>,
+pub(crate) struct FenceRow {
+    pub(crate) installation_id: Uuid,
+    pub(crate) round: i64,
+    pub(crate) operation_id: Uuid,
+    pub(crate) coordinator_id: Uuid,
+    pub(crate) coordinator_generation: Uuid,
+    pub(crate) restore_generation: Uuid,
+    pub(crate) carrier_id: Uuid,
+    pub(crate) scope_digest: Vec<u8>,
+    pub(crate) state: String,
+    pub(crate) handoff: String,
+    pub(crate) reason: String,
+    pub(crate) abort_reason: Option<String>,
+    pub(crate) created_at: DateTime<Utc>,
+    pub(crate) updated_at: DateTime<Utc>,
+    pub(crate) aborted_at: Option<DateTime<Utc>>,
+    pub(crate) handoff_unknown_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -261,7 +261,7 @@ struct StartCommandRow {
     result: Option<Value>,
 }
 
-fn validate_owner(owner: &MaintenanceOwner) -> Result<(), MaintenanceError> {
+pub(crate) fn validate_owner(owner: &MaintenanceOwner) -> Result<(), MaintenanceError> {
     if owner.installation_id.is_nil()
         || owner.operation_id.is_nil()
         || owner.coordinator_id.is_nil()
@@ -300,7 +300,7 @@ fn clean_reason(reason: &str, fallback: &str) -> String {
     }
 }
 
-async fn lock_maintenance(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+pub(crate) async fn lock_maintenance(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     // Отдельный ключ от `canterlot:maintenance` фоновой службы-одиночки: иначе
     // begin/abort/unknown ждали бы её постоянный session-level замок.
     sqlx::query(
@@ -311,7 +311,9 @@ async fn lock_maintenance(conn: &mut PgConnection) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-async fn installation_in_tx(conn: &mut PgConnection) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
+pub(crate) async fn installation_in_tx(
+    conn: &mut PgConnection,
+) -> Result<Option<(Uuid, Uuid)>, sqlx::Error> {
     sqlx::query_as("select installation_id, restore_generation from installation where singleton")
         .fetch_optional(conn)
         .await
@@ -364,7 +366,7 @@ pub(crate) async fn membership_in_tx(
         .collect())
 }
 
-fn scope_digest(members: &[MaintenanceMember]) -> Vec<u8> {
+pub(crate) fn scope_digest(members: &[MaintenanceMember]) -> Vec<u8> {
     let mut sorted = members.to_vec();
     sorted.sort_by_key(|member| (member.machine_id, member.role.clone()));
     let mut hasher = Sha256::new();
@@ -407,7 +409,7 @@ fn scope_error(reason: &str) -> MaintenanceError {
     }
 }
 
-async fn fetch_fence_in_tx(
+pub(crate) async fn fetch_fence_in_tx(
     conn: &mut PgConnection,
     installation_id: Uuid,
     round: i64,
@@ -426,7 +428,7 @@ async fn fetch_fence_in_tx(
     .await
 }
 
-async fn lock_fence_in_tx(
+pub(crate) async fn lock_fence_in_tx(
     conn: &mut PgConnection,
     installation_id: Uuid,
     round: i64,
@@ -464,7 +466,7 @@ async fn fetch_active_in_tx(
     .await
 }
 
-async fn member_rows_in_tx(
+pub(crate) async fn member_rows_in_tx(
     conn: &mut PgConnection,
     installation_id: Uuid,
     round: i64,
@@ -967,7 +969,7 @@ async fn staging_resolved(conn: &mut PgConnection, row: &AttemptRow) -> Result<b
     Ok(!started)
 }
 
-async fn build_view(
+pub(crate) async fn build_view(
     conn: &mut PgConnection,
     fence: &FenceRow,
 ) -> Result<MaintenanceView, sqlx::Error> {
@@ -1435,7 +1437,10 @@ pub async fn mark_handoff_unknown(
     .await
 }
 
-fn verify_owner(fence: &FenceRow, owner: &MaintenanceOwner) -> Result<(), MaintenanceError> {
+pub(crate) fn verify_owner(
+    fence: &FenceRow,
+    owner: &MaintenanceOwner,
+) -> Result<(), MaintenanceError> {
     if fence.operation_id != owner.operation_id {
         return Err(MaintenanceError::NotOwner);
     }

@@ -226,6 +226,7 @@ pub enum QuietBlocker {
     NoActiveFence,
     FenceNotHeld,
     HandoffUnknown,
+    HandoffNotUnknown,
     NotAborted,
     ScopeChanged {
         reason: String,
@@ -332,6 +333,13 @@ struct QuietBoundary {
 enum BoundaryPurpose {
     HeldQuiet,
     Release,
+    HandoffCommitted,
+}
+
+impl BoundaryPurpose {
+    fn requires_closed_proof(self) -> bool {
+        matches!(self, Self::HeldQuiet | Self::HandoffCommitted)
+    }
 }
 
 fn owner_matches(view: &maintenance::MaintenanceView, owner: &MaintenanceOwner) -> bool {
@@ -397,6 +405,24 @@ fn boundary_view_blockers(
             }
             if view.state != MaintenanceState::Aborted {
                 blockers.push(QuietBlocker::NotAborted);
+            }
+        }
+        BoundaryPurpose::HandoffCommitted => {
+            if view.state != MaintenanceState::Held {
+                blockers.push(QuietBlocker::FenceNotHeld);
+            }
+            if view.handoff != HandoffState::Unknown {
+                blockers.push(QuietBlocker::HandoffNotUnknown);
+            }
+            if view.unresolved_attempts > 0 {
+                blockers.push(QuietBlocker::UnresolvedAttempts {
+                    count: view.unresolved_attempts,
+                });
+            }
+            if view.pending_undelivered_starts > 0 {
+                blockers.push(QuietBlocker::PendingStarts {
+                    count: view.pending_undelivered_starts,
+                });
             }
         }
     }
@@ -522,6 +548,78 @@ async fn load_view(
     }
 }
 
+async fn validate_expectations_in_tx(
+    conn: &mut PgConnection,
+    boundary: &QuietBoundary,
+    purpose: BoundaryPurpose,
+) -> Result<Vec<QuietBlocker>, MaintenanceError> {
+    let mut blockers = Vec::new();
+    for expectation in &boundary.expectations {
+        let reply = &expectation.reply;
+        if !reply_matches_boundary(reply, expectation, boundary) {
+            blockers.push(QuietBlocker::EvidenceChanged {
+                machine_id: expectation.machine_id,
+            });
+            continue;
+        }
+        if purpose.requires_closed_proof() {
+            if reply.fence_process_generation != reply.process_generation
+                || reply.fence_lease_generation != reply.lease_generation
+            {
+                blockers.push(QuietBlocker::GenerationMismatch {
+                    machine_id: expectation.machine_id,
+                });
+                continue;
+            }
+            if reply.code != CODE_OK {
+                blockers.push(QuietBlocker::WorkerNotQuiet {
+                    machine_id: expectation.machine_id,
+                    reason: "error_code",
+                });
+                continue;
+            }
+            if reply.state != JobQuietFenceState::Closed as i32 {
+                blockers.push(QuietBlocker::WorkerNotQuiet {
+                    machine_id: expectation.machine_id,
+                    reason: "not_closed",
+                });
+                continue;
+            }
+            if reply.drain != JobQuietDrainState::Drained as i32 {
+                blockers.push(QuietBlocker::WorkerNotQuiet {
+                    machine_id: expectation.machine_id,
+                    reason: "not_drained",
+                });
+                continue;
+            }
+            if !quiet_reply_is_ready(reply) {
+                blockers.push(QuietBlocker::WorkerNotQuiet {
+                    machine_id: expectation.machine_id,
+                    reason: "pending_evidence",
+                });
+                continue;
+            }
+            if let Some(blocker) = journal_boundary(
+                &mut *conn,
+                expectation.machine_id,
+                expectation.journal_id,
+                reply.cj_last_seq,
+            )
+            .await
+            .map_err(MaintenanceError::Db)?
+            {
+                blockers.push(blocker);
+            }
+        } else if reply.code != CODE_OK || reply.state != JobQuietFenceState::Open as i32 {
+            blockers.push(QuietBlocker::WorkerNotQuiet {
+                machine_id: expectation.machine_id,
+                reason: "not_released",
+            });
+        }
+    }
+    Ok(blockers)
+}
+
 async fn validate_boundary_snapshot(
     pool: &PgPool,
     boundary: &QuietBoundary,
@@ -537,74 +635,11 @@ async fn validate_boundary_snapshot(
         else {
             return Ok(vec![QuietBlocker::NoActiveFence]);
         };
-        let mut blockers = boundary_view_blockers(&view, boundary, purpose);
+        let blockers = boundary_view_blockers(&view, boundary, purpose);
         if !blockers.is_empty() {
             return Ok(blockers);
         }
-        for expectation in &boundary.expectations {
-            let reply = &expectation.reply;
-            if !reply_matches_boundary(reply, expectation, boundary) {
-                blockers.push(QuietBlocker::EvidenceChanged {
-                    machine_id: expectation.machine_id,
-                });
-                continue;
-            }
-            if purpose == BoundaryPurpose::HeldQuiet {
-                if reply.fence_process_generation != reply.process_generation
-                    || reply.fence_lease_generation != reply.lease_generation
-                {
-                    blockers.push(QuietBlocker::GenerationMismatch {
-                        machine_id: expectation.machine_id,
-                    });
-                    continue;
-                }
-                if reply.code != CODE_OK {
-                    blockers.push(QuietBlocker::WorkerNotQuiet {
-                        machine_id: expectation.machine_id,
-                        reason: "error_code",
-                    });
-                    continue;
-                }
-                if reply.state != JobQuietFenceState::Closed as i32 {
-                    blockers.push(QuietBlocker::WorkerNotQuiet {
-                        machine_id: expectation.machine_id,
-                        reason: "not_closed",
-                    });
-                    continue;
-                }
-                if reply.drain != JobQuietDrainState::Drained as i32 {
-                    blockers.push(QuietBlocker::WorkerNotQuiet {
-                        machine_id: expectation.machine_id,
-                        reason: "not_drained",
-                    });
-                    continue;
-                }
-                if !quiet_reply_is_ready(reply) {
-                    blockers.push(QuietBlocker::WorkerNotQuiet {
-                        machine_id: expectation.machine_id,
-                        reason: "pending_evidence",
-                    });
-                    continue;
-                }
-                if let Some(blocker) = journal_boundary(
-                    &mut tx,
-                    expectation.machine_id,
-                    expectation.journal_id,
-                    reply.cj_last_seq,
-                )
-                .await
-                .map_err(MaintenanceError::Db)?
-                {
-                    blockers.push(blocker);
-                }
-            } else if reply.code != CODE_OK || reply.state != JobQuietFenceState::Open as i32 {
-                blockers.push(QuietBlocker::WorkerNotQuiet {
-                    machine_id: expectation.machine_id,
-                    reason: "not_released",
-                });
-            }
-        }
-        Ok(blockers)
+        validate_expectations_in_tx(&mut tx, boundary, purpose).await
     }
     .await;
     match result {
@@ -644,13 +679,15 @@ async fn validate_boundary(
             process_generation: expectation.process_generation.clone(),
             lease_generation: expectation.lease_generation.clone(),
             journal_id: expectation.journal_id,
-            reply: (purpose == BoundaryPurpose::HeldQuiet).then(|| expectation.reply.clone()),
+            reply: purpose
+                .requires_closed_proof()
+                .then(|| expectation.reply.clone()),
         })
         .collect();
     // Последняя проверка всех участников — один синхронный захват реестра без
     // последующих await: обрыв, замена или новая попытка уже не проскочат.
     if let Some(machine_id) =
-        registry.quiet_members_current(&checks, purpose == BoundaryPurpose::HeldQuiet)
+        registry.quiet_members_current(&checks, purpose.requires_closed_proof())
     {
         return Ok(vec![QuietBlocker::EvidenceChanged { machine_id }]);
     }
@@ -984,12 +1021,15 @@ pub async fn verify_quiet_token(
     registry: &Registry,
     token: &VerifiedQuiet,
 ) -> Result<bool, MaintenanceError> {
-    let members = {
-        let mut members = token.members.clone();
-        members.sort_by_key(|member| member.machine_id);
-        members
-    };
-    let boundary = QuietBoundary {
+    let boundary = boundary_from_proof(token);
+    let blockers = validate_boundary(pool, registry, &boundary, BoundaryPurpose::HeldQuiet).await?;
+    Ok(blockers.is_empty())
+}
+
+fn boundary_from_proof(token: &VerifiedQuiet) -> QuietBoundary {
+    let mut members = token.members.clone();
+    members.sort_by_key(|member| member.machine_id);
+    QuietBoundary {
         owner: token.owner.clone(),
         restore_generation: token.restore_generation,
         scope_digest: token.scope_digest.clone(),
@@ -1008,9 +1048,7 @@ pub async fn verify_quiet_token(
                 reply: member.reply.clone(),
             })
             .collect(),
-    };
-    let blockers = validate_boundary(pool, registry, &boundary, BoundaryPurpose::HeldQuiet).await?;
-    Ok(blockers.is_empty())
+    }
 }
 
 /// Одноразовое решение на передачу установщику для точного удерживаемого раунда.
@@ -1061,12 +1099,193 @@ impl From<sqlx::Error> for HandoffError {
 }
 
 /// Потребить одноразовое решение на передачу для точного удерживаемого раунда.
-/// Временная заглушка до реализации: всегда отказывает без записи намерения.
+/// Сначала требует свежее живое доказательство тишины для того же владельца и области,
+/// затем под общей очередью замков обслуживания переводит намерение из `held/none` в
+/// `unknown`, требует единственного победителя и после коммита ещё раз проверяет
+/// границу тишины свежим снимком базы и одним синхронным захватом реестра.
 pub async fn consume_handoff_decision(
-    _pool: &PgPool,
-    _registry: &Registry,
-    _owner: &MaintenanceOwner,
-    _proof: &VerifiedQuiet,
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+    proof: &VerifiedQuiet,
 ) -> Result<HandoffDecision, HandoffError> {
-    Err(HandoffError::StaleProof)
+    maintenance::validate_owner(owner)?;
+    if proof.owner != *owner {
+        return Err(HandoffError::StaleProof);
+    }
+    let boundary = boundary_from_proof(proof);
+    let blockers = validate_boundary(pool, registry, &boundary, BoundaryPurpose::HeldQuiet).await?;
+    if !blockers.is_empty() {
+        return Err(HandoffError::Blocked(blockers));
+    }
+    let target_owner = owner.clone();
+    let boundary_for_tx = boundary.clone();
+    let registry_for_tx = registry.clone();
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            maintenance::lock_maintenance(conn).await?;
+            let Some((installation_id, _)) = maintenance::installation_in_tx(conn).await? else {
+                return Err(HandoffError::from(MaintenanceError::InstallationMismatch));
+            };
+            if target_owner.installation_id != installation_id {
+                return Err(HandoffError::from(MaintenanceError::InstallationMismatch));
+            }
+            let Some(pre_fence) =
+                maintenance::fetch_fence_in_tx(conn, installation_id, target_owner.round).await?
+            else {
+                return Err(HandoffError::from(MaintenanceError::NotFound));
+            };
+            maintenance::verify_owner(&pre_fence, &target_owner)?;
+            let mut stored_pre =
+                maintenance::member_rows_in_tx(conn, installation_id, target_owner.round).await?;
+            stored_pre.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            if stored_pre.is_empty()
+                || !stored_pre
+                    .iter()
+                    .any(|member| member.machine_id == pre_fence.carrier_id)
+            {
+                return Err(HandoffError::from(MaintenanceError::ScopeMismatch));
+            }
+            let mut machine_ids: Vec<Uuid> =
+                stored_pre.iter().map(|member| member.machine_id).collect();
+            machine_ids.push(pre_fence.carrier_id);
+            machine_ids.sort_unstable();
+            machine_ids.dedup();
+            for machine_id in &machine_ids {
+                crate::inplace_jobs::lock_machine(conn, *machine_id).await?;
+            }
+            for machine_id in &machine_ids {
+                let locked: Option<Uuid> = if *machine_id == pre_fence.carrier_id {
+                    sqlx::query_scalar("select id from machines where id=$1 for update")
+                        .bind(*machine_id)
+                        .fetch_optional(&mut *conn)
+                        .await?
+                } else {
+                    sqlx::query_scalar("select id from machines where id=$1 for share")
+                        .bind(*machine_id)
+                        .fetch_optional(&mut *conn)
+                        .await?
+                };
+                if locked.is_none() {
+                    return Err(HandoffError::from(MaintenanceError::MembershipChanged));
+                }
+            }
+            let Some((locked_installation, locked_restore)): Option<(Uuid, Uuid)> = sqlx::query_as(
+                "select installation_id, restore_generation from installation
+                      where singleton for share",
+            )
+            .fetch_optional(&mut *conn)
+            .await?
+            else {
+                return Err(HandoffError::from(MaintenanceError::InstallationMismatch));
+            };
+            if locked_installation != installation_id
+                || locked_installation != target_owner.installation_id
+            {
+                return Err(HandoffError::from(MaintenanceError::InstallationMismatch));
+            }
+            let Some(fence) =
+                maintenance::lock_fence_in_tx(conn, installation_id, target_owner.round).await?
+            else {
+                return Err(HandoffError::from(MaintenanceError::NotFound));
+            };
+            maintenance::verify_owner(&fence, &target_owner)?;
+            if fence.restore_generation != locked_restore {
+                return Err(HandoffError::from(MaintenanceError::GenerationChanged));
+            }
+            if fence.handoff == "unknown" {
+                return Err(HandoffError::AlreadyConsumed);
+            }
+            if fence.state != "held" {
+                return Err(HandoffError::from(MaintenanceError::StaleRound));
+            }
+            if fence.handoff != "none" {
+                return Err(HandoffError::AlreadyConsumed);
+            }
+            let mut stored =
+                maintenance::member_rows_in_tx(conn, installation_id, target_owner.round).await?;
+            stored.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            if stored != stored_pre {
+                return Err(HandoffError::from(MaintenanceError::MembershipChanged));
+            }
+            let mut current = maintenance::membership_in_tx(conn, fence.carrier_id).await?;
+            current.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            if current != stored || fence.scope_digest != maintenance::scope_digest(&current) {
+                return Err(HandoffError::from(MaintenanceError::MembershipChanged));
+            }
+            let member_generations: Vec<(Uuid, i64)> = current
+                .iter()
+                .map(|member| (member.machine_id, member.admission_generation))
+                .collect();
+            if fence.restore_generation != boundary_for_tx.restore_generation
+                || fence.scope_digest != boundary_for_tx.scope_digest
+                || member_generations != boundary_for_tx.members
+            {
+                return Err(HandoffError::StaleProof);
+            }
+            let view = maintenance::build_view(conn, &fence).await?;
+            let blockers =
+                boundary_view_blockers(&view, &boundary_for_tx, BoundaryPurpose::HeldQuiet);
+            if !blockers.is_empty() {
+                return Err(HandoffError::Blocked(blockers));
+            }
+            let blockers =
+                validate_expectations_in_tx(conn, &boundary_for_tx, BoundaryPurpose::HeldQuiet)
+                    .await?;
+            if !blockers.is_empty() {
+                return Err(HandoffError::Blocked(blockers));
+            }
+            let checks: Vec<QuietMemberCheck> = boundary_for_tx
+                .expectations
+                .iter()
+                .map(|expectation| QuietMemberCheck {
+                    machine_id: expectation.machine_id,
+                    connection_id: expectation.connection_id,
+                    process_generation: expectation.process_generation.clone(),
+                    lease_generation: expectation.lease_generation.clone(),
+                    journal_id: expectation.journal_id,
+                    reply: Some(expectation.reply.clone()),
+                })
+                .collect();
+            if let Some(machine_id) = registry_for_tx.quiet_members_current(&checks, true) {
+                return Err(HandoffError::Blocked(vec![QuietBlocker::EvidenceChanged {
+                    machine_id,
+                }]));
+            }
+            let changed = sqlx::query(
+                "update maintenance_fences
+                    set handoff='unknown', handoff_unknown_at=clock_timestamp(),
+                        updated_at=clock_timestamp()
+                  where installation_id=$1 and round=$2 and operation_id=$3
+                    and coordinator_id=$4 and coordinator_generation=$5
+                    and carrier_id=$6 and restore_generation=$7 and scope_digest=$8
+                    and state='held' and handoff='none'",
+            )
+            .bind(installation_id)
+            .bind(target_owner.round)
+            .bind(target_owner.operation_id)
+            .bind(target_owner.coordinator_id)
+            .bind(target_owner.coordinator_generation)
+            .bind(target_owner.carrier_id)
+            .bind(fence.restore_generation)
+            .bind(&fence.scope_digest)
+            .execute(&mut *conn)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(HandoffError::AlreadyConsumed);
+            }
+            Ok(())
+        })
+    })
+    .await?;
+    let blockers =
+        validate_boundary(pool, registry, &boundary, BoundaryPurpose::HandoffCommitted).await?;
+    if !blockers.is_empty() {
+        return Err(HandoffError::PostCommitInvalidated(blockers));
+    }
+    Ok(HandoffDecision {
+        owner: owner.clone(),
+        restore_generation: boundary.restore_generation,
+        scope_digest: boundary.scope_digest,
+    })
 }
