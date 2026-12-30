@@ -10,6 +10,7 @@ import {
 	inferenceLabel,
 	journalStateLabel,
 	liveAge,
+	metricsLive,
 	metricsStateLabel,
 	sourceLabel
 } from '#lib/screens/machines/diagnostics.js';
@@ -60,6 +61,50 @@ describe('machine diagnostics presentation', () => {
 		expect(liveAge(null, generated, now)).toBeNull();
 		expect(liveAge(5_000, generated, Date.parse(generated) - 10_000)).toBe(5_000);
 		expect(liveAge(5_000, 'not-a-time', now)).toBe(5_000);
+	});
+
+
+	it('crosses the metrics threshold dynamically and honours newer invalidation', () => {
+		const generated = '2026-01-01T00:00:00.000Z';
+		const base = {
+			state: 'fresh',
+			source: 'hub_database',
+			observed_at: '2025-12-31T23:59:59.000Z',
+			received_at: '2026-01-01T00:00:00.000Z',
+			observed_age_ms: 1000,
+			received_age_ms: 500,
+			stale: false,
+			invalidated: false,
+			explanation: 'fixed',
+			stale_after_ms: 5000
+		};
+		const at = (offset: number) => Date.parse(generated) + offset;
+		expect(metricsLive(base, generated, at(3999))).toMatchObject({
+			state: 'fresh',
+			stale: false,
+			observedAgeMs: 4999,
+			receivedAgeMs: 4499
+		});
+		expect(metricsLive(base, generated, at(4000))).toMatchObject({
+			state: 'stale',
+			stale: true,
+			observedAgeMs: 5000
+		});
+		expect(metricsLive(base, generated, at(100), true)).toMatchObject({
+			state: 'invalidated',
+			stale: true
+		});
+		expect(metricsLive({ ...base, invalidated: true }, generated, at(100))).toMatchObject({
+			state: 'invalidated',
+			stale: true
+		});
+		expect(
+			metricsLive({ ...base, state: 'unknown_time', observed_at: null, observed_age_ms: null }, generated, at(100))
+		).toMatchObject({ state: 'unknown_time', stale: true, observedAgeMs: null });
+		expect(
+			metricsLive({ ...base, state: 'missing', observed_at: null, observed_age_ms: null, received_at: null, received_age_ms: null }, generated, at(100))
+		).toMatchObject({ state: 'missing', stale: true, receivedAgeMs: null });
+		expect(liveAge(null, generated, at(100))).toBeNull();
 	});
 
 	it('explains empty capabilities, unknown evidence and configuration checks in Russian', () => {

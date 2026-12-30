@@ -88,6 +88,7 @@ test('карточка машины показывает диагностику,
 				received_at: '2026-01-01T00:00:05.000Z',
 				observed_age_ms: 125_000,
 				received_age_ms: 120_000,
+				stale_after_ms: 90_000,
 				stale: true,
 				invalidated: false,
 				explanation: 'fixed'
@@ -185,4 +186,155 @@ test('ошибка диагностики показывает понятный 
 	await root.getByRole('button', { name: 'Повторить' }).click();
 	await expect(root).not.toContainText('Не удалось загрузить диагностику');
 	await expect(root).toContainText('Диагностика машины');
+});
+
+test('порог свежести пересекается на открытом экране без опроса', async ({ page }) => {
+	const start = Date.now();
+	await page.clock.install({ time: new Date(start) });
+	const snapshotAt = new Date(start).toISOString();
+	const booted = await bootSecondary(page, '/machines', (api) => {
+		const machine = [...api.machines.values()].find((item) => item.name === 'workstation')!;
+		seedMachineDiagnostics(api, machine.id, {
+			generated_at: snapshotAt,
+			metrics: {
+				state: 'fresh',
+				source: 'hub_database',
+				observed_at: new Date(start - 1000).toISOString(),
+				received_at: new Date(start - 500).toISOString(),
+				observed_age_ms: 500,
+				received_age_ms: 400,
+				stale_after_ms: 5000,
+				stale: false,
+				invalidated: false,
+				explanation: 'fixed'
+			}
+		});
+	});
+	const root = page.locator('[data-machine-diagnostics]');
+	await expect(root.locator('[data-diagnostics-metrics]')).toHaveAttribute('data-metrics-state', 'fresh', { timeout: 15_000 });
+	await expect(root).toContainText('свежие');
+	expect(booted.api.diagnosticsCalls.length).toBe(1);
+	await page.clock.fastForward(6000);
+	await expect(root.locator('[data-diagnostics-metrics]')).toHaveAttribute('data-metrics-state', 'stale');
+	await expect(root).toContainText('устарели');
+	expect(booted.api.diagnosticsCalls.length).toBe(1);
+});
+
+test('ошибка обновления, новый разрыв и восстановление не выдают старый снимок за текущую связь', async ({ page }) => {
+	let snapshotAt = '';
+	let nextSnapshotAt = '';
+	let recoveredSnapshotAt = '';
+	const booted = await bootSecondary(page, '/machines', (api) => {
+		const machine = [...api.machines.values()].find((item) => item.name === 'workstation')!;
+		snapshotAt = new Date().toISOString();
+		seedMachineDiagnostics(api, machine.id, {
+			generated_at: snapshotAt,
+			connection: {
+				role: 'worker',
+				availability: 'available',
+				availability_source: 'hub_database',
+				availability_at: snapshotAt,
+				live_presence: 'present',
+				live_source: 'hub_registry',
+				observed_opens: 1,
+				observed_closes: 0,
+				coverage_lost: 0,
+				open_episodes: 1,
+				last_observed_disconnect_at: null,
+				explanation: 'fixed'
+			},
+			metrics: {
+				state: 'fresh',
+				source: 'hub_database',
+				observed_at: snapshotAt,
+				received_at: snapshotAt,
+				observed_age_ms: 100,
+				received_age_ms: 50,
+				stale_after_ms: 600_000,
+				stale: false,
+				invalidated: false,
+				explanation: 'fixed'
+			},
+			heartbeat: { age_ms: 100, source: 'hub_registry', certainty: 'observed', explanation: 'fixed' }
+		});
+	});
+	const root = page.locator('[data-machine-diagnostics]');
+	const snapshot = root.locator('[data-diagnostics-snapshot]');
+	await expect(root.locator('[data-diagnostics-connection-state]')).toHaveAttribute('data-live-state', 'present', { timeout: 15_000 });
+	await expect(snapshot).toHaveAttribute('data-snapshot-at', snapshotAt);
+	await expect(snapshot).toContainText('Снимок на');
+	await expect(snapshot).toContainText('источник: сохранённые данные хаба');
+
+	// Неудачное обновление оставляет старый снимок, но не называет его текущей связью.
+	booted.api.diagnosticsFailure = 'fixture_private_marker_e2e';
+	await root.getByRole('button', { name: 'Обновить' }).click();
+	await expect(root).toContainText('Не удалось загрузить диагностику');
+	await expect(root.locator('[data-diagnostics-connection-state]')).toHaveAttribute('data-live-state', 'unknown');
+	await expect(snapshot).toHaveAttribute('data-snapshot-at', snapshotAt);
+	expect((await root.innerText()).includes('fixture_private_marker_e2e')).toBe(false);
+
+	// Новый разрыв в сторe машины перечитывает проекцию и показывает недействительные метрики.
+	booted.api.diagnosticsFailure = null;
+	const machine = [...booted.api.machines.values()].find((item) => item.name === 'workstation')!;
+	const current = booted.api.diagnostics.get(machine.id)!;
+	nextSnapshotAt = new Date(Date.now() + 1000).toISOString();
+	booted.api.diagnostics.set(machine.id, {
+		...current,
+		generated_at: nextSnapshotAt,
+		connection: { ...current.connection, live_presence: 'absent', open_episodes: 0, observed_closes: 1 },
+		metrics: { ...current.metrics, state: 'invalidated', invalidated: true, stale: true },
+		heartbeat: { ...current.heartbeat, age_ms: null, source: 'none', certainty: 'unknown' }
+	});
+	booted.hub.append('machines', {
+		kind: 'machine_availability_changed',
+		payload: { machine_id: machine.id, availability: 'available', metrics_invalidated: true }
+	});
+	booted.hub.flush();
+	await expect(root.locator('[data-diagnostics-connection-state]')).toHaveAttribute('data-live-state', 'absent');
+	await expect(root.locator('[data-diagnostics-metrics]')).toHaveAttribute('data-metrics-state', 'invalidated');
+	await expect(snapshot).toHaveAttribute('data-snapshot-at', nextSnapshotAt);
+	await expect(root).toContainText('недействительны');
+
+	// Восстановление с новым замером снова даёт свежий снимок и живую связь.
+	recoveredSnapshotAt = new Date(Date.now() + 2000).toISOString();
+	const broken = booted.api.diagnostics.get(machine.id)!;
+	booted.api.diagnostics.set(machine.id, {
+		...broken,
+		generated_at: recoveredSnapshotAt,
+		connection: { ...broken.connection, live_presence: 'present', open_episodes: 1, observed_closes: 1 },
+		metrics: {
+			...broken.metrics,
+			state: 'fresh',
+			observed_at: recoveredSnapshotAt,
+			received_at: recoveredSnapshotAt,
+			observed_age_ms: 100,
+			received_age_ms: 50,
+			stale: false,
+			invalidated: false
+		},
+		heartbeat: { age_ms: 50, source: 'hub_registry', certainty: 'observed', explanation: 'fixed' }
+	});
+	booted.hub.append('machines', {
+		kind: 'machine_metrics',
+		payload: {
+			machine_id: machine.id,
+			observed_at: recoveredSnapshotAt,
+			received_at: recoveredSnapshotAt,
+			machine_time_ms: 1,
+			cpu_cores: 2,
+			cpu_permille: 100,
+			mem_total_bytes: 1000,
+			mem_available_bytes: 500,
+			load1_centi: 10,
+			load5_centi: 10,
+			load15_centi: 10,
+			disks: [],
+			executions: []
+		}
+	});
+	booted.hub.flush();
+	await expect(root.locator('[data-diagnostics-connection-state]')).toHaveAttribute('data-live-state', 'present');
+	await expect(root.locator('[data-diagnostics-metrics]')).toHaveAttribute('data-metrics-state', 'fresh');
+	await expect(snapshot).toHaveAttribute('data-snapshot-at', recoveredSnapshotAt);
+	await expect(root).toContainText('свежие');
 });
