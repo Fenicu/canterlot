@@ -12,6 +12,7 @@ use canterlot_hub::{
     http::router,
     scheduler::{ClaimedJob, JobKind},
     session_tools::{self, Caller, ToolContext, ToolErrorCode, settle::SettleConfig},
+    singleton::Singleton,
     testkit::{self, TestClient},
 };
 use canterlot_proto::worker::v1::worker_data_client::WorkerDataClient;
@@ -50,6 +51,45 @@ async fn active_fixture_with_session_tools(
     activate(&f).await;
     reading_now(&f).await;
     (f, data_tx, data_down)
+}
+
+async fn acquire_manual_scheduler(pool: &PgPool) -> Singleton {
+    Singleton::acquire(&pool.connect_options(), "scheduler")
+        .await
+        .expect("scheduler singleton acquire")
+        .expect("scheduler singleton must be free before spawning the test hub")
+}
+
+async fn isolated_active_fixture(
+    pool: PgPool,
+) -> (
+    Fixture,
+    mpsc::Sender<pb::DataUp>,
+    Streaming<pb::DataDown>,
+    Singleton,
+) {
+    let scheduler = acquire_manual_scheduler(&pool).await;
+    let (f, data_tx, data_down) =
+        Fixture::with_start_data_scheduler(pool, catalog(), long_scheduler()).await;
+    activate(&f).await;
+    reading_now(&f).await;
+    (f, data_tx, data_down, scheduler)
+}
+
+async fn isolated_active_fixture_with_session_tools(
+    pool: PgPool,
+) -> (
+    Fixture,
+    mpsc::Sender<pb::DataUp>,
+    Streaming<pb::DataDown>,
+    Singleton,
+) {
+    let scheduler = acquire_manual_scheduler(&pool).await;
+    let (f, data_tx, data_down) =
+        Fixture::with_start_data_scheduler_session_tools(pool, catalog(), long_scheduler()).await;
+    activate(&f).await;
+    reading_now(&f).await;
+    (f, data_tx, data_down, scheduler)
 }
 
 async fn reader(f: &Fixture, owner: Uuid, mode: &str, parent: Option<Uuid>) -> (Uuid, Uuid, i64) {
@@ -252,18 +292,44 @@ async fn request_state(f: &Fixture, request: Uuid) -> String {
         .unwrap()
 }
 
-async fn run_settings_change_job(f: &Fixture, conversation: Uuid) {
-    let row: Option<(Uuid, Value)> = sqlx::query_as(
+async fn pending_settings_change_job(
+    f: &Fixture,
+    conversation: Uuid,
+    request: Uuid,
+) -> (Uuid, Value) {
+    let rows: Vec<(Uuid, Value)> = sqlx::query_as(
         "select id,payload from scheduled_jobs
           where kind='session_task' and state='pending' and conversation_id=$1
             and payload->>'action'='settings_change'
-          order by id limit 1",
+          order by id",
     )
+    .bind(conversation)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        rows.len(),
+        1,
+        "expected exactly one pending settings_change job for conversation"
+    );
+    let (id, payload) = rows.into_iter().next().unwrap();
+    assert_eq!(payload["action"], "settings_change");
+    assert_eq!(payload["request_id"], json!(request.to_string()));
+    let owner: Option<Uuid> = sqlx::query_scalar(
+        "select conversation_id from requests
+          where id=$1 and conversation_id=$2 and kind='settings_change'",
+    )
+    .bind(request)
     .bind(conversation)
     .fetch_optional(&f.pool)
     .await
     .unwrap();
-    let (id, payload) = row.expect("pending settings_change job");
+    assert_eq!(owner, Some(conversation));
+    (id, payload)
+}
+
+async fn run_settings_change_job(f: &Fixture, conversation: Uuid, request: Uuid) {
+    let (id, payload) = pending_settings_change_job(f, conversation, request).await;
     let job = ClaimedJob {
         id,
         kind: JobKind::SessionTask,
@@ -500,7 +566,7 @@ async fn go_native_pair_direct_pwa_confirm_matches_settings_semantics() {
 #[tokio::test]
 async fn go_native_pair_confirm_exact_through_authenticated_agent_call() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (f, _data_tx, _data_down, mut scheduler) = isolated_active_fixture(pool).await;
     let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     let pwa = pwa_client(&f);
     let before_pair = pwa_pair(&pwa, MAIN.0).await;
@@ -607,7 +673,7 @@ async fn go_native_pair_confirm_exact_through_authenticated_agent_call() {
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
     assert_eq!(request_state(&f, request).await, "decision_saved");
     assert_eq!(active_approvals(&f, MAIN.0).await, 0);
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "decision_applied");
 
     let facts = approval_facts(&f, MAIN.0).await;
@@ -687,12 +753,14 @@ async fn go_native_pair_confirm_exact_through_authenticated_agent_call() {
     .await;
     assert_eq!(after_approved.error_code, "invalid_arguments");
     assert!(after_approved.error_message.contains("not_confirmable"));
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
 }
 
 #[tokio::test]
 async fn go_native_pair_owner_denial_is_idempotent_and_distinct_keys_work() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (f, _data_tx, _data_down, mut scheduler) = isolated_active_fixture(pool).await;
     let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     let (request, args, _read) = proposal_request(&f, execution, generation).await;
     let key = format!("go-pair-denial-{request}");
@@ -701,7 +769,7 @@ async fn go_native_pair_owner_denial_is_idempotent_and_distinct_keys_work() {
         200
     );
     assert_eq!(request_state(&f, request).await, "decision_saved");
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "declined");
     assert_eq!(active_approvals(&f, MAIN.0).await, 0);
     assert_eq!(f.eligible(MAIN.0).await, Eligibility::Unapproved);
@@ -733,6 +801,8 @@ async fn go_native_pair_owner_denial_is_idempotent_and_distinct_keys_work() {
     let second: Value = serde_json::from_str(&response.result_json).unwrap();
     let second_request = Uuid::parse_str(second["request_id"].as_str().unwrap()).unwrap();
     assert_ne!(second_request, request);
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
 }
 
 #[tokio::test]
@@ -962,7 +1032,7 @@ async fn go_native_pair_disabled_gate_and_restore_mismatch_fail_closed() {
 #[tokio::test]
 async fn go_native_pair_stale_target_and_role_drift_do_not_mutate() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (f, _data_tx, _data_down, mut scheduler) = isolated_active_fixture(pool).await;
     let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     let (request, _args, _read) = proposal_request(&f, execution, generation).await;
     sqlx::query(
@@ -983,12 +1053,12 @@ async fn go_native_pair_stale_target_and_role_drift_do_not_mutate() {
             .await
             .unwrap();
     assert_eq!(rejection.as_deref(), Some("setting_changed"));
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "setting_changed");
     assert_eq!(active_approvals(&f, MAIN.0).await, 0);
 
     let pool2 = testkit::db().await;
-    let (f2, _data_tx, _data_down) = active_fixture(pool2).await;
+    let (f2, _data_tx, _data_down, mut scheduler2) = isolated_active_fixture(pool2).await;
     let (conversation, execution, generation) = reader(&f2, f2.scope().owner, "ask", None).await;
     let (request, _args, _read) = proposal_request(&f2, execution, generation).await;
     assert_eq!(decide(&f2, conversation, request, "allow").await, 200);
@@ -1003,16 +1073,20 @@ async fn go_native_pair_stale_target_and_role_drift_do_not_mutate() {
         .execute(&f2.pool)
         .await
         .unwrap();
-    run_settings_change_job(&f2, conversation).await;
+    run_settings_change_job(&f2, conversation, request).await;
     assert_eq!(request_state(&f2, request).await, "setting_changed");
     assert_eq!(active_approvals(&f2, MAIN.0).await, 0);
     assert_eq!(f2.eligible(MAIN.0).await, Eligibility::Unapproved);
+    assert!(scheduler.still_held().await);
+    assert!(scheduler2.still_held().await);
+    scheduler.release().await;
+    scheduler2.release().await;
 }
 
 #[tokio::test]
 async fn go_native_pair_deadline_passing_during_write_expires_without_mutation() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (f, _data_tx, _data_down, mut scheduler) = isolated_active_fixture(pool).await;
     let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     let (request, args, _read) = proposal_request(&f, execution, generation).await;
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
@@ -1053,7 +1127,7 @@ async fn go_native_pair_deadline_passing_during_write_expires_without_mutation()
     .await
     .unwrap();
 
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     let after_sequence: (i64, bool) =
         sqlx::query_as("select last_value, is_called from go_native_pair_deadline_hits")
             .fetch_one(&f.pool)
@@ -1098,19 +1172,23 @@ async fn go_native_pair_deadline_passing_during_write_expires_without_mutation()
     assert_eq!(f.eligible(MAIN.0).await, Eligibility::Unapproved);
 
     let pool2 = testkit::db().await;
-    let (f2, _data_tx2, _data_down2) = active_fixture(pool2).await;
+    let (f2, _data_tx2, _data_down2, mut scheduler2) = isolated_active_fixture(pool2).await;
     let (conversation2, execution2, generation2) = reader(&f2, f2.scope().owner, "ask", None).await;
     let (request2, _args2, _read2) = proposal_request(&f2, execution2, generation2).await;
     assert_eq!(decide(&f2, conversation2, request2, "allow").await, 200);
-    run_settings_change_job(&f2, conversation2).await;
+    run_settings_change_job(&f2, conversation2, request2).await;
     assert_eq!(request_state(&f2, request2).await, "decision_applied");
     assert_eq!(active_approvals(&f2, MAIN.0).await, 1);
+    assert!(scheduler.still_held().await);
+    assert!(scheduler2.still_held().await);
+    scheduler.release().await;
+    scheduler2.release().await;
 }
 
 #[tokio::test]
 async fn go_native_pair_delayed_expiry_and_restore_change_block_write() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (f, _data_tx, _data_down, mut scheduler) = isolated_active_fixture(pool).await;
     let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     let (request, _args, _read) = proposal_request(&f, execution, generation).await;
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
@@ -1122,12 +1200,12 @@ async fn go_native_pair_delayed_expiry_and_restore_change_block_write() {
     .execute(&f.pool)
     .await
     .unwrap();
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "expired");
     assert_eq!(active_approvals(&f, MAIN.0).await, 0);
 
     let pool2 = testkit::db().await;
-    let (f2, _data_tx, _data_down) = active_fixture(pool2).await;
+    let (f2, _data_tx, _data_down, mut scheduler2) = isolated_active_fixture(pool2).await;
     let (conversation, execution, generation) = reader(&f2, f2.scope().owner, "ask", None).await;
     let (request, _args, _read) = proposal_request(&f2, execution, generation).await;
     assert_eq!(decide(&f2, conversation, request, "allow").await, 200);
@@ -1137,10 +1215,14 @@ async fn go_native_pair_delayed_expiry_and_restore_change_block_write() {
         .execute(&f2.pool)
         .await
         .unwrap();
-    run_settings_change_job(&f2, conversation).await;
+    run_settings_change_job(&f2, conversation, request).await;
     assert_eq!(request_state(&f2, request).await, "setting_changed");
     assert_eq!(active_approvals(&f2, MAIN.0).await, 0);
     assert_eq!(f2.eligible(MAIN.0).await, Eligibility::Unapproved);
+    assert!(scheduler.still_held().await);
+    assert!(scheduler2.still_held().await);
+    scheduler.release().await;
+    scheduler2.release().await;
 }
 
 async fn go_action_read_response(
@@ -1198,7 +1280,7 @@ async fn approve_main_pair(
 ) -> Uuid {
     let (request, _args, _read) = proposal_request(f, execution, generation).await;
     assert_eq!(decide(f, conversation, request, "allow").await, 200);
-    run_settings_change_job(f, conversation).await;
+    run_settings_change_job(f, conversation, request).await;
     assert_eq!(request_state(f, request).await, "decision_applied");
     request
 }
@@ -1213,16 +1295,35 @@ async fn pwa_action(client: &TestClient, pair: &Value, action: &str, key: &str) 
         "revision"
     };
     let revision = pair[field].as_str().expect("decision revision");
-    client
+    let response = client
         .send(
             Method::PUT,
             "/api/v1/go-accounts/native-pair",
             Some(key),
             Some(json!({"action": action, "revision": revision})),
         )
-        .await
-        .status
-        .as_u16()
+        .await;
+    let status = response.status.as_u16();
+    if status != 204 {
+        let body: Value = serde_json::from_slice(&response.body).unwrap_or(Value::Null);
+        let safe = |value: Option<&str>| {
+            value
+                .unwrap_or("unknown")
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-'))
+                .take(64)
+                .collect::<String>()
+        };
+        let code = safe(body.pointer("/error/code").and_then(Value::as_str));
+        let reason = safe(
+            body.pointer("/error/details/reason")
+                .and_then(Value::as_str),
+        );
+        eprintln!(
+            "unexpected native-pair action status for {action}: {status} code={code} reason={reason}"
+        );
+    }
+    status
 }
 
 async fn disconnect_control(f: &mut Fixture) {
@@ -1252,7 +1353,7 @@ fn action_private_markers(f: &Fixture, pair: &Value, approval_request: Uuid) -> 
 #[tokio::test]
 async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (f, _data_tx, _data_down, mut scheduler) = isolated_active_fixture(pool).await;
     let (conversation_a, execution_a, generation_a) =
         reader(&f, f.scope().owner, "ask", None).await;
     let (conversation_b, execution_b, generation_b) =
@@ -1390,7 +1491,7 @@ async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
         assert_eq!(decide(&f, conversation, request, "allow").await, 200);
         assert_eq!(request_state(&f, request).await, "decision_saved");
         assert_eq!(active_approvals(&f, MAIN.0).await, 1);
-        run_settings_change_job(&f, conversation).await;
+        run_settings_change_job(&f, conversation, request).await;
         assert_eq!(request_state(&f, request).await, "decision_applied");
         let updated = approval_facts(&f, MAIN.0).await;
         assert_eq!(updated.delegation.is_some(), delegates);
@@ -1509,12 +1610,14 @@ async fn go_native_pair_actions_cover_all_six_and_preserve_scope() {
         .await
         .unwrap();
     assert_eq!(total_requests, expected_requests);
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
 }
 
 #[tokio::test]
 async fn go_native_pair_actions_match_pwa_decision_fields() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (f, _data_tx, _data_down, mut scheduler) = isolated_active_fixture(pool).await;
     let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     let pwa = pwa_client(&f);
     approve_main_pair(&f, conversation, execution, generation).await;
@@ -1527,7 +1630,7 @@ async fn go_native_pair_actions_match_pwa_decision_fields() {
     let pending: Value = serde_json::from_str(&response.result_json).unwrap();
     let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     let granted = pwa_pair(&pwa, MAIN.0).await;
     assert_eq!(granted["delegates_allowed"], true);
     assert_eq!(granted["delegation_revision"], 1);
@@ -1554,7 +1657,7 @@ async fn go_native_pair_actions_match_pwa_decision_fields() {
     let pending: Value = serde_json::from_str(&response.result_json).unwrap();
     let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     let owner_auto_off = pwa_pair(&pwa, MAIN.0).await;
     assert_eq!(owner_auto_off["owner_auto_allowed"], false);
     assert_eq!(approval_facts(&f, MAIN.0).await.auto_revision, 2);
@@ -1585,18 +1688,21 @@ async fn go_native_pair_actions_match_pwa_decision_fields() {
     let pending: Value = serde_json::from_str(&response.result_json).unwrap();
     let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     let final_pair = pwa_pair(&pwa, MAIN.0).await;
     assert_eq!(final_pair["delegate_auto_allowed"], false);
     assert_eq!(final_pair["delegates_allowed"], false);
     assert_eq!(approval_facts(&f, MAIN.0).await.auto_revision, 4);
     assert_eq!(initial["delegation_revision"], 0);
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
 }
 
 #[tokio::test]
 async fn go_native_pair_actions_reject_forged_cross_action_and_untrusted() {
     let pool = testkit::db().await;
-    let (mut f, _data_tx, _data_down) = active_fixture_with_session_tools(pool).await;
+    let (mut f, _data_tx, _data_down, mut scheduler) =
+        isolated_active_fixture_with_session_tools(pool).await;
     let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     approve_main_pair(&f, conversation, execution, generation).await;
     let pair = pwa_pair(&pwa_client(&f), MAIN.0).await;
@@ -1779,7 +1885,7 @@ async fn go_native_pair_actions_reject_forged_cross_action_and_untrusted() {
         .execute(&f.pool)
         .await
         .unwrap();
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "setting_changed");
     let facts = approval_facts(&f, MAIN.0).await;
     assert_eq!(facts.delegation, None);
@@ -1799,7 +1905,7 @@ async fn go_native_pair_actions_reject_forged_cross_action_and_untrusted() {
     .execute(&f.pool)
     .await
     .unwrap();
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "expired");
     let facts = approval_facts(&f, MAIN.0).await;
     assert_eq!(facts.delegation, None);
@@ -1813,15 +1919,36 @@ async fn go_native_pair_actions_reject_forged_cross_action_and_untrusted() {
     let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
     assert_eq!(request_state(&f, request).await, "decision_saved");
+    let (pending_id, pending_payload) =
+        pending_settings_change_job(&f, conversation, request).await;
+    assert_eq!(pending_payload["request_id"], request.to_string());
     let pwa = pwa_client(&f);
     let saved = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(saved["approved"], true);
+    assert_eq!(saved["delegates_allowed"], false);
+    assert_eq!(saved["owner_auto_allowed"], false);
+    assert_eq!(saved["delegate_auto_allowed"], false);
+    assert_eq!(saved["delegation_revision"], 0);
+    assert!(saved["live_revision"].as_str().is_some());
     assert_eq!(pwa_action(&pwa, &saved, "grant", "aba-grant").await, 204);
     let enabled = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(enabled["delegates_allowed"], true);
+    assert_eq!(enabled["delegation_revision"], 1);
     assert_eq!(
         pwa_action(&pwa, &enabled, "revoke", "aba-revoke").await,
         204
     );
-    run_settings_change_job(&f, conversation).await;
+    let revoked = pwa_pair(&pwa, MAIN.0).await;
+    assert_eq!(revoked["delegates_allowed"], false);
+    assert_eq!(revoked["delegation_revision"], 2);
+    assert_eq!(revoked["owner_auto_allowed"], false);
+    assert_eq!(revoked["delegate_auto_allowed"], false);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    let (still_pending_id, still_pending_payload) =
+        pending_settings_change_job(&f, conversation, request).await;
+    assert_eq!(still_pending_id, pending_id);
+    assert_eq!(still_pending_payload["request_id"], request.to_string());
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "setting_changed");
     let facts = approval_facts(&f, MAIN.0).await;
     assert_eq!(facts.delegation, None);
@@ -1835,7 +1962,7 @@ async fn go_native_pair_actions_reject_forged_cross_action_and_untrusted() {
     let pending: Value = serde_json::from_str(&response.result_json).unwrap();
     let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
-    sqlx::query(
+    let generation_update = sqlx::query(
         "update go_native_pair_generations set generation=generation+1
           where owner_id=$1 and machine_id=$2 and harness='opencode' and profile_name=$3",
     )
@@ -1845,7 +1972,8 @@ async fn go_native_pair_actions_reject_forged_cross_action_and_untrusted() {
     .execute(&f.pool)
     .await
     .unwrap();
-    run_settings_change_job(&f, conversation).await;
+    assert_eq!(generation_update.rows_affected(), 1);
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "setting_changed");
     let facts = approval_facts(&f, MAIN.0).await;
     assert_eq!(facts.delegation, None);
@@ -1857,12 +1985,15 @@ async fn go_native_pair_actions_reject_forged_cross_action_and_untrusted() {
         .await
         .unwrap();
     assert!(after_requests > before_requests);
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
 }
 
 #[tokio::test]
 async fn go_native_pair_grant_action_goes_stale_when_target_disconnects() {
     let pool = testkit::db().await;
-    let (mut f, _data_tx, _data_down) = active_fixture_with_session_tools(pool).await;
+    let (mut f, _data_tx, _data_down, mut scheduler) =
+        isolated_active_fixture_with_session_tools(pool).await;
     let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     approve_main_pair(&f, conversation, execution, generation).await;
     let read = go_action_read_ok(&f, execution, generation, "grant").await;
@@ -1874,7 +2005,7 @@ async fn go_native_pair_grant_action_goes_stale_when_target_disconnects() {
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
     assert_eq!(request_state(&f, request).await, "decision_saved");
     disconnect_control(&mut f).await;
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "setting_changed");
     let facts = approval_facts(&f, MAIN.0).await;
     assert_eq!(facts.delegation, None);
@@ -1893,12 +2024,15 @@ async fn go_native_pair_grant_action_goes_stale_when_target_disconnects() {
             .contains("go_native_pair_action_unavailable")
     );
     assert!(!offline.error_message.contains(MAIN.1));
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
 }
 
 #[tokio::test]
 async fn go_native_pair_revoke_action_works_offline_and_blocks_grant() {
     let pool = testkit::db().await;
-    let (mut f, _data_tx, _data_down) = active_fixture_with_session_tools(pool).await;
+    let (mut f, _data_tx, _data_down, mut scheduler) =
+        isolated_active_fixture_with_session_tools(pool).await;
     let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
     approve_main_pair(&f, conversation, execution, generation).await;
     let read = go_action_read_ok(&f, execution, generation, "grant").await;
@@ -1908,7 +2042,7 @@ async fn go_native_pair_revoke_action_works_offline_and_blocks_grant() {
     let pending: Value = serde_json::from_str(&response.result_json).unwrap();
     let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "decision_applied");
     let facts = approval_facts(&f, MAIN.0).await;
     assert!(facts.delegation.is_some());
@@ -1928,7 +2062,7 @@ async fn go_native_pair_revoke_action_works_offline_and_blocks_grant() {
     let pending: Value = serde_json::from_str(&response.result_json).unwrap();
     let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "decision_applied");
     let facts = approval_facts(&f, MAIN.0).await;
     assert_eq!(facts.delegation, None);
@@ -1945,14 +2079,33 @@ async fn go_native_pair_revoke_action_works_offline_and_blocks_grant() {
     let noop = go_action_read_response(&f, execution, generation, "revoke").await;
     assert_eq!(noop.error_code, "invalid_arguments");
     assert!(noop.error_message.contains("go_native_pair_action_noop"));
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
 }
 
 #[tokio::test]
 async fn go_native_pair_actions_deadline_during_write_rolls_back() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down) = active_fixture(pool).await;
+    let (f, _data_tx, _data_down, mut scheduler) = isolated_active_fixture(pool).await;
     let (conversation, execution, generation) = reader(&f, f.scope().owner, "ask", None).await;
-    approve_main_pair(&f, conversation, execution, generation).await;
+    let confirm_request = approve_main_pair(&f, conversation, execution, generation).await;
+    let note_payload: Option<Value> = sqlx::query_scalar(
+        "select payload from scheduled_jobs
+          where kind='session_task' and state='pending' and conversation_id=$1
+            and payload->>'action'='note' and payload->>'dedupe_key'=$2
+          order by id limit 1",
+    )
+    .bind(conversation)
+    .bind(format!("settings_change:{confirm_request}"))
+    .fetch_optional(&f.pool)
+    .await
+    .unwrap();
+    let note_payload = note_payload.expect("prior confirm outcome note must be queued");
+    assert_eq!(note_payload["action"], "note");
+    assert_eq!(
+        note_payload["dedupe_key"],
+        format!("settings_change:{confirm_request}")
+    );
     let initial = approval_facts(&f, MAIN.0).await;
     let approval_id = initial.request_id;
     assert_eq!(initial.state, "active");
@@ -1963,6 +2116,10 @@ async fn go_native_pair_actions_deadline_during_write_rolls_back() {
     assert_eq!(initial.auto_revision, 0);
     let owner = f.scope().owner;
     let before_scope = scope_snapshot(&f).await;
+    assert_eq!(
+        before_scope.2, 0,
+        "no input may be delivered before manual job"
+    );
     let read = go_action_read_ok(&f, execution, generation, "grant").await;
     let args = go_action_args(&f, "grant", &read, "deadline-action-grant");
     let response = go_action_propose(&f, execution, generation, &args).await;
@@ -2013,7 +2170,7 @@ async fn go_native_pair_actions_deadline_during_write_rolls_back() {
         .await
         .unwrap();
 
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, request).await;
     let after_sequence: (i64, bool) =
         sqlx::query_as("select last_value, is_called from go_native_pair_action_deadline_hits")
             .fetch_one(&f.pool)
@@ -2081,7 +2238,7 @@ async fn go_native_pair_actions_deadline_during_write_rolls_back() {
         200
     );
     assert_eq!(request_state(&f, denied_request).await, "decision_saved");
-    run_settings_change_job(&f, conversation).await;
+    run_settings_change_job(&f, conversation, denied_request).await;
     assert_eq!(request_state(&f, denied_request).await, "declined");
     let denied_facts = approval_facts(&f, MAIN.0).await;
     assert_eq!(denied_facts.request_id, approval_id);
@@ -2143,4 +2300,6 @@ async fn go_native_pair_actions_deadline_during_write_rolls_back() {
             .unwrap();
     assert_eq!(sequence_after_deny, after_sequence);
     assert_eq!(scope_snapshot(&f).await, before_scope);
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
 }
