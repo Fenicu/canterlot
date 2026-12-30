@@ -7415,10 +7415,27 @@ async fn cloud_budget_row_wait_after_deadline_expires_without_write() {
         job_id,
         payload,
     ));
-    waiting_behind(&f.pool, holder_pid, 1).await;
-    cross_deadline(&f.pool, deadline).await;
+    let observed_wait = cloud_job_waits_behind(&f.pool, holder_pid, || task.is_finished()).await;
+    let observed_while_live = if observed_wait {
+        let live: bool = sqlx::query_scalar("select clock_timestamp() < $1")
+            .bind(deadline)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        if live {
+            cross_deadline(&f.pool, deadline).await;
+        }
+        live
+    } else {
+        false
+    };
     holder.commit().await.unwrap();
     let _ = task.await.unwrap();
+    assert!(observed_wait, "the job must wait for the cloud row");
+    assert!(
+        observed_while_live,
+        "the job must wait while the deadline is live"
+    );
     assert_eq!(f.request_state(request).await, "expired");
     let after: (i64, bool, i64) = sqlx::query_as(
         "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
@@ -7608,10 +7625,27 @@ async fn cloud_block_row_wait_after_deadline_expires_without_write() {
         job_id,
         payload,
     ));
-    waiting_behind(&f.pool, holder_pid, 1).await;
-    cross_deadline(&f.pool, deadline).await;
+    let observed_wait = cloud_job_waits_behind(&f.pool, holder_pid, || task.is_finished()).await;
+    let observed_while_live = if observed_wait {
+        let live: bool = sqlx::query_scalar("select clock_timestamp() < $1")
+            .bind(deadline)
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        if live {
+            cross_deadline(&f.pool, deadline).await;
+        }
+        live
+    } else {
+        false
+    };
     holder.commit().await.unwrap();
     let _ = task.await.unwrap();
+    assert!(observed_wait, "the job must wait for the cloud row");
+    assert!(
+        observed_while_live,
+        "the job must wait while the deadline is live"
+    );
     assert_eq!(f.request_state(request).await, "expired");
     let block = f.get("/api/v1/cloud/budget").await;
     assert_eq!(block["provider_block_code"], "quota");
@@ -7750,7 +7784,7 @@ async fn cloud_budget_change_restore_while_blocked_stays_setting_changed() {
         job_id,
         payload,
     ));
-    waiting_behind(&f.pool, holder_pid, 1).await;
+    let observed_wait = cloud_job_waits_behind(&f.pool, holder_pid, || task.is_finished()).await;
     sqlx::query("update cloud_budget set monthly_budget_kopecks=$1 where singleton")
         .bind(before.0 + 50_000)
         .execute(&mut *holder)
@@ -7763,6 +7797,7 @@ async fn cloud_budget_change_restore_while_blocked_stays_setting_changed() {
         .unwrap();
     holder.commit().await.unwrap();
     let _ = task.await.unwrap();
+    assert!(observed_wait, "the job must wait for the cloud row");
     assert_eq!(f.request_state(request).await, "setting_changed");
     let after: (i64, bool, i64) = sqlx::query_as(
         "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
@@ -8073,6 +8108,78 @@ async fn settings_change_replay_after_deadline_returns_saved_original() {
     assert_eq!(decided, 1);
 }
 
+/// Штатный помощник задания передаёт настроенную облачную службу: действительные
+/// бюджет и снятие блока доводятся до decision_applied без подмены конфигурации.
+#[tokio::test]
+async fn cloud_settings_job_preserves_configured_service() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new_cloud(pool).await;
+    let before: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let (budget_request, _, _) = f
+        .propose_now(
+            "cloud_budget",
+            json!({"monthly_budget_kopecks":80_000,"auto_mode":false}),
+        )
+        .await;
+    assert_eq!(f.decide(budget_request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, budget_request).await;
+    let _ = settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    )
+    .await;
+    assert_eq!(f.request_state(budget_request).await, "decision_applied");
+    let after_budget: (i64, bool, i64) = sqlx::query_as(
+        "select monthly_budget_kopecks,auto_mode,revision from cloud_budget where singleton",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(after_budget, (80_000, false, before.2 + 1));
+
+    sqlx::query(
+        "update cloud_budget
+            set provider_block_code='quota',provider_block_at='2026-12-07T00:00:00Z'
+          where singleton",
+    )
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let blocked = f.read_setting("cloud_block").await;
+    let (block_request, _) = f
+        .proposal(
+            "settings.propose",
+            json!({"setting":"cloud_block","reason":"квота снята",
+                   "base_revision":blocked["revision"],"after":null}),
+        )
+        .await;
+    assert_eq!(f.decide(block_request, "allow").await, 200);
+    let (job_id, payload) = pending_settings_job(&f.pool, block_request).await;
+    let _ = settings_job(
+        f.pool.clone(),
+        f.context.clone(),
+        f.owner,
+        f.conversation,
+        job_id,
+        payload,
+    )
+    .await;
+    assert_eq!(f.request_state(block_request).await, "decision_applied");
+    let view = f.get("/api/v1/cloud/budget").await;
+    assert_eq!(view["monthly_budget_kopecks"], 80_000);
+    assert_eq!(view["provider_block_code"], Value::Null);
+    assert_eq!(view["revision"], before.2 + 1);
+}
+
 #[tokio::test]
 async fn settings_change_cases() {
     let pool = canterlot_hub::testkit::db().await;
@@ -8178,6 +8285,26 @@ async fn any_waiting(pool: &PgPool, holder: i32) -> bool {
     .fetch_one(pool)
     .await
     .unwrap()
+}
+
+async fn cloud_job_waits_behind(
+    pool: &PgPool,
+    holder_pid: i32,
+    finished: impl Fn() -> bool,
+) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if finished() {
+                return false;
+            }
+            if any_waiting(pool, holder_pid).await {
+                return true;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("job must settle or wait behind the holder")
 }
 
 async fn observe_weekly(
