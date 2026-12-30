@@ -125,7 +125,6 @@ pub struct MaintenanceView {
 
 #[derive(Clone, Debug)]
 pub(crate) struct MaintenanceBlock {
-    pub installation_id: Uuid,
     pub round: i64,
     pub operation_id: Uuid,
     pub reason: String,
@@ -1042,7 +1041,6 @@ pub(crate) async fn active_block_in_tx(
         None => fence.reason.clone(),
     };
     Ok(Some(MaintenanceBlock {
-        installation_id: fence.installation_id,
         round: fence.round,
         operation_id: fence.operation_id,
         reason,
