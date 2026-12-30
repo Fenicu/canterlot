@@ -220,18 +220,33 @@ pub async fn waiting_timeout_sweep(
     if timeout.is_zero() {
         return Ok(0);
     }
-    let ids: Vec<(Uuid, Option<Uuid>, Option<Uuid>)> = sqlx::query_as(
-        "select id, carrier_id, conversation_id from jobs
-         where state='waiting_runner'
-           and coalesce(placement_waiting_since, created_at) + make_interval(secs => $1) < $2
-         order by created_at, id limit 200",
+    let timeout_duration = chrono::Duration::from_std(timeout)
+        .unwrap_or_else(|_| chrono::Duration::seconds(365 * 24 * 3600));
+    let rows: Vec<(Uuid, Option<Uuid>, Option<Uuid>, DateTime<Utc>)> = sqlx::query_as(
+        "select id, carrier_id, conversation_id,
+                coalesce(placement_waiting_since, created_at)
+           from jobs
+          where state='waiting_runner'
+          order by created_at, id",
     )
-    .bind(timeout.as_secs_f64())
-    .bind(now)
     .fetch_all(pool)
     .await?;
+    if rows.is_empty() {
+        return Ok(0);
+    }
+    let mut intervals_conn = pool.acquire().await?;
+    let intervals = crate::maintenance::pause_intervals_in_tx(&mut *intervals_conn, now).await?;
+    drop(intervals_conn);
     let mut done = 0;
-    for (id, carrier, conversation_id) in ids {
+    for (id, carrier, conversation_id, waiting_since) in rows {
+        let pause = carrier
+            .map(|carrier| {
+                crate::maintenance::overlap_for_machine(&intervals, carrier, waiting_since, now)
+            })
+            .unwrap_or_else(chrono::Duration::zero);
+        if waiting_since + timeout_duration + pause >= now {
+            continue;
+        }
         let ended = crate::db::in_tx(pool, move |conn| {
             Box::pin(async move {
                 // Замки машин несущей раньше строки: порядок расстановки.
@@ -244,9 +259,16 @@ pub async fn waiting_timeout_sweep(
                 let Some(job) = lock_row(conn, id).await? else {
                     return Ok::<_, sqlx::Error>(false);
                 };
-                if job.state() != State::WaitingRunner
-                    || job.placement_waiting_since.unwrap_or(job.created_at) + timeout >= now
-                {
+                if job.state() != State::WaitingRunner {
+                    return Ok(false);
+                }
+                let start = job.placement_waiting_since.unwrap_or(job.created_at);
+                let pause = if let Some(carrier) = carrier {
+                    crate::maintenance::pause_overlap_in_tx(conn, carrier, start, now).await?
+                } else {
+                    chrono::Duration::zero()
+                };
+                if start + timeout_duration + pause >= now {
                     return Ok(false);
                 }
                 finish_in_tx(

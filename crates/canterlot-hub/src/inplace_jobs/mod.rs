@@ -997,6 +997,17 @@ pub async fn dispatch_machine_in_tx(
     correlation_id: Uuid,
 ) -> Result<usize, sqlx::Error> {
     lock_machine(conn, machine_id).await?;
+    if let Some(block) = crate::maintenance::active_block_in_tx(&mut *conn, machine_id).await? {
+        tracing::info!(
+            kind = "job_dispatch_held",
+            machine_id = %machine_id,
+            round = block.round,
+            operation_id = %block.operation_id,
+            reason = %block.reason,
+            "job dispatch held by maintenance fence"
+        );
+        return Ok(0);
+    }
     let max = max_running_in_tx(conn, machine_id).await?;
     let queued_rows: Vec<(Uuid, Option<Uuid>)> = sqlx::query_as(
         "select id, conversation_id from jobs

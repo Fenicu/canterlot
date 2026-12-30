@@ -70,6 +70,7 @@ pub mod machine_info;
 pub mod machine_updates;
 pub mod machine_watch;
 pub mod machines;
+pub mod maintenance;
 pub mod media;
 pub mod memory;
 pub mod message_snippets;

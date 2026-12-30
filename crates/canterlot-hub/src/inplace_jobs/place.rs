@@ -688,6 +688,25 @@ pub async fn bind_explicit_in_tx(
     target: Uuid,
     correlation_id: Uuid,
 ) -> Result<bool, sqlx::Error> {
+    if let Some(block) = crate::maintenance::active_block_in_tx(&mut *conn, target).await? {
+        tracing::info!(
+            kind = "job_bind_held",
+            carrier_id = %carrier,
+            target_id = %target,
+            round = block.round,
+            operation_id = %block.operation_id,
+            reason = %block.reason,
+            "job binding held by maintenance fence"
+        );
+        sqlx::query(
+            "update jobs set requested_machine_id=$2, updated_at=clock_timestamp() where id=$1",
+        )
+        .bind(job.id)
+        .bind(target)
+        .execute(&mut *conn)
+        .await?;
+        return Ok(false);
+    }
     if occupied_in_tx(conn, target).await? >= max_running_in_tx(conn, target).await? {
         sqlx::query(
             "update jobs set requested_machine_id=$2, updated_at=clock_timestamp() where id=$1",
@@ -769,6 +788,17 @@ pub async fn place_waiting_in_tx(
         return Ok(0);
     }
     let mut all = lock_candidates(conn, carrier).await?;
+    if let Some(block) = crate::maintenance::active_block_in_tx(&mut *conn, carrier).await? {
+        tracing::info!(
+            kind = "job_place_held",
+            carrier_id = %carrier,
+            round = block.round,
+            operation_id = %block.operation_id,
+            reason = %block.reason,
+            "job placement held by maintenance fence"
+        );
+        return Ok(0);
+    }
     let quote = crate::cloud::budget::fresh_quote(conn, carrier).await?;
     // Профиль облака: из свежего снимка, а без него из идущего окна, где он записан.
     let spec = match &quote {
@@ -803,6 +833,18 @@ pub async fn place_waiting_in_tx(
             None => Hold::No,
         };
         if let Verdict::Place(index) = decide(conn, &env, &job, job_hold).await? {
+            let target = all[index].id;
+            if let Some(block) = crate::maintenance::active_block_in_tx(&mut *conn, target).await? {
+                tracing::info!(
+                    kind = "job_place_target_held",
+                    carrier_id = %carrier,
+                    target_id = %target,
+                    round = block.round,
+                    reason = %block.reason,
+                    "job placement target held by maintenance fence"
+                );
+                continue;
+            }
             bind_in_tx(conn, &job, carrier, &all[index], correlation_id).await?;
             placed += 1;
         }
