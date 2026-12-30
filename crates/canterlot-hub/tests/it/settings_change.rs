@@ -376,7 +376,7 @@ impl Fx {
             owner_id: self.owner,
             conversation_id: self.conversation,
             execution_id: self.execution,
-            machine_id: Uuid::now_v7(),
+            machine_id: self.machine,
             call_id: Uuid::now_v7(),
         };
         session_tools::call(&self.context, &caller, tool, args).await
@@ -3001,15 +3001,27 @@ async fn request_count(pool: &PgPool) -> i64 {
 }
 
 /// Полное чтение даёт доказательство, привязанное к владельцу, разговору, исполнению,
-/// роли и ревизии; маленький старый вызов без доказательства остаётся разрешён.
-async fn evidence_complete_read_principal_role_and_old_client(pool: PgPool) {
+/// машине, роли и ревизии; маленький старый вызов без доказательства остаётся разрешён.
+#[tokio::test]
+async fn evidence_complete_read_principal_role_and_old_client() {
+    let pool = canterlot_hub::testkit::db().await;
     let f = Fx::new(pool).await;
     let read = f.read_setting("hibernate").await;
     assert_eq!(read["value_complete"], true);
     let proof = proof_of(&read);
     let revision = read["revision"].as_i64().unwrap();
 
-    // Чужой разговор и чужое исполнение не принимают доказательство.
+    let args = |proof: &str, base: i64| {
+        json!({
+            "setting":"hibernate",
+            "after":{"idle_minutes":30},
+            "reason":"проверка доказательства",
+            "base_revision":base,
+            "read_proof":proof,
+        })
+    };
+
+    // Чужой разговор не принимает доказательство.
     let other_conversation = testkit::seed_conversation(&f.pool, f.owner, f.machine).await;
     let other_execution = Uuid::now_v7();
     sqlx::query(
@@ -3020,15 +3032,6 @@ async fn evidence_complete_read_principal_role_and_old_client(pool: PgPool) {
     .execute(&f.pool)
     .await
     .unwrap();
-    let args = |proof: &str, base: i64| {
-        json!({
-            "setting":"hibernate",
-            "after":{"idle_minutes":30},
-            "reason":"проверка доказательства",
-            "base_revision":base,
-            "read_proof":proof,
-        })
-    };
     let cross = f
         .call_as(
             other_conversation,
@@ -3040,25 +3043,24 @@ async fn evidence_complete_read_principal_role_and_old_client(pool: PgPool) {
         .unwrap_err();
     assert_refresh(&cross);
 
-    let new_execution = Uuid::now_v7();
-    sqlx::query(
-        "insert into executions(id,conversation_id,generation,state) values($1,$2,2,'running')",
+    // Чужая машина при том же разговоре и исполнении — отдельный явный отказ.
+    let wrong_machine = f.add_machine(false).await;
+    let wrong_machine_caller = Caller {
+        owner_id: f.owner,
+        conversation_id: f.conversation,
+        execution_id: f.execution,
+        machine_id: wrong_machine,
+        call_id: Uuid::now_v7(),
+    };
+    let wrong_machine_error = session_tools::call(
+        &f.context,
+        &wrong_machine_caller,
+        "settings.propose",
+        args(&proof, revision),
     )
-    .bind(new_execution)
-    .bind(f.conversation)
-    .execute(&f.pool)
     .await
-    .unwrap();
-    let changed_execution = f
-        .call_as(
-            f.conversation,
-            new_execution,
-            "settings.propose",
-            args(&proof, revision),
-        )
-        .await
-        .unwrap_err();
-    assert_refresh(&changed_execution);
+    .unwrap_err();
+    assert_refresh(&wrong_machine_error);
 
     // Смена роли и рабочего каталога ломает привязку.
     sqlx::query("update conversations set permission_mode='read_only' where id=$1")
@@ -3165,11 +3167,120 @@ async fn evidence_complete_read_principal_role_and_old_client(pool: PgPool) {
         f.get("/api/v1/hibernate-settings").await["idle_minutes"],
         60
     );
+
+    // Замена исполнения в том же разговоре: старое остановлено, новое единственное живое.
+    let before_replacement = f.read_setting("hibernate").await;
+    let old_execution_proof = proof_of(&before_replacement);
+    let old_execution_revision = before_replacement["revision"].as_i64().unwrap();
+    let requests_before = request_count(&f.pool).await;
+    let stopped =
+        sqlx::query("update executions set state='stopped' where id=$1 and state='running'")
+            .bind(f.execution)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(
+        stopped.rows_affected(),
+        1,
+        "exactly one old execution stopped"
+    );
+    let replacement_execution = Uuid::now_v7();
+    sqlx::query(
+        "insert into executions(id,conversation_id,generation,state) values($1,$2,2,'running')",
+    )
+    .bind(replacement_execution)
+    .bind(f.conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let stopped_count: i64 = sqlx::query_scalar(
+        "select count(*) from executions where conversation_id=$1 and state='stopped'",
+    )
+    .bind(f.conversation)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(stopped_count, 1, "only the old execution is stopped");
+    let live: Vec<(Uuid, i64)> = sqlx::query_as(
+        "select id,generation from executions
+          where conversation_id=$1 and state not in ('stopped','failed')
+          order by generation",
+    )
+    .bind(f.conversation)
+    .fetch_all(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        live,
+        vec![(replacement_execution, 2)],
+        "only replacement is live"
+    );
+    let old_state: String = sqlx::query_scalar("select state from executions where id=$1")
+        .bind(f.execution)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(old_state, "stopped");
+
+    // Разный допустимый вызов через новое исполнение со старым доказательством отклоняется.
+    let old_proof_rejected = f
+        .call_as(
+            f.conversation,
+            replacement_execution,
+            "settings.propose",
+            args(&old_execution_proof, old_execution_revision),
+        )
+        .await
+        .unwrap_err();
+    assert_refresh(&old_proof_rejected);
+    assert_eq!(
+        request_count(&f.pool).await,
+        requests_before,
+        "no new settings request"
+    );
+
+    // Новое чтение в новом исполнении даёт свежее доказательство для безопасного предложения.
+    let after_replacement = f
+        .call_as(
+            f.conversation,
+            replacement_execution,
+            "settings.read",
+            json!({"setting":"hibernate"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(after_replacement["value_complete"], true);
+    let fresh_after_proof = proof_of(&after_replacement);
+    let fresh_after_revision = after_replacement["revision"].as_i64().unwrap();
+    let proposal = f
+        .call_as(
+            f.conversation,
+            replacement_execution,
+            "settings.propose",
+            json!({
+                "setting":"hibernate",
+                "after":{"idle_minutes":30},
+                "reason":"новое исполнение",
+                "base_revision":fresh_after_revision,
+                "read_proof":fresh_after_proof,
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(proposal["status"], "pending_approval");
+    let replacement_request: Uuid = serde_json::from_value(proposal["request_id"].clone()).unwrap();
+    f.allow(replacement_request).await;
+    assert_eq!(
+        f.get("/api/v1/hibernate-settings").await["idle_minutes"],
+        30
+    );
 }
 
 /// Частичное чтение длинного текста не даёт доказательства; потерянный курсор и
 /// частичная метка переживают потерю памяти процесса, а полное чтение заново разрешает правку.
-async fn evidence_partial_text_restart_and_fresh_refresh(pool: PgPool) {
+#[tokio::test]
+async fn evidence_partial_text_restart_and_fresh_refresh() {
+    let pool = canterlot_hub::testkit::db().await;
     let f = Fx::new(pool).await;
     let id = Uuid::now_v7();
     let body = format!("{}конец", "я".repeat(2_500));
@@ -3235,7 +3346,6 @@ async fn evidence_partial_text_restart_and_fresh_refresh(pool: PgPool) {
 
     // Новое чтение с начала до последней страницы собирает все части и даёт доказательство.
     let mut pieces = Vec::new();
-    let mut proof = None;
     let mut next = f
         .call(
             "settings.read",
@@ -3243,13 +3353,12 @@ async fn evidence_partial_text_restart_and_fresh_refresh(pool: PgPool) {
         )
         .await
         .unwrap();
-    loop {
+    let proof = loop {
         let read = &next["text_read"];
         pieces.push(read["content"].as_str().unwrap().to_owned());
         if read["complete"] == true {
             assert_eq!(next["value_complete"], true);
-            proof = Some(proof_of(&next));
-            break;
+            break proof_of(&next);
         }
         assert_eq!(next["read_proof"], Value::Null);
         let cursor = next["next_cursor"].as_str().unwrap().to_owned();
@@ -3260,10 +3369,9 @@ async fn evidence_partial_text_restart_and_fresh_refresh(pool: PgPool) {
             )
             .await
             .unwrap();
-    }
+    };
     let collected = pieces.concat();
     assert_eq!(collected, body);
-    let proof = proof.unwrap();
     canterlot_hub::session_tools::owner_settings::testkit_clear_settings_continuations();
     let new_body = format!("{collected}!");
     let (request, _) = f
@@ -3287,7 +3395,9 @@ async fn evidence_partial_text_restart_and_fresh_refresh(pool: PgPool) {
 
 /// Огромная политика маршрутизации не читается целиком агентом и не проходит без
 /// доказательства; прямой путь владельца по-прежнему сохраняет её, а малое чтение даёт доказательство.
-async fn evidence_huge_routing_and_complete_refresh(pool: PgPool) {
+#[tokio::test]
+async fn evidence_huge_routing_and_complete_refresh() {
+    let pool = canterlot_hub::testkit::db().await;
     let f = Fx::new(pool).await;
     let mut task_types = serde_json::Map::new();
     for n in 0..32 {
@@ -3366,7 +3476,9 @@ async fn evidence_huge_routing_and_complete_refresh(pool: PgPool) {
 
 /// Скрытая правка расписания (предпроверка) не двигает видимую ревизию, но гасит старое
 /// доказательство; свежее чтение снова разрешает правку и не показывает маркер.
-async fn evidence_schedule_hidden_and_visible_edits(pool: PgPool) {
+#[tokio::test]
+async fn evidence_schedule_hidden_and_visible_edits() {
+    let pool = canterlot_hub::testkit::db().await;
     let f = Fx::new(pool).await;
     let (create, _) = f
         .proposal(
@@ -3507,7 +3619,9 @@ async fn evidence_schedule_hidden_and_visible_edits(pool: PgPool) {
 
 /// Скрытые записи словаря и OpenCode не показываются и не затираются; изменение скрытой
 /// части после открытия карточки отказывает в применении без потери данных и без маркера.
-async fn evidence_hidden_markers_and_apply_preserves_state(pool: PgPool) {
+#[tokio::test]
+async fn evidence_hidden_markers_and_apply_preserves_state() {
+    let pool = canterlot_hub::testkit::db().await;
     use canterlot_hub::opencode_catalog::{self, OpenCodeSetting};
 
     let f = Fx::new(pool).await;
@@ -3780,7 +3894,9 @@ async fn evidence_hidden_markers_and_apply_preserves_state(pool: PgPool) {
 }
 
 /// Недоступная цель, чужой каталог и смена роли закрывают карточку и старое доказательство.
-async fn evidence_inaccessible_target_and_role_change(pool: PgPool) {
+#[tokio::test]
+async fn evidence_inaccessible_target_and_role_change() {
+    let pool = canterlot_hub::testkit::db().await;
     let f = Fx::new(pool).await;
     let snippet = Uuid::now_v7();
     sqlx::query(
@@ -3895,7 +4011,9 @@ async fn evidence_inaccessible_target_and_role_change(pool: PgPool) {
 
 /// Старый воркер с неизвестными счётчиками не превращает их в ноль; первая из страниц
 /// OpenCode не даёт доказательства, а полный проход страниц даёт.
-async fn evidence_opencode_pages_and_old_worker_unknown_counts(pool: PgPool) {
+#[tokio::test]
+async fn evidence_opencode_pages_and_old_worker_unknown_counts() {
+    let pool = canterlot_hub::testkit::db().await;
     let f = Fx::new(pool).await;
     let machine = f.add_machine(false).await;
     let _worker = opencode::answering_with_agent_catalog(&f.context.registry, machine);
@@ -3926,12 +4044,11 @@ async fn evidence_opencode_pages_and_old_worker_unknown_counts(pool: PgPool) {
     assert_eq!(request_count(&f.pool).await, 0);
 
     let mut next = first;
-    let mut proof = None;
-    loop {
+    let proof = loop {
         if next["value_complete"] == true {
-            proof = Some(proof_of(&next));
-            break;
+            break proof_of(&next);
         }
+        assert_eq!(next["read_proof"], Value::Null);
         let cursor = next["next_cursor"].as_str().unwrap().to_owned();
         next = f
             .call(
@@ -3940,13 +4057,13 @@ async fn evidence_opencode_pages_and_old_worker_unknown_counts(pool: PgPool) {
             )
             .await
             .unwrap();
-    }
+    };
     let (request, _) = f
         .proposal(
             "settings.propose_opencode",
             json!({
                 "machine_id":machine,"setting":after,"reason":"страницы",
-                "base_revision":next["revision"],"read_proof":proof.unwrap(),
+                "base_revision":next["revision"],"read_proof":proof,
             }),
         )
         .await;
@@ -3983,21 +4100,6 @@ async fn evidence_opencode_pages_and_old_worker_unknown_counts(pool: PgPool) {
     assert!(old_payload["models_after"].is_null());
     f.allow(old_request).await;
     assert_eq!(f.request_state(old_request).await, "decision_applied");
-}
-
-#[tokio::test]
-async fn settings_proposal_evidence_cases() {
-    let pool = canterlot_hub::testkit::db().await;
-    Snapshot::take(&pool).await;
-    run_cases!(pool.clone(), before = restore;
-        evidence_complete_read_principal_role_and_old_client,
-        evidence_partial_text_restart_and_fresh_refresh,
-        evidence_huge_routing_and_complete_refresh,
-        evidence_schedule_hidden_and_visible_edits,
-        evidence_hidden_markers_and_apply_preserves_state,
-        evidence_inaccessible_target_and_role_change,
-        evidence_opencode_pages_and_old_worker_unknown_counts,
-    );
 }
 
 #[tokio::test]
