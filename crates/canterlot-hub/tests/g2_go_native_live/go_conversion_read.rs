@@ -814,6 +814,40 @@ async fn go_conversion_read_conversion_matches_direct_preview_blockers_and_summa
     assert_eq!(side_effects(&f).await, conflict_before);
 }
 
+type RecoverySnapshotRow = (
+    i64,
+    Option<String>,
+    Option<i64>,
+    Option<Uuid>,
+    Option<Uuid>,
+    i64,
+    chrono::DateTime<Utc>,
+    chrono::DateTime<Utc>,
+);
+
+type RecoveryTrialIdentityRow = (
+    Uuid,
+    Uuid,
+    Uuid,
+    Uuid,
+    Uuid,
+    Option<String>,
+    Option<i64>,
+    Option<Uuid>,
+    Option<Uuid>,
+);
+
+type RecoveryPollStateRow = (
+    i64,
+    Option<i64>,
+    Option<i64>,
+    Option<String>,
+    Option<i64>,
+    i64,
+    Option<i64>,
+    Option<String>,
+);
+
 #[tokio::test]
 async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits() {
     let pool = testkit::db().await;
@@ -908,16 +942,7 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
         assert_eq!(normalized.rows_affected(), 1);
     }
 
-    let snapshots: Vec<(
-        i64,
-        Option<String>,
-        Option<i64>,
-        Option<Uuid>,
-        Option<Uuid>,
-        i64,
-        chrono::DateTime<Utc>,
-        chrono::DateTime<Utc>,
-    )> = sqlx::query_as(
+    let snapshots: Vec<RecoverySnapshotRow> = sqlx::query_as(
         "select attempt, poll_kind, source_revision, activation_epoch, confirmation_id,
                 completion_boundary, hub_started_at, hub_received_at
            from go_usage_snapshots
@@ -953,17 +978,7 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
     assert_eq!(trial.6, third.hub_started_at);
     assert_eq!(trial.7, third.hub_received_at);
 
-    let trial_identity: (
-        Uuid,
-        Uuid,
-        Uuid,
-        Uuid,
-        Uuid,
-        Option<String>,
-        Option<i64>,
-        Option<Uuid>,
-        Option<Uuid>,
-    ) = sqlx::query_as(
+    let trial_identity: RecoveryTrialIdentityRow = sqlx::query_as(
         "select source_machine_id, profile_id, binding_revision, connection_id,
                 restore_generation, poll_kind, source_revision, activation_epoch,
                 confirmation_id
@@ -985,16 +1000,7 @@ async fn go_conversion_read_recovery_matches_direct_preview_and_explains_limits(
     assert_eq!(trial_identity.7, None);
     assert_eq!(trial_identity.8, None);
 
-    let poll_state: (
-        i64,
-        Option<i64>,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-        i64,
-        Option<i64>,
-        Option<String>,
-    ) = sqlx::query_as(
+    let poll_state: RecoveryPollStateRow = sqlx::query_as(
         "select latest_attempt, last_success_attempt, attempt_provenance_attempt,
                 attempt_poll_kind, attempt_source_revision, completion_seq,
                 last_failure_attempt, hard_failure_code
