@@ -2,14 +2,17 @@
 //! удерживаемого раунда, подготовка PBS, квитанция проверки снимка и одноразовый
 //! переход к передаче. Запись лежит вне заменяемой базы и переживает её дамп.
 //!
-//! Замок записи — файловый `flock` в каталоге хаба; он не удерживает транзакцию
-//! или блокировку PostgreSQL во время файловых операций и опроса воркеров.
+//! Файловый замок сериализует конкурентные дескрипторы и процессы и не держит
+//! транзакцию или блокировку PostgreSQL во время файловых операций и опросов
+//! воркеров. Блокирующая запись сама удерживает тот же замок до синхронизации
+//! файла и каталога, поэтому отмена вызывающей задачи не открывает гонку.
 
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read as _, Write as _},
-    os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
+    os::unix::fs::{MetadataExt as _, OpenOptionsExt as _},
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 use canterlot_proto::job_quiet;
@@ -43,7 +46,7 @@ const PHASE_PENDING: &str = "pbs_pending";
 const PHASE_VERIFIED: &str = "pbs_verified";
 const PHASE_INTENT: &str = "handoff_intent";
 
-/// Проверенная цель обновления: версия и точная идентичность сборки.
+/// Проверенная цель обновления: версия и полная идентичность сборки (40 hex).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct DeploymentTarget {
@@ -184,7 +187,8 @@ impl From<sqlx::Error> for ExternalError {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredRecord {
     format: u32,
     installation_id: Uuid,
@@ -192,92 +196,14 @@ struct StoredRecord {
     last_aborted: Option<OperationBinding>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct StoredCurrent {
     phase: String,
     binding: OperationBinding,
     attempt_id: Option<Uuid>,
     attempt_issued_unix: Option<i64>,
     receipt: Option<PbsSnapshotReceipt>,
-}
-
-mod wire {
-    use serde::{Deserialize, Serialize};
-
-    use super::{OperationBinding, PbsSnapshotReceipt, StoredCurrent, StoredRecord};
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct WireRecord {
-        format: u32,
-        installation_id: uuid::Uuid,
-        current: Option<WireCurrent>,
-        last_aborted: Option<OperationBinding>,
-    }
-
-    #[derive(Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct WireCurrent {
-        phase: String,
-        binding: OperationBinding,
-        attempt_id: Option<uuid::Uuid>,
-        attempt_issued_unix: Option<i64>,
-        receipt: Option<PbsSnapshotReceipt>,
-    }
-
-    impl From<&StoredRecord> for WireRecord {
-        fn from(record: &StoredRecord) -> Self {
-            Self {
-                format: record.format,
-                installation_id: record.installation_id,
-                current: record.current.as_ref().map(WireCurrent::from),
-                last_aborted: record.last_aborted.clone(),
-            }
-        }
-    }
-
-    impl From<&StoredCurrent> for WireCurrent {
-        fn from(current: &StoredCurrent) -> Self {
-            Self {
-                phase: current.phase.clone(),
-                binding: current.binding.clone(),
-                attempt_id: current.attempt_id,
-                attempt_issued_unix: current.attempt_issued_unix,
-                receipt: current.receipt.clone(),
-            }
-        }
-    }
-
-    impl From<WireRecord> for StoredRecord {
-        fn from(record: WireRecord) -> Self {
-            Self {
-                format: record.format,
-                installation_id: record.installation_id,
-                current: record.current.map(StoredCurrent::from),
-                last_aborted: record.last_aborted,
-            }
-        }
-    }
-
-    impl From<WireCurrent> for StoredCurrent {
-        fn from(current: WireCurrent) -> Self {
-            Self {
-                phase: current.phase,
-                binding: current.binding,
-                attempt_id: current.attempt_id,
-                attempt_issued_unix: current.attempt_issued_unix,
-                receipt: current.receipt,
-            }
-        }
-    }
-
-    pub(super) fn encode(record: &StoredRecord) -> Result<Vec<u8>, serde_json::Error> {
-        serde_json::to_vec(&WireRecord::from(record))
-    }
-
-    pub(super) fn decode(bytes: &[u8]) -> Result<StoredRecord, serde_json::Error> {
-        serde_json::from_slice::<WireRecord>(bytes).map(StoredRecord::from)
-    }
 }
 
 #[cfg(feature = "testkit")]
@@ -305,9 +231,9 @@ impl WriterPause {
 pub struct ExternalStore {
     dir: PathBuf,
     #[cfg(feature = "testkit")]
-    fail_next_write: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    fail_next_write: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(feature = "testkit")]
-    write_pause: std::sync::Arc<std::sync::Mutex<Option<TestPause>>>,
+    write_pause: Arc<std::sync::Mutex<Option<TestPause>>>,
 }
 
 struct StoreLock {
@@ -320,25 +246,27 @@ impl Drop for StoreLock {
     }
 }
 
+struct PreparedTransition {
+    record: StoredRecord,
+    binding: OperationBinding,
+    attempt_id: Option<Uuid>,
+    attempt_issued_unix: Option<i64>,
+    receipt: Option<PbsSnapshotReceipt>,
+}
+
 impl ExternalStore {
     pub async fn open(dir: &Path) -> Result<Self, ExternalError> {
         let path = dir.to_path_buf();
         let work = path.clone();
-        task::spawn_blocking(move || {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(&work)?;
-            validate_store_dir(&work)
-        })
-        .await
-        .map_err(|_| ExternalError::TaskFailed)??;
+        task::spawn_blocking(move || validate_store_dir(&work))
+            .await
+            .map_err(|_| ExternalError::TaskFailed)??;
         Ok(Self {
             dir: path,
             #[cfg(feature = "testkit")]
-            fail_next_write: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            fail_next_write: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(feature = "testkit")]
-            write_pause: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            write_pause: Arc::new(std::sync::Mutex::new(None)),
         })
     }
 
@@ -367,7 +295,7 @@ impl ExternalStore {
         (reached_rx, release_tx)
     }
 
-    async fn lock(&self) -> Result<StoreLock, ExternalError> {
+    async fn lock(&self) -> Result<Arc<StoreLock>, ExternalError> {
         let dir = self.dir.clone();
         task::spawn_blocking(move || lock_store(&dir))
             .await
@@ -382,24 +310,31 @@ impl ExternalStore {
         let Some(bytes) = bytes else {
             return Ok(None);
         };
-        let record = wire::decode(&bytes).map_err(|_| ExternalError::Corrupt("malformed_json"))?;
+        let record: StoredRecord =
+            serde_json::from_slice(&bytes).map_err(|_| ExternalError::Corrupt("malformed_json"))?;
         validate_record(&record).map_err(ExternalError::Corrupt)?;
         Ok(Some(record))
     }
 
-    async fn write_record(&self, record: &StoredRecord) -> Result<(), ExternalError> {
+    async fn write_record(
+        &self,
+        record: &StoredRecord,
+        lock: &Arc<StoreLock>,
+    ) -> Result<(), ExternalError> {
+        validate_record(record).map_err(ExternalError::Corrupt)?;
+        let bytes = serde_json::to_vec(record).map_err(|_| ExternalError::Corrupt("encode"))?;
+        if bytes.len() as u64 > MAX_RECORD_BYTES {
+            return Err(ExternalError::Corrupt("record_too_large"));
+        }
         #[cfg(feature = "testkit")]
         if self
             .fail_next_write
             .swap(false, std::sync::atomic::Ordering::SeqCst)
         {
-            return Err(ExternalError::Io(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(ExternalError::Io(io::Error::other(
                 "injected external record write failure",
             )));
         }
-        let bytes = wire::encode(record).map_err(|_| ExternalError::Corrupt("encode"))?;
-        let dir = self.dir.clone();
         let pause = WriterPause {
             #[cfg(feature = "testkit")]
             point: self
@@ -408,14 +343,21 @@ impl ExternalStore {
                 .unwrap_or_else(|error| error.into_inner())
                 .take(),
         };
-        task::spawn_blocking(move || write_record_bytes(&dir, &bytes, pause))
-            .await
-            .map_err(|_| ExternalError::TaskFailed)?
+        let dir = self.dir.clone();
+        let writer_lock = Arc::clone(lock);
+        task::spawn_blocking(move || {
+            let _writer_lock = writer_lock;
+            write_record_bytes(&dir, &bytes, pause)
+        })
+        .await
+        .map_err(|_| ExternalError::TaskFailed)?
     }
 
     pub async fn inspect(&self) -> Result<Option<ExternalOperationView>, ExternalError> {
-        let _lock = self.lock().await?;
-        Ok(self.read_record().await?.map(view_from_record))
+        let lock = self.lock().await?;
+        let record = self.read_record().await?;
+        drop(lock);
+        Ok(record.map(view_from_record))
     }
 
     pub async fn bind_operation(
@@ -426,8 +368,6 @@ impl ExternalStore {
     ) -> Result<OperationBinding, ExternalError> {
         maintenance::validate_owner(owner)?;
         validate_target(target).map_err(ExternalError::InvalidInput)?;
-        let _lock = self.lock().await?;
-        let existing = self.read_record().await?;
         let view = load_db_view(pool).await?;
         let Some(view) = view else {
             return Err(ExternalError::BindingMismatch);
@@ -436,6 +376,8 @@ impl ExternalStore {
             return Err(ExternalError::NotOwner);
         }
         let binding = binding_from_view(owner, target, &view)?;
+        let lock = self.lock().await?;
+        let existing = self.read_record().await?;
         let Some(record) = existing else {
             let next = StoredRecord {
                 format: RECORD_FORMAT,
@@ -449,7 +391,7 @@ impl ExternalStore {
                 }),
                 last_aborted: None,
             };
-            self.write_record(&next).await?;
+            self.write_record(&next, &lock).await?;
             return Ok(binding);
         };
         if record.installation_id != owner.installation_id {
@@ -480,7 +422,7 @@ impl ExternalStore {
             }),
             last_aborted: Some(last.clone()),
         };
-        self.write_record(&next).await?;
+        self.write_record(&next, &lock).await?;
         Ok(binding)
     }
 
@@ -489,11 +431,12 @@ impl ExternalStore {
         pool: &PgPool,
         registry: &Registry,
         owner: &MaintenanceOwner,
-        _expected_target: &DeploymentTarget,
+        expected_target: &DeploymentTarget,
         proof: &VerifiedQuiet,
     ) -> Result<SnapshotAttempt, ExternalError> {
         maintenance::validate_owner(owner)?;
-        let _lock = self.lock().await?;
+        validate_target(expected_target).map_err(ExternalError::InvalidInput)?;
+        let lock = self.lock().await?;
         let record = self
             .read_record()
             .await?
@@ -502,8 +445,11 @@ impl ExternalStore {
             .current
             .as_ref()
             .ok_or(ExternalError::Contradiction("no_active_operation"))?;
-        let binding = &current.binding;
-        require_owner(binding, owner)?;
+        let binding = current.binding.clone();
+        require_owner(&binding, owner)?;
+        if binding.target != *expected_target {
+            return Err(ExternalError::Contradiction("expected_target_mismatch"));
+        }
         match current_phase(current).map_err(ExternalError::Corrupt)? {
             ExternalPhase::HandoffIntent => return Err(ExternalError::HandoffIntentRecorded),
             ExternalPhase::PbsPending => {
@@ -518,9 +464,39 @@ impl ExternalStore {
             }
             ExternalPhase::Bound => {}
         }
-        check_binding_against_db(pool, binding).await?;
+        drop(lock);
+
+        check_binding_against_db(pool, &binding).await?;
         verify_live_proof(pool, registry, owner, proof).await?;
-        check_binding_against_db(pool, binding).await?;
+        check_binding_against_db(pool, &binding).await?;
+
+        let lock = self.lock().await?;
+        let record = self
+            .read_record()
+            .await?
+            .ok_or(ExternalError::MissingRecord)?;
+        let current = record
+            .current
+            .as_ref()
+            .ok_or(ExternalError::Contradiction("no_active_operation"))?;
+        require_owner(&current.binding, owner)?;
+        match current_phase(current).map_err(ExternalError::Corrupt)? {
+            ExternalPhase::HandoffIntent => return Err(ExternalError::HandoffIntentRecorded),
+            ExternalPhase::PbsPending => {
+                return Err(ExternalError::PendingAttempt(
+                    current
+                        .attempt_id
+                        .ok_or(ExternalError::Corrupt("attempt_id"))?,
+                ));
+            }
+            ExternalPhase::PbsVerified => {
+                return Err(ExternalError::Contradiction("pbs_already_verified"));
+            }
+            ExternalPhase::Bound => {}
+        }
+        if current.binding != binding {
+            return Err(ExternalError::Contradiction("expected_target_mismatch"));
+        }
         let attempt_id = Uuid::now_v7();
         let issued_unix = Utc::now().timestamp();
         if issued_unix <= 0 {
@@ -538,10 +514,14 @@ impl ExternalStore {
             }),
             last_aborted: record.last_aborted,
         };
-        self.write_record(&next).await?;
+        self.write_record(&next, &lock).await?;
+        drop(lock);
+
+        check_binding_against_db(pool, &binding).await?;
+        verify_live_proof(pool, registry, owner, proof).await?;
         Ok(SnapshotAttempt {
             attempt_id,
-            binding: binding.clone(),
+            binding,
             issued_unix,
         })
     }
@@ -551,97 +531,77 @@ impl ExternalStore {
         pool: &PgPool,
         registry: &Registry,
         owner: &MaintenanceOwner,
-        _expected_attempt: &SnapshotAttempt,
+        expected_attempt: &SnapshotAttempt,
         receipt: &PbsSnapshotReceipt,
         proof: &VerifiedQuiet,
     ) -> Result<PinnedSnapshot, ExternalError> {
         maintenance::validate_owner(owner)?;
-        let _lock = self.lock().await?;
-        let record = self
-            .read_record()
-            .await?
-            .ok_or(ExternalError::MissingRecord)?;
-        let current = record
-            .current
-            .as_ref()
-            .ok_or(ExternalError::Contradiction("no_active_operation"))?;
-        let binding = &current.binding;
-        require_owner(binding, owner)?;
-        match current_phase(current).map_err(ExternalError::Corrupt)? {
-            ExternalPhase::HandoffIntent => return Err(ExternalError::HandoffIntentRecorded),
-            ExternalPhase::Bound => {
-                return Err(ExternalError::Contradiction("attempt_required"));
-            }
-            ExternalPhase::PbsPending => {
-                let attempt_id = current
-                    .attempt_id
-                    .ok_or(ExternalError::Corrupt("attempt_id"))?;
-                let issued = current
-                    .attempt_issued_unix
-                    .ok_or(ExternalError::Corrupt("attempt_issued"))?;
-                check_receipt_for_attempt(receipt, binding, attempt_id, issued)
-                    .map_err(ExternalError::ReceiptRejected)?;
-                check_binding_against_db(pool, binding).await?;
-                verify_live_proof(pool, registry, owner, proof).await?;
-                check_binding_against_db(pool, binding).await?;
-                let next = StoredRecord {
-                    format: record.format,
-                    installation_id: record.installation_id,
-                    current: Some(StoredCurrent {
-                        phase: PHASE_VERIFIED.into(),
-                        binding: binding.clone(),
-                        attempt_id: Some(attempt_id),
-                        attempt_issued_unix: Some(issued),
-                        receipt: Some(receipt.clone()),
-                    }),
-                    last_aborted: record.last_aborted,
-                };
-                self.write_record(&next).await?;
-                Ok(PinnedSnapshot {
-                    binding: binding.clone(),
-                    attempt_id,
-                    issued_unix: issued,
-                    receipt: receipt.clone(),
-                })
-            }
-            ExternalPhase::PbsVerified => {
-                let attempt_id = current
-                    .attempt_id
-                    .ok_or(ExternalError::Corrupt("attempt_id"))?;
-                let issued = current
-                    .attempt_issued_unix
-                    .ok_or(ExternalError::Corrupt("attempt_issued"))?;
-                let stored = current
-                    .receipt
-                    .as_ref()
-                    .ok_or(ExternalError::Corrupt("receipt"))?;
-                if stored != receipt {
-                    check_receipt_for_attempt(receipt, binding, attempt_id, issued)
-                        .map_err(ExternalError::ReceiptRejected)?;
-                    return Err(ExternalError::ReceiptRejected("receipt_conflict"));
-                }
-                check_binding_against_db(pool, binding).await?;
-                verify_live_proof(pool, registry, owner, proof).await?;
-                check_binding_against_db(pool, binding).await?;
-                Ok(PinnedSnapshot {
-                    binding: binding.clone(),
-                    attempt_id,
-                    issued_unix: issued,
-                    receipt: stored.clone(),
-                })
-            }
+        validate_binding(&expected_attempt.binding).map_err(ExternalError::InvalidInput)?;
+        if expected_attempt.attempt_id.is_nil() || expected_attempt.issued_unix <= 0 {
+            return Err(ExternalError::InvalidInput("attempt"));
         }
-    }
+        let transition = self
+            .read_receipt_transition(owner, expected_attempt, receipt)
+            .await?;
+        let PreparedTransition {
+            record,
+            binding,
+            attempt_id,
+            attempt_issued_unix,
+            receipt: stored_receipt,
+        } = transition;
+        let attempt_id = attempt_id.ok_or(ExternalError::Corrupt("attempt_id"))?;
+        let issued_unix = attempt_issued_unix.ok_or(ExternalError::Corrupt("attempt_issued"))?;
+        let already_verified = current_phase(
+            record
+                .current
+                .as_ref()
+                .ok_or(ExternalError::Contradiction("no_active_operation"))?,
+        )
+        .map_err(ExternalError::Corrupt)?
+            == ExternalPhase::PbsVerified;
 
-    pub async fn consume_handoff(
-        &self,
-        pool: &PgPool,
-        registry: &Registry,
-        owner: &MaintenanceOwner,
-        _expected: &PinnedSnapshot,
-        proof: &VerifiedQuiet,
-    ) -> Result<HandoffDecision, ExternalError> {
-        maintenance::validate_owner(owner)?;
+        if already_verified {
+            let lock = self.lock().await?;
+            let record = self
+                .read_record()
+                .await?
+                .ok_or(ExternalError::MissingRecord)?;
+            let current = record
+                .current
+                .as_ref()
+                .ok_or(ExternalError::Contradiction("no_active_operation"))?;
+            require_owner(&current.binding, owner)?;
+            match current_phase(current).map_err(ExternalError::Corrupt)? {
+                ExternalPhase::HandoffIntent => {
+                    return Err(ExternalError::HandoffIntentRecorded);
+                }
+                ExternalPhase::Bound | ExternalPhase::PbsPending => {
+                    return Err(ExternalError::Contradiction("attempt_state_changed"));
+                }
+                ExternalPhase::PbsVerified => {}
+            }
+            if current.binding != binding
+                || current.attempt_id != Some(attempt_id)
+                || current.attempt_issued_unix != Some(issued_unix)
+                || current.receipt.as_ref() != stored_receipt.as_ref()
+            {
+                return Err(ExternalError::Contradiction("attempt_state_changed"));
+            }
+            drop(lock);
+            check_binding_against_db(pool, &binding).await?;
+            verify_live_proof(pool, registry, owner, proof).await?;
+            return Ok(PinnedSnapshot {
+                binding,
+                attempt_id,
+                issued_unix,
+                receipt: stored_receipt.ok_or(ExternalError::Corrupt("receipt"))?,
+            });
+        }
+        check_binding_against_db(pool, &binding).await?;
+        verify_live_proof(pool, registry, owner, proof).await?;
+        check_binding_against_db(pool, &binding).await?;
+
         let lock = self.lock().await?;
         let record = self
             .read_record()
@@ -651,8 +611,148 @@ impl ExternalStore {
             .current
             .as_ref()
             .ok_or(ExternalError::Contradiction("no_active_operation"))?;
-        let binding = &current.binding;
-        require_owner(binding, owner)?;
+        require_owner(&current.binding, owner)?;
+        match current_phase(current).map_err(ExternalError::Corrupt)? {
+            ExternalPhase::HandoffIntent => return Err(ExternalError::HandoffIntentRecorded),
+            ExternalPhase::Bound => {
+                return Err(ExternalError::Contradiction("attempt_required"));
+            }
+            ExternalPhase::PbsVerified => {
+                return Err(ExternalError::Contradiction("attempt_state_changed"));
+            }
+            ExternalPhase::PbsPending => {}
+        }
+        if current.binding != binding
+            || current.attempt_id != Some(attempt_id)
+            || current.attempt_issued_unix != Some(issued_unix)
+        {
+            return Err(ExternalError::Contradiction("expected_attempt_mismatch"));
+        }
+        let next = StoredRecord {
+            format: record.format,
+            installation_id: record.installation_id,
+            current: Some(StoredCurrent {
+                phase: PHASE_VERIFIED.into(),
+                binding: binding.clone(),
+                attempt_id: Some(attempt_id),
+                attempt_issued_unix: Some(issued_unix),
+                receipt: Some(receipt.clone()),
+            }),
+            last_aborted: record.last_aborted,
+        };
+        self.write_record(&next, &lock).await?;
+        drop(lock);
+
+        check_binding_against_db(pool, &binding).await?;
+        verify_live_proof(pool, registry, owner, proof).await?;
+        Ok(PinnedSnapshot {
+            binding,
+            attempt_id,
+            issued_unix,
+            receipt: receipt.clone(),
+        })
+    }
+
+    async fn read_receipt_transition(
+        &self,
+        owner: &MaintenanceOwner,
+        expected_attempt: &SnapshotAttempt,
+        receipt: &PbsSnapshotReceipt,
+    ) -> Result<PreparedTransition, ExternalError> {
+        let lock = self.lock().await?;
+        let record = self
+            .read_record()
+            .await?
+            .ok_or(ExternalError::MissingRecord)?;
+        let result = (|| {
+            let current = record
+                .current
+                .as_ref()
+                .ok_or(ExternalError::Contradiction("no_active_operation"))?;
+            require_owner(&current.binding, owner)?;
+            let phase = current_phase(current).map_err(ExternalError::Corrupt)?;
+            match phase {
+                ExternalPhase::HandoffIntent => {
+                    return Err(ExternalError::HandoffIntentRecorded);
+                }
+                ExternalPhase::Bound => {
+                    return Err(ExternalError::Contradiction("attempt_required"));
+                }
+                ExternalPhase::PbsPending | ExternalPhase::PbsVerified => {}
+            }
+            if current.binding != expected_attempt.binding
+                || current.attempt_id != Some(expected_attempt.attempt_id)
+                || current.attempt_issued_unix != Some(expected_attempt.issued_unix)
+            {
+                return Err(ExternalError::Contradiction("expected_attempt_mismatch"));
+            }
+            check_receipt_for_attempt(
+                receipt,
+                &current.binding,
+                expected_attempt.attempt_id,
+                expected_attempt.issued_unix,
+            )
+            .map_err(ExternalError::ReceiptRejected)?;
+            if phase == ExternalPhase::PbsVerified {
+                let stored = current
+                    .receipt
+                    .as_ref()
+                    .ok_or(ExternalError::Corrupt("receipt"))?;
+                if stored != receipt {
+                    return Err(ExternalError::ReceiptRejected("receipt_conflict"));
+                }
+            }
+            Ok(PreparedTransition {
+                record: record.clone(),
+                binding: current.binding.clone(),
+                attempt_id: current.attempt_id,
+                attempt_issued_unix: current.attempt_issued_unix,
+                receipt: current.receipt.clone(),
+            })
+        })();
+        drop(lock);
+        result
+    }
+
+    pub async fn consume_handoff(
+        &self,
+        pool: &PgPool,
+        registry: &Registry,
+        owner: &MaintenanceOwner,
+        expected: &PinnedSnapshot,
+        proof: &VerifiedQuiet,
+    ) -> Result<HandoffDecision, ExternalError> {
+        maintenance::validate_owner(owner)?;
+        validate_binding(&expected.binding).map_err(ExternalError::InvalidInput)?;
+        if expected.attempt_id.is_nil() || expected.issued_unix <= 0 {
+            return Err(ExternalError::InvalidInput("attempt"));
+        }
+        if !expected.binding.matches_owner(owner) {
+            return Err(ExternalError::NotOwner);
+        }
+        check_receipt_for_attempt(
+            &expected.receipt,
+            &expected.binding,
+            expected.attempt_id,
+            expected.issued_unix,
+        )
+        .map_err(ExternalError::ReceiptRejected)?;
+        self.read_expected_verified(owner, expected).await?;
+
+        check_binding_against_db(pool, &expected.binding).await?;
+        verify_live_proof(pool, registry, owner, proof).await?;
+        check_binding_against_db(pool, &expected.binding).await?;
+
+        let lock = self.lock().await?;
+        let record = self
+            .read_record()
+            .await?
+            .ok_or(ExternalError::MissingRecord)?;
+        let current = record
+            .current
+            .as_ref()
+            .ok_or(ExternalError::Contradiction("no_active_operation"))?;
+        require_owner(&current.binding, owner)?;
         match current_phase(current).map_err(ExternalError::Corrupt)? {
             ExternalPhase::HandoffIntent => return Err(ExternalError::HandoffIntentRecorded),
             ExternalPhase::Bound | ExternalPhase::PbsPending => {
@@ -660,36 +760,67 @@ impl ExternalStore {
             }
             ExternalPhase::PbsVerified => {}
         }
-        let attempt_id = current
-            .attempt_id
-            .ok_or(ExternalError::Corrupt("attempt_id"))?;
-        let issued = current
-            .attempt_issued_unix
-            .ok_or(ExternalError::Corrupt("attempt_issued"))?;
-        let receipt = current
-            .receipt
-            .clone()
-            .ok_or(ExternalError::Corrupt("receipt"))?;
+        if current.binding != expected.binding
+            || current.attempt_id != Some(expected.attempt_id)
+            || current.attempt_issued_unix != Some(expected.issued_unix)
+            || current.receipt.as_ref() != Some(&expected.receipt)
+        {
+            return Err(ExternalError::Contradiction("expected_pin_mismatch"));
+        }
         let next = StoredRecord {
             format: record.format,
             installation_id: record.installation_id,
             current: Some(StoredCurrent {
                 phase: PHASE_INTENT.into(),
-                binding: binding.clone(),
-                attempt_id: Some(attempt_id),
-                attempt_issued_unix: Some(issued),
-                receipt: Some(receipt),
+                binding: current.binding.clone(),
+                attempt_id: current.attempt_id,
+                attempt_issued_unix: current.attempt_issued_unix,
+                receipt: current.receipt.clone(),
             }),
             last_aborted: record.last_aborted,
         };
-        check_binding_against_db(pool, binding).await?;
-        verify_live_proof(pool, registry, owner, proof).await?;
-        check_binding_against_db(pool, binding).await?;
-        self.write_record(&next).await?;
+        self.write_record(&next, &lock).await?;
         drop(lock);
         let decision =
             maintenance_quiet::consume_handoff_decision(pool, registry, owner, proof).await?;
         Ok(decision)
+    }
+
+    async fn read_expected_verified(
+        &self,
+        owner: &MaintenanceOwner,
+        expected: &PinnedSnapshot,
+    ) -> Result<(), ExternalError> {
+        let lock = self.lock().await?;
+        let record = self
+            .read_record()
+            .await?
+            .ok_or(ExternalError::MissingRecord)?;
+        let result = (|| {
+            let current = record
+                .current
+                .as_ref()
+                .ok_or(ExternalError::Contradiction("no_active_operation"))?;
+            require_owner(&current.binding, owner)?;
+            match current_phase(current).map_err(ExternalError::Corrupt)? {
+                ExternalPhase::HandoffIntent => Err(ExternalError::HandoffIntentRecorded),
+                ExternalPhase::Bound | ExternalPhase::PbsPending => {
+                    Err(ExternalError::Contradiction("receipt_required"))
+                }
+                ExternalPhase::PbsVerified => {
+                    if current.binding != expected.binding
+                        || current.attempt_id != Some(expected.attempt_id)
+                        || current.attempt_issued_unix != Some(expected.issued_unix)
+                        || current.receipt.as_ref() != Some(&expected.receipt)
+                    {
+                        return Err(ExternalError::Contradiction("expected_pin_mismatch"));
+                    }
+                    Ok(())
+                }
+            }
+        })();
+        drop(lock);
+        result
     }
 
     pub async fn abort_operation(
@@ -699,7 +830,7 @@ impl ExternalStore {
         reason: &str,
     ) -> Result<OperationBinding, ExternalError> {
         maintenance::validate_owner(owner)?;
-        let _lock = self.lock().await?;
+        let lock = self.lock().await?;
         let record = self
             .read_record()
             .await?
@@ -721,20 +852,26 @@ impl ExternalStore {
             current: None,
             last_aborted: Some(binding.clone()),
         };
-        self.write_record(&next).await?;
+        self.write_record(&next, &lock).await?;
         Ok(binding)
     }
 }
 
 fn validate_store_dir(dir: &Path) -> Result<(), ExternalError> {
-    let meta = fs::symlink_metadata(dir)?;
+    let meta = match fs::symlink_metadata(dir) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Err(ExternalError::UnsafeStore("store_directory_missing"));
+        }
+        Err(error) => return Err(error.into()),
+    };
     if meta.file_type().is_symlink() || !meta.is_dir() {
         return Err(ExternalError::UnsafeStore("store_directory"));
     }
     Ok(())
 }
 
-fn lock_store(dir: &Path) -> Result<StoreLock, ExternalError> {
+fn lock_store(dir: &Path) -> Result<Arc<StoreLock>, ExternalError> {
     validate_store_dir(dir)?;
     let path = dir.join(LOCK_FILE);
     match fs::symlink_metadata(&path) {
@@ -756,8 +893,17 @@ fn lock_store(dir: &Path) -> Result<StoreLock, ExternalError> {
     if !meta.file_type().is_file() || meta.nlink() != 1 {
         return Err(ExternalError::UnsafeStore("lock_file"));
     }
-    flock(&file, FlockOperation::LockExclusive).map_err(io::Error::from)?;
-    Ok(StoreLock { file })
+    match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+        Ok(()) => Ok(Arc::new(StoreLock { file })),
+        Err(error) => {
+            let error: io::Error = error.into();
+            if error.kind() == io::ErrorKind::WouldBlock {
+                Err(ExternalError::Busy)
+            } else {
+                Err(error.into())
+            }
+        }
+    }
 }
 
 fn read_record_bytes(dir: &Path) -> Result<Option<Vec<u8>>, ExternalError> {
@@ -859,7 +1005,7 @@ fn validate_target(target: &DeploymentTarget) -> Result<(), &'static str> {
     if !validate_version(&target.version) {
         return Err("target_version");
     }
-    if !valid_hex(&target.build_identity, 6) {
+    if !valid_hex(&target.build_identity, 20) {
         return Err("target_build_identity");
     }
     Ok(())
@@ -937,10 +1083,7 @@ fn current_phase(current: &StoredCurrent) -> Result<ExternalPhase, &'static str>
     }
 }
 
-fn check_receipt_shape(
-    receipt: &PbsSnapshotReceipt,
-    binding: &OperationBinding,
-) -> Result<(), &'static str> {
+fn check_receipt_shape(receipt: &PbsSnapshotReceipt) -> Result<(), &'static str> {
     if receipt.attempt_id.is_nil() {
         return Err("receipt_attempt");
     }
@@ -956,10 +1099,8 @@ fn check_receipt_shape(
     {
         return Err("snapshot_volid");
     }
-    let prefix = format!("pre-{}-", binding.target.build_identity);
-    if identity.notes.len() > MAX_NOTES_BYTES
-        || !identity.notes.starts_with(&prefix)
-        || identity.notes.len() <= prefix.len()
+    if identity.notes.is_empty()
+        || identity.notes.len() > MAX_NOTES_BYTES
         || !identity.notes.bytes().all(|byte| {
             byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'+')
         })
@@ -985,7 +1126,12 @@ fn check_receipt_for_attempt(
     if receipt.attempt_id != attempt_id {
         return Err("attempt_mismatch");
     }
-    check_receipt_shape(receipt, binding)?;
+    check_receipt_shape(receipt)?;
+    let sha12 = &binding.target.build_identity[..12];
+    let expected_notes = format!("pre-{sha12}-{attempt_id}");
+    if receipt.identity.notes != expected_notes {
+        return Err("snapshot_notes");
+    }
     if receipt.identity.started_unix < issued_unix {
         return Err("snapshot_before_attempt");
     }
@@ -1096,11 +1242,16 @@ fn view_from_record(record: StoredRecord) -> ExternalOperationView {
 
 async fn load_db_view(pool: &PgPool) -> Result<Option<MaintenanceView>, ExternalError> {
     let mut tx = db::begin_with(pool, READ_SNAPSHOT).await?;
-    let view = maintenance::inspect_in_tx(&mut tx)
-        .await
-        .map_err(MaintenanceError::Db)?;
-    tx.commit().await?;
-    Ok(view)
+    match maintenance::inspect_in_tx(&mut tx).await {
+        Ok(view) => {
+            tx.commit().await?;
+            Ok(view)
+        }
+        Err(error) => {
+            let _ = tx.rollback().await;
+            Err(ExternalError::Maintenance(MaintenanceError::Db(error)))
+        }
+    }
 }
 
 fn binding_from_view(
