@@ -440,7 +440,9 @@ export function livePresenceLabel(value: string): string {
 
 export function ageLabel(ms: number | null | undefined): string {
 	if (ms === null || ms === undefined) return 'неизвестно';
-	return fmt.durationCoarse(Math.max(0, ms));
+	const value = Math.max(0, ms);
+	if (value < 60_000) return `${Math.floor(value / 1000)} с`;
+	return fmt.durationCoarse(value);
 }
 
 export function liveAge(base: number | null | undefined, generatedAt: string, now: number): number | null {

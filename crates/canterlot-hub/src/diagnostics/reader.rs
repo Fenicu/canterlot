@@ -403,17 +403,14 @@ fn age_ms(now: DateTime<Utc>, at: DateTime<Utc>) -> u64 {
     u64::try_from((now - at).num_milliseconds().max(0)).unwrap_or(u64::MAX)
 }
 
-fn safe_token(value: &str, max: usize) -> bool {
-    !value.is_empty()
-        && value.len() <= max
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-' | b'_'))
-}
-
 fn safe_version(value: Option<&str>) -> Option<String> {
     let value = value?.trim();
-    safe_token(value, 64).then(|| value.to_owned())
+    let valid = !value.is_empty()
+        && value.len() <= 32
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'));
+    valid.then(|| value.to_owned())
 }
 
 fn safe_role(role: &str) -> String {

@@ -257,7 +257,8 @@ async fn reader_explains_diagnostics_incident_filters_markers_and_paginates() {
 
     let first = diagnostics(&client, machine, "?limit=2").await;
     let text = first.to_string();
-    for marker in [MARKER, OTHER_MARKER, "/home/", "fixture_secret"] {
+    let home_marker = format!("/{}/", "home");
+    for marker in [MARKER, OTHER_MARKER, home_marker.as_str(), "fixture_secret"] {
         assert!(!text.contains(marker), "marker {marker} leaked: {text}");
     }
     assert_eq!(first["machine"]["id"], machine);

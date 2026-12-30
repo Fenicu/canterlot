@@ -92,7 +92,11 @@
 <section class="diagnostics" data-machine-diagnostics aria-labelledby="machine-diagnostics-title">
 	<div class="head">
 		<h3 id="machine-diagnostics-title">Диагностика машины</h3>
-		<Button onclick={() => void load(true)} disabled={loading}>Обновить</Button>
+		{#if loading}
+			<Button disabled reason="Загружаю диагностику…">Обновить</Button>
+		{:else}
+			<Button onclick={() => void load(true)}>Обновить</Button>
+		{/if}
 	</div>
 	{#if loading && !view}
 		<p class="note">Загружаю диагностику…</p>
@@ -158,7 +162,11 @@
 			{/each}
 		</ol>
 		{#if view.chronology.next_cursor}
-			<Button onclick={loadMore} disabled={loadingMore}>{loadingMore ? 'Загружаю…' : 'Показать ещё'}</Button>
+			{#if loadingMore}
+				<Button disabled reason="Загружаю продолжение…">Показать ещё</Button>
+			{:else}
+				<Button onclick={loadMore}>Показать ещё</Button>
+			{/if}
 		{/if}
 
 		<h4>Применимость конфигурации</h4>
