@@ -408,12 +408,15 @@ fn age_ms(now: DateTime<Utc>, at: DateTime<Utc>) -> u64 {
 
 fn safe_version(value: Option<&str>) -> Option<String> {
     let value = value?.trim();
-    let valid = !value.is_empty()
+    let token = !value.is_empty()
         && value.len() <= 32
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'+' | b'-'));
-    valid.then(|| value.to_owned())
+    let semver =
+        value.as_bytes().first().is_some_and(|b| b.is_ascii_digit()) && value.contains('.');
+    let short_word = value.len() <= 8 && value.bytes().all(|b| b.is_ascii_lowercase());
+    (token && (semver || short_word)).then(|| value.to_owned())
 }
 
 fn safe_role(role: &str) -> String {
@@ -1329,10 +1332,10 @@ fn chronology(
     let total = entries.len();
     let take = usize::try_from(limit).unwrap_or(0).min(MAX_LIMIT as usize);
     let mut next_cursor = None;
-    if total > take {
-        if let Some(last) = entries.get(take.saturating_sub(1)) {
-            next_cursor = Some(encode_cursor(machine_id, last.sort_at, &last.tie));
-        }
+    if total > take
+        && let Some(last) = entries.get(take.saturating_sub(1))
+    {
+        next_cursor = Some(encode_cursor(machine_id, last.sort_at, &last.tie));
     }
     let items = entries
         .into_iter()
@@ -1392,7 +1395,7 @@ fn preflight(
         }
         let missing: Vec<String> = required
             .iter()
-            .filter(|cap| !capabilities.items.iter().any(|item| item == **cap))
+            .filter(|cap| !capabilities.items.iter().any(|item| item.as_str() == **cap))
             .map(|cap| (*cap).to_owned())
             .collect();
         let (status, reason, explanation) = if missing.is_empty() {
