@@ -727,14 +727,14 @@ fn post_handoff_reconcile_proof_releases_exact_bound_fence_after_restart() {
     let first = identity(1);
     let first_binding = binding(0x51);
     assert_eq!(
-        fence.begin_with_binding(&first, &first_binding).unwrap().state,
+        fence
+            .begin_with_binding(&first, &first_binding)
+            .unwrap()
+            .state,
         FenceState::Closed
     );
     let restarted = managed(&data);
-    assert_ne!(
-        restarted.process_generation(),
-        fence.process_generation()
-    );
+    assert_ne!(restarted.process_generation(), fence.process_generation());
     let scope = canterlot_proto::job_quiet::scope_digest_hex(&[0x51; 32]);
     let wrong = format!(
         "post_handoff_reconcile:{}",

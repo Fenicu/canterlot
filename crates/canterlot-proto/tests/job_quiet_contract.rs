@@ -88,6 +88,7 @@ fn reply() -> JobQuietReply {
         uploading_jobs: 0,
         code: "ok".into(),
         scope_digest: job_quiet::scope_digest_hex(&[0x55; 32]),
+        worker_version: "1.2.3".into(),
     }
 }
 

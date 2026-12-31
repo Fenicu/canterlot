@@ -19,6 +19,7 @@ pub const MAX_CODE_BYTES: usize = 32;
 pub const MAX_OUTSTANDING: usize = 256;
 pub const MAX_REPORTED_COUNT: u32 = 4096;
 pub const RELEASE_PROOF_PREFIX: &str = "pre_handoff_abort:";
+pub const RECONCILE_RELEASE_PROOF_PREFIX: &str = "post_handoff_reconcile:";
 
 pub const CODE_OK: &str = "ok";
 pub const CODE_BAD_REQUEST: &str = "bad_request";
@@ -71,6 +72,13 @@ pub fn release_proof(scope_digest: &[u8]) -> String {
     format!("{RELEASE_PROOF_PREFIX}{}", scope_digest_hex(scope_digest))
 }
 
+pub fn reconcile_release_proof(scope_digest: &[u8]) -> String {
+    format!(
+        "{RECONCILE_RELEASE_PROOF_PREFIX}{}",
+        scope_digest_hex(scope_digest)
+    )
+}
+
 pub fn valid_release_proof(proof: &str) -> bool {
     let Some(hex) = proof.strip_prefix(RELEASE_PROOF_PREFIX) else {
         return false;
@@ -78,8 +86,29 @@ pub fn valid_release_proof(proof: &str) -> bool {
     valid_scope_digest(hex)
 }
 
+pub fn valid_reconcile_release_proof(proof: &str) -> bool {
+    let Some(hex) = proof.strip_prefix(RECONCILE_RELEASE_PROOF_PREFIX) else {
+        return false;
+    };
+    valid_scope_digest(hex)
+}
+
+pub fn valid_any_release_proof(proof: &str) -> bool {
+    valid_release_proof(proof) || valid_reconcile_release_proof(proof)
+}
+
 pub fn release_proof_matches_scope(proof: &str, scope_digest: &str) -> bool {
     valid_scope_digest(scope_digest) && proof == format!("{RELEASE_PROOF_PREFIX}{scope_digest}")
+}
+
+pub fn reconcile_release_proof_matches_scope(proof: &str, scope_digest: &str) -> bool {
+    valid_scope_digest(scope_digest)
+        && proof == format!("{RECONCILE_RELEASE_PROOF_PREFIX}{scope_digest}")
+}
+
+pub fn any_release_proof_matches_scope(proof: &str, scope_digest: &str) -> bool {
+    release_proof_matches_scope(proof, scope_digest)
+        || reconcile_release_proof_matches_scope(proof, scope_digest)
 }
 
 pub fn valid_request(request: &JobQuietRequest) -> bool {
@@ -108,7 +137,7 @@ pub fn valid_request(request: &JobQuietRequest) -> bool {
         return false;
     }
     match action {
-        JobQuietAction::Release => valid_release_proof(&request.release_proof),
+        JobQuietAction::Release => valid_any_release_proof(&request.release_proof),
         _ => request.release_proof.is_empty(),
     }
 }
@@ -172,6 +201,14 @@ pub fn valid_reply(reply: &JobQuietReply) -> bool {
         return false;
     }
     if !valid_code(&reply.code) {
+        return false;
+    }
+    if reply.worker_version.len() > MAX_ID_BYTES
+        || !reply
+            .worker_version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-' | b'+' | b'_'))
+    {
         return false;
     }
     for count in [

@@ -813,7 +813,10 @@ impl AdmissionFence {
             return Err(FenceError::WrongOwner);
         }
         validate_binding(binding)?;
-        if !canterlot_proto::job_quiet::release_proof_matches_scope(proof, &binding.scope_digest) {
+        if !canterlot_proto::job_quiet::any_release_proof_matches_scope(
+            proof,
+            &binding.scope_digest,
+        ) {
             return Err(FenceError::ProofMismatch);
         }
         let _guard = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
@@ -830,7 +833,8 @@ impl AdmissionFence {
         if stored != binding {
             return Err(FenceError::BindingMismatch);
         }
-        if !canterlot_proto::job_quiet::release_proof_matches_scope(proof, &stored.scope_digest) {
+        if !canterlot_proto::job_quiet::any_release_proof_matches_scope(proof, &stored.scope_digest)
+        {
             return Err(FenceError::ProofMismatch);
         }
         if release.process_generation != self.inner.process_generation
