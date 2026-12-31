@@ -416,6 +416,7 @@ class Case:
     def write_state(self, value):
         with open(self.state_path, "w", encoding="utf-8") as file:
             json.dump(value, file, separators=(",", ":"))
+            file.write("\n")
         os.chmod(self.state_path, 0o600)
 
     def common(self):
@@ -1487,10 +1488,8 @@ def test_long_history_compaction(case):
     equal("compaction is idempotent", module.parse_state(parsed)["history"], parsed["history"])
     aborted = module.parse_state(module.transition(parsed, "aborting"))
     equal("transition after long completed wait", aborted["history"][-1], "aborting")
-    ok("long completed wait abort parses", aborted["history"][-3:] ==
-       ["opened", "preparing", "aborting"] or aborted["history"][-3:] ==
-       ["prepare_waiting", "preparing", "aborting"] or aborted["history"][-3:] ==
-       ["prepare_waiting", "aborting"])
+    equal("long completed wait abort parses", aborted["history"],
+          ["opening", "opened", "preparing", "prepare_waiting", "aborting"])
 
     interrupted = copy.deepcopy(waiting)
     interrupted["stage"] = "preparing"
@@ -1549,10 +1548,8 @@ def test_long_history_compaction(case):
         + ["releasing", "aborted_blocked"] * (release_pairs - 1) + ["releasing"],
     })
     parsed_releasing = module.parse_state(long_releasing)
-    ok("interrupted release bounded", len(parsed_releasing["history"]) <= 8,
-       parsed_releasing["history"])
-    equal("interrupted release preserves final releasing",
-          parsed_releasing["history"][-1], "releasing")
+    equal("interrupted release bounded", parsed_releasing["history"],
+          aborted_base["history"] + ["releasing", "aborted_blocked", "releasing"])
     long_released = copy.deepcopy(aborted_base)
     long_released.update({
         "stage": "released",
@@ -1561,9 +1558,8 @@ def test_long_history_compaction(case):
         + ["releasing", "aborted_blocked"] * release_pairs + ["releasing", "released"],
     })
     parsed_released = module.parse_state(long_released)
-    ok("terminal released release bounded", len(parsed_released["history"]) <= 9,
-       parsed_released["history"])
-    equal("terminal released history last", parsed_released["history"][-1], "released")
+    equal("terminal released release bounded", parsed_released["history"],
+          aborted_base["history"] + ["releasing", "aborted_blocked", "releasing", "released"])
 
 
 def test_long_history_after_rpc(case):
@@ -1619,8 +1615,9 @@ def test_long_history_after_rpc(case):
         equal("long history release after rpc exit", released.returncode, 0)
         released_final = module.parse_state(local.state())
         equal("long history release persisted stage", released_final["stage"], "released")
-        ok("long history release compacted after rpc", len(released_final["history"]) <= 9,
-           released_final["history"])
+        equal("long history release compacted after rpc", released_final["history"],
+              ["opening", "opened", "preparing", "prepare_waiting", "aborting",
+               "aborted_blocked", "releasing", "aborted_blocked", "releasing", "released"])
         release_calls = local.calls()
         equal("long history release calls",
               [json.loads(call["stdin"])["command"] for call in release_calls[base_calls:]],
