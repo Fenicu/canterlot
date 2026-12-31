@@ -59,6 +59,7 @@ pub mod limit_settings;
 pub mod limit_sources;
 pub mod limits;
 pub mod machines;
+pub mod maintenance;
 pub mod media;
 pub mod memory;
 pub mod message_snippets;
@@ -383,6 +384,7 @@ pub fn api_routes() -> OpenApiRouter<AppState> {
         .merge(updates::routes())
         .merge(hub_release::routes())
         .merge(limits::routes())
+        .merge(maintenance::routes())
         .merge(snapshot::routes())
         .merge(history::routes())
         .merge(inline_suggestion::routes())

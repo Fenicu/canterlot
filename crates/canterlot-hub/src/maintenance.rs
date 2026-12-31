@@ -12,9 +12,11 @@
 //! закрытым; таймера, автоматического снятия и публичного способа возобновления нет.
 
 use chrono::{DateTime, Utc};
+use serde::Serialize;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgConnection, PgPool};
+use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::inplace_jobs::{Job, State, emit_changed, load, lock_admission, lock_machine, lock_row};
@@ -2015,4 +2017,136 @@ pub(crate) fn overlap_for_machine(
         .map(|(_, from, until)| (*from, *until))
         .collect();
     pause_overlap(&clipped, start, end)
+}
+
+/// Машина в безопасной владельческой проекции обслуживания: только своё имя и роль.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct MaintenanceMachineView {
+    pub id: Uuid,
+    pub name: String,
+    /// `carrier` или `runner`.
+    pub role: String,
+}
+
+/// Задача владельца в очереди на затронутой машине: без команды, путей и вывода.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema, FromRow)]
+pub struct MaintenanceQueuedJobView {
+    pub id: Uuid,
+    #[schema(required = true)]
+    pub conversation_id: Option<Uuid>,
+}
+
+/// Владельческая проекция активного обслуживания: только свои машины и свои задачи.
+/// Здесь нет причин, операций, координаторов, путей, команд, отпечатков и свидетельств.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+pub struct MaintenanceStatusView {
+    pub active: bool,
+    pub handoff_unknown: bool,
+    pub scope_changed: bool,
+    pub machines: Vec<MaintenanceMachineView>,
+    pub queued_jobs: Vec<MaintenanceQueuedJobView>,
+}
+
+fn inactive_status() -> MaintenanceStatusView {
+    MaintenanceStatusView {
+        active: false,
+        handoff_unknown: false,
+        scope_changed: false,
+        machines: Vec::new(),
+        queued_jobs: Vec::new(),
+    }
+}
+
+/// Чтение владельческой проекции в одном снимке REPEATABLE READ READ ONLY: только
+/// удерживаемый запрет своей несущей, объединение захваченного и текущего состава и
+/// свои задачи, которые ещё ждут старта на затронутых машинах.
+pub async fn owner_status(
+    pool: &PgPool,
+    owner_id: Uuid,
+) -> Result<MaintenanceStatusView, sqlx::Error> {
+    let mut tx = crate::snapshot::begin(pool).await?;
+    let view = owner_status_in_tx(&mut *tx, owner_id).await?;
+    tx.commit().await?;
+    Ok(view)
+}
+
+async fn owner_status_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+) -> Result<MaintenanceStatusView, sqlx::Error> {
+    let fence: Option<FenceRow> = sqlx::query_as(
+        "select f.installation_id, f.round, f.operation_id, f.coordinator_id,
+                f.coordinator_generation, f.restore_generation, f.carrier_id, f.scope_digest,
+                f.state, f.handoff, f.reason, f.abort_reason, f.created_at, f.updated_at,
+                f.aborted_at, f.handoff_unknown_at
+           from maintenance_fences f
+           join machines carrier on carrier.id = f.carrier_id and carrier.owner_id = $1
+          where f.state = 'held'
+          order by f.created_at desc, f.round desc
+          limit 1",
+    )
+    .bind(owner_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some(fence) = fence else {
+        return Ok(inactive_status());
+    };
+    let scope_changed = scope_changed_reason_in_tx(conn, &fence).await?.is_some();
+    let mut roles = std::collections::BTreeMap::new();
+    roles.insert(fence.carrier_id, "carrier".to_owned());
+    for member in member_rows_in_tx(conn, fence.installation_id, fence.round).await? {
+        roles.entry(member.machine_id).or_insert(member.role);
+    }
+    for member in membership_in_tx(conn, fence.carrier_id).await? {
+        roles.entry(member.machine_id).or_insert(member.role);
+    }
+    let ids: Vec<Uuid> = roles.keys().copied().collect();
+    let mut machines: Vec<MaintenanceMachineView> = sqlx::query_as::<_, (Uuid, String)>(
+        "select id, name from machines
+          where owner_id = $1 and id = any($2)",
+    )
+    .bind(owner_id)
+    .bind(&ids)
+    .fetch_all(&mut *conn)
+    .await?
+    .into_iter()
+    .filter_map(|(id, name)| {
+        roles.get(&id).map(|role| MaintenanceMachineView {
+            id,
+            name,
+            role: role.clone(),
+        })
+    })
+    .collect();
+    machines.sort_by(|a, b| {
+        let rank = |role: &str| if role == "carrier" { 0 } else { 1 };
+        rank(&a.role)
+            .cmp(&rank(&b.role))
+            .then_with(|| a.name.cmp(&b.name))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let machine_ids: Vec<Uuid> = machines.iter().map(|machine| machine.id).collect();
+    let queued_jobs: Vec<MaintenanceQueuedJobView> = if machine_ids.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_as(
+            "select id, conversation_id from jobs
+              where owner_id = $1
+                and state in ('waiting_runner', 'queued', 'retry_pending')
+                and (machine_id = any($2) or requested_machine_id = any($2)
+                     or carrier_id = any($2))
+              order by created_at, id",
+        )
+        .bind(owner_id)
+        .bind(&machine_ids)
+        .fetch_all(&mut *conn)
+        .await?
+    };
+    Ok(MaintenanceStatusView {
+        active: true,
+        handoff_unknown: fence.handoff == "unknown",
+        scope_changed,
+        machines,
+        queued_jobs,
+    })
 }
