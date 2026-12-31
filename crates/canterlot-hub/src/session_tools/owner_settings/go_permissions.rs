@@ -860,6 +860,26 @@ fn dependency_keys(owner: Uuid, facts: &PermissionFacts) -> Vec<String> {
     keys.into_iter().collect()
 }
 
+pub(crate) fn dependency_keys_for_facts(
+    owner: Uuid,
+    conversation: Uuid,
+    facts: &PermissionFacts,
+) -> Vec<String> {
+    let mut keys = dependency_keys(owner, facts);
+    keys.push(role_dependency_key(conversation));
+    keys.sort();
+    keys.dedup();
+    keys
+}
+
+pub(crate) fn scope_hash(facts: &PermissionFacts) -> String {
+    settings_evidence::hash_json(&json!(facts.scope))
+}
+
+pub(crate) fn identity_hash(facts: &PermissionFacts) -> String {
+    settings_evidence::hash_json(&json!(facts.identity))
+}
+
 pub(crate) async fn facts_in_tx(
     conn: &mut PgConnection,
     owner: Uuid,
@@ -1172,7 +1192,12 @@ pub(crate) async fn evidence_for_complete_facts(
     }
     let projection = projection_for(facts);
     let revision = js_safe_revision(&projection);
-    let mut basis = json!({
+    let scope_hash = scope_hash(facts);
+    let identity_hash = identity_hash(facts);
+    let keys = dependency_keys_for_facts(owner, conversation, facts);
+    let dependencies = settings_evidence::dependency_snapshot(conn, &keys).await?;
+    let dependencies_hash = settings_evidence::hash_json(&dependencies);
+    let basis = json!({
         "account": facts.account,
         "restore_generation": facts.restore_generation,
         "permission_revision": facts.permission_revision,
@@ -1182,16 +1207,12 @@ pub(crate) async fn evidence_for_complete_facts(
             "auto_epoch": facts.auto_epoch,
             "delegate_epoch": facts.delegate_epoch,
         },
-        "scope": facts.scope,
-        "identity": facts.identity,
+        "scope_hash": scope_hash,
+        "identity_hash": identity_hash,
+        "dependencies_hash": dependencies_hash,
         "projection": projection,
         "revision": revision,
     });
-    let mut keys = dependency_keys(owner, facts);
-    keys.push(role_dependency_key(conversation));
-    keys.sort();
-    keys.dedup();
-    settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
     Ok(Some(EvidenceBinding {
         kind: KIND.to_owned(),
         resource_id: None,
@@ -1211,12 +1232,22 @@ pub(crate) struct PermissionPin {
     pub(crate) delegates_allowed: bool,
     pub(crate) auto_epoch: i64,
     pub(crate) delegate_epoch: i64,
-    pub(crate) scope: PermissionScope,
-    pub(crate) identity: PermissionIdentity,
+    pub(crate) scope_hash: String,
+    pub(crate) identity_hash: String,
+    pub(crate) dependencies_hash: String,
 }
 
 fn parse_uuid(value: Option<&Value>) -> Option<Uuid> {
     Uuid::parse_str(value?.as_str()?).ok()
+}
+
+fn parse_digest(value: Option<&Value>) -> Option<String> {
+    let value = value?.as_str()?;
+    if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Some(value.to_owned())
+    } else {
+        None
+    }
 }
 
 pub(crate) fn pin_from_basis(basis: &Value) -> Option<PermissionPin> {
@@ -1241,15 +1272,9 @@ pub(crate) fn pin_from_basis(basis: &Value) -> Option<PermissionPin> {
     if auto_epoch < 0 || delegate_epoch < 0 {
         return None;
     }
-    let scope: PermissionScope = serde_json::from_value(object.get("scope")?.clone()).ok()?;
-    if scope.total() > MAX_SCOPE_IDENTITIES {
-        return None;
-    }
-    let identity: PermissionIdentity =
-        serde_json::from_value(object.get("identity")?.clone()).ok()?;
-    if identity.account != account {
-        return None;
-    }
+    let scope_hash = parse_digest(object.get("scope_hash"))?;
+    let identity_hash = parse_digest(object.get("identity_hash"))?;
+    let dependencies_hash = parse_digest(object.get("dependencies_hash"))?;
     Some(PermissionPin {
         account,
         restore_generation,
@@ -1258,8 +1283,9 @@ pub(crate) fn pin_from_basis(basis: &Value) -> Option<PermissionPin> {
         delegates_allowed,
         auto_epoch,
         delegate_epoch,
-        scope,
-        identity,
+        scope_hash,
+        identity_hash,
+        dependencies_hash,
     })
 }
 
@@ -1309,17 +1335,22 @@ pub(crate) async fn revalidate(
         || facts.auto_epoch != pin.auto_epoch
         || facts.delegate_epoch != pin.delegate_epoch
         || facts.restore_generation != pin.restore_generation
-        || facts.scope != pin.scope
-        || facts.identity != pin.identity
     {
         return Ok(false);
     }
     let projection = projection_for(&facts);
     let revision = js_safe_revision(&projection);
-    Ok(revision == expected.visible_revision
-        && settings_evidence::projection_hash(&projection, revision) == expected.projection_hash
-        && expected.basis["projection"] == projection
-        && settings_evidence::dependencies_live_match(conn, &expected.basis).await?)
+    if revision != expected.visible_revision
+        || settings_evidence::projection_hash(&projection, revision) != expected.projection_hash
+        || expected.basis["projection"] != projection
+        || scope_hash(&facts) != pin.scope_hash
+        || identity_hash(&facts) != pin.identity_hash
+    {
+        return Ok(false);
+    }
+    let keys = dependency_keys_for_facts(caller.owner_id, caller.conversation_id, &facts);
+    let snapshot = settings_evidence::dependency_snapshot(conn, &keys).await?;
+    Ok(settings_evidence::hash_json(&snapshot) == pin.dependencies_hash)
 }
 
 fn answer_for(

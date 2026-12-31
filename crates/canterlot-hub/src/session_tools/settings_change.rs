@@ -4944,7 +4944,6 @@ async fn apply_go_permissions(
     };
     if !role.can_propose
         || role.rights_fingerprint(owner, parent) != stored_basis.role_fingerprint
-        || !settings_evidence::dependencies_live_match(&mut *conn, &expected.basis).await?
         || !go_permissions::revalidate(&mut *conn, &caller, &role, &expected, limits).await?
     {
         return stale();
@@ -4959,8 +4958,8 @@ async fn apply_go_permissions(
             Err(_) => return stale(),
         };
     if facts.permission_revision != pin.permission_revision
-        || facts.scope != pin.scope
-        || facts.identity != pin.identity
+        || go_permissions::scope_hash(&facts) != pin.scope_hash
+        || go_permissions::identity_hash(&facts) != pin.identity_hash
     {
         return stale();
     }
@@ -4972,6 +4971,12 @@ async fn apply_go_permissions(
     };
     if request_expired_in_tx(conn, request).await? {
         return Ok(expired_after_wait(request));
+    }
+    let dependency_keys = go_permissions::dependency_keys_for_facts(owner, parent, &facts);
+    let prewrite_dependencies =
+        settings_evidence::dependency_snapshot(&mut *conn, &dependency_keys).await?;
+    if settings_evidence::hash_json(&prewrite_dependencies) != pin.dependencies_hash {
+        return stale();
     }
     let (auto_after, delegates_after) = match patch.toggle {
         go_permissions::PermissionToggle::AutoEnabled => (patch.value, facts.delegates_allowed),
@@ -5053,8 +5058,9 @@ async fn apply_go_permissions(
             return stale();
         }
     };
-    let deps_ok =
-        settings_evidence::dependencies_live_match(&mut savepoint, &expected.basis).await?;
+    let current_dependencies =
+        settings_evidence::dependency_snapshot(&mut savepoint, &dependency_keys).await?;
+    let deps_ok = current_dependencies == prewrite_dependencies;
     let restore_after = go_pair::current_restore_generation(&mut savepoint).await?;
     if !role_after.can_propose
         || role_after.rights_fingerprint(owner, parent) != stored_basis.role_fingerprint
