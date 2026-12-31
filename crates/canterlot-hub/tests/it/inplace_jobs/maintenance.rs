@@ -3720,7 +3720,7 @@ async fn reconcile_terminal_blocks_while_captured_work_is_unknown() {
     )
     .await
     .unwrap_err();
-    assert_eq!(refused, MaintenanceError::UnresolvedWork);
+    assert!(matches!(refused, MaintenanceError::UnresolvedWork));
     let held = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
     assert_eq!(held.state, MaintenanceState::Held);
     assert_eq!(held.handoff, HandoffState::Unknown);
@@ -3746,10 +3746,9 @@ async fn insert_fence_shape(
     state: &str,
     handoff: &str,
     terminal_outcome: Option<&str>,
-    reconciled: bool,
-    aborted: bool,
-    unknown: bool,
+    timestamps: (bool, bool, bool),
 ) -> Result<(), sqlx::Error> {
+    let (reconciled, aborted, unknown) = timestamps;
     sqlx::query(
         "insert into maintenance_fences
            (installation_id, round, operation_id, coordinator_id,
@@ -3918,7 +3917,12 @@ async fn reconciled_fence_shape_requires_handoff_unknown_and_bounded_terminal_fi
         ),
     ] {
         let result = insert_fence_shape(
-            &pool, machine, state, handoff, terminal, reconciled, aborted, unknown,
+            &pool,
+            machine,
+            state,
+            handoff,
+            terminal,
+            (reconciled, aborted, unknown),
         )
         .await;
         assert_eq!(result.is_ok(), accepted, "{label}: {result:?}");

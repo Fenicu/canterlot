@@ -1320,7 +1320,7 @@ async fn transport_reconcile_handoff_updates_once_and_keeps_old_paths_pre_intent
         operation,
         pin,
         peer,
-        mut running,
+        running,
         ..
     } = prepare_dispatch_flow(&pool, &hub, &machine, journal, &dir, &target).await;
     let socket = running.layout.socket();
@@ -1497,7 +1497,7 @@ async fn transport_reconcile_handoff_rollback_requires_exact_evidence_and_pin() 
         operation,
         pin,
         peer,
-        mut running,
+        running,
         ..
     } = prepare_dispatch_flow(&pool, &hub, &machine, journal, &dir, &target).await;
     let socket = running.layout.socket();

@@ -1549,7 +1549,10 @@ async fn coordinator_reconcile_rollback_requires_exact_evidence_and_ties_to_pin(
     let abort = maintenance::abort_pre_handoff(&pool, &owner, "late")
         .await
         .unwrap_err();
-    assert_eq!(abort, maintenance::MaintenanceError::AlreadyReconciled);
+    assert!(matches!(
+        abort,
+        maintenance::MaintenanceError::AlreadyReconciled
+    ));
     peer.close(&hub, machine.machine_id).await;
     finish_hub(hub).await;
 }
@@ -1569,7 +1572,10 @@ async fn direct_reconcile_terminal_is_owner_scoped_and_requires_unknown_work_cle
     )
     .await
     .unwrap_err();
-    assert_eq!(refused, maintenance::MaintenanceError::NotReconcilable);
+    assert!(matches!(
+        refused,
+        maintenance::MaintenanceError::NotReconcilable
+    ));
     maintenance::mark_handoff_unknown(&pool, &owner)
         .await
         .unwrap();
@@ -1584,7 +1590,10 @@ async fn direct_reconcile_terminal_is_owner_scoped_and_requires_unknown_work_cle
     )
     .await
     .unwrap_err();
-    assert_eq!(refused, maintenance::MaintenanceError::ScopeMismatch);
+    assert!(matches!(
+        refused,
+        maintenance::MaintenanceError::ScopeMismatch
+    ));
     let terminal = reconcile_terminal(
         &pool,
         &owner,
@@ -1615,7 +1624,10 @@ async fn direct_reconcile_terminal_is_owner_scoped_and_requires_unknown_work_cle
     )
     .await
     .unwrap_err();
-    assert_eq!(conflict, maintenance::MaintenanceError::ReconcileConflict);
+    assert!(matches!(
+        conflict,
+        maintenance::MaintenanceError::ReconcileConflict
+    ));
     let released =
         release_worker_after_reconcile(&pool, &hub.registry, &owner, env!("CARGO_PKG_VERSION"))
             .await
