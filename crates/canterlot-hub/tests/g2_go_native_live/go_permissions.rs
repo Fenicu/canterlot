@@ -655,7 +655,7 @@ async fn go_permissions_withdrawal_effects_hidden_scope_and_consent_failures() {
     let valid_read = read_permissions(&f, execution, generation, "usage-main").await;
     let hidden_conversation =
         testkit::seed_conversation(&f.pool, owner, f.machine.machine_id).await;
-    sqlx::query("update conversations set memory_domain='other' where id=$1")
+    sqlx::query("update conversations set memory_domain='personal' where id=$1")
         .bind(hidden_conversation)
         .execute(&f.pool)
         .await
