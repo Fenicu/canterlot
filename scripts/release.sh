@@ -851,7 +851,8 @@ preconditions() {
         # Пропавшие пины проверяются ДО любого чтения/пересчёта тождества: identity
         # не должен успеть создать отсутствующий baseline заново.
         if [[ $(phase_status payload) == "done" ]]; then
-            for pinned in payload.manifest hub-baseline.json worker-baseline.json worker-executions.json; do
+            for pinned in payload.manifest hub-baseline.json worker-baseline.json worker-executions.json \
+                identity.facts preflight.facts; do
                 [[ -f "$INSTALLER_SESSION/$pinned" ]] \
                     || refuse "the pinned $pinned is missing from $INSTALLER_SESSION; refusing to reconstruct it"
             done
@@ -860,7 +861,8 @@ preconditions() {
         # живого хаба: живые ссылки и записи проверяет отдельная read-only проверка
         # перед публикацией. До первого обновления тождество читается заново.
         case "$(phase_status hub-update)" in
-            "" | refused) ;;
+            "" | refused)
+                if [[ $(phase_status payload) == "done" ]]; then skip_identity=1; fi ;;
             *) skip_identity=1 ;;
         esac
         if ((skip_identity == 0)); then
@@ -1528,14 +1530,57 @@ release_version_key() {
 
 # Точный payload, тождество хоста и worker-а; read-only по отношению к стеку.
 phase_payload() {
-    local plog="$STATE_DIR/payload-$VER.log" session
+    local plog="$STATE_DIR/payload-$VER.log" session alog compat stable preflight_hash prev stable_prev
     session=$(installer_session)
     state_set log_payload "$plog"
-    if ! scripts/deploy/installer.sh preflight --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
-        --session "$session" --origin "$SITE_ORIGIN_EFF" >"$plog" 2>&1; then
-        finish failed_before_cutover 1 "the installer preflight failed, see $plog"
+    [[ -f $session/identity.facts && ! -L $session/identity.facts ]] \
+        || finish failed_before_cutover 1 "the pinned pre-tag identity facts are missing"
+    prev=$(sed -n 's/^hub_previous=//p' "$session/identity.facts" | head -1)
+    [[ $prev =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || finish failed_before_cutover 1 "the pinned pre-tag identity names no installed version"
+    if (( $(release_version_key "$prev") >= $(release_version_key 1.83.0) )); then
+        alog="$STATE_DIR/compat-$VER.log"
+        if ! scripts/deploy/installer.sh compat-build --session "$session" --version "$VER" --sha12 "$SHA12" \
+            --origin "$SITE_ORIGIN_EFF" >"$alog" 2>&1; then
+            finish failed_before_cutover 1 "the managed installer compatibility pin failed, see $alog"
+        fi
+        compat=$(sed -n 's/^compat_sha256=//p' "$alog" | head -1)
+        [[ $compat =~ ^[0-9a-f]{64}$ ]] \
+            || finish failed_before_cutover 1 "the managed compatibility pin is missing, see $alog"
+        alog="$STATE_DIR/stable-$VER.log"
+        if ! scripts/deploy/installer.sh stable --session "$session" --version "$VER" --sha12 "$SHA12" \
+            --origin "$SITE_ORIGIN_EFF" --compat-sha256 "$compat" >"$alog" 2>&1; then
+            finish failed_before_cutover 1 "the managed stable snapshot failed, see $alog"
+        fi
+        stable=$(sed -n 's/^stable_sha256=//p' "$alog" | head -1)
+        [[ $stable =~ ^[0-9a-f]{64}$ ]] \
+            || finish failed_before_cutover 1 "the managed stable snapshot is missing, see $alog"
+        [[ -f $session/stable.facts && ! -L $session/stable.facts ]] \
+            || finish failed_before_cutover 1 "the managed stable snapshot file is missing"
+        stable_prev=$(sed -n 's/^hub_previous=//p' "$session/stable.facts" | head -1)
+        [[ $stable_prev == "$prev" ]] \
+            || finish failed_before_cutover 1 "the installed hub version moved since the pinned identity"
+        if ! scripts/deploy/installer.sh stable-payload --dist "$DIST_ROOT/$SHA12" --session "$session" \
+            --version "$VER" --sha12 "$SHA12" --origin "$SITE_ORIGIN_EFF" \
+            --compat-sha256 "$compat" --stable-sha256 "$stable" >"$plog" 2>&1; then
+            finish failed_before_cutover 1 "the managed installer payload pin failed, see $plog"
+        fi
+        preflight_hash=$(sed -n 's/^preflight_sha256=//p' "$plog" | head -1)
+        [[ $preflight_hash =~ ^[0-9a-f]{64}$ ]] \
+            || finish failed_before_cutover 1 "the managed preflight pin is missing, see $plog"
+        [[ -f $session/preflight.facts && ! -L $session/preflight.facts \
+            && $(sha256sum "$session/preflight.facts" | cut -d' ' -f1) == "$preflight_hash" ]] \
+            || finish failed_before_cutover 1 "the managed preflight facts do not match the pinned hash"
+        state_set_many compat_sha256 "$compat" stable_sha256 "$stable" preflight_sha256 "$preflight_hash"
+        installer_facts "$plog"
+        installer_facts "$session/preflight.facts"
+    else
+        if ! scripts/deploy/installer.sh preflight --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
+            --session "$session" --origin "$SITE_ORIGIN_EFF" >"$plog" 2>&1; then
+            finish failed_before_cutover 1 "the installer preflight failed, see $plog"
+        fi
+        installer_facts "$plog"
     fi
-    installer_facts "$plog"
     [[ $(state_get payload_files) == "12" ]] \
         || finish failed_before_cutover 1 "the installer preflight did not pin exactly 12 publication files, see $plog"
     state_set installed_payload_files "$(state_get payload_files)"
@@ -1547,7 +1592,7 @@ phase_payload() {
 }
 
 phase_stage_installer() {
-    local slog="$STATE_DIR/stage-installer-$VER.log" session prev compat stable alog
+    local slog="$STATE_DIR/stage-installer-$VER.log" session prev compat stable preflight_hash alog window_sha baseline_sha
     session=$(installer_session)
     state_set log_stage-installer "$slog"
     if ! scripts/deploy/installer.sh stage --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
@@ -1563,26 +1608,20 @@ phase_stage_installer() {
     [[ $prev =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
         || finish failed_before_cutover 1 "the installer preflight names no installed version for maintenance"
     if (( $(release_version_key "$prev") >= $(release_version_key 1.83.0) )); then
-        alog="$STATE_DIR/compat-$VER.log"
-        if ! scripts/deploy/installer.sh compat-build --session "$session" --version "$VER" --sha12 "$SHA12" \
-            --origin "$SITE_ORIGIN_EFF" >"$alog" 2>&1; then
-            finish failed_before_cutover 1 "the installer compatibility pin failed, see $alog"
-        fi
-        compat=$(sed -n 's/^compat_sha256=//p' "$alog" | head -1)
-        [[ $compat =~ ^[0-9a-f]{64}$ ]] || finish failed_before_cutover 1 "the installer compatibility pin is missing, see $alog"
-        alog="$STATE_DIR/stable-$VER.log"
-        if ! scripts/deploy/installer.sh stable --session "$session" --version "$VER" --sha12 "$SHA12" \
-            --origin "$SITE_ORIGIN_EFF" --compat-sha256 "$compat" >"$alog" 2>&1; then
-            finish failed_before_cutover 1 "the installer stable snapshot failed, see $alog"
-        fi
-        stable=$(sed -n 's/^stable_sha256=//p' "$alog" | head -1)
-        [[ $stable =~ ^[0-9a-f]{64}$ ]] || finish failed_before_cutover 1 "the installer stable snapshot is missing, see $alog"
-        alog="$STATE_DIR/stable-payload-$VER.log"
-        if ! scripts/deploy/installer.sh stable-payload --dist "$DIST_ROOT/$SHA12" --session "$session" \
-            --version "$VER" --sha12 "$SHA12" --origin "$SITE_ORIGIN_EFF" \
-            --compat-sha256 "$compat" --stable-sha256 "$stable" >"$alog" 2>&1; then
-            finish failed_before_cutover 1 "the installer payload pin failed, see $alog"
-        fi
+        compat=$(state_get compat_sha256)
+        stable=$(state_get stable_sha256)
+        preflight_hash=$(state_get preflight_sha256)
+        [[ $compat =~ ^[0-9a-f]{64}$ && $stable =~ ^[0-9a-f]{64}$ && $preflight_hash =~ ^[0-9a-f]{64}$ ]] \
+            || finish failed_before_cutover 1 "the managed install has incomplete pinned evidence"
+        [[ $(sha256sum "$session/preflight.facts" | cut -d' ' -f1) == "$preflight_hash" ]] \
+            || finish failed_before_cutover 1 "the managed preflight facts changed before the window"
+        [[ $(sed -n 's/^stable_sha256=//p' "$session/preflight.facts" | head -1) == "$stable" \
+            && $(sed -n 's/^compat_sha256=//p' "$session/preflight.facts" | head -1) == "$compat" \
+            && $(sed -n 's/^hub_previous=//p' "$session/preflight.facts" | head -1) == "$prev" ]] \
+            || finish failed_before_cutover 1 "the managed preflight does not bind the expected pins"
+        [[ -f $session/stable.facts && ! -L $session/stable.facts \
+            && $(sha256sum "$session/stable.facts" | cut -d' ' -f1) == "$stable" ]] \
+            || finish failed_before_cutover 1 "the managed stable snapshot changed before the window"
         alog="$STATE_DIR/window-$VER.log"
         state_set log_window "$alog"
         if ! scripts/deploy/installer.sh window --with-backup --dist "$DIST_ROOT/$SHA12" --session "$session" \
@@ -1590,6 +1629,18 @@ phase_stage_installer() {
             --compat-sha256 "$compat" --stable-sha256 "$stable" >"$alog" 2>&1; then
             finish failed_before_cutover 1 "the managed installer window failed, see $alog"
         fi
+        window_sha=$(sed -n 's/^window_sha256=//p' "$alog" | head -1)
+        baseline_sha=$(sed -n 's/^baseline_sha256=//p' "$alog" | head -1)
+        [[ $window_sha =~ ^[0-9a-f]{64}$ && $baseline_sha =~ ^[0-9a-f]{64}$ ]] \
+            || finish failed_before_cutover 1 "the managed window named no pinned hashes, see $alog"
+        [[ -f $session/window.facts && ! -L $session/window.facts \
+            && $(sha256sum "$session/window.facts" | cut -d' ' -f1) == "$window_sha" ]] \
+            || finish failed_before_cutover 1 "the managed window facts do not match the pinned hash"
+        [[ -f $session/window.manifest && ! -L $session/window.manifest \
+            && $(sha256sum "$session/window.manifest" | cut -d' ' -f1) == "$baseline_sha" ]] \
+            || finish failed_before_cutover 1 "the managed window manifest does not match the pinned hash"
+        state_set_many window_sha256 "$window_sha" baseline_sha256 "$baseline_sha"
+        installer_facts "$alog"
     fi
     phase_set stage-installer "done"
 }
@@ -1687,8 +1738,15 @@ phase_hub_update() {
         slog="$session/hub-update.log"
         installer=split_installer
     fi
+    local -a window_args=()
+    local window_sha
+    window_sha=$(state_get window_sha256)
+    if [[ ${SPLIT:-0} != 1 && -n $window_sha ]]; then
+        window_args=(--window-sha256 "$window_sha")
+    fi
     installer_operation hub-update "$slog" "$installer" hub --dist "$DIST_ROOT/$SHA12" \
-        --version "$VER" --sha12 "$SHA12" --session "$session" --origin "$SITE_ORIGIN_EFF"
+        --version "$VER" --sha12 "$SHA12" --session "$session" --origin "$SITE_ORIGIN_EFF" \
+        ${window_args[@]+"${window_args[@]}"}
     rc=$INSTALLER_RC
     dispatched=$INSTALLER_DISPATCHED
     installer_facts "$slog"

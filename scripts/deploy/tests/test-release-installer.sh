@@ -82,9 +82,10 @@ PY
 # прежней раскладке releases/<sha12>, без общих с хабом компонентов.
 make_installer_site() {
     local hub="${INSTALLER_HUB_ROOT}" worker="${INSTALLER_WORKER_HOME}"
-    local ops="${hub}/var/lib/canterlot/ops" rel="${hub}/opt/canterlot/hub/releases/1.0.0"
+    local prev="${INSTALLER_PREV:-1.0.0}"
+    local ops="${hub}/var/lib/canterlot/ops" rel="${hub}/opt/canterlot/hub/releases/${prev}"
     mkdir -p "${hub}/etc/canterlot" "${hub}/etc/canterlot/manifest" "${hub}/usr/local/bin" \
-        "${hub}/opt/canterlot/ctl/1.0.0" "${rel}/bin" "${hub}/opt/canterlot/web/releases/1.0.0/_app/immutable" \
+        "${hub}/opt/canterlot/ctl/${prev}" "${rel}/bin" "${hub}/opt/canterlot/web/releases/${prev}/_app/immutable" \
         "${hub}/var/lib/canterlot/backups" "${hub}/var/lib/canterlot/postgres" \
         "${hub}/var/lib/canterlot/staging" "${ops}"
     # Скаляры идут до таблиц: после [components] ключи относились бы к ней.
@@ -115,21 +116,21 @@ EOF
     chmod 0755 "${rel}/bin/canterlot-hub"
     "${rel}/bin/canterlot-hub" serve --config /dev/null >/dev/null 2>&1 &
     printf '%s\n' "$!" >"${FAKE_ROOT}/state/hub-pid"
-    ln -sfn releases/1.0.0 "${hub}/opt/canterlot/hub/current"
-    mkdir -p "${hub}/opt/canterlot/web/releases/1.0.0/_app/immutable"
-    printf '<!doctype html>\n' >"${hub}/opt/canterlot/web/releases/1.0.0/200.html"
-    printf '{"version":"000000000000"}\n' >"${hub}/opt/canterlot/web/releases/1.0.0/_app/version.json"
-    printf '// old chunk\n' >"${hub}/opt/canterlot/web/releases/1.0.0/_app/immutable/old.js"
-    ln -sfn releases/1.0.0 "${hub}/opt/canterlot/web/build"
+    ln -sfn "releases/${prev}" "${hub}/opt/canterlot/hub/current"
+    mkdir -p "${hub}/opt/canterlot/web/releases/${prev}/_app/immutable"
+    printf '<!doctype html>\n' >"${hub}/opt/canterlot/web/releases/${prev}/200.html"
+    printf '{"version":"000000000000"}\n' >"${hub}/opt/canterlot/web/releases/${prev}/_app/version.json"
+    printf '// old chunk\n' >"${hub}/opt/canterlot/web/releases/${prev}/_app/immutable/old.js"
+    ln -sfn "releases/${prev}" "${hub}/opt/canterlot/web/build"
     printf 'canterlot-pre-1.1.0.dump\n' >"${hub}/var/lib/canterlot/backups/previous.dump"
     # Установленная утилита хаба: роль hub только у стенда; настоящая — один бинарь.
-    cat >"${hub}/opt/canterlot/ctl/1.0.0/canterlot" <<SH
+    cat >"${hub}/opt/canterlot/ctl/${prev}/canterlot" <<SH
 #!/bin/sh
 CANTERLOT_FAKE_ROLE=hub exec "${FAKE_ROOT}/fake-bin/canterlot" "\$@"
 SH
-    chmod 0755 "${hub}/opt/canterlot/ctl/1.0.0/canterlot"
-    ln -sfn "${hub}/opt/canterlot/ctl/1.0.0/canterlot" "${hub}/usr/local/bin/canterlot"
-    write_record "${ops}" Adopt 1.0.0 none Done "done" id="01900000-0000-7000-8000-000000000001" >/dev/null
+    chmod 0755 "${hub}/opt/canterlot/ctl/${prev}/canterlot"
+    ln -sfn "${hub}/opt/canterlot/ctl/${prev}/canterlot" "${hub}/usr/local/bin/canterlot"
+    write_record "${ops}" Adopt "${prev}" none Done "done" id="01900000-0000-7000-8000-000000000001" >/dev/null
     # Отдельный воркер: прежняя раскладка releases/<sha12>, свой конфиг и состояние.
     mkdir -p "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin" \
         "${worker}/.config/canterlot" "${worker}/.local/state/canterlot-ctl/ops"
@@ -144,8 +145,8 @@ SH
     "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" \
         supervise --exec-dir "${FAKE_ROOT}/worker/data/executions/${execution_id}" >/dev/null 2>&1 &
     printf '%s\n' "$!" >"${FAKE_ROOT}/state/supervise.pid"
-    printf '{"version":"1.0.0","connected":true,"connected_since":"%s","hub_version":"1.0.0","executions":[{"id":"%s","attached":true,"supervisor_exe":"%s"}]}\n' \
-        "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${execution_id}" \
+    printf '{"version":"%s","connected":true,"connected_since":"%s","hub_version":"%s","executions":[{"id":"%s","attached":true,"supervisor_exe":"%s"}]}\n' \
+        "${prev}" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${prev}" "${execution_id}" \
         "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" \
         >"${FAKE_ROOT}/state/worker-status.json"
     "${worker}/.local/opt/canterlot/releases/${LIVE_WORKER_SHA}/bin/canterlot-worker" run \
@@ -157,9 +158,11 @@ SH
     printf 'available:0\n' >"${FAKE_ROOT}/state/installer-machine.txt"
     printf 'exec_v1\n' >"${FAKE_ROOT}/state/installer-machine-caps.txt"
     printf 'codex,opencode\n' >"${FAKE_ROOT}/state/installer-machine-harnesses.txt"
+    printf '%s|%s|%s|%s|%s\n' "${SYSTEM_ID}" "${DATABASE_OID}" "${INSTALLATION_ID}" "${RESTORE_ID}" "${OWNER_ID}" \
+        >"${FAKE_ROOT}/state/db-identity.txt"
     # Доверенный отпечаток установленной утилиты хаба (в работе — site.env).
     export INSTALLER_CTL_SHA256
-    INSTALLER_CTL_SHA256="$(sha256sum "${hub}/opt/canterlot/ctl/1.0.0/canterlot" | cut -d' ' -f1)"
+    INSTALLER_CTL_SHA256="$(sha256sum "${hub}/opt/canterlot/ctl/${prev}/canterlot" | cut -d' ' -f1)"
     # Свежий проверенный снимок PBS.
     printf '[{"vmid":%s,"ctime":%s,"content":"backup","volid":"backup_storage:backup/ct/%s/fixture","verification":{"state":"ok"}}]\n' \
         "${HUB_CTID}" "$(date +%s)" "${HUB_CTID}" >"${FAKE_ROOT}/state/pbs-content.json"
@@ -169,7 +172,10 @@ SH
     printf '{"version":"000000000000"}\n' >"${FAKE_ROOT}/state/container-web-version.json"
     printf '[]\n' >"${FAKE_ROOT}/state/hub-mounts.json"
     printf 'sha256:%064d\n' 0 >"${FAKE_ROOT}/state/container-hub-sha256"
-    printf '1.0.0\n' >"${FAKE_ROOT}/state/container-hub-version"
+    printf '%s\n' "${prev}" >"${FAKE_ROOT}/state/container-hub-version"
+    cat >"${FAKE_ROOT}/state/maintenance-rpc.json" <<EOF
+{"installation_id":"${INSTALLATION_ID}","restore_generation":"${RESTORE_ID}","maximum_round":0,"active":null,"last_aborted":null,"verify_count":0,"dispatch_count":0}
+EOF
 }
 
 INSTALLER_ROOTS=()
@@ -178,6 +184,35 @@ setup_installer() {
     make_release_repo
     make_installer_site
     INSTALLER_ROOTS+=("${FAKE_ROOT}")
+}
+
+write_managed_cargo() {
+    cat >"${FAKE_ROOT}/fake-bin/cargo" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf 'cargo %s\n' "$*" >>"${FAKE_ROOT}/state/calls.log"
+case " $* " in
+    *" --no-run "*)
+        printf '{"reason":"compiler-artifact","target":{"kind":["test"],"name":"it"},"executable":"%s/state/spec-compat-test"}\n' "${FAKE_ROOT}"
+        ;;
+    *)
+        printf 'running 1 test\ntest spec_compat::new_control_side_speaks_to_the_old_release_binary ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'
+        ;;
+esac
+EOF
+    chmod 0755 "${FAKE_ROOT}/fake-bin/cargo"
+    cat >"${FAKE_ROOT}/state/spec-compat-test" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case " $* " in
+    *" --list "*)
+        printf 'spec_compat::new_control_side_speaks_to_the_old_release_binary: test\n'
+        exit 0 ;;
+esac
+printf 'compat %s\n' "${CANTERLOT_OLD_RELEASE_BIN:-}" >>"${FAKE_ROOT}/state/calls.log"
+printf 'running 1 test\ntest spec_compat::new_control_side_speaks_to_the_old_release_binary ... ok\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s\n'
+EOF
+    chmod 0755 "${FAKE_ROOT}/state/spec-compat-test"
 }
 
 cleanup_installer_roots() {
@@ -260,6 +295,51 @@ assert_no_native_steps happy
 run_release ship "${RVER}"
 assert_eq "${RREL_RC}" "3" "a saved state needs --continue"
 assert_eq "$(hub_calls | wc -l)" "1" "no second hub update"
+teardown_case
+case_end
+
+case_begin "managed non-split ship prepares immutable evidence, binds window SHA and continues safely"
+OLD_RVER="$RVER"
+OLD_PREV="${INSTALLER_PREV:-1.0.0}"
+RVER=1.83.1
+INSTALLER_PREV=1.83.0
+setup_installer managed
+write_managed_cargo
+: >"${FAKE_ROOT}/state/proxy-fail"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "first managed run stops before publication"
+assert_eq "$(rres status)" "stopped_before_publish" "result stops after the updates"
+assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "managed window takes one backup"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/1" "managed handoff updates hub and worker once"
+session="${RDIR}/installer-${RVER}"
+window_sha="$(state_val window_sha256)"
+[[ ${window_sha} =~ ^[0-9a-f]{64}$ ]] && case_ok "state pins the window SHA externally" || case_fail "state has no window SHA"
+assert_eq "$(sha256sum "${session}/window.facts" | cut -d' ' -f1)" "${window_sha}" "window facts match the pinned state SHA"
+assert_eq "$(state_val hub_dispatched)/$(state_val hub_exit)" "yes/0" "hub dispatch used the pinned window SHA"
+assert_eq "$(grep -c '^maintenance open$' "${FAKE_ROOT}/state/calls.log")" "1" "one managed operation opened"
+assert_eq "$(grep -c '^maintenance dispatch_handoff$' "${FAKE_ROOT}/state/calls.log")" "1" "one managed handoff"
+assert_eq "$(grep -c '^maintenance verify_pbs_continuity$' "${FAKE_ROOT}/state/calls.log")" "1" "handoff freshly verifies continuity"
+assert_eq "$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["dispatch_count"])' "${FAKE_ROOT}/state/maintenance-rpc.json")" "1" "fake hub dispatched once"
+[ -f "${session}/stable.facts" ] && case_ok "managed stable evidence exists" || case_fail "no stable evidence"
+[ "$(head -1 "${session}/preflight.facts")" = "format=1" ] && case_ok "managed preflight facts use the pinned format" || case_fail "preflight facts were overwritten in a legacy format"
+for pin in identity.facts preflight.facts stable.facts window.facts window.manifest snapshot.json; do
+    stat -c '%i %Y %s' "${session}/${pin}" >"${FAKE_ROOT}/state/${pin}.before"
+done
+cp "${FAKE_ROOT}/state/maintenance-rpc.json" "${FAKE_ROOT}/state/maint.before"
+rm -f "${FAKE_ROOT}/state/proxy-fail"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "managed --continue publishes"
+assert_eq "$(rres status)/$(rres published)" "done/yes" "managed result is done and published"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/1" "resume does not repeat updates"
+assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "resume takes no new backup"
+assert_eq "$(grep -c '^maintenance dispatch_handoff$' "${FAKE_ROOT}/state/calls.log")" "1" "resume does not repeat handoff"
+for pin in identity.facts preflight.facts stable.facts window.facts window.manifest snapshot.json; do
+    stat -c '%i %Y %s' "${session}/${pin}" >"${FAKE_ROOT}/state/${pin}.after"
+    cmp -s "${FAKE_ROOT}/state/${pin}.before" "${FAKE_ROOT}/state/${pin}.after" \
+        && case_ok "resume preserves pinned ${pin}" || case_fail "resume rewrote pinned ${pin}"
+done
+RVER="${OLD_RVER}"
+INSTALLER_PREV="${OLD_PREV}"
 teardown_case
 case_end
 

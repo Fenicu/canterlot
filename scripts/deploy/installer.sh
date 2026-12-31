@@ -640,15 +640,42 @@ maintenance_session_dir() {
     fi
 }
 
+maintenance_version_managed() {
+    local version="$1"
+    [[ ${version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    (( $(version_key "${version}") >= $(version_key "${MAINTENANCE_MIN_VERSION}") ))
+}
+
 maintenance_managed_mode() {
-    local stable prev
+    local stable preflight prev preflight_prev stable_sha compat_sha
     stable="$(session_stable_facts)"
+    preflight="${SESSION}/preflight.facts"
     [[ -f ${stable} && ! -L ${stable} ]] \
         || die "no pinned stable snapshot for the maintenance mode decision"
+    [[ -f ${preflight} && ! -L ${preflight} ]] \
+        || die "no pinned preflight facts for the maintenance mode decision"
     prev="$(file_fact "${stable}" hub_previous)"
+    preflight_prev="$(file_fact "${preflight}" hub_previous)"
     [[ ${prev} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
         || die "the pinned stable snapshot names no installed version for maintenance"
-    (( $(version_key "${prev}") >= $(version_key "${MAINTENANCE_MIN_VERSION}") ))
+    [[ ${preflight_prev} == "${prev}" ]] \
+        || die "the pinned stable and preflight facts name different installed versions"
+    stable_sha="$(file_fact "${preflight}" stable_sha256)"
+    compat_sha="$(file_fact "${preflight}" compat_sha256)"
+    if [[ -n ${stable_sha} ]]; then
+        [[ ${stable_sha} =~ ^[0-9a-f]{64}$ && "$(file_sha "${stable}")" == "${stable_sha}" ]] \
+            || die "the pinned preflight names another stable snapshot"
+    fi
+    if [[ -n ${compat_sha} ]]; then
+        [[ ${compat_sha} =~ ^[0-9a-f]{64}$ ]] \
+            || die "the pinned preflight names an invalid compatibility pin"
+    fi
+    if maintenance_version_managed "${prev}"; then
+        [[ ${stable_sha} =~ ^[0-9a-f]{64}$ && ${compat_sha} =~ ^[0-9a-f]{64}$ ]] \
+            || die "the managed window has incomplete pinned evidence"
+        return 0
+    fi
+    return 1
 }
 
 maintenance_build_identity() {
@@ -662,13 +689,26 @@ maintenance_build_identity() {
     printf '%s' "${source}"
 }
 
-maintenance_run() {
-    local out="$1" cmd="$2" session_dir="$3" stable install restore carrier build rc=0
-    [[ -n ${session_dir} && ${session_dir} != - ]] || die "the maintenance session directory is invalid"
+maintenance_session_dir_safe() {
+    local session_dir="$1" owner mode
     if [[ -e ${session_dir} || -L ${session_dir} ]]; then
         [[ -d ${session_dir} && ! -L ${session_dir} ]] \
             || die "the maintenance session path is not a safe directory"
+    else
+        mkdir -m 700 -- "${session_dir}" \
+            || die "cannot create the maintenance session directory"
     fi
+    owner="$(stat -c %u -- "${session_dir}" 2>/dev/null)" \
+        || die "cannot read the maintenance session directory owner"
+    mode="$(stat -c %a -- "${session_dir}" 2>/dev/null)" \
+        || die "cannot read the maintenance session directory mode"
+    [[ ${owner} == "$(id -u)" && ${mode} == 700 ]] \
+        || die "the maintenance session directory must be an owner-only 0700 directory"
+}
+
+maintenance_run() {
+    local out="$1" cmd="$2" session_dir="$3" stable install restore carrier build rc=0
+    maintenance_session_dir_safe "${session_dir}"
     stable="$(session_stable_facts)"
     [[ -f ${stable} && ! -L ${stable} ]] || die "no pinned stable snapshot for the maintenance operation"
     install="$(file_fact "${stable}" ops_installation_id)"
@@ -679,10 +719,6 @@ maintenance_run() {
     carrier="$(worker_machine_id)"
     [[ ${carrier} =~ ${uuid_re} ]] || die "cannot read the carrier machine_id for maintenance"
     build="$(maintenance_build_identity)"
-    mkdir -p -- "${session_dir}" || die "cannot create the maintenance session directory"
-    [[ -d ${session_dir} && ! -L ${session_dir} ]] \
-        || die "the maintenance session path is not a safe directory"
-    chmod 700 "${session_dir}"
     python3 -I "${SCRIPT_DIR}/installer-maintenance.py" "${cmd}" \
         --hub-ssh "${HUB_SSH}" \
         --compose "$(host_path "${HUB_COMPOSE}")" \
@@ -711,7 +747,7 @@ maintenance_state_stage() {
 }
 
 managed_window_snapshot() {
-    local maint out rc=0 stage cmd=snapshot wait_count=0 code volid deadline
+    local guard_snapshot="${1:-}" maint out rc=0 stage cmd="snapshot-prepare" wait_count=0 code volid deadline
     maint="$(maintenance_session_dir)"
     deadline=$(( $(date -u +%s) + SNAPSHOT_WAIT ))
     if [[ "$maint" != "$SESSION" && ( -e "${SESSION}/snapshot.json" || -L "${SESSION}/snapshot.json" ) ]]; then
@@ -727,22 +763,41 @@ managed_window_snapshot() {
         stage="$(maintenance_state_stage "${maint}/maintenance-prepare.json")" \
             || die "cannot read the managed maintenance state stage"
         case "${stage}" in
-            snapshot_pinned) cmd=verify ;;
+            snapshot_pinned) cmd="verify" ;;
             dispatch_intent | handoff_dispatched)
                 die "the managed maintenance operation already has a handoff intent; the window never consumes or repeats it" ;;
-            *) cmd=snapshot ;;
+            snapshot_prepared) cmd="snapshot-capture" ;;
+            snapshot_captured) cmd="snapshot" ;;
+            *) cmd="snapshot-prepare" ;;
         esac
     fi
     while :; do
+        if [[ ${cmd} == snapshot-capture ]]; then
+            reject_activity "${guard_snapshot:-}"
+        fi
         out="${TMP}/maintenance.$$.out"
         rc=0
         maintenance_run "${out}" "${cmd}" "${maint}" || rc=$?
         if ((rc == 0)); then
+            if [[ ${cmd} == snapshot-prepare ]]; then
+                grep -qx 'outcome=prepared' "${out}" \
+                    || die "the managed maintenance preparation returned an unexpected success outcome"
+                [[ -f "${maint}/maintenance-prepare.json" && ! -L "${maint}/maintenance-prepare.json" ]] \
+                    || die "the managed maintenance state is missing after preparation"
+                stage="$(maintenance_state_stage "${maint}/maintenance-prepare.json")" \
+                    || die "cannot read the prepared maintenance state stage"
+                [[ ${stage} == snapshot_prepared ]] \
+                    || die "the managed maintenance preparation did not reach the guarded capture stage"
+                cmd="snapshot-capture"
+                continue
+            fi
             grep -qx 'outcome=verified' "${out}" \
                 || die "the managed maintenance helper returned an unexpected success outcome"
             break
         fi
         if ((rc == 3)) && grep -qx 'outcome=waiting' "${out}"; then
+            [[ ${cmd} == snapshot-prepare ]] \
+                || die "the managed maintenance helper returned an unexpected waiting state"
             wait_count=$((wait_count + 1))
             (( $(date -u +%s) < deadline )) \
                 || die "the managed maintenance preparation is still waiting after ${SNAPSHOT_WAIT} s"
@@ -752,7 +807,7 @@ managed_window_snapshot() {
             continue
         fi
         if ((rc == 3)) && grep -qx 'outcome=pending' "${out}"; then
-            die "the managed PBS snapshot verification is pending; retry the window to continue verification"
+            die "the managed maintenance or PBS snapshot verification is pending; retry the window to continue"
         fi
         if ((rc == 1 || rc == 2)); then
             code="$(sed -n 's/^code=//p' "${out}" | head -1)"
@@ -799,7 +854,7 @@ cmd_window() {
             ALLOW_MANAGED_ACTIVITY=yes
             (TMP=$before window_checks)
             ALLOW_MANAGED_ACTIVITY=no
-            managed_window_snapshot
+            managed_window_snapshot "${before}/window-executions.json"
         else
             (TMP=$before window_checks)
             snapshot_ensure
@@ -1902,7 +1957,9 @@ cmd_identity() {
     check_disk
     worker_baseline "${HUB_PREVIOUS}" "${HUB_PREVIOUS}"
     check_worker_versions
-    reject_activity
+    if ! maintenance_version_managed "${HUB_PREVIOUS}"; then
+        reject_activity
+    fi
     {
         printf 'backend=installer\n'
         printf 'install_toml=%s\n' "$(host_path /etc/canterlot/install.toml)"
@@ -1976,10 +2033,50 @@ cmd_hub() {
     need_value SESSION "--session"
     payload_verify_pinned || exit 2
     recheck_hub
-    if maintenance_managed_mode; then
-        local expected_pbs maint out rc=0 code
-        [[ -f ${SESSION}/window.facts && ! -L ${SESSION}/window.facts ]] \
-            || die "the managed window facts are missing"
+    local pinned_version stable preflight stable_sha compat_sha prev managed=no
+    pinned_version="$(session_fact hub_previous)"
+    [[ ${pinned_version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || die "the pinned preflight names no installed version for hub dispatch"
+    stable="$(session_stable_facts)"
+    preflight="${SESSION}/preflight.facts"
+    [[ -f ${preflight} && ! -L ${preflight} ]] \
+        || die "the pinned preflight facts are missing for hub dispatch"
+    stable_sha="$(session_fact stable_sha256)"
+    compat_sha="$(session_fact compat_sha256)"
+    if [[ -e ${stable} || -L ${stable} ]]; then
+        [[ -f ${stable} && ! -L ${stable} ]] \
+            || die "the stable snapshot is not a safe regular file"
+        prev="$(file_fact "${stable}" hub_previous)"
+        [[ ${prev} == "${pinned_version}" ]] \
+            || die "the stable snapshot names installed version ${prev:-none}, not the checked ${pinned_version}"
+    elif maintenance_version_managed "${pinned_version}"; then
+        die "the managed hub dispatch requires the pinned stable snapshot"
+    fi
+    if maintenance_version_managed "${pinned_version}"; then
+        managed=yes
+        [[ ${stable_sha} =~ ^[0-9a-f]{64}$ && "$(file_sha "${stable}")" == "${stable_sha}" ]] \
+            || die "the managed stable snapshot does not match the pinned preflight"
+        [[ ${compat_sha} =~ ^[0-9a-f]{64}$ ]] \
+            || die "the managed preflight names no pinned compatibility check"
+        [[ "$(file_fact "${preflight}" stable_sha256)" == "${stable_sha}" \
+            && "$(file_fact "${preflight}" compat_sha256)" == "${compat_sha}" ]] \
+            || die "the managed preflight does not bind the stable and compatibility pins"
+        [[ -n ${WINDOW_SHA256} ]] \
+            || die "the managed hub dispatch requires --window-sha256"
+        [[ -f ${SESSION}/window.facts && ! -L ${SESSION}/window.facts \
+            && "$(file_sha "${SESSION}/window.facts")" == "${WINDOW_SHA256}" ]] \
+            || die "the managed window facts do not match the externally pinned window hash"
+    elif [[ -n ${stable_sha} || -n ${compat_sha} ]]; then
+        [[ ${stable_sha} =~ ^[0-9a-f]{64}$ && ${compat_sha} =~ ^[0-9a-f]{64}$ ]] \
+            || die "the legacy preflight carries incomplete stable or compatibility pins"
+        [[ -f ${stable} && ! -L ${stable} && "$(file_sha "${stable}")" == "${stable_sha}" ]] \
+            || die "the legacy stable snapshot does not match the pinned preflight"
+        [[ "$(file_fact "${preflight}" stable_sha256)" == "${stable_sha}" \
+            && "$(file_fact "${preflight}" compat_sha256)" == "${compat_sha}" ]] \
+            || die "the legacy preflight does not bind its stable and compatibility pins"
+    fi
+    if [[ ${managed} == yes ]]; then
+        local expected_pbs maint out rc=0 code stage
         expected_pbs="$(file_fact "${SESSION}/window.facts" pbs_sha256)"
         [[ ${expected_pbs} =~ ^[0-9a-f]{64}$ ]] \
             || die "the managed window records no PBS snapshot digest"
@@ -1995,18 +2092,29 @@ cmd_hub() {
         pre_mutation_worker_check "${HUB_PREVIOUS}"
         out="${TMP}/maintenance-handoff.out"
         maintenance_run "${out}" handoff "${maint}" || rc=$?
+        code="$(sed -n 's/^code=//p' "${out}" | head -1)"
+        [[ -n ${code} ]] || code="$(sed -n 's/^error: //p' "${out}.err" | head -1)"
+        stage=""
+        if [[ -f "${maint}/maintenance-prepare.json" && ! -L "${maint}/maintenance-prepare.json" ]]; then
+            stage="$(maintenance_state_stage "${maint}/maintenance-prepare.json" || true)"
+        fi
         case "${rc}" in
             0)
                 grep -qx 'outcome=dispatched' "${out}" \
                     || { log "the managed maintenance handoff returned no dispatched outcome"; exit 3; }
                 ;;
             1 | 2)
-                code="$(sed -n 's/^code=//p' "${out}" | head -1)"
-                [[ -n ${code} ]] || code="$(sed -n 's/^error: //p' "${out}.err" | head -1)"
+                case "${stage}:${code}" in
+                    dispatch_intent:* | handoff_dispatched:* | \
+                    *:coordinator_handoff_intent_recorded | *:status_phase_intent | \
+                    *:state_handoff_intent | *:state_uncertain | *:state_corrupt | \
+                    *:state_unsafe | *:state_write_failed)
+                        log "the managed maintenance handoff may have recorded an intent; manual reconciliation is required${code:+ (${code})}"
+                        exit 3 ;;
+                esac
                 die "the managed maintenance handoff refused before dispatch${code:+ (${code})}"
                 ;;
             *)
-                code="$(sed -n 's/^code=//p' "${out}" | head -1)"
                 log "the managed maintenance handoff is uncertain${code:+ (${code})}; manual reconciliation is required"
                 exit 3
                 ;;

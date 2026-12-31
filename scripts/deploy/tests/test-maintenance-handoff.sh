@@ -397,6 +397,108 @@ assert_eq "$(grep -c '^maintenance verify_pbs_continuity$' "${FAKE_ROOT}/state/c
 teardown_case
 case_end
 
+case_begin "foreign activity before backup is refused with zero vzdump and no second prepare"
+PREV_VERSION=1.83.0 RVER=1.83.1
+prepare_managed foreign
+cp /usr/bin/yes "${INSTALLER_WORKER_HOME}/churn-job"
+chmod 700 "${INSTALLER_WORKER_HOME}/churn-job"
+setsid "${INSTALLER_WORKER_HOME}/churn-job" supervise "${INSTALLER_WORKER_HOME}/data/executions/01900000-0000-7000-8000-0000000000ff" >/dev/null 2>&1 &
+foreign_pid=$!
+run_window --with-backup
+assert_eq "${IRC}" "2" "foreign supervisor before backup refuses window"
+[ -f "${SESSION}/window.facts" ] && case_fail "window facts pinned despite foreign activity" || case_ok "no window facts with foreign activity"
+assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "0" "foreign activity took zero vzdump"
+assert_eq "$(grep -c '^maintenance open$' "${FAKE_ROOT}/state/calls.log")" "1" "admission closed before local guard"
+kill "${foreign_pid}" 2>/dev/null || true
+rm -f -- "${INSTALLER_WORKER_HOME}/churn-job"
+run_window --with-backup
+assert_eq "${IRC}" "0" "retry after foreign activity exits 0"
+assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "retry captured exactly once"
+assert_eq "$(grep -c '^maintenance open$' "${FAKE_ROOT}/state/calls.log")" "1" "retry did not reopen admission"
+teardown_case
+case_end
+
+case_begin "split-style distinct window dirs reuse one carrier pin without second capture"
+PREV_VERSION=1.83.0 RVER=1.83.1
+prepare_managed split-windows
+maint="${FAKE_ROOT}/state/maintenance"
+win2="${FAKE_ROOT}/state/window2"
+mkdir -m 700 "${maint}"
+mkdir -m 700 "${win2}"
+for name in stable.facts preflight.facts spec-compat.facts spec-compat.bin payload.manifest; do
+    cp -p "${SESSION}/${name}" "${win2}/"
+done
+run_installer window --with-backup --session "${SESSION}" --maintenance-dir "${maint}" --dist "${DIST}"     --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"     --compat-sha256 "${COMPAT}" --stable-sha256 "${STABLE}"
+assert_eq "${IRC}" "0" "first split-style window exits 0"
+sha1="$(installer_fact window_sha256)"
+[[ ${sha1} =~ ^[0-9a-f]{64}$ ]] && case_ok "first window SHA is pinned" || case_fail "first window SHA missing"
+run_installer window --with-backup --session "${win2}" --maintenance-dir "${maint}" --previous-window "${SESSION}"     --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"     --compat-sha256 "${COMPAT}" --stable-sha256 "${STABLE}"
+assert_eq "${IRC}" "0" "second distinct window exits 0"
+sha2="$(installer_fact window_sha256)"
+[[ ${sha2} =~ ^[0-9a-f]{64}$ ]] && case_ok "second window SHA is pinned" || case_fail "second window SHA missing"
+assert_eq "$(sha256sum "${SESSION}/window.facts" | cut -d' ' -f1)" "${sha1}" "first window facts hash matches"
+assert_eq "$(sha256sum "${win2}/window.facts" | cut -d' ' -f1)" "${sha2}" "second window facts hash matches"
+cmp -s "${SESSION}/snapshot.json" "${win2}/snapshot.json" && case_ok "both windows share exact snapshot record" || case_fail "snapshot records differ"
+assert_eq "$(grep -c '^maintenance open$' "${FAKE_ROOT}/state/calls.log")" "1" "one managed operation across windows"
+assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "one capture across windows"
+assert_eq "$(grep -c '^maintenance verify_pbs_continuity$' "${FAKE_ROOT}/state/calls.log")" "1" "new window re-verified continuity"
+run_installer hub --session "${win2}" --maintenance-dir "${maint}" --window-sha256 "${sha2}"     --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+assert_eq "${IRC}" "0" "second window hands off once"
+assert_eq "$(maint_get dispatch_count)" "1" "split-style handoff dispatched once"
+assert_eq "$(installer_calls | grep -c '^canterlot hub update ' || true)" "1" "split-style hub update once"
+teardown_case
+case_end
+
+case_begin "status already at handoff intent and competing dispatch are uncertain, never retryable"
+PREV_VERSION=1.83.0 RVER=1.83.1
+prepare_managed intent-status
+run_window --with-backup
+assert_eq "${IRC}" "0" "window ready"
+WINDOW_SHA="$(installer_fact window_sha256)"
+python3 - "${FAKE_ROOT}/state/maintenance-rpc.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+value = json.load(open(path, encoding="utf-8"))
+value["active"]["phase"] = "handoff_intent"
+json.dump(value, open(path, "w", encoding="utf-8"))
+PY
+run_hub --window-sha256 "${WINDOW_SHA}"
+assert_eq "${IRC}" "3" "existing hub handoff intent is uncertain rc3"
+assert_not_contains "${FAKE_ROOT}/state/installer.out" "dispatched=yes" "no dispatch marker on intent status"
+assert_eq "$(maint_get dispatch_count)" "0" "intent status sends no dispatch"
+assert_eq "$(installer_calls | wc -l)" "0" "intent status sends no update"
+run_hub --window-sha256 "${WINDOW_SHA}"
+assert_eq "${IRC}" "3" "replay intent status stays uncertain rc3"
+assert_eq "$(maint_get dispatch_count)" "0" "replay intent status sends no dispatch"
+assert_eq "$(installer_calls | wc -l)" "0" "replay intent status sends no update"
+teardown_case
+case_end
+
+case_begin "competing handoff refusal is uncertain with no update or second dispatch"
+PREV_VERSION=1.83.0 RVER=1.83.1
+prepare_managed competing
+run_window --with-backup
+assert_eq "${IRC}" "0" "window ready"
+WINDOW_SHA="$(installer_fact window_sha256)"
+set_maint verify_refused=coordinator_handoff_intent_recorded
+run_hub --window-sha256 "${WINDOW_SHA}"
+assert_eq "${IRC}" "3" "verify handoff-intent refusal is uncertain rc3"
+assert_not_contains "${FAKE_ROOT}/state/installer.out" "dispatched=yes" "no marker on competing refusal"
+assert_eq "$(maint_get dispatch_count)" "0" "competing verify refusal sends no dispatch"
+assert_eq "$(installer_calls | wc -l)" "0" "competing verify refusal sends no update"
+set_maint verify_refused=null
+set_maint dispatch_refused=coordinator_handoff_intent_recorded
+run_hub --window-sha256 "${WINDOW_SHA}"
+assert_eq "${IRC}" "3" "dispatch intent-recorded refusal is uncertain rc3"
+assert_eq "$(maint_get dispatch_count)" "1" "one dispatch attempted"
+assert_eq "$(installer_calls | wc -l)" "0" "dispatch refusal sends no update"
+run_hub --window-sha256 "${WINDOW_SHA}"
+assert_eq "${IRC}" "3" "replay after intent refusal stays uncertain rc3"
+assert_eq "$(maint_get dispatch_count)" "1" "replay after intent refusal sends no second dispatch"
+assert_eq "$(installer_calls | wc -l)" "0" "replay after intent refusal sends no update"
+teardown_case
+case_end
+
 if [ "${FAIL_COUNT}" = "0" ]; then
     printf 'PASS: maintenance handoff cases\n'
 else

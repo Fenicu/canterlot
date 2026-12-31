@@ -1690,14 +1690,17 @@ split_phase_window() {
     done
     if split_managed_maintenance; then
         managed=yes
-        local maint
+        local maint owner mode
         maint="$(split_maintenance_dir)"
         if [[ -e $maint || -L $maint ]]; then
             [[ -d $maint && ! -L $maint ]] || split_fail "the managed maintenance path is not a safe directory"
         else
             mkdir -m 700 -- "$maint" || split_fail "cannot create the managed maintenance directory"
         fi
-        chmod 700 -- "$maint" || split_fail "cannot secure the managed maintenance directory"
+        owner=$(stat -c %u -- "$maint" 2>/dev/null) || split_fail "cannot read the managed maintenance directory owner"
+        mode=$(stat -c %a -- "$maint" 2>/dev/null) || split_fail "cannot read the managed maintenance directory mode"
+        [[ $owner == "$(id -u)" && $mode == 700 ]] \
+            || split_fail "the managed maintenance directory must be an owner-only 0700 directory"
     fi
     if [[ $managed == no && ( -e $prior/snapshot.json || -L $prior/snapshot.json ) ]]; then
         [[ -f $prior/snapshot.json && ! -L $prior/snapshot.json ]] || split_fail "unsafe PBS snapshot record"
