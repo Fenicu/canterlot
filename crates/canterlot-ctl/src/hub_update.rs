@@ -688,7 +688,10 @@ impl Job<'_> {
     async fn drive(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         loop {
             self.check_phase_evidence(rec)?;
-            if !matches!(rec.phase.as_str(), "begin" | "prepare" | "done") {
+            if !matches!(
+                rec.phase.as_str(),
+                "begin" | "prepare" | "done" | "admit" | "post"
+            ) {
                 self.revalidate_managed(rec).await?;
             }
             if rec.phase == "unfence" && rec.details.managed_rollback.is_some() {
@@ -2450,6 +2453,11 @@ impl Job<'_> {
     async fn admit(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let target = self.target(rec)?;
         let previous = self.previous(rec)?;
+        if !rec.details.admit_started {
+            self.revalidate_managed(rec).await?;
+            rec.details.admit_started = true;
+            ops::checkpoint(&self.ops_dir, rec)?;
+        }
         let result = async {
             let hub_parent = self.layout.root.join("opt/canterlot/hub");
             fsx::replace_symlink(

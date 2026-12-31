@@ -351,6 +351,10 @@ pub struct OpDetails {
     /// для B>=1.83.0 -> C. У старых записей и неуправляемых установок пусто.
     #[serde(default)]
     pub managed_rollback: Option<ManagedRollbackProof>,
+    /// Публикация точки фиксации `admit` уже начата: повтор после сбоя остаётся
+    /// движением вперёд и не перечитывает внешние свидетельства как условие допуска.
+    #[serde(default)]
+    pub admit_started: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
