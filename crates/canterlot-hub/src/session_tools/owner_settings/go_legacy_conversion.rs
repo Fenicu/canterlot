@@ -42,7 +42,40 @@ type ScheduleVisibilityRow = (Uuid, Option<String>, Value);
 type ScopeTuple = (Uuid, String);
 type LegacyChatTuple = (Uuid, String, Uuid, String, String);
 type LifecycleRow = (String, String, Option<Uuid>, Option<Uuid>);
-type PreviewOutcome = Option<(GoConversionPreviewView, SavedLifecycleFacts, ImpactFacts)>;
+type PreviewOutcome = Option<(GoConversionPreviewView, SavedLifecycleState, ImpactFacts)>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SavedOrigin {
+    Fresh,
+    Converted,
+    Other,
+}
+
+impl SavedOrigin {
+    fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Fresh => Some("fresh"),
+            Self::Converted => Some("converted"),
+            Self::Other => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SavedLifecycleState {
+    facts: SavedLifecycleFacts,
+    origin: SavedOrigin,
+}
+
+impl SavedLifecycleState {
+    fn named(self) -> bool {
+        self.facts.mode == SavedLifecycleMode::Named
+    }
+
+    fn converted(self) -> bool {
+        self.named() && self.origin == SavedOrigin::Converted
+    }
+}
 
 const PENDING_CODES: [&str; 5] = [
     "poll_in_flight",
@@ -455,10 +488,11 @@ fn safe_scope(
 fn projection_for(
     view: &GoConversionPreviewView,
     selector: &GoLegacyConversionSelector,
-    saved: SavedLifecycleFacts,
+    saved: SavedLifecycleState,
     impact: &ImpactFacts,
 ) -> Value {
-    let converted = saved.mode == SavedLifecycleMode::Named;
+    let named = saved.named();
+    let converted = saved.converted();
     let ready = preview_ready(view) && impact.incomplete.is_empty();
     let (pending_work, work_blockers) = pending_facts(view);
     let blockers = go_registration::blocker_codes(view);
@@ -521,12 +555,8 @@ fn projection_for(
         })
         .collect();
     let machine_name = safe_machine_name(impact, view, selector.polling_machine_id);
-    let (effect_conversion, effect_transition, effect_alarms) = if converted {
-        ("converted_named_pair", "unknown", "unknown")
-    } else {
-        ("not_converted", "not_published", "not_evaluated")
-    };
-    let (proposed_effect, proposed_transition, proposed_alarms) = if converted {
+    let (effect_conversion, effect_transition, effect_alarms) = effect_claims(converted, named);
+    let (proposed_effect, proposed_transition, proposed_alarms) = if named {
         ("already_named", "unknown", "unknown")
     } else {
         ("convert_legacy_pair", "published", "may_evaluate")
@@ -538,8 +568,8 @@ fn projection_for(
         "machine_id": selector.polling_machine_id,
         "machine_name": machine_name.clone(),
         "converted": converted,
-        "lifecycle": saved.mode.as_str(),
-        "saved_polling_machine_id": saved.polling_machine_id,
+        "lifecycle": saved.facts.mode.as_str(),
+        "saved_polling_machine_id": saved.facts.polling_machine_id,
         "proposed_lifecycle": "named",
         "proposed_polling_machine_id": selector.polling_machine_id,
         "proposed_origin": "converted",
@@ -587,7 +617,7 @@ fn projection_for(
         },
         "unchanged": unchanged_json(),
         "not_performed": NOT_PERFORMED,
-        "next_steps": if converted {
+        "next_steps": if named {
             json!(["read_again"])
         } else if ready {
             json!(["owner_confirm_conversion", "fresh_named_measurement_before_paid_use"])
@@ -602,34 +632,23 @@ fn projection_for(
 fn projection_incomplete(
     view: &GoConversionPreviewView,
     selector: &GoLegacyConversionSelector,
-    saved: SavedLifecycleFacts,
+    saved: SavedLifecycleState,
     impact: &ImpactFacts,
     reasons: &[&'static str],
 ) -> Value {
-    let converted = saved.mode == SavedLifecycleMode::Named;
+    let named = saved.named();
+    let converted = saved.converted();
     let (pending_work, work_blockers) = pending_facts(view);
     let blockers = go_registration::blocker_codes(view);
     let machine_name = safe_machine_name(impact, view, selector.polling_machine_id);
-    let (effect_conversion, effect_transition, effect_alarms) = if converted {
-        ("converted_named_pair", "unknown", "unknown")
-    } else {
-        ("not_converted", "not_published", "not_evaluated")
-    };
-    let proposed_effect = if converted {
+    let (effect_conversion, effect_transition, effect_alarms) = effect_claims(converted, named);
+    let proposed_effect = if named {
         "already_named"
     } else {
         "scope_incomplete"
     };
-    let proposed_transition = if converted {
-        "unknown"
-    } else {
-        "not_published"
-    };
-    let proposed_alarms = if converted {
-        "unknown"
-    } else {
-        "not_evaluated"
-    };
+    let proposed_transition = if named { "unknown" } else { "not_published" };
+    let proposed_alarms = if named { "unknown" } else { "not_evaluated" };
     json!({
         "action": "convert",
         "kind": "conversion",
@@ -637,8 +656,8 @@ fn projection_incomplete(
         "machine_id": selector.polling_machine_id,
         "machine_name": machine_name.clone(),
         "converted": converted,
-        "lifecycle": saved.mode.as_str(),
-        "saved_polling_machine_id": saved.polling_machine_id,
+        "lifecycle": saved.facts.mode.as_str(),
+        "saved_polling_machine_id": saved.facts.polling_machine_id,
         "proposed_lifecycle": "named",
         "proposed_polling_machine_id": selector.polling_machine_id,
         "proposed_origin": "converted",
@@ -745,6 +764,7 @@ pub(crate) struct LegacyConversionPin {
     pub(crate) preview_id: String,
     pub(crate) expected: GoConversionExpectedView,
     pub(crate) saved_lifecycle: SavedLifecycleFacts,
+    saved_origin: SavedOrigin,
     pub(crate) affected: GoConversionAffectedView,
     pub(crate) free_blocks: Vec<FreeBlockSnapshot>,
     pub(crate) projection: Value,
@@ -786,6 +806,12 @@ pub(crate) fn pin_from_basis(basis: &Value) -> Option<LegacyConversionPin> {
         return None;
     }
     let saved_lifecycle = parse_saved_lifecycle(object.get("saved_lifecycle")?)?;
+    let saved_origin = match object.get("saved_origin")? {
+        Value::Null => SavedOrigin::Other,
+        Value::String(origin) if origin == "fresh" => SavedOrigin::Fresh,
+        Value::String(origin) if origin == "converted" => SavedOrigin::Converted,
+        _ => return None,
+    };
     let affected: GoConversionAffectedView =
         serde_json::from_value(object.get("affected")?.clone()).ok()?;
     let free_blocks: Vec<FreeBlockSnapshot> =
@@ -805,6 +831,7 @@ pub(crate) fn pin_from_basis(basis: &Value) -> Option<LegacyConversionPin> {
         preview_id,
         expected,
         saved_lifecycle,
+        saved_origin,
         affected,
         free_blocks,
         projection,
@@ -847,6 +874,58 @@ pub(crate) struct PreviewRuntime<'a> {
     pub(crate) restore: Uuid,
 }
 
+async fn saved_lifecycle_state_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    account: &str,
+) -> Result<SavedLifecycleState, sqlx::Error> {
+    let row: Option<(String, String, Option<Uuid>)> = sqlx::query_as(
+        "select q.mode, q.origin,
+                case when m.owner_id = $1 then q.polling_machine_id else null end
+           from quota_pair_lifecycle q
+           left join machines m on m.id = q.polling_machine_id
+          where q.owner_id = $1 and q.provider = 'opencode' and q.account = $2",
+    )
+    .bind(owner)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(match row {
+        None => SavedLifecycleState {
+            facts: SavedLifecycleFacts {
+                mode: SavedLifecycleMode::None,
+                polling_machine_id: None,
+            },
+            origin: SavedOrigin::Other,
+        },
+        Some((mode, origin, polling_machine_id)) => SavedLifecycleState {
+            facts: SavedLifecycleFacts {
+                mode: match mode.as_str() {
+                    "named" => SavedLifecycleMode::Named,
+                    "legacy" => SavedLifecycleMode::Legacy,
+                    _ => SavedLifecycleMode::None,
+                },
+                polling_machine_id,
+            },
+            origin: match origin.as_str() {
+                "fresh" => SavedOrigin::Fresh,
+                "converted" => SavedOrigin::Converted,
+                _ => SavedOrigin::Other,
+            },
+        },
+    })
+}
+
+fn effect_claims(converted: bool, named: bool) -> (&'static str, &'static str, &'static str) {
+    if converted {
+        ("converted_named_pair", "unknown", "unknown")
+    } else if named {
+        ("registered_named_pair", "unknown", "unknown")
+    } else {
+        ("not_converted", "not_published", "not_evaluated")
+    }
+}
+
 pub(crate) async fn build_preview(
     conn: &mut PgConnection,
     caller: &Caller,
@@ -857,8 +936,7 @@ pub(crate) async fn build_preview(
     runtime: PreviewRuntime<'_>,
 ) -> Result<PreviewOutcome, sqlx::Error> {
     let now = Utc::now();
-    let saved =
-        go_conversion::saved_lifecycle_in_tx(conn, caller.owner_id, &selector.account).await?;
+    let saved = saved_lifecycle_state_in_tx(conn, caller.owner_id, &selector.account).await?;
     let native_registry = runtime.registry.filter(|_| runtime.native_gate);
     let before = native_registry.map(|registry| {
         go_conversion::live_evidence_snapshot(
@@ -1004,7 +1082,7 @@ pub(crate) async fn evidence_from_view(
     conn: &mut PgConnection,
     caller: &Caller,
     selector: &GoLegacyConversionSelector,
-    saved: SavedLifecycleFacts,
+    saved: SavedLifecycleState,
     restore: Uuid,
     view: &GoConversionPreviewView,
     impact: &ImpactFacts,
@@ -1025,9 +1103,10 @@ pub(crate) async fn evidence_from_view(
         "preview_id": view.preview_id,
         "expected": view.expected,
         "saved_lifecycle": {
-            "mode": saved.mode.as_str(),
-            "polling_machine_id": saved.polling_machine_id,
+            "mode": saved.facts.mode.as_str(),
+            "polling_machine_id": saved.facts.polling_machine_id,
         },
+        "saved_origin": saved.origin.as_str(),
         "affected": view.affected,
         "free_blocks": impact.free_blocks,
         "projection": projection,
@@ -1053,7 +1132,7 @@ pub(crate) async fn evidence_from_view(
 
 fn verify_view_binding(
     view: &GoConversionPreviewView,
-    saved: SavedLifecycleFacts,
+    saved: SavedLifecycleState,
     impact: &ImpactFacts,
     selector: &GoLegacyConversionSelector,
     restore: Uuid,
@@ -1074,7 +1153,8 @@ fn verify_view_binding(
         || view.confirmation_id != pin.confirmation_id
         || view.preview_id != pin.preview_id
         || view.expected != pin.expected
-        || saved != pin.saved_lifecycle
+        || saved.facts != pin.saved_lifecycle
+        || saved.origin != pin.saved_origin
         || view.affected != pin.affected
         || impact.free_blocks != pin.free_blocks
     {
