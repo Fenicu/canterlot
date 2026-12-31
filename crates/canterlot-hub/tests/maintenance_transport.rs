@@ -1105,3 +1105,89 @@ async fn client_validates_status_history_and_explicit_nullable_keys() {
     });
     assert_accepted_reply(&open_request, &reply).await;
 }
+
+#[tokio::test]
+async fn client_accepts_reconcile_handoff_requests_and_replies() {
+    let operation = sample_operation();
+    let pin = pin_for(&operation);
+    for (outcome, reconcile) in [
+        (
+            "updated",
+            json!({"outcome": "updated"}),
+        ),
+        (
+            "rolled_back",
+            json!({
+                "outcome": "rolled_back",
+                "rollback": {
+                    "record_id": Uuid::from_u128(0x9101).to_string(),
+                    "record_target": "1.2.3",
+                    "record_previous": "1.2.2",
+                    "record_result": "RolledBack",
+                    "record_phase": "done",
+                    "database_oid": 4242
+                }
+            }),
+        ),
+    ] {
+        let root = tempfile::tempdir().unwrap();
+        let (config, _store) = installer_config(root.path());
+        let socket = create_socket(root.path());
+        let request_id = Uuid::now_v7();
+        let request = json!({
+            "version": 1,
+            "request_id": request_id.to_string(),
+            "command": "reconcile_handoff",
+            "operation": operation,
+            "expected_pin": pin,
+            "reconcile": reconcile,
+        });
+        let reply = json!({
+            "version": 1,
+            "request_id": request_id.to_string(),
+            "ok": true,
+            "result": {
+                "outcome": "reconciled",
+                "payload": {
+                    "outcome": outcome,
+                    "released": true,
+                    "blockers": []
+                }
+            }
+        });
+        let (task, count) =
+            bind_fake(&socket, serde_json::to_vec(&reply).unwrap()).await;
+        let (code, stdout, stderr) =
+            client(&config, request.to_string().as_bytes()).await;
+        assert_eq!(code, 0, "stderr: {stderr}");
+        assert!(stderr.is_empty(), "{stderr}");
+        assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), reply);
+        assert_eq!(count.load(Ordering::SeqCst), 1);
+        task.abort();
+        let _ = task.await;
+
+        let request_id = Uuid::now_v7();
+        let request = json!({
+            "version": 1,
+            "request_id": request_id.to_string(),
+            "command": "reconcile_handoff",
+            "operation": operation,
+            "expected_pin": pin,
+            "reconcile": reconcile,
+        });
+        let bad = json!({
+            "version": 1,
+            "request_id": request_id.to_string(),
+            "ok": true,
+            "result": {
+                "outcome": "reconciled",
+                "payload": {
+                    "outcome": outcome,
+                    "released": true,
+                    "blockers": ["coordinator_missing_session"]
+                }
+            }
+        });
+        assert_rejected_reply(&request, &bad).await;
+    }
+}

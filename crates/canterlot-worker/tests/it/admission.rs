@@ -717,3 +717,41 @@ fn bound_unknown_requires_matching_spec_and_directory_for_valid_result() {
         FenceState::Open
     );
 }
+
+#[test]
+fn post_handoff_reconcile_proof_releases_exact_bound_fence_after_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir(&data).unwrap();
+    let fence = managed(&data);
+    let first = identity(1);
+    let first_binding = binding(0x51);
+    assert_eq!(
+        fence.begin_with_binding(&first, &first_binding).unwrap().state,
+        FenceState::Closed
+    );
+    let restarted = managed(&data);
+    assert_ne!(
+        restarted.process_generation(),
+        fence.process_generation()
+    );
+    let scope = canterlot_proto::job_quiet::scope_digest_hex(&[0x51; 32]);
+    let wrong = format!(
+        "post_handoff_reconcile:{}",
+        canterlot_proto::job_quiet::scope_digest_hex(&[0x52; 32])
+    );
+    assert!(matches!(
+        restarted.release_bound(&release(&restarted, first.clone()), &first_binding, &wrong),
+        Err(FenceError::ProofMismatch)
+    ));
+    let proof = format!("post_handoff_reconcile:{scope}");
+    let released = restarted
+        .release_bound(&release(&restarted, first.clone()), &first_binding, &proof)
+        .unwrap();
+    assert_eq!(released.state, FenceState::Open);
+    // Точный повтор после рестарта идемпотентен, чужой раунд не трогается.
+    let repeated = restarted
+        .release_bound(&release(&restarted, first), &first_binding, &proof)
+        .unwrap();
+    assert_eq!(repeated.state, FenceState::Open);
+}

@@ -298,3 +298,33 @@ fn scope_digest_hex_is_canonical_and_release_proof_binds_it() {
     release.release_proof = release_proof(&digest);
     assert!(valid_request(&release));
 }
+
+#[test]
+fn reconcile_action_and_post_handoff_release_proof_are_validated_exactly() {
+    let mut reconcile = request(JobQuietAction::Begin);
+    reconcile.action = 4;
+    assert!(
+        valid_request(&reconcile),
+        "reconcile quiet action uses the additive action value 4"
+    );
+
+    let digest = [0x55; 32];
+    let scope = job_quiet::scope_digest_hex(&digest);
+    let mut release = request(JobQuietAction::Release);
+    release.scope_digest = scope.clone();
+    release.release_proof = format!("post_handoff_reconcile:{scope}");
+    assert!(
+        valid_request(&release),
+        "post-handoff reconciliation release proof is distinct and accepted"
+    );
+    assert!(
+        !valid_release_proof(&release.release_proof),
+        "the old pre-handoff proof helper must not accept the reconciliation prefix"
+    );
+    release.release_proof = format!("post_handoff_reconcile:{}", "A".repeat(64));
+    assert!(!valid_request(&release));
+    release.release_proof = format!("post_handoff_reconcile:{}", "0".repeat(63));
+    assert!(!valid_request(&release));
+    release.release_proof = format!("pre_handoff_abort:{scope}");
+    assert!(valid_request(&release));
+}

@@ -963,3 +963,40 @@ async fn quiet_rejects_oversized_result_and_emitted_trailing_whitespace_and_reco
         stop_worker(stop, join).await;
     }
 }
+
+#[tokio::test]
+async fn quiet_reconcile_status_and_post_handoff_release_proof_work_after_binding() {
+    let (mut hub, hello, stop, _state, join) = quiet_connected().await;
+    let begin = request(&hello, JobQuietAction::Begin, 1);
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(begin.clone())),
+    })
+    .await;
+    let begun = reply(&mut hub, &begin.request_id).await;
+    assert_eq!(begun.code, "ok", "{begun:?}");
+    assert_eq!(begun.state, JobQuietFenceState::Closed as i32);
+
+    let mut reconcile = request(&hello, JobQuietAction::Begin, 1);
+    reconcile.request_id = Uuid::now_v7().to_string();
+    reconcile.challenge = Uuid::now_v7().to_string();
+    reconcile.action = 4;
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(reconcile.clone())),
+    })
+    .await;
+    let checked = reply(&mut hub, &reconcile.request_id).await;
+    assert_eq!(checked.code, "ok", "{checked:?}");
+    assert_eq!(checked.state, JobQuietFenceState::Closed as i32);
+    assert_eq!(checked.drain, JobQuietDrainState::Drained as i32);
+
+    let mut release = request(&hello, JobQuietAction::Release, 1);
+    release.release_proof = format!("post_handoff_reconcile:{}", scope_hex(0x11));
+    hub.send(ControlDown {
+        msg: Some(Down::JobQuietRequest(release.clone())),
+    })
+    .await;
+    let released = reply(&mut hub, &release.request_id).await;
+    assert_eq!(released.code, "ok", "{released:?}");
+    assert_eq!(released.state, JobQuietFenceState::Open as i32);
+    stop_worker(stop, join).await;
+}
