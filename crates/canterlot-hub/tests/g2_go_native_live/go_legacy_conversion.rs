@@ -649,8 +649,11 @@ async fn outcome_shape(f: &Fixture, account: &str, setup: &LegacySetup, machine:
               'weekly',weekly_used_permille,
               'monthly',monthly_used_permille)
               from provider_limits where provider='opencode' and account=$2),
-           'limit_snapshots', (select count(*) from limit_snapshots
-              where provider='opencode' and account=$2),
+           'limit_snapshots', (select coalesce(jsonb_agg(jsonb_build_object(
+              'window_kind',window_kind,'used_permille',used_permille,'source',source,
+              'machine_ok',machine_id=$3,'execution_null',execution_id is null)
+              order by window_kind),'[]'::jsonb)
+              from limit_snapshots where provider='opencode' and account=$2),
            'permissions', (select count(*) from go_account_permissions
               where owner_id=$1 and provider='opencode' and account=$2),
            'native_approvals', (select count(*) from go_native_owner_approvals
@@ -748,6 +751,7 @@ async fn go_legacy_conversion_settings_matches_direct_pwa_and_applies_only_after
     let now = f.now().await;
     let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
     let before = conversion_state(&f, ACCOUNT).await;
+    assert_eq!(before["limit_snapshots"], 0);
 
     let direct = direct_preview_conversion(&f, ACCOUNT, machine).await;
     assert_eq!(direct["status"], "ready", "{direct}");
@@ -1010,7 +1014,9 @@ async fn go_legacy_conversion_settings_matches_direct_pwa_and_applies_only_after
 
     assert_eq!(decide(&f, conversation, request, "allow").await, 200);
     assert_eq!(request_state(&f, request).await, "decision_saved");
-    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    let before_apply = conversion_state(&f, ACCOUNT).await;
+    assert_eq!(before_apply, before);
+    assert_eq!(before_apply["limit_snapshots"], 0);
     run_settings_change_job(&f, conversation, request).await;
     assert_eq!(request_state(&f, request).await, "decision_applied");
     let shape = outcome_shape(&f, ACCOUNT, &setup, machine).await;
@@ -1047,7 +1053,33 @@ async fn go_legacy_conversion_settings_matches_direct_pwa_and_applies_only_after
     assert_eq!(shape["provider_limit"]["five_hour"], 50);
     assert_eq!(shape["provider_limit"]["weekly"], 250);
     assert_eq!(shape["provider_limit"]["monthly"], 550);
-    assert_eq!(shape["limit_snapshots"], 6);
+    assert_eq!(
+        shape["limit_snapshots"],
+        json!([
+            {
+                "window_kind": "five_hour",
+                "used_permille": 50,
+                "source": "poll",
+                "machine_ok": true,
+                "execution_null": true
+            },
+            {
+                "window_kind": "monthly",
+                "used_permille": 550,
+                "source": "poll",
+                "machine_ok": true,
+                "execution_null": true
+            },
+            {
+                "window_kind": "weekly",
+                "used_permille": 250,
+                "source": "poll",
+                "machine_ok": true,
+                "execution_null": true
+            }
+        ])
+    );
+    assert_eq!(shape["limit_snapshots"].as_array().unwrap().len(), 3);
     assert_eq!(shape["permissions"], 0);
     assert_eq!(shape["native_approvals"], 0);
     assert_eq!(shape["explicit_approvals"], 0);
@@ -1078,6 +1110,10 @@ async fn go_legacy_conversion_settings_matches_direct_pwa_and_applies_only_after
     assert_eq!(rule, ("pair".into(), Some(ACCOUNT.into()), 1));
 
     let applied_state = conversion_state(&f, ACCOUNT).await;
+    assert_eq!(
+        applied_state["limit_snapshots"].as_array().unwrap().len(),
+        3
+    );
     let replay_after = propose_ok(&f, execution, generation, &args).await;
     assert_eq!(replay_after["state"], "decision_applied");
     assert_eq!(replay_after["replayed"], true);
@@ -1112,6 +1148,8 @@ async fn go_legacy_conversion_settings_matches_direct_pwa_and_applies_only_after
     let (f2, _data_tx2, _data_down2, mut scheduler2) = legacy_conversion_fixture(pool2).await;
     let now2 = f2.now().await;
     let setup2 = setup_legacy_conversion(&f2, ACCOUNT, now2).await;
+    let before2 = conversion_state(&f2, ACCOUNT).await;
+    assert_eq!(before2["limit_snapshots"], 0);
     let (status, _) = direct_confirm_conversion(
         &f2,
         ACCOUNT,
