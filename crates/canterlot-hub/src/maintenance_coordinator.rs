@@ -1402,14 +1402,11 @@ impl MaintenanceCoordinator {
             return Err(CoordinatorError::StoreContradiction);
         }
         drop(locked);
-        let release =
-            maintenance_quiet::release_worker_after_abort(&self.pool, &self.registry, &owner)
-                .await?;
-        self.reconcile().await?;
+        let release = self.release_after_abort(request).await?;
         Ok(AbortOutcome {
             binding: aborted,
             released: release.released,
-            blockers: map_quiet_blockers(release.blockers),
+            blockers: release.blockers,
         })
     }
 
@@ -1419,7 +1416,7 @@ impl MaintenanceCoordinator {
     ) -> Result<ReleaseOutcome, CoordinatorError> {
         self.validate_request(request)?;
         let (locked, _snapshot) = self.lock_checked().await?;
-        {
+        let binding = {
             let external = locked.view().ok_or(CoordinatorError::StoreMissingRecord)?;
             if external.binding.is_some() || external.phase.is_some() {
                 return Err(CoordinatorError::ReleaseNotMatched);
@@ -1429,13 +1426,25 @@ impl MaintenanceCoordinator {
                 .as_ref()
                 .ok_or(CoordinatorError::ReleaseNotMatched)?;
             check_binding_for_request(last, request)?;
-        }
+            last.clone()
+        };
         drop(locked);
         let owner = owner_of(request);
         let release =
             maintenance_quiet::release_worker_after_abort(&self.pool, &self.registry, &owner)
                 .await?;
-        self.reconcile().await?;
+        let (locked, _) = self.lock_checked().await?;
+        let external = locked.view().ok_or(CoordinatorError::StoreMissingRecord)?;
+        if external.binding.is_some()
+            || external.phase.is_some()
+            || external.last_aborted.as_ref() != Some(&binding)
+        {
+            return Err(CoordinatorError::ReleaseNotMatched);
+        }
+        if release.released {
+            maintenance::finish_abort_release(&self.pool, &binding).await?;
+        }
+        drop(locked);
         Ok(ReleaseOutcome {
             released: release.released,
             blockers: map_quiet_blockers(release.blockers),

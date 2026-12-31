@@ -1841,6 +1841,68 @@ async fn coordinator_reconcile_allows_compatible_runner_but_requires_exact_carri
     finish_hub(hub).await;
 }
 
+async fn dispatch_queued(pool: &PgPool, machine: Uuid, job: Uuid) -> i64 {
+    canterlot_hub::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            canterlot_hub::inplace_jobs::dispatch_machine_in_tx(conn, machine, Uuid::now_v7()).await?;
+            sqlx::query_scalar("select count(*) from commands where kind='start_inplace_job' and payload->>'job_id'=$1")
+                .bind(job.to_string()).fetch_one(conn).await
+        })
+    }).await.unwrap()
+}
+
+#[tokio::test]
+async fn immediate_abort_retries_exact_release_before_next_round() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let target = external_target(EXTERNAL_BUILD_A);
+    let request = operation_request(&hub, &owner, &target);
+    let opened = coordinator.open(&request).await.unwrap();
+    let peer = QuietPeer::connect(
+        &hub,
+        &machine,
+        peer_spec(journal, Uuid::now_v7(), Uuid::now_v7(), 4),
+    )
+    .await;
+    peer.set_mode(Mode::MalformedChallenge);
+    let aborted = coordinator.abort(&request).await.unwrap();
+    assert_eq!(aborted.binding, opened.binding);
+    assert!(!aborted.released);
+    assert_eq!(peer.requests().len(), 1);
+    assert_eq!(peer.requests()[0].action, JobQuietAction::Release as i32);
+    assert!(
+        maintenance::owner_status(&pool, hub.installation.owner_id)
+            .await
+            .unwrap()
+            .active
+    );
+    peer.set_mode(Mode::Drained);
+    let mut end = None;
+    for _ in 0..2 {
+        assert!(
+            coordinator
+                .release_after_abort(&request)
+                .await
+                .unwrap()
+                .released
+        );
+        let timestamp: DateTime<Utc> = sqlx::query_scalar("select abort_released_at from maintenance_fences where round=1 and not dispatch_blocked")
+            .fetch_one(&pool).await.unwrap();
+        assert_eq!(*end.get_or_insert(timestamp), timestamp);
+    }
+    let next = owner_for(&hub, machine.machine_id, 2).await;
+    coordinator
+        .open(&operation_request(&hub, &next, &target))
+        .await
+        .unwrap();
+    assert!(coordinator.release_after_abort(&request).await.is_err());
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
 #[tokio::test]
 async fn abort_keeps_queue_closed_across_partial_and_lost_release() {
     let pool = testkit::db().await;
@@ -1873,6 +1935,7 @@ async fn abort_keeps_queue_closed_across_partial_and_lost_release() {
         .await
         .unwrap();
     assert!(status.active && status.queued_jobs.iter().any(|row| row.id == job));
+    assert_eq!(dispatch_queued(&pool, runner.machine_id, job).await, 0);
     let next = owner_for(&hub, carrier.machine_id, 2).await;
     assert!(
         coordinator
@@ -1894,6 +1957,9 @@ async fn abort_keeps_queue_closed_across_partial_and_lost_release() {
     }
     sync_heartbeat_without_start(&peer, 1).await;
     assert!(missing.start_commands().is_empty());
+    // Воркер применил снятие, но ответ потерян до передачи в поток.
+    let lost = make_reply(&missing.requests()[0], &missing.state, Mode::Drained);
+    assert_eq!(lost.state, JobQuietFenceState::Open as i32);
     missing.close(&hub, runner.machine_id).await;
     assert!(!retry.await.unwrap().released);
     assert!(
@@ -1908,6 +1974,7 @@ async fn abort_keeps_queue_closed_across_partial_and_lost_release() {
         peer_spec(b, Uuid::now_v7(), Uuid::now_v7(), 4),
     )
     .await;
+    assert_eq!(dispatch_queued(&pool, runner.machine_id, job).await, 0);
     sync_heartbeat_without_start(&back, 1).await;
     assert!(
         coordinator
@@ -1922,6 +1989,7 @@ async fn abort_keeps_queue_closed_across_partial_and_lost_release() {
             .unwrap()
             .active
     );
+    assert_eq!(dispatch_queued(&pool, runner.machine_id, job).await, 1);
     back.close(&hub, runner.machine_id).await;
     peer.close(&hub, carrier.machine_id).await;
     finish_hub(hub).await;

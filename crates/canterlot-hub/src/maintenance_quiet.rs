@@ -696,7 +696,13 @@ async fn validate_expectations_in_tx(
             {
                 blockers.push(blocker);
             }
-        } else if reply.code != CODE_OK || reply.state != JobQuietFenceState::Open as i32 {
+        } else if reply.code != CODE_OK
+            || reply.state != JobQuietFenceState::Open as i32
+            || reply.drain != JobQuietDrainState::Open as i32
+            || (purpose == BoundaryPurpose::Release
+                && (reply.fence_process_generation != reply.process_generation
+                    || reply.fence_lease_generation != reply.lease_generation))
+        {
             blockers.push(QuietBlocker::WorkerNotQuiet {
                 machine_id: expectation.machine_id,
                 reason: "not_released",

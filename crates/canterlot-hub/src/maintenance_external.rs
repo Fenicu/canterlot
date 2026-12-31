@@ -1708,7 +1708,7 @@ async fn check_binding_against_db(
     Ok(())
 }
 
-fn check_aborted_view(
+pub(crate) fn check_aborted_view(
     view: &MaintenanceView,
     binding: &OperationBinding,
 ) -> Result<(), ExternalError> {
