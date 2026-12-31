@@ -1,6 +1,22 @@
+<script module lang="ts">
+  import { loadLazy } from '#lib/pwa/lazy.js';
+  import { BASE_LOGOS, type Logo } from './baseLogos';
+  import type { Vendor } from './vendor';
+
+  // Один запрос на все строки и карточки. Пока нет связи, на месте знака остаётся буква.
+  let logos = $state.raw<Partial<Record<Vendor, Logo>>>(BASE_LOGOS);
+  let loading = false;
+
+  async function loadLogos() {
+    if (loading) return;
+    loading = true;
+    await loadLazy(() => import('./logos').then(({ LOGOS }) => ({ default: LOGOS })), (value) => { logos = value; });
+    loading = false;
+  }
+</script>
+
 <script lang="ts">
-  import { LOGOS } from './logos';
-  import { vendorLetter, type Vendor } from './vendor';
+  import { vendorLetter } from './vendor';
 
   let {
     vendor,
@@ -29,7 +45,10 @@
     breathe?: boolean;
   } = $props();
 
-  const logo = $derived(vendor ? LOGOS[vendor] : undefined);
+  const logo = $derived(vendor ? logos[vendor] : undefined);
+  $effect(() => {
+    if (vendor && !logo) void loadLogos();
+  });
   const letter = $derived(vendorLetter(model, title));
   const breathing = $derived(breathe && !!halo && !dashed);
 </script>
