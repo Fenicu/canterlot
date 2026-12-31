@@ -659,9 +659,13 @@ begin
         if derived_target is not null and jsonb_typeof(derived_target) = 'object' then
             -- Распознаём только известные виды цели и канонизируем UUID так же, как ключи Rust.
             if derived_target->>'kind' in ('existing_session', 'session_report') then
-                raw_id := lower(coalesce(derived_target->>'conversation_id', ''));
+                if jsonb_typeof(derived_target->'conversation_id') = 'string' then
+                    raw_id := lower(derived_target->>'conversation_id');
+                end if;
             elsif derived_target->>'kind' = 'new_session' then
-                raw_id := lower(coalesce(derived_target->>'machine_id', ''));
+                if jsonb_typeof(derived_target->'machine_id') = 'string' then
+                    raw_id := lower(derived_target->>'machine_id');
+                end if;
             end if;
             if raw_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
                 canonical_id := raw_id;
