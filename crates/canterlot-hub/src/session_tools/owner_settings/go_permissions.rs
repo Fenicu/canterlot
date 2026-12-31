@@ -135,13 +135,7 @@ fn observed_wire(now: DateTime<Utc>) -> String {
     now.to_rfc3339_opts(SecondsFormat::Millis, true)
 }
 
-#[derive(Clone, Copy)]
-struct ConversationVisibilityRow {
-    id: Uuid,
-    memory_domain: Option<String>,
-    side_of: Option<Uuid>,
-    trashed_at: Option<DateTime<Utc>>,
-}
+type ConversationVisibilityRow = (Uuid, Option<String>, Option<Uuid>, Option<DateTime<Utc>>);
 
 async fn visible_conversations_in_tx(
     conn: &mut PgConnection,
@@ -154,7 +148,7 @@ async fn visible_conversations_in_tx(
     for id in ids {
         unique.insert(*id);
     }
-    let rows: Vec<(Uuid, Option<String>, Option<Uuid>, Option<DateTime<Utc>>)> = sqlx::query_as(
+    let rows: Vec<ConversationVisibilityRow> = sqlx::query_as(
         "select id,memory_domain,side_of,trashed_at
            from conversations where owner_id=$1 and id=any($2)",
     )
@@ -164,20 +158,14 @@ async fn visible_conversations_in_tx(
     .await?;
     let mut out = BTreeMap::new();
     for (id, domain, side, trashed) in rows {
-        let row = ConversationVisibilityRow {
-            id,
-            memory_domain: domain,
-            side_of: side,
-            trashed_at: trashed,
-        };
-        let visible = row.trashed_at.is_none()
-            && row.side_of.is_none()
-            && (row.id == caller_conversation
+        let visible = trashed.is_none()
+            && side.is_none()
+            && (id == caller_conversation
                 || crate::session_tools::access::same_domain(
                     role.domain.as_deref(),
-                    row.memory_domain.as_deref(),
+                    domain.as_deref(),
                 ));
-        out.insert(row.id, visible);
+        out.insert(id, visible);
     }
     for id in unique {
         out.entry(id).or_insert(false);
