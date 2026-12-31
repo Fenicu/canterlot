@@ -235,33 +235,81 @@ async fn coordinator_pending_and_claimed_round_parks_finishes_receives_and_dispa
     let intent_bytes = std::fs::read(external_record_path(&dir)).unwrap();
     let record = store.inspect().await.unwrap().unwrap();
     assert_eq!(record.phase, Some(ExternalPhase::HandoffIntent));
+    assert_eq!(record.binding.as_ref(), Some(&opened.binding));
     let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
     assert_eq!(fence.state, maintenance::MaintenanceState::Held);
     assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    assert_eq!(fence.owner, owner);
 
-    assert!(
-        coordinator
-            .dispatch_handoff(&request, &pinned)
-            .await
-            .is_err()
-    );
+    let replay = coordinator
+        .dispatch_handoff(&request, &pinned)
+        .await
+        .unwrap_err();
+    assert_eq!(replay, CoordinatorError::HandoffIntentRecorded);
     assert_eq!(
         std::fs::read(external_record_path(&dir)).unwrap(),
         intent_bytes
     );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    assert_eq!(fence.owner, owner);
+    let record = store.inspect().await.unwrap().unwrap();
+    assert_eq!(record.phase, Some(ExternalPhase::HandoffIntent));
+    assert_eq!(record.binding.as_ref(), Some(&opened.binding));
+
+    let other_target = external_target(EXTERNAL_BUILD_B);
+    let other_request = OperationRequest {
+        target: other_target.clone(),
+        ..request.clone()
+    };
+    let mut other_pin = pinned.clone();
+    other_pin.binding.target = other_target.clone();
+    other_pin.receipt.identity.notes = format!(
+        "pre-{}-{}",
+        &other_target.build_identity[..12],
+        other_pin.attempt_id
+    );
+    let refused = coordinator
+        .dispatch_handoff(&other_request, &other_pin)
+        .await
+        .unwrap_err();
+    assert_eq!(refused, CoordinatorError::TargetMismatch);
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        intent_bytes
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    assert_eq!(fence.owner, owner);
+    let record = store.inspect().await.unwrap().unwrap();
+    assert_eq!(record.phase, Some(ExternalPhase::HandoffIntent));
+    assert_eq!(record.binding.as_ref(), Some(&opened.binding));
+
     assert_eq!(
         coordinator.abort(&request).await.unwrap_err(),
         CoordinatorError::HandoffIntentRecorded
     );
     assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        intent_bytes
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    assert_eq!(fence.owner, owner);
+    let record = store.inspect().await.unwrap().unwrap();
+    assert_eq!(record.phase, Some(ExternalPhase::HandoffIntent));
+    assert_eq!(record.binding.as_ref(), Some(&opened.binding));
+    assert_eq!(
         coordinator.release_after_abort(&request).await.unwrap_err(),
         CoordinatorError::ReleaseNotMatched
     );
     let status = coordinator.status().await.unwrap();
-    assert_eq!(
-        status.active.as_ref().expect("active").phase,
-        ExternalPhase::HandoffIntent
-    );
+    let active = status.active.as_ref().expect("active");
+    assert_eq!(active.phase, ExternalPhase::HandoffIntent);
+    assert_eq!(active.binding, opened.binding);
 
     peer_a.close(&hub, carrier.machine_id).await;
     peer_b.close(&hub, runner.machine_id).await;
