@@ -99,7 +99,6 @@ PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 128 * 1024
 MAX_RESPONSE_BYTES = 300 * 1024
 MAX_STATE_BYTES = 64 * 1024
-MAX_HISTORY = 256
 RPC_DEADLINE_SECONDS = 170.0
 
 STATE_FILE = "maintenance-prepare.json"
@@ -1189,6 +1188,51 @@ class Session:
                     pass
 
 
+def normalize_history(history):
+    result = []
+    index = 0
+    total = len(history)
+    while index < total:
+        stage = history[index]
+        if stage in ("preparing", "prepare_waiting"):
+            start = index
+            while (
+                index < total
+                and history[index] in ("preparing", "prepare_waiting")
+                and (index == start or history[index] != history[index - 1])
+            ):
+                index += 1
+            run = history[start:index]
+            if len(run) >= 4:
+                if run[-1] == "prepare_waiting":
+                    result.extend(["preparing", "prepare_waiting"])
+                else:
+                    result.extend(["preparing", "prepare_waiting", "preparing"])
+            else:
+                result.extend(run)
+            continue
+        if stage == "releasing":
+            start = index
+            while (
+                index < total
+                and history[index] in ("releasing", "aborted_blocked")
+                and (index == start or history[index] != history[index - 1])
+            ):
+                index += 1
+            run = history[start:index]
+            if len(run) >= 4:
+                if run[-1] == "aborted_blocked":
+                    result.extend(["releasing", "aborted_blocked"])
+                else:
+                    result.extend(["releasing", "aborted_blocked", "releasing"])
+            else:
+                result.extend(run)
+            continue
+        result.append(stage)
+        index += 1
+    return result
+
+
 def parse_state(value):
     if type(value) is not dict or set(value.keys()) != STATE_KEYS:
         raise LocalFailure("state_corrupt")
@@ -1245,10 +1289,15 @@ def parse_state(value):
         if (
             type(history) is not list
             or not history
-            or len(history) > MAX_HISTORY
             or any(type(item) is not str or item not in STAGES for item in history)
         ):
             raise ValueError
+        if history[0] != "opening" or history[-1] != stage:
+            raise ValueError
+        for left, right in zip(history, history[1:]):
+            if right not in TRANSITIONS.get(left, set()):
+                raise ValueError
+        history = normalize_history(history)
         if history[0] != "opening" or history[-1] != stage:
             raise ValueError
         for left, right in zip(history, history[1:]):
@@ -1402,10 +1451,8 @@ def operation_request_from_state(state):
 def transition(state, new_stage, **updates):
     if new_stage not in TRANSITIONS.get(state["stage"], set()):
         raise LocalFailure("state_corrupt")
-    if len(state["history"]) >= MAX_HISTORY:
-        raise LocalFailure("state_corrupt")
     result = dict(state)
-    result["history"] = list(state["history"]) + [new_stage]
+    result["history"] = normalize_history(list(state["history"]) + [new_stage])
     result["stage"] = new_stage
     result.update(updates)
     return result
