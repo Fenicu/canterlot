@@ -863,6 +863,11 @@ def test_input_validation_and_no_option_injection(case):
        calls and "docker compose -f '/etc/can'\\''t $(touch pwn)'" in calls[0]["argv"][5],
        calls[0]["argv"][5] if calls else None)
     ok("no shell execution from path", not os.path.exists("pwn") and not os.path.exists("/etc/can't $(touch pwn)"))
+    raw_arg = case.run(case.status_args() + ["--RAW-SECRET-ARG"])
+    equal("invalid cli arg exit", raw_arg.returncode, 2)
+    ok("invalid cli arg not echoed", "RAW-SECRET-ARG" not in raw_arg.stderr + raw_arg.stdout,
+       raw_arg.stderr)
+    ok("invalid cli arg no traceback", "Traceback" not in raw_arg.stderr)
 
 
 def make_waiting_state(case):
