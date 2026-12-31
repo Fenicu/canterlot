@@ -1468,6 +1468,39 @@ def check_state_inputs(state, inputs):
         raise LocalFailure("state_input_mismatch")
 
 
+def verify_status_for_state(conn, state):
+    status = call_status(conn, state["installation_id"], state["restore_generation"])
+    active = status["active"]
+    if active is None:
+        raise LocalFailure("status_no_active_operation")
+    if active["binding"] != state["binding"]:
+        raise LocalFailure("status_binding_mismatch")
+    status_phase = active["phase"]
+    if status_phase == "handoff_intent":
+        raise LocalFailure("status_phase_intent")
+    saved_phase = state["phase"]
+    saved_attempt = state["attempt_id"]
+    if saved_attempt is not None:
+        if active["attempt_id"] != saved_attempt:
+            raise LocalFailure("status_attempt_mismatch")
+        if status_phase != saved_phase:
+            raise LocalFailure("status_phase_mismatch")
+        return status
+    if state["stage"] in {"preparing", "prepare_uncertain"}:
+        if status_phase == "bound":
+            if active["attempt_id"] is not None:
+                raise LocalFailure("status_attempt_mismatch")
+        elif status_phase in {"pbs_pending", "pbs_verified"}:
+            if active["attempt_id"] is None:
+                raise LocalFailure("status_attempt_mismatch")
+        else:
+            raise LocalFailure("status_phase_mismatch")
+        return status
+    if status_phase != "bound" or active["attempt_id"] is not None:
+        raise LocalFailure("status_phase_mismatch")
+    return status
+
+
 def emit_lines(outcome, fields=None):
     print("outcome=" + outcome)
     for key, value in (fields or []):
@@ -1627,6 +1660,10 @@ def cmd_prepare(conn, args):
             check_state_inputs(state, inputs)
             stage = state["stage"]
             if stage in {"opened", "prepare_waiting"}:
+                try:
+                    verify_status_for_state(conn, state)
+                except (HubRefused, HubUncertain, ResponseFailure) as err:
+                    return emit_hub_failure(err)
                 return do_prepare_step(session, conn, state)
             if stage in {"opening", "preparing", "open_uncertain", "prepare_uncertain"}:
                 return emit_uncertain("state_uncertain")
@@ -1712,6 +1749,10 @@ def cmd_abort(conn, args):
             raise LocalFailure("state_terminal")
         if state["binding"] is None or state["phase"] not in {"bound", "pbs_pending", "pbs_verified"}:
             raise LocalFailure("state_phase_intent")
+        try:
+            verify_status_for_state(conn, state)
+        except (HubRefused, HubUncertain, ResponseFailure) as err:
+            return emit_hub_failure(err)
         operation = operation_request_from_state(state)
         expected_binding = state["binding"]
 
