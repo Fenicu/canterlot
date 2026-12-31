@@ -547,21 +547,14 @@ async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_on
     let pool = testkit::db().await;
     let (hub, machine, journal) = setup(&pool).await;
     let dir = tempfile::tempdir().unwrap();
+    let target = external_target(EXTERNAL_BUILD_A);
     let DispatchReady {
         operation,
         pin,
         peer,
         mut running,
         ..
-    } = prepare_dispatch_flow(
-        &pool,
-        &hub,
-        &machine,
-        journal,
-        &dir,
-        &external_target(EXTERNAL_BUILD_A),
-    )
-    .await;
+    } = prepare_dispatch_flow(&pool, &hub, &machine, journal, &dir, &target).await;
     let socket = running.layout.socket();
 
     let dispatch = json!({
@@ -621,6 +614,7 @@ async fn transport_db_control_flow_dispatches_once_and_refuses_replay_after_succ
     let pool = testkit::db().await;
     let (hub, machine, journal) = setup(&pool).await;
     let dir = tempfile::tempdir().unwrap();
+    let target = external_target(EXTERNAL_BUILD_A);
     let DispatchReady {
         operation,
         binding,
@@ -628,15 +622,7 @@ async fn transport_db_control_flow_dispatches_once_and_refuses_replay_after_succ
         pin,
         peer,
         mut running,
-    } = prepare_dispatch_flow(
-        &pool,
-        &hub,
-        &machine,
-        journal,
-        &dir,
-        &external_target(EXTERNAL_BUILD_A),
-    )
-    .await;
+    } = prepare_dispatch_flow(&pool, &hub, &machine, journal, &dir, &target).await;
     let socket = running.layout.socket();
     let request_id = Uuid::now_v7();
     let dispatch = json!({
@@ -1329,22 +1315,82 @@ async fn transport_reconcile_handoff_updates_once_and_keeps_old_paths_pre_intent
     let pool = testkit::db().await;
     let (hub, machine, journal) = setup(&pool).await;
     let dir = tempfile::tempdir().unwrap();
+    let target = external_target(EXTERNAL_BUILD_A);
     let DispatchReady {
         operation,
         pin,
         peer,
         mut running,
         ..
-    } = prepare_dispatch_flow(
-        &pool,
-        &hub,
-        &machine,
-        journal,
-        &dir,
-        &external_target(EXTERNAL_BUILD_A),
-    )
-    .await;
+    } = prepare_dispatch_flow(&pool, &hub, &machine, journal, &dir, &target).await;
     let socket = running.layout.socket();
+    for (body, code) in [
+        (
+            json!({
+                "command": "status",
+                "reconcile": {"outcome": "updated"}
+            }),
+            "protocol_unexpected_field",
+        ),
+        (
+            json!({
+                "command": "reconcile_handoff",
+                "expected_pin": pin.clone(),
+                "reconcile": {"outcome": "updated"}
+            }),
+            "protocol_invalid_request",
+        ),
+        (
+            json!({
+                "command": "reconcile_handoff",
+                "operation": operation.clone(),
+                "reconcile": {"outcome": "updated"}
+            }),
+            "protocol_invalid_request",
+        ),
+        (
+            json!({
+                "command": "reconcile_handoff",
+                "operation": operation.clone(),
+                "expected_pin": pin
+            }),
+            "protocol_invalid_request",
+        ),
+        (
+            json!({
+                "command": "reconcile_handoff",
+                "operation": operation.clone(),
+                "expected_pin": pin.clone(),
+                "reconcile": {"outcome": "rolled_back"}
+            }),
+            "protocol_invalid_request",
+        ),
+        (
+            json!({
+                "command": "reconcile_handoff",
+                "operation": operation.clone(),
+                "expected_pin": pin.clone(),
+                "reconcile": {
+                    "outcome": "updated",
+                    "rollback": {
+                        "record_id": Uuid::now_v7().to_string(),
+                        "record_target": "1.2.3",
+                        "record_previous": "1.2.2",
+                        "record_result": "RolledBack",
+                        "record_phase": "done",
+                        "database_oid": 1
+                    }
+                }
+            }),
+            "protocol_invalid_request",
+        ),
+    ] {
+        let mut request = body;
+        request["version"] = json!(1);
+        request["request_id"] = json!(Uuid::now_v7().to_string());
+        let reply = rpc_call(&socket, &request).await;
+        assert_eq!(error_code(&reply), code, "{request}: {reply}");
+    }
     let reconcile = json!({
         "version": 1,
         "request_id": Uuid::now_v7().to_string(),

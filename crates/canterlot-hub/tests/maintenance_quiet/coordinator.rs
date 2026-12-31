@@ -1482,12 +1482,13 @@ async fn coordinator_reconcile_rollback_requires_exact_evidence_and_ties_to_pin(
         .unwrap_err();
     assert_eq!(updated, CoordinatorError::OutcomeMismatch);
 
+    let base_rollback = match &evidence {
+        ReconciliationEvidence::RolledBack(rollback) => rollback.clone(),
+        _ => unreachable!(),
+    };
     let wrong_oid = ReconciliationEvidence::RolledBack(RollbackEvidence {
         database_oid: database_oid.wrapping_add(1),
-        ..match &evidence {
-            ReconciliationEvidence::RolledBack(rollback) => rollback.clone(),
-            _ => unreachable!(),
-        }
+        ..base_rollback.clone()
     });
     let refused = coordinator
         .reconcile_handoff(&request, &pinned, &wrong_oid)
@@ -1500,10 +1501,7 @@ async fn coordinator_reconcile_rollback_requires_exact_evidence_and_ties_to_pin(
     );
     let wrong_target = ReconciliationEvidence::RolledBack(RollbackEvidence {
         record_target: "8.8.8".into(),
-        ..match &evidence {
-            ReconciliationEvidence::RolledBack(rollback) => rollback.clone(),
-            _ => unreachable!(),
-        }
+        ..base_rollback
     });
     let refused = coordinator
         .reconcile_handoff(&request, &pinned, &wrong_target)
@@ -1698,5 +1696,115 @@ async fn coordinator_reconcile_blocks_old_db_contradiction_and_changed_membershi
         maintenance::MaintenanceState::Held
     );
     peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn coordinator_reconcile_allows_compatible_runner_but_requires_exact_carrier() {
+    let pool = testkit::db().await;
+    let (hub, carrier, runner, carrier_journal, runner_journal) = setup_two_members(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let owner = owner_for(&hub, carrier.machine_id, 1).await;
+    let target = external_target(EXTERNAL_BUILD_A);
+    let request = operation_request(&hub, &owner, &target);
+    coordinator.open(&request).await.unwrap();
+    let process_a = Uuid::now_v7();
+    let lease_a = Uuid::now_v7();
+    let process_b = Uuid::now_v7();
+    let lease_b = Uuid::now_v7();
+    let peer_a = QuietPeer::connect(
+        &hub,
+        &carrier,
+        peer_spec(carrier_journal, process_a, lease_a, 4),
+    )
+    .await;
+    let peer_b = QuietPeer::connect(
+        &hub,
+        &runner,
+        peer_spec(runner_journal, process_b, lease_b, 4),
+    )
+    .await;
+    let pinned = dispatch_direct(&coordinator, &request, &owner, &target).await;
+    let intent_bytes = std::fs::read(external_record_path(&dir)).unwrap();
+
+    peer_b.set_worker_version("");
+    let missing_version = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(!missing_version.released);
+    assert!(
+        missing_version
+            .blockers
+            .contains(&CoordinatorBlocker::WorkerVersionMismatch),
+        "{missing_version:?}"
+    );
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        intent_bytes
+    );
+
+    peer_b.set_worker_version("not-version");
+    let invalid_version = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(!invalid_version.released);
+    assert!(
+        invalid_version
+            .blockers
+            .contains(&CoordinatorBlocker::WorkerVersionMismatch),
+        "{invalid_version:?}"
+    );
+
+    peer_b.set_mode(Mode::Silent);
+    let no_reply = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(!no_reply.released);
+    assert!(
+        no_reply
+            .blockers
+            .contains(&CoordinatorBlocker::RequestFailed),
+        "{no_reply:?}"
+    );
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        intent_bytes
+    );
+    peer_b.set_mode(Mode::Drained);
+
+    peer_b.set_worker_version("1.80.0");
+    peer_a.set_worker_version("1.80.0");
+    let wrong_carrier = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(!wrong_carrier.released);
+    assert!(
+        wrong_carrier
+            .blockers
+            .contains(&CoordinatorBlocker::WorkerVersionMismatch),
+        "{wrong_carrier:?}"
+    );
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        intent_bytes
+    );
+
+    peer_a.set_worker_version(env!("CARGO_PKG_VERSION"));
+    let completed = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(completed.released, "{completed:?}");
+    assert!(completed.blockers.is_empty());
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Reconciled);
+    assert_eq!(fence.terminal_outcome, Some(TerminalOutcome::Updated));
+    peer_a.close(&hub, carrier.machine_id).await;
+    peer_b.close(&hub, runner.machine_id).await;
     finish_hub(hub).await;
 }

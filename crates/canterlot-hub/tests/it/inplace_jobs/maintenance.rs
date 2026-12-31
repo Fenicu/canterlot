@@ -3739,3 +3739,188 @@ async fn reconcile_terminal_blocks_while_captured_work_is_unknown() {
     assert_eq!(terminal.unresolved_attempts, 0);
     assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 1);
 }
+
+async fn insert_fence_shape(
+    pool: &sqlx::PgPool,
+    machine_id: Uuid,
+    state: &str,
+    handoff: &str,
+    terminal_outcome: Option<&str>,
+    reconciled: bool,
+    aborted: bool,
+    unknown: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "insert into maintenance_fences
+           (installation_id, round, operation_id, coordinator_id,
+            coordinator_generation, restore_generation, carrier_id, scope_digest,
+            state, handoff, reason, terminal_outcome, reconciled_at, aborted_at,
+            handoff_unknown_at)
+         values ($1, 1, $2, $3, $4, $5, $6, $7, $8::text, $9::text, 'shape test',
+                 $10::text,
+                 case when $11::bool then clock_timestamp() else null end,
+                 case when $12::bool then clock_timestamp() else null end,
+                 case when $13::bool then clock_timestamp() else null end)",
+    )
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(Uuid::now_v7())
+    .bind(machine_id)
+    .bind(vec![0u8; 32])
+    .bind(state)
+    .bind(handoff)
+    .bind(terminal_outcome)
+    .bind(reconciled)
+    .bind(aborted)
+    .bind(unknown)
+    .execute(pool)
+    .await
+    .map(|_| ())
+}
+
+#[tokio::test]
+async fn reconciled_fence_shape_requires_handoff_unknown_and_bounded_terminal_fields() {
+    let pool = canterlot_hub::testkit::db().await;
+    let seed = canterlot_hub::testkit::seed(&pool).await;
+    let machine = seed.machine_id;
+    for (label, state, handoff, terminal, reconciled, aborted, unknown, accepted) in [
+        (
+            "reconciled missing outcome",
+            "reconciled",
+            "unknown",
+            None,
+            true,
+            false,
+            true,
+            false,
+        ),
+        (
+            "reconciled without handoff",
+            "reconciled",
+            "none",
+            Some("updated"),
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "reconciled missing timestamp",
+            "reconciled",
+            "unknown",
+            Some("updated"),
+            false,
+            false,
+            true,
+            false,
+        ),
+        (
+            "reconciled unknown outcome",
+            "reconciled",
+            "unknown",
+            Some("bogus"),
+            true,
+            false,
+            true,
+            false,
+        ),
+        (
+            "reconciled missing unknown time",
+            "reconciled",
+            "unknown",
+            Some("updated"),
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "reconciled with aborted time",
+            "reconciled",
+            "unknown",
+            Some("updated"),
+            true,
+            true,
+            true,
+            false,
+        ),
+        (
+            "held with terminal fields",
+            "held",
+            "none",
+            Some("updated"),
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "held with reconciled time",
+            "held",
+            "none",
+            None,
+            true,
+            false,
+            false,
+            false,
+        ),
+        (
+            "aborted with terminal fields",
+            "aborted",
+            "none",
+            Some("rolled_back"),
+            true,
+            true,
+            false,
+            false,
+        ),
+        (
+            "valid updated",
+            "reconciled",
+            "unknown",
+            Some("updated"),
+            true,
+            false,
+            true,
+            true,
+        ),
+        (
+            "valid rolled back",
+            "reconciled",
+            "unknown",
+            Some("rolled_back"),
+            true,
+            false,
+            true,
+            true,
+        ),
+        (
+            "valid held",
+            "held",
+            "none",
+            None,
+            false,
+            false,
+            false,
+            true,
+        ),
+        (
+            "valid aborted",
+            "aborted",
+            "none",
+            None,
+            false,
+            true,
+            false,
+            true,
+        ),
+    ] {
+        let result = insert_fence_shape(
+            &pool, machine, state, handoff, terminal, reconciled, aborted, unknown,
+        )
+        .await;
+        assert_eq!(result.is_ok(), accepted, "{label}: {result:?}");
+    }
+}
