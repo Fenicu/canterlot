@@ -758,6 +758,23 @@ fn lock_writers_query(database: &str, expected_oid: Option<u32>) -> Result<Strin
         ),
         None => String::new(),
     };
+    let admin_sql = match expected_oid {
+        Some(oid) => format!(
+            "do $canterlot_admin$ begin if (select oid from pg_database where datname = $canterlot_name${database}$canterlot_name$) is distinct from {oid} then raise exception $canterlot_admin_error$canterlot_database_identity$canterlot_admin_error$; end if; end $canterlot_admin$; alter database \"{database}\" allow_connections false;"
+        ),
+        None => format!("alter database \"{database}\" allow_connections false;"),
+    };
+    let admin_command = format!(
+        "\\! psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -q -c '{admin_sql}' >/dev/null </dev/null\n"
+    );
+    let verified_oid_guard = match expected_oid {
+        Some(oid) => format!(
+            "           if (select oid from pg_database where datname = current_database()) is distinct from {oid} then\n\
+             raise exception 'canterlot_database_identity';\n\
+           end if;\n"
+        ),
+        None => String::new(),
+    };
     Ok(format!(
         "{header}\
          do $canterlot_guard$\n\
@@ -768,7 +785,22 @@ fn lock_writers_query(database: &str, expected_oid: Option<u32>) -> Result<Strin
 {oid_guard}\
          end\n\
          $canterlot_guard$;\n\
-         alter database \"{database}\" allow_connections false;\n\
+{admin_command}\
+         \\if :SHELL_ERROR\n\
+         do $canterlot_guard$\n\
+         begin\n\
+           raise exception 'canterlot_admin_failed';\n\
+         end\n\
+         $canterlot_guard$;\n\
+         \\endif\n\
+         do $canterlot_guard$\n\
+         begin\n\
+{verified_oid_guard}\
+           if (select datallowconn from pg_database where datname = current_database()) then\n\
+             raise exception 'canterlot_database_still_open';\n\
+           end if;\n\
+         end\n\
+         $canterlot_guard$;\n\
          begin;\n\
          set local lock_timeout = '0';\n\
          lock table {} in access exclusive mode nowait;\n\
