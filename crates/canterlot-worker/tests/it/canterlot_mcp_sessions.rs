@@ -556,7 +556,7 @@ fn instructions_name_prefixed_tools_for_opencode() {
 #[test]
 fn instructions_name_only_tools_served_to_that_provider() {
     // Похожие на инструменты имена, которые на самом деле аргумент или исход вызова.
-    const NOT_TOOLS: [&str; 15] = [
+    const NOT_TOOLS: [&str; 16] = [
         "plan_task",
         "pending_approval",
         // Идентификаторы настроек — значения аргумента, а не инструменты.
@@ -573,6 +573,7 @@ fn instructions_name_only_tools_served_to_that_provider() {
         "cloud_budget",
         "cloud_block",
         "go_native_pair",
+        "go_permissions",
     ];
     for (tool_set, provider) in PROVIDERS {
         let text = instructions_of(tool_set, provider);
@@ -615,15 +616,17 @@ fn instructions_name_only_tools_served_to_that_provider() {
             .split_once(')')
             .map(|(list, _)| list)
             .unwrap_or_else(|| panic!("{provider}: список settings_propose не закрыт"));
-        assert!(
-            list.split(',').any(|item| item.trim() == "go_native_pair"),
-            "{provider}: go_native_pair должен быть отдельным пунктом списка settings_propose: {list}"
-        );
-        assert_eq!(
-            text.matches("go_native_pair").count(),
-            1,
-            "{provider}: go_native_pair должен встречаться один раз: {text}"
-        );
+        for setting in ["go_native_pair", "go_permissions"] {
+            assert!(
+                list.split(',').any(|item| item.trim() == setting),
+                "{provider}: {setting} должен быть отдельным пунктом списка settings_propose: {list}"
+            );
+            assert_eq!(
+                text.matches(setting).count(),
+                1,
+                "{provider}: {setting} должен встречаться один раз: {text}"
+            );
+        }
     }
 }
 
