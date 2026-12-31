@@ -935,8 +935,10 @@ fn parse_uuid(value: &str) -> Result<Uuid, CtlError> {
         .map_err(|_| CtlError::BadOutput("maintenance uuid".into()))
 }
 
-/// Активный удерживаемый запрет обслуживания и его точный состав. Для базы без
-/// таблиц обслуживания (старая установка до 1.83.0) возвращает `None`.
+/// Активный удерживаемый запрет обслуживания и его точный состав. Исторические
+/// строки `reconciled` после сверки исключаются, включая `handoff=unknown`;
+/// строки `held` видны при любом handoff, включая `none`. Для базы без таблиц
+/// обслуживания (старая установка до 1.83.0) возвращает `None`.
 pub async fn active_maintenance(
     runner: &dyn Runner,
     layout: &Layout,
@@ -957,8 +959,8 @@ pub async fn active_maintenance(
         _ => return Err(CtlError::BadOutput("maintenance schema".into())),
     }
     let sql = "-- canterlot maintenance hold\n\
-        select 'fence', installation_id::text, round::text, operation_id::text, coordinator_id::text, coordinator_generation::text, carrier_id::text, restore_generation::text, state, handoff, encode(scope_digest, 'hex') from public.maintenance_fences where state = 'held' or handoff = 'unknown' order by installation_id, round;\n\
-        select 'member', installation_id::text, round::text, machine_id::text, role, admission_generation::text from public.maintenance_fence_members where (installation_id, round) in (select installation_id, round from public.maintenance_fences where state = 'held' or handoff = 'unknown') order by installation_id, round, machine_id, role;\n";
+        select 'fence', installation_id::text, round::text, operation_id::text, coordinator_id::text, coordinator_generation::text, carrier_id::text, restore_generation::text, state, handoff, encode(scope_digest, 'hex') from public.maintenance_fences where (state = 'held' or (state <> 'reconciled' and handoff = 'unknown')) order by installation_id, round;\n\
+        select 'member', installation_id::text, round::text, machine_id::text, role, admission_generation::text from public.maintenance_fence_members where (installation_id, round) in (select installation_id, round from public.maintenance_fences where (state = 'held' or (state <> 'reconciled' and handoff = 'unknown'))) order by installation_id, round, machine_id, role;\n";
     let out = run_ok(runner, "psql maintenance hold", psql(layout, LIVE_DB, sql)).await?;
     let mut fence: Option<(MaintenanceFence, String)> = None;
     let mut members = Vec::new();

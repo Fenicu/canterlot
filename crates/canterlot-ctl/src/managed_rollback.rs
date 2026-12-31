@@ -64,6 +64,8 @@ struct StoredRecord {
     current: Option<StoredCurrent>,
     #[serde(default)]
     last_aborted: Option<StoredBinding>,
+    #[serde(default)]
+    last_reconciled: Option<StoredReconciled>,
 }
 
 #[derive(Deserialize)]
@@ -124,6 +126,36 @@ struct StoredSnapshotIdentity {
     notes: String,
     started_unix: i64,
     verified_unix: i64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TerminalOutcome {
+    Updated,
+    RolledBack,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredRollbackEvidence {
+    record_id: Uuid,
+    record_target: String,
+    record_previous: String,
+    record_result: String,
+    record_phase: String,
+    database_oid: u32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredReconciled {
+    outcome: TerminalOutcome,
+    binding: StoredBinding,
+    attempt_id: Uuid,
+    issued_unix: i64,
+    receipt: StoredReceipt,
+    #[serde(default)]
+    rollback: Option<StoredRollbackEvidence>,
 }
 
 fn is_hex(value: &str, len: usize) -> bool {
@@ -282,6 +314,60 @@ fn check_receipt_for_attempt(
     Ok(())
 }
 
+fn validate_rollback_evidence(
+    rollback: &StoredRollbackEvidence,
+    binding: &ManagedBinding,
+) -> Result<(), &'static str> {
+    if rollback.record_id.is_nil()
+        || Version::parse(&rollback.record_target).is_err()
+        || Version::parse(&rollback.record_previous).is_err()
+        || rollback.record_result != "RolledBack"
+        || rollback.record_phase != "done"
+        || rollback.database_oid == 0
+    {
+        return Err("maintenance_record_invalid");
+    }
+    if rollback.record_target != binding.target_version
+        || rollback.record_previous == rollback.record_target
+    {
+        return Err("maintenance_record_invalid");
+    }
+    Ok(())
+}
+
+fn validate_reconciled(
+    record: &StoredReconciled,
+    installation_id: Uuid,
+) -> Result<(), &'static str> {
+    let binding = valid_binding(&record.binding)?;
+    if binding.installation_id != installation_id {
+        return Err("maintenance_record_invalid");
+    }
+    if record.attempt_id.is_nil() || record.issued_unix <= 0 || record.issued_unix > 9_999_999_999 {
+        return Err("maintenance_record_invalid");
+    }
+    check_receipt_for_attempt(
+        &record.receipt,
+        &binding.target_build_identity,
+        record.attempt_id,
+        record.issued_unix,
+    )?;
+    match record.outcome {
+        TerminalOutcome::Updated => {
+            if record.rollback.is_some() {
+                return Err("maintenance_record_invalid");
+            }
+        }
+        TerminalOutcome::RolledBack => {
+            let Some(rollback) = record.rollback.as_ref() else {
+                return Err("maintenance_record_invalid");
+            };
+            validate_rollback_evidence(rollback, &binding)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_current(current: &StoredCurrent) -> Result<ManagedBinding, &'static str> {
     let binding = valid_binding(&current.binding)?;
     match current.phase.as_str() {
@@ -327,7 +413,8 @@ fn validate_record(
     if record.format != RECORD_FORMAT || record.installation_id.is_nil() {
         return Err("maintenance_record_invalid");
     }
-    if record.current.is_none() && record.last_aborted.is_none() {
+    if record.current.is_none() && record.last_aborted.is_none() && record.last_reconciled.is_none()
+    {
         return Err("maintenance_record_invalid");
     }
     let current = match record.current.as_ref() {
@@ -345,15 +432,23 @@ fn validate_record(
                     return Err("maintenance_record_invalid");
                 }
             }
+            if let Some(last) = record.last_reconciled.as_ref() {
+                validate_reconciled(last, record.installation_id)?;
+                if binding.round <= last.binding.round {
+                    return Err("maintenance_record_invalid");
+                }
+            }
             Some((current.phase.clone(), binding))
         }
         None => {
-            let Some(last) = record.last_aborted.as_ref() else {
-                return Err("maintenance_record_invalid");
-            };
-            let last = valid_binding(last)?;
-            if last.installation_id != record.installation_id {
-                return Err("maintenance_record_invalid");
+            if let Some(last) = record.last_aborted.as_ref() {
+                let last = valid_binding(last)?;
+                if last.installation_id != record.installation_id {
+                    return Err("maintenance_record_invalid");
+                }
+            }
+            if let Some(last) = record.last_reconciled.as_ref() {
+                validate_reconciled(last, record.installation_id)?;
             }
             None
         }
