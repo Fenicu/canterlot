@@ -1603,6 +1603,119 @@ async fn go_legacy_conversion_schedule_dependency_handles_missing_ids_and_genera
 }
 
 #[tokio::test]
+async fn go_legacy_conversion_schedule_dependency_ignores_numeric_ids() {
+    let pool = testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let chat = Uuid::parse_str("12345678901234567890123456789012").unwrap();
+    let machine = Uuid::parse_str("21098765432109876543210987654321").unwrap();
+    let expect = |entries: &[(&str, Uuid, i64)]| schedule_dependency_expected(owner, entries);
+    assert_eq!(schedule_dependency_rows(&pool, owner).await, Vec::new());
+
+    let numeric_chat = Uuid::now_v7();
+    sqlx::query(
+        "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,next_fire_at)
+         values($1,$2,'s','0 9 * * *','UTC',
+                jsonb_build_object('kind','existing_session','conversation_id',
+                                   12345678901234567890123456789012),
+                'p',now())",
+    )
+    .bind(numeric_chat)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(schedule_dependency_rows(&pool, owner).await, Vec::new());
+    delete_synthetic_schedule(&pool, numeric_chat).await;
+    assert_eq!(schedule_dependency_rows(&pool, owner).await, Vec::new());
+
+    let numeric_machine = Uuid::now_v7();
+    sqlx::query(
+        "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,next_fire_at)
+         values($1,$2,'s','0 9 * * *','UTC',
+                jsonb_build_object('kind','new_session','machine_id',
+                                   21098765432109876543210987654321),
+                'p',now())",
+    )
+    .bind(numeric_machine)
+    .bind(owner)
+    .execute(&pool)
+    .await
+    .unwrap();
+    assert_eq!(schedule_dependency_rows(&pool, owner).await, Vec::new());
+    delete_synthetic_schedule(&pool, numeric_machine).await;
+    assert_eq!(schedule_dependency_rows(&pool, owner).await, Vec::new());
+
+    let schedule = insert_synthetic_schedule(
+        &pool,
+        owner,
+        json!({"kind": "existing_session", "conversation_id": "12345678901234567890123456789012"}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[("chat", chat, 1)])
+    );
+    assert_eq!(
+        sqlx::query(
+            "update schedules
+                set target=jsonb_build_object('kind','existing_session','conversation_id',
+                                              12345678901234567890123456789012)
+              where id=$1",
+        )
+        .bind(schedule)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[("chat", chat, 2)])
+    );
+    delete_synthetic_schedule(&pool, schedule).await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[("chat", chat, 2)])
+    );
+
+    let schedule = insert_synthetic_schedule(
+        &pool,
+        owner,
+        json!({"kind": "new_session", "machine_id": "21098765432109876543210987654321"}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[("chat", chat, 2), ("machine", machine, 1)])
+    );
+    assert_eq!(
+        sqlx::query(
+            "update schedules
+                set target=jsonb_build_object('kind','new_session','machine_id',
+                                              21098765432109876543210987654321)
+              where id=$1",
+        )
+        .bind(schedule)
+        .execute(&pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[("chat", chat, 2), ("machine", machine, 2)])
+    );
+    delete_synthetic_schedule(&pool, schedule).await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[("chat", chat, 2), ("machine", machine, 2)])
+    );
+}
+
+#[tokio::test]
 async fn go_legacy_conversion_denial_is_idempotent_and_distinct_key_opens_new_card() {
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
@@ -2805,8 +2918,8 @@ async fn schedule_dependency_rows(pool: &PgPool, owner: Uuid) -> Vec<(String, i6
     sqlx::query_as(
         "select scope_key, generation
            from settings_dependency_generations
-          where scope_key like 'value:go_legacy_schedules_chat:' || $1::text || ':%'
-             or scope_key like 'value:go_legacy_schedules_machine:' || $1::text || ':%'
+          where scope_key like 'value:go_legacy_schedules_chat:' || $1::uuid::text || ':%'
+             or scope_key like 'value:go_legacy_schedules_machine:' || $1::uuid::text || ':%'
           order by scope_key",
     )
     .bind(owner)
