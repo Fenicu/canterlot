@@ -2744,6 +2744,553 @@ def test_verify_abort_and_isolated_pbs_inputs(case):
         ok(name + " bad pbs setting no traceback", "Traceback" not in result.stderr)
     equal("abort test state pin retained", state["snapshot"]["pin"] is not None, True)
 
+def expected_pbs_binding(**overrides):
+    binding = {
+        "proxmox_ssh": "proxmox.example.internal",
+        "node": "pve-node1",
+        "ct_id": "101",
+        "storage": "backup_storage",
+        "max_age_hours": 24,
+    }
+    binding.update(overrides)
+    return binding
+
+
+def make_snapshot_waiting_state(case, blocker="coordinator_worker_not_quiet"):
+    case.script(
+        {"kind": "status", "payload": status_payload(0)},
+        {"kind": "open"},
+        {"kind": "prepare_waiting", "blockers": [blocker]},
+    )
+    result = case.run(case.snapshot_args())
+    equal("snapshot waiting setup exit", result.returncode, 3)
+    return result
+
+
+def test_snapshot_waiting_resume_flow(case):
+    first = make_snapshot_waiting_state(case)
+    equal("snapshot waiting first outcome", parse_lines(first.stdout).get("outcome"), "waiting")
+    state = case.state()
+    equal("snapshot waiting state stage", state["stage"], "prepare_waiting")
+    equal("snapshot waiting recorded pbs binding", state["pbs"],
+          expected_pbs_binding())
+    ok("snapshot waiting no file", not os.path.exists(case.snapshot_path))
+    equal("snapshot waiting first calls", len(case.calls()), 3)
+    ok("snapshot waiting no vzdump first",
+       all("vzdump" not in call["argv"][-1] for call in case.calls()))
+
+    baseline = len(case.calls())
+    case.script(
+        {"kind": "status_state"},
+        {"kind": "prepare_waiting", "blockers": ["coordinator_pending_starts"]},
+    )
+    second = case.run(case.snapshot_args())
+    equal("snapshot waiting repeat exit", second.returncode, 3)
+    equal("snapshot waiting repeat outcome", parse_lines(second.stdout).get("outcome"), "waiting")
+    equal("snapshot waiting repeat blockers", parse_lines(second.stdout).get("blockers"),
+          "coordinator_pending_starts")
+    equal("snapshot waiting repeat call order",
+          [json.loads(call["stdin"])["command"] for call in case.calls()[baseline:]],
+          ["status", "prepare_pbs_snapshot"])
+    equal("snapshot waiting repeat state", case.state()["stage"], "prepare_waiting")
+    ok("snapshot waiting repeat no file", not os.path.exists(case.snapshot_path))
+
+    baseline = len(case.calls())
+    case.script(
+        {"kind": "status_state"},
+        {"kind": "prepare_prepared", "attempt_id": ATTEMPT,
+         "issued_unix": int(time.time()) - 5},
+        SLOT_FREE,
+        vzdump_ok(),
+        {"kind": "pbs_content", "verification": "ok"},
+        {"kind": "status_state", "phase": "pbs_pending", "attempt_id": ATTEMPT},
+        {"kind": "pin"},
+    )
+    third = case.run(case.snapshot_args(wait="7", poll="2"))
+    equal("snapshot waiting prepared exit", third.returncode, 0)
+    lines = parse_lines(third.stdout)
+    equal("snapshot waiting prepared outcome", lines.get("outcome"), "verified")
+    equal("snapshot waiting prepared snapshot", lines.get("snapshot"), VOLID)
+    equal("snapshot waiting prepared calls",
+          [("proxmox" if call["argv"][0] == "-n"
+            else json.loads(call["stdin"])["command"])
+           for call in case.calls()[baseline:]],
+          ["status", "prepare_pbs_snapshot", "proxmox", "proxmox", "proxmox",
+           "status", "record_pbs_receipt"])
+    final_calls = case.calls()
+    all_commands = [json.loads(call["stdin"])["command"]
+                    for call in final_calls if call["argv"][0] != "-n"]
+    equal("snapshot waiting exactly one open", all_commands.count("open"), 1)
+    equal("snapshot waiting three prepare rpcs", all_commands.count("prepare_pbs_snapshot"), 3)
+    equal("snapshot waiting one pin rpc", all_commands.count("record_pbs_receipt"), 1)
+    equal("snapshot waiting exactly one vzdump",
+          sum(1 for call in final_calls
+              if call["argv"][0] == "-n" and " vzdump " in " " + call["argv"][-1] + " "),
+          1)
+    final = case.state()
+    equal("snapshot waiting final stage", final["stage"], "snapshot_pinned")
+    equal("snapshot waiting pbs binding unchanged", final["pbs"], expected_pbs_binding())
+    snapshot_raw = open(case.snapshot_path, "rb").read()
+    equal("snapshot waiting output hash", lines.get("snapshot_sha256"),
+          hashlib.sha256(snapshot_raw).hexdigest())
+
+    # Подготовка без snapshot-origin не возобновляется snapshot.
+    local = Case()
+    try:
+        make_waiting_state(local)
+        calls = len(local.calls())
+        refused = local.run(local.snapshot_args())
+        equal("prepare-only waiting snapshot rejected", refused.returncode, 2)
+        ok("prepare-only waiting code", "state_terminal" in refused.stderr, refused.stderr)
+        equal("prepare-only waiting no rpc", len(local.calls()), calls)
+        ok("prepare-only waiting no file", not os.path.exists(local.snapshot_path))
+    finally:
+        local.cleanup()
+
+    # Изменённая привязка, чужой статус и унаследованный файл останавливают до мутации.
+    for name, overrides in [
+        ("node", {"node": "pve-node2"}),
+        ("host", {"proxmox_ssh": "other.example.internal"}),
+        ("ct", {"ct": "202"}),
+        ("storage", {"storage": "other_storage"}),
+        ("age", {"max_age": "48"}),
+    ]:
+        local = Case()
+        try:
+            make_snapshot_waiting_state(local)
+            before_state = open(local.state_path, "rb").read()
+            calls = len(local.calls())
+            refused = local.run(local.snapshot_args(**overrides))
+            equal(name + " waiting pbs binding rejected", refused.returncode, 2)
+            ok(name + " waiting pbs code", "pbs_binding_mismatch" in refused.stderr,
+               refused.stderr)
+            equal(name + " waiting pbs no rpc", len(local.calls()), calls)
+            equal(name + " waiting pbs state unchanged",
+                  open(local.state_path, "rb").read(), before_state)
+        finally:
+            local.cleanup()
+
+    local = Case()
+    try:
+        make_snapshot_waiting_state(local)
+        before_state = open(local.state_path, "rb").read()
+        calls = len(local.calls())
+        local.script({"kind": "status_state",
+                      "binding_overrides": {"round": 9}})
+        foreign = local.run(local.snapshot_args())
+        equal("snapshot waiting foreign binding rejected", foreign.returncode, 2)
+        ok("snapshot waiting foreign binding code",
+           "status_binding_mismatch" in foreign.stderr, foreign.stderr)
+        equal("snapshot waiting foreign only status", len(local.calls()) - calls, 1)
+        equal("snapshot waiting foreign last command",
+              json.loads(local.calls()[-1]["stdin"])["command"], "status")
+        equal("snapshot waiting foreign state unchanged",
+              open(local.state_path, "rb").read(), before_state)
+    finally:
+        local.cleanup()
+
+    local = Case()
+    try:
+        make_snapshot_waiting_state(local)
+        before_state = open(local.state_path, "rb").read()
+        inherited = b'{"volid": "ct/101/2026-12-31T05:00:00Z", "notes": "old", "started": 1}\n'
+        with open(local.snapshot_path, "wb") as file:
+            file.write(inherited)
+        os.chmod(local.snapshot_path, 0o600)
+        calls = len(local.calls())
+        stopped = local.run(local.snapshot_args())
+        equal("snapshot waiting inherited file rejected", stopped.returncode, 2)
+        ok("snapshot waiting inherited file code", "snapshot_present" in stopped.stderr,
+           stopped.stderr)
+        equal("snapshot waiting inherited no rpc", len(local.calls()), calls)
+        equal("snapshot waiting inherited state unchanged",
+              open(local.state_path, "rb").read(), before_state)
+        equal("snapshot waiting inherited bytes unchanged",
+              open(local.snapshot_path, "rb").read(), inherited)
+    finally:
+        local.cleanup()
+
+    # Прерванный prepare не возобновляется и не запускает бэкап.
+    local = Case()
+    try:
+        make_snapshot_waiting_state(local)
+        local.script({"kind": "status_state"},
+                     {"kind": "raw", "stdout": "{", "exit": 0})
+        broken = local.run(local.snapshot_args())
+        equal("snapshot waiting interrupted prepare exit", broken.returncode, 4)
+        equal("snapshot waiting interrupted code",
+              parse_lines(broken.stdout).get("code"), "response_invalid")
+        equal("snapshot waiting interrupted stage", local.state()["stage"], "prepare_uncertain")
+        calls = len(local.calls())
+        local.script()
+        again = local.run(local.snapshot_args())
+        equal("snapshot waiting after interruption exit", again.returncode, 4)
+        equal("snapshot waiting after interruption code",
+              parse_lines(again.stdout).get("code"), "state_uncertain")
+        equal("snapshot waiting after interruption no rpc", len(local.calls()), calls)
+        ok("snapshot waiting after interruption no backup",
+           all("vzdump" not in call["argv"][-1] for call in local.calls()))
+    finally:
+        local.cleanup()
+
+    # Pending preparation не даёт бэкапа при повторе snapshot.
+    local = Case()
+    try:
+        local.script(
+            {"kind": "status", "payload": status_payload(0)},
+            {"kind": "open"},
+            {"kind": "prepare_pending", "attempt_id": ATTEMPT},
+        )
+        pending = local.run(local.snapshot_args())
+        equal("snapshot waiting pending exit", pending.returncode, 3)
+        equal("snapshot waiting pending outcome", parse_lines(pending.stdout).get("outcome"),
+              "pending")
+        calls = len(local.calls())
+        replay = local.run(local.snapshot_args())
+        equal("snapshot pending replay rejected", replay.returncode, 2)
+        ok("snapshot pending replay code", "state_pending" in replay.stderr, replay.stderr)
+        equal("snapshot pending replay no rpc", len(local.calls()), calls)
+    finally:
+        local.cleanup()
+
+
+def test_pbs_volid_forms_and_conflicts(case):
+    bare = "ct/101/2026-12-31T05:00:00Z"
+    qualified = "backup_storage:backup/ct/101/2026-12-31T05:00:00Z"
+    responses = snapshot_responses()[:4] + [
+        vzdump_ok(bare),
+        {"kind": "pbs_content", "verification": "ok",
+         "row_overrides": {"volid": qualified}},
+        {"kind": "status_state", "phase": "pbs_pending", "attempt_id": ATTEMPT},
+        {"kind": "pin"},
+    ]
+    case.script(*responses)
+    result = case.run(case.snapshot_args())
+    equal("bare capture exit", result.returncode, 0)
+    lines = parse_lines(result.stdout)
+    equal("bare capture outcome", lines.get("outcome"), "verified")
+    equal("bare capture snapshot line", lines.get("snapshot"), bare)
+    raw = open(case.snapshot_path, "rb").read()
+    record = json.loads(raw.decode("utf-8"))
+    equal("bare capture record volid", record["volid"], bare)
+    equal("bare capture hash", lines.get("snapshot_sha256"),
+          hashlib.sha256(raw).hexdigest())
+    state = case.state()
+    equal("bare capture archive volid", state["snapshot"]["archive"]["volid"], bare)
+    equal("bare capture receipt volid",
+          state["snapshot"]["receipt"]["identity"]["volid"], bare)
+    snapshot_bytes = raw
+
+    case.script(
+        {"kind": "pbs_content", "verification": "ok",
+         "row_overrides": {"volid": qualified}},
+        {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
+        {"kind": "verify"},
+    )
+    verified = case.run(case.verify_args())
+    equal("bare capture qualified verify exit", verified.returncode, 0)
+    equal("bare capture qualified verify outcome",
+          parse_lines(verified.stdout).get("outcome"), "verified")
+    equal("bare capture snapshot bytes immutable",
+          open(case.snapshot_path, "rb").read(), snapshot_bytes)
+
+    for input_volid in (
+        bare,
+        "backup_storage:backup/ct/101/2026-12-31T05:00:00Z",
+        "backup_storage:ct/101/2026-12-31T05:00:00Z",
+    ):
+        local = Case()
+        try:
+            local.script(*(snapshot_responses()[:4] + [vzdump_ok(input_volid)]
+                           + snapshot_responses()[5:]))
+            accepted = local.run(local.snapshot_args())
+            equal(input_volid + " capture exit", accepted.returncode, 0)
+            equal(input_volid + " snapshot line",
+                  parse_lines(accepted.stdout).get("snapshot"), input_volid)
+            equal(input_volid + " record volid",
+                  json.loads(open(local.snapshot_path, "rb").read().decode("utf-8"))["volid"],
+                  input_volid)
+        finally:
+            local.cleanup()
+
+    # Только fallback-строка (без creating ...) тоже даёт bare идентификатор.
+    local = Case()
+    try:
+        fallback = {
+            "kind": "raw",
+            "stdout": "log line ct/101/2026-12-31T05:00:00Z\nBackup job finished successfully\n",
+            "exit": 0,
+        }
+        local.script(*(snapshot_responses()[:4] + [fallback] + snapshot_responses()[5:]))
+        fallback_result = local.run(local.snapshot_args())
+        equal("fallback bare capture exit", fallback_result.returncode, 0)
+        equal("fallback bare capture snapshot line",
+              parse_lines(fallback_result.stdout).get("snapshot"), bare)
+    finally:
+        local.cleanup()
+
+    wrong_storage = {
+        "kind": "raw",
+        "stdout": (
+            "creating Proxmox Backup Server archive "
+            "'other_storage:backup/ct/101/2026-12-31T05:00:00Z'\n"
+            "ct/101/2026-12-31T05:00:00Z\n"
+            "Backup job finished successfully\n"
+        ),
+        "exit": 0,
+    }
+    conflicting = {
+        "kind": "raw",
+        "stdout": (
+            "creating Proxmox Backup Server archive "
+            "'backup_storage:backup/ct/101/2026-12-31T05:00:00Z'\n"
+            "creating Proxmox Backup Server archive "
+            "'backup_storage:backup/ct/101/2026-12-31T06:00:00Z'\n"
+            "Backup job finished successfully\n"
+        ),
+        "exit": 0,
+    }
+    for name, vzdump_item in [("wrong storage fallback", wrong_storage),
+                              ("conflicting archives", conflicting)]:
+        local = Case()
+        try:
+            local.script(*(snapshot_responses()[:4] + [vzdump_item]))
+            rejected = local.run(local.snapshot_args())
+            equal(name + " capture rejected", rejected.returncode, 4)
+            equal(name + " code", parse_lines(rejected.stdout).get("code"),
+                  "snapshot_capture_invalid")
+            ok(name + " no snapshot file", not os.path.exists(local.snapshot_path))
+            equal(name + " state capture uncertain", local.state()["stage"],
+                  "capture_uncertain")
+        finally:
+            local.cleanup()
+
+
+def test_pbs_binding_immutable_identity(case):
+    run_snapshot_success(case)
+    state = case.state()
+    state_bytes = open(case.state_path, "rb").read()
+    snapshot_bytes = open(case.snapshot_path, "rb").read()
+    calls = len(case.calls())
+    for name, overrides in [
+        ("host", {"proxmox_ssh": "other.example.internal"}),
+        ("node", {"node": "pve-node2"}),
+        ("ct", {"ct": "202"}),
+        ("storage", {"storage": "other_storage"}),
+        ("age increase", {"max_age": "48"}),
+        ("age decrease", {"max_age": "12"}),
+    ]:
+        result = case.run(case.verify_args(**overrides))
+        equal(name + " verify binding rejected", result.returncode, 2)
+        ok(name + " verify binding code", "pbs_binding_mismatch" in result.stderr,
+           result.stderr)
+        equal(name + " verify binding no rpc", len(case.calls()), calls)
+        equal(name + " verify binding state unchanged",
+              open(case.state_path, "rb").read(), state_bytes)
+        equal(name + " verify binding snapshot unchanged",
+              open(case.snapshot_path, "rb").read(), snapshot_bytes)
+
+    case.script(
+        {"kind": "pbs_content", "verification": "ok"},
+        {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
+        {"kind": "verify"},
+    )
+    varied = case.run(case.verify_args(wait="5", poll="1"))
+    equal("wait poll may vary exit", varied.returncode, 0)
+    equal("wait poll may vary outcome", parse_lines(varied.stdout).get("outcome"), "verified")
+    equal("wait poll may vary calls", len(case.calls()) - calls, 3)
+
+    local = Case()
+    try:
+        make_snapshot_waiting_state(local)
+        before = open(local.state_path, "rb").read()
+        calls = len(local.calls())
+        for name, overrides in [
+            ("host", {"proxmox_ssh": "other.example.internal"}),
+            ("node", {"node": "pve-node2"}),
+            ("age", {"max_age": "48"}),
+        ]:
+            result = local.run(local.snapshot_args(**overrides))
+            equal(name + " waiting binding rejected", result.returncode, 2)
+            ok(name + " waiting binding code", "pbs_binding_mismatch" in result.stderr,
+               result.stderr)
+            equal(name + " waiting binding no rpc", len(local.calls()), calls)
+            equal(name + " waiting binding state unchanged",
+                  open(local.state_path, "rb").read(), before)
+    finally:
+        local.cleanup()
+
+    # Отсутствующая привязка PBS в закреплённом состоянии закрывается до RPC.
+    local = Case()
+    try:
+        run_snapshot_success(local)
+        pinned_bytes = open(local.state_path, "rb").read()
+        pinned_state = local.state()
+        calls = len(local.calls())
+        for name, mutate in [
+            ("missing", lambda value: value.pop("pbs", None)),
+            ("null", lambda value: value.__setitem__("pbs", None)),
+            ("mismatch", lambda value: value["pbs"].__setitem__("node", "pve-node2")),
+        ]:
+            value = copy.deepcopy(pinned_state)
+            mutate(value)
+            local.write_state(value)
+            result = local.run(local.verify_args())
+            equal(name + " pbs evidence verify rejected", result.returncode, 2)
+            ok(name + " pbs evidence no traceback", "Traceback" not in result.stderr)
+            equal(name + " pbs evidence no rpc", len(local.calls()), calls)
+        with open(local.state_path, "wb") as file:
+            file.write(pinned_bytes)
+        os.chmod(local.state_path, 0o600)
+
+        # Явные safe abort и release продолжают работать с сохранённой привязкой.
+        local.script(
+            {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
+            {"kind": "abort", "released": False,
+             "blockers": ["coordinator_worker_not_quiet"]},
+        )
+        aborted = local.run(local.abort_args())
+        equal(name + " pinned abort exit", aborted.returncode, 3)
+        equal("pinned abort outcome", parse_lines(aborted.stdout).get("outcome"), "aborted")
+        equal("pinned abort pbs binding retained", local.state()["pbs"],
+              expected_pbs_binding())
+        round_no = local.state()["operation"]["round"]
+        local.script(
+            {"kind": "status", "payload": status_payload(
+                round_no, last=local.state()["binding"])},
+            {"kind": "release", "released": True},
+        )
+        released = local.run(local.release_args())
+        equal("pinned release exit", released.returncode, 0)
+        equal("pinned release outcome", parse_lines(released.stdout).get("outcome"), "released")
+        equal("pinned release pbs binding retained", local.state()["pbs"],
+              expected_pbs_binding())
+    finally:
+        local.cleanup()
+
+
+def test_snapshot_probe_time_binding(case):
+    module = load_helper_module()
+    old_env = dict(os.environ)
+    original_now = module.now_unix
+    base_time = 1800000000
+
+    # observed/unix после возврата PBS content становится verified_unix.
+    local = Case()
+    try:
+        local.script(*snapshot_responses(issued_unix=base_time - 5))
+        os.environ.update(local.env)
+        times = iter([base_time, base_time + 1, base_time + 20])
+        last_time = [base_time + 20]
+
+        def stepped_now():
+            try:
+                value = next(times)
+            except StopIteration:
+                value = last_time[0]
+            last_time[0] = value
+            return value
+
+        module.now_unix = stepped_now
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(local.snapshot_args())
+        equal("post probe observation exit", code, 0)
+        equal("post probe observation outcome", parse_lines(out.getvalue()).get("outcome"),
+              "verified")
+        state = local.state()
+        equal("verified unix records post probe time",
+              state["snapshot"]["receipt"]["identity"]["verified_unix"],
+              base_time + 20)
+        equal("post probe started remains initial",
+              state["snapshot"]["archive"]["started_unix"], base_time)
+    finally:
+        module.now_unix = original_now
+        local.cleanup()
+        os.environ.clear()
+        os.environ.update(old_env)
+
+    # Возраст истёк во время PBS-запроса: отказ без record_pbs_receipt.
+    local = Case()
+    try:
+        local.script(*snapshot_responses(issued_unix=base_time - 5))
+        os.environ.update(local.env)
+        times = iter([base_time, base_time + 1, base_time + 25 * 3600])
+        last_time = [base_time + 25 * 3600]
+
+        def expired_now():
+            try:
+                value = next(times)
+            except StopIteration:
+                value = last_time[0]
+            last_time[0] = value
+            return value
+
+        module.now_unix = expired_now
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(local.snapshot_args())
+        equal("snapshot probe expiry exit", code, 1)
+        lines = parse_lines(out.getvalue())
+        equal("snapshot probe expiry outcome", lines.get("outcome"), "refused")
+        equal("snapshot probe expiry code", lines.get("code"), "snapshot_expired")
+        equal("snapshot probe expiry state", local.state()["stage"], "snapshot_failed")
+        equal("snapshot probe expiry no pin", local.state()["snapshot"]["pin"], None)
+        equal("snapshot probe expiry stops before record", len(local.calls()), 6)
+        ok("snapshot probe expiry no record rpc",
+           all(json.loads(call["stdin"]).get("command") != "record_pbs_receipt"
+               for call in local.calls() if call["argv"][0] != "-n"))
+    finally:
+        module.now_unix = original_now
+        local.cleanup()
+        os.environ.clear()
+        os.environ.update(old_env)
+
+    # Возраст истёк во время PBS-запроса verify: отказ без status/verify RPC.
+    local = Case()
+    try:
+        run_snapshot_success(local)
+        pinned_state = local.state()
+        state_bytes = open(local.state_path, "rb").read()
+        snapshot_bytes = open(local.snapshot_path, "rb").read()
+        started = pinned_state["snapshot"]["archive"]["started_unix"]
+        local.script(
+            {"kind": "pbs_content", "verification": "ok"},
+            {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
+            {"kind": "verify"},
+        )
+        calls = len(local.calls())
+        os.environ.update(local.env)
+        times = iter([started + 1, started + 25 * 3600])
+
+        def verify_expired_now():
+            try:
+                return next(times)
+            except StopIteration:
+                return started + 25 * 3600
+
+        module.now_unix = verify_expired_now
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(local.verify_args())
+        equal("verify probe expiry exit", code, 1)
+        lines = parse_lines(out.getvalue())
+        equal("verify probe expiry outcome", lines.get("outcome"), "refused")
+        equal("verify probe expiry code", lines.get("code"), "snapshot_expired")
+        equal("verify probe expiry only pbs content", len(local.calls()) - calls, 1)
+        equal("verify probe expiry state unchanged",
+              open(local.state_path, "rb").read(), state_bytes)
+        equal("verify probe expiry snapshot unchanged",
+              open(local.snapshot_path, "rb").read(), snapshot_bytes)
+    finally:
+        module.now_unix = original_now
+        local.cleanup()
+        os.environ.clear()
+        os.environ.update(old_env)
+
 def main():
     if not os.path.exists(HELPER):
         ok("helper exists", False, "missing " + HELPER)
@@ -2782,6 +3329,10 @@ def main():
         ("snapshot pin outcomes", test_snapshot_pin_refusal_uncertain_and_mismatch),
         ("verify reuse", test_verify_reuse_and_evidence_checks),
         ("verify abort and inputs", test_verify_abort_and_isolated_pbs_inputs),
+        ("snapshot waiting resume", test_snapshot_waiting_resume_flow),
+        ("pbs volid forms", test_pbs_volid_forms_and_conflicts),
+        ("pbs binding identity", test_pbs_binding_immutable_identity),
+        ("snapshot probe time", test_snapshot_probe_time_binding),
     ]
     if len(sys.argv) > 1:
         tests = [item for item in tests if sys.argv[1] in item[0]]
