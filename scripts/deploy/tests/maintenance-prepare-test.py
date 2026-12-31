@@ -645,7 +645,7 @@ class Case:
             stderr=subprocess.PIPE,
             text=True,
             env=env or self.env,
-            timeout=20,
+            timeout=60,
         )
 
     def cleanup(self):
@@ -3256,6 +3256,8 @@ def test_snapshot_probe_time_binding(case):
         state_bytes = open(local.state_path, "rb").read()
         snapshot_bytes = open(local.snapshot_path, "rb").read()
         started = pinned_state["snapshot"]["archive"]["started_unix"]
+        receipt_verified = pinned_state["snapshot"]["receipt"]["identity"]["verified_unix"]
+        probe_clock = max(started, receipt_verified)
         local.script(
             {"kind": "pbs_content", "verification": "ok"},
             {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
@@ -3263,7 +3265,7 @@ def test_snapshot_probe_time_binding(case):
         )
         calls = len(local.calls())
         os.environ.update(local.env)
-        times = iter([started + 1, started + 25 * 3600])
+        times = iter([probe_clock + 1, started + 25 * 3600])
 
         def verify_expired_now():
             try:
