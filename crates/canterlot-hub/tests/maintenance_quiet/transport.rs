@@ -1352,7 +1352,7 @@ async fn transport_reconcile_handoff_updates_once_and_keeps_old_paths_pre_intent
             json!({
                 "command": "reconcile_handoff",
                 "operation": operation.clone(),
-                "expected_pin": pin
+                "expected_pin": pin.clone()
             }),
             "protocol_invalid_request",
         ),

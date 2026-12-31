@@ -1213,7 +1213,7 @@ async fn client_rejects_reconcile_requests_with_missing_or_unexpected_fields() {
         json!({
             "command": "reconcile_handoff",
             "operation": operation.clone(),
-            "expected_pin": pin
+            "expected_pin": pin.clone()
         }),
         json!({
             "command": "reconcile_handoff",
