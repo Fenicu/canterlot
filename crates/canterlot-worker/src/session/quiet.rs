@@ -182,17 +182,30 @@ fn evaluate_blocking(
             )
             .map(|status| (status, CODE_OK))
             .map_err(error_code),
+        JobQuietAction::Reconcile => admission
+            .status_bound(&identity, &binding)
+            .map(|status| {
+                let code = match status.state {
+                    FenceState::Closed | FenceState::Open => CODE_OK,
+                    FenceState::Corrupt => CODE_CORRUPT,
+                };
+                (status, code)
+            })
+            .map_err(error_code),
         JobQuietAction::Unspecified => Err(CODE_BAD_REQUEST),
     };
-    let readiness_action = matches!(action, JobQuietAction::Begin | JobQuietAction::Status);
-    let stale_generations = matches!(
-        &fence_result,
-        Ok((status, _))
-            if readiness_action
-                && status.state == FenceState::Closed
-                && (status.bound_process_generation != Some(generations.process_generation)
-                    || status.bound_lease_generation != Some(generations.lease_generation))
+    let readiness_action = matches!(
+        action,
+        JobQuietAction::Begin | JobQuietAction::Status | JobQuietAction::Reconcile
     );
+    let stale_generations = matches!(action, JobQuietAction::Begin | JobQuietAction::Status)
+        && matches!(
+            &fence_result,
+            Ok((status, _))
+                if status.state == FenceState::Closed
+                    && (status.bound_process_generation != Some(generations.process_generation)
+                        || status.bound_lease_generation != Some(generations.lease_generation))
+        );
     if stale_generations {
         fence_result = Err(CODE_STALE);
     }
@@ -467,6 +480,7 @@ pub(super) fn build_reply(
         uploading_jobs: scan.uploading_jobs,
         code: code.to_owned(),
         scope_digest,
+        worker_version: env!("CARGO_PKG_VERSION").to_owned(),
     }
 }
 

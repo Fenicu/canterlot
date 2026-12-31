@@ -100,6 +100,7 @@ struct FenceRow {
     scope_digest: Vec<u8>,
     state: String,
     handoff: String,
+    terminal_outcome: Option<String>,
 }
 
 struct StartupFence {
@@ -113,6 +114,7 @@ struct StartupFence {
     scope_digest: Vec<u8>,
     state: String,
     handoff: String,
+    terminal_outcome: Option<String>,
     members: Vec<BoundMember>,
 }
 
@@ -122,6 +124,7 @@ pub(crate) struct StartupSnapshot {
     owner_id: Uuid,
     latest: Option<StartupFence>,
     latest_aborted: Option<StartupFence>,
+    latest_reconciled: Option<StartupFence>,
     local_held_rounds: Vec<i64>,
     foreign_held: bool,
     current_members: Option<Vec<BoundMember>>,
@@ -277,7 +280,7 @@ async fn load_snapshot_in_tx(
     let latest_row: Option<FenceRow> = sqlx::query_as(
         "select installation_id, round, operation_id, coordinator_id,
                 coordinator_generation, restore_generation, carrier_id, scope_digest,
-                state, handoff
+                state, handoff, terminal_outcome
            from maintenance_fences
           where installation_id=$1
           order by round desc
@@ -290,9 +293,22 @@ async fn load_snapshot_in_tx(
     let latest_aborted_row: Option<FenceRow> = sqlx::query_as(
         "select installation_id, round, operation_id, coordinator_id,
                 coordinator_generation, restore_generation, carrier_id, scope_digest,
-                state, handoff
+                state, handoff, terminal_outcome
            from maintenance_fences
           where installation_id=$1 and state='aborted'
+          order by round desc
+          limit 1",
+    )
+    .bind(installation_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|_| StartupReconcileError::DbError)?;
+    let latest_reconciled_row: Option<FenceRow> = sqlx::query_as(
+        "select installation_id, round, operation_id, coordinator_id,
+                coordinator_generation, restore_generation, carrier_id, scope_digest,
+                state, handoff, terminal_outcome
+           from maintenance_fences
+          where installation_id=$1 and state='reconciled'
           order by round desc
           limit 1",
     )
@@ -334,8 +350,27 @@ async fn load_snapshot_in_tx(
         Some(row) => load_members(tx, installation_id, row.round).await?,
         None => Vec::new(),
     };
+    let reconciled_members = match &latest_reconciled_row {
+        Some(row)
+            if latest_aborted_row
+                .as_ref()
+                .is_some_and(|aborted| aborted.round == row.round) =>
+        {
+            aborted_members.clone()
+        }
+        Some(row)
+            if latest_row
+                .as_ref()
+                .is_some_and(|latest| latest.round == row.round) =>
+        {
+            latest_members.clone()
+        }
+        Some(row) => load_members(tx, installation_id, row.round).await?,
+        None => Vec::new(),
+    };
     let latest = latest_row.map(|row| startup_fence(row, latest_members));
     let latest_aborted = latest_aborted_row.map(|row| startup_fence(row, aborted_members));
+    let latest_reconciled = latest_reconciled_row.map(|row| startup_fence(row, reconciled_members));
     let current_members = if let Some(latest) = latest.as_ref() {
         let mut current = maintenance::membership_in_tx(tx, latest.carrier_id)
             .await
@@ -360,6 +395,7 @@ async fn load_snapshot_in_tx(
         owner_id,
         latest,
         latest_aborted,
+        latest_reconciled,
         local_held_rounds,
         foreign_held,
         current_members,
@@ -378,6 +414,7 @@ fn startup_fence(row: FenceRow, members: Vec<BoundMember>) -> StartupFence {
         scope_digest: row.scope_digest,
         state: row.state,
         handoff: row.handoff,
+        terminal_outcome: row.terminal_outcome,
         members,
     }
 }
@@ -458,7 +495,65 @@ fn reconcile_view(
         if current != &binding.members {
             return Err(StartupReconcileError::MembershipMismatch);
         }
-        validate_history(view, snapshot)?;
+        validate_history(view, snapshot, false)?;
+        return Ok(());
+    }
+    if let Some(last) = view.last_reconciled.as_ref() {
+        if last.binding.installation_id != snapshot.installation_id {
+            return Err(StartupReconcileError::InstallationMismatch);
+        }
+        if last.binding.restore_generation != snapshot.restore_generation {
+            return Err(StartupReconcileError::RestoreGenerationMismatch);
+        }
+        let Some(latest) = snapshot.latest.as_ref() else {
+            return Err(StartupReconcileError::RecordOrphan);
+        };
+        let pending = latest.round == last.binding.round
+            && latest.state == "held"
+            && latest.handoff == "unknown";
+        if pending {
+            if snapshot.local_held_rounds.len() != 1
+                || snapshot.local_held_rounds[0] != latest.round
+            {
+                return Err(StartupReconcileError::HeldFenceConflict);
+            }
+            validate_fence_binding(latest, &last.binding, snapshot, true)?;
+            let Some(current) = snapshot.current_members.as_ref() else {
+                return Err(StartupReconcileError::MembershipMismatch);
+            };
+            if current != &last.binding.members {
+                return Err(StartupReconcileError::MembershipMismatch);
+            }
+            validate_history(view, snapshot, true)?;
+            return Ok(());
+        }
+        let Some(reconciled) = snapshot.latest_reconciled.as_ref() else {
+            return Err(StartupReconcileError::HistoryMismatch);
+        };
+        if reconciled.round > last.binding.round {
+            return Err(StartupReconcileError::RecordSuperseded);
+        }
+        if reconciled.round != last.binding.round {
+            return Err(StartupReconcileError::HistoryMismatch);
+        }
+        if reconciled.state != "reconciled"
+            || reconciled.handoff != "unknown"
+            || reconciled.terminal_outcome.as_deref() != Some(last.outcome.as_str())
+        {
+            return Err(StartupReconcileError::StateMismatch);
+        }
+        if latest.round < last.binding.round {
+            return Err(StartupReconcileError::RecordSuperseded);
+        }
+        if latest.round == reconciled.round {
+            if !snapshot.local_held_rounds.is_empty() {
+                return Err(StartupReconcileError::HeldFenceConflict);
+            }
+            validate_fence_binding(reconciled, &last.binding, snapshot, true)?;
+        } else {
+            validate_fence_binding(reconciled, &last.binding, snapshot, false)?;
+        }
+        validate_history(view, snapshot, false)?;
         return Ok(());
     }
     let Some(last) = view.last_aborted.as_ref() else {
@@ -487,16 +582,17 @@ fn reconcile_view(
         return Err(StartupReconcileError::StateMismatch);
     }
     validate_fence_binding(latest, last, snapshot, false)?;
-    validate_history(view, snapshot)?;
+    validate_history(view, snapshot, false)?;
     Ok(())
 }
 
 fn validate_history(
     view: &ExternalOperationView,
     snapshot: &StartupSnapshot,
+    pending_reconciled: bool,
 ) -> Result<(), StartupReconcileError> {
     match (view.last_aborted.as_ref(), snapshot.latest_aborted.as_ref()) {
-        (None, None) => Ok(()),
+        (None, None) => {}
         (Some(binding), Some(fence)) => {
             if binding.installation_id != snapshot.installation_id {
                 return Err(StartupReconcileError::InstallationMismatch);
@@ -512,7 +608,31 @@ fn validate_history(
                 return Err(StartupReconcileError::HistoryMismatch);
             }
             validate_fence_binding(fence, binding, snapshot, false)?;
-            Ok(())
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(StartupReconcileError::HistoryMismatch);
+        }
+    }
+    match (
+        view.last_reconciled.as_ref(),
+        snapshot.latest_reconciled.as_ref(),
+    ) {
+        (None, None) => Ok(()),
+        (Some(_), _) if pending_reconciled => Ok(()),
+        (Some(binding), Some(fence)) => {
+            if binding.binding.installation_id != snapshot.installation_id {
+                return Err(StartupReconcileError::InstallationMismatch);
+            }
+            if fence.round > binding.binding.round {
+                return Err(StartupReconcileError::RecordSuperseded);
+            }
+            if fence.round != binding.binding.round
+                || fence.state != "reconciled"
+                || fence.terminal_outcome.as_deref() != Some(binding.outcome.as_str())
+            {
+                return Err(StartupReconcileError::HistoryMismatch);
+            }
+            validate_fence_binding(fence, &binding.binding, snapshot, false)
         }
         (Some(_), None) | (None, Some(_)) => Err(StartupReconcileError::HistoryMismatch),
     }

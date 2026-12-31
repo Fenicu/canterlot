@@ -144,6 +144,9 @@ enum JobQuietAction {
   JOB_QUIET_ACTION_BEGIN = 1;
   JOB_QUIET_ACTION_STATUS = 2;
   JOB_QUIET_ACTION_RELEASE = 3;
+  // Проверка точного связанного запрета после намерения передачи: разрешает
+  // переживший рестарт воркер и не выдаёт полномочий на снятие.
+  JOB_QUIET_ACTION_RECONCILE = 4;
 }
 
 enum JobQuietFenceState {
@@ -228,6 +231,8 @@ message JobQuietReply {
   string code = 33;
   // Фактический отпечаток области, сохранённый запретом воркера.
   string scope_digest = 34;
+  // Версия процесса воркера; пусто у старых воркеров.
+  string worker_version = 35;
 }
 
 message ControlUp {

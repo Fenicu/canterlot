@@ -56,14 +56,15 @@ use uuid::Uuid;
 use crate::{
     config::{DeploymentKind, HubConfig},
     installation::Installation,
-    maintenance::MaintenanceOwner,
+    maintenance::{MaintenanceOwner, TerminalOutcome},
     maintenance_coordinator::{
         CoordinatorActive, CoordinatorBlocker, CoordinatorError, MaintenanceCoordinator,
         OperationRequest, PreparePbsOutcome,
     },
     maintenance_external::{
         DeploymentTarget, ExternalPhase, OperationBinding, PbsSnapshotReceipt, PinnedSnapshot,
-        SnapshotAttempt, check_receipt_for_attempt, validate_binding, validate_target,
+        ReconciledRecord, ReconciliationEvidence, RollbackEvidence, SnapshotAttempt,
+        check_receipt_for_attempt, validate_binding, validate_reconciled, validate_target,
     },
     maintenance_startup::installer_record_store_dir_for,
     session::Registry,
@@ -998,6 +999,7 @@ async fn execute_command(
                 maximum_round: status.maximum_round,
                 active,
                 last_aborted: status.last_aborted,
+                last_reconciled: status.last_reconciled,
             })))
         }
         WireCommand::Open => {
@@ -1124,6 +1126,32 @@ async fn execute_command(
                     .collect(),
             })))
         }
+        WireCommand::ReconcileHandoff => {
+            let operation = request
+                .operation
+                .as_ref()
+                .ok_or(CoordinatorError::InvalidState)?;
+            let pin = request
+                .expected_pin
+                .as_ref()
+                .ok_or(CoordinatorError::InvalidState)?;
+            let evidence = request
+                .reconcile
+                .as_ref()
+                .ok_or(CoordinatorError::InvalidState)?;
+            let reconciled = coordinator
+                .reconcile_handoff(operation, pin, evidence)
+                .await?;
+            Ok(WireResult::Reconciled(Box::new(WireReconcileResult {
+                outcome: reconciled.outcome,
+                released: reconciled.released,
+                blockers: reconciled
+                    .blockers
+                    .into_iter()
+                    .map(WireBlocker::from)
+                    .collect(),
+            })))
+        }
     }
 }
 
@@ -1176,6 +1204,19 @@ fn validate_request_shape(value: &Value) -> bool {
         };
         if !pin.get("binding").is_some_and(binding_shape)
             || !pin.get("receipt").is_some_and(receipt_shape)
+        {
+            return false;
+        }
+    }
+    if let Some(reconcile) = object.get("reconcile") {
+        let Some(reconcile) = reconcile.as_object() else {
+            return false;
+        };
+        if !reconcile.get("outcome").is_some_and(Value::is_string) {
+            return false;
+        }
+        if let Some(rollback) = reconcile.get("rollback")
+            && !rollback.is_object()
         {
             return false;
         }
@@ -1256,6 +1297,17 @@ fn validate_response_shape(value: &Value) -> bool {
             }
         }
         Some("pending" | "waiting" | "release_result") => {}
+        Some("reconciled") => {
+            if !payload.get("outcome").is_some_and(Value::is_string)
+                || !payload.get("released").is_some_and(Value::is_boolean)
+                || !payload
+                    .get("blockers")
+                    .and_then(Value::as_array)
+                    .is_some_and(|items| items.len() <= 32)
+            {
+                return false;
+            }
+        }
         _ => return false,
     }
     true
@@ -1317,6 +1369,24 @@ struct WireRequest {
         skip_serializing_if = "Option::is_none"
     )]
     expected_pin: Option<WirePinnedSnapshot>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    reconcile: Option<WireReconcile>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireReconcile {
+    outcome: TerminalOutcome,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    rollback: Option<RollbackEvidence>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1422,6 +1492,7 @@ enum WireResult {
     Dispatched(Box<WireDispatched>),
     Aborted(Box<WireAborted>),
     ReleaseResult(Box<WireReleaseResult>),
+    Reconciled(Box<WireReconcileResult>),
 }
 
 impl WireResult {
@@ -1437,6 +1508,7 @@ impl WireResult {
             Self::Dispatched(_) => WireCommand::DispatchHandoff,
             Self::Aborted(_) => WireCommand::Abort,
             Self::ReleaseResult(_) => WireCommand::ReleaseAfterAbort,
+            Self::Reconciled(_) => WireCommand::ReconcileHandoff,
         }
     }
 
@@ -1444,6 +1516,7 @@ impl WireResult {
         matches!(self, Self::Waiting(_))
             || matches!(self, Self::Aborted(aborted) if !aborted.released)
             || matches!(self, Self::ReleaseResult(released) if !released.released)
+            || matches!(self, Self::Reconciled(reconciled) if !reconciled.released)
     }
 }
 
@@ -1455,6 +1528,12 @@ struct WireStatus {
     maximum_round: i64,
     active: Option<WireActive>,
     last_aborted: Option<OperationBinding>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    last_reconciled: Option<ReconciledRecord>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -1547,6 +1626,14 @@ struct WireReleaseResult {
     blockers: Vec<WireBlocker>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WireReconcileResult {
+    outcome: TerminalOutcome,
+    released: bool,
+    blockers: Vec<WireBlocker>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum WireBlocker {
@@ -1594,6 +1681,8 @@ enum WireBlocker {
     NoActiveFence,
     #[serde(rename = "coordinator_quiet_not_ready")]
     QuietNotReady,
+    #[serde(rename = "coordinator_worker_version_mismatch")]
+    WorkerVersionMismatch,
 }
 
 impl From<CoordinatorBlocker> for WireBlocker {
@@ -1621,6 +1710,7 @@ impl From<CoordinatorBlocker> for WireBlocker {
             CoordinatorBlocker::NotAborted => Self::NotAborted,
             CoordinatorBlocker::NoActiveFence => Self::NoActiveFence,
             CoordinatorBlocker::QuietNotReady => Self::QuietNotReady,
+            CoordinatorBlocker::WorkerVersionMismatch => Self::WorkerVersionMismatch,
         }
     }
 }
@@ -1635,6 +1725,7 @@ enum WireCommand {
     DispatchHandoff,
     Abort,
     ReleaseAfterAbort,
+    ReconcileHandoff,
 }
 
 impl WireCommand {
@@ -1648,6 +1739,7 @@ impl WireCommand {
             "dispatch_handoff" => Some(Self::DispatchHandoff),
             "abort" => Some(Self::Abort),
             "release_after_abort" => Some(Self::ReleaseAfterAbort),
+            "reconcile_handoff" => Some(Self::ReconcileHandoff),
             _ => None,
         }
     }
@@ -1671,6 +1763,7 @@ struct ValidatedRequest {
     expected_attempt: Option<SnapshotAttempt>,
     receipt: Option<PbsSnapshotReceipt>,
     expected_pin: Option<PinnedSnapshot>,
+    reconcile: Option<ReconciliationEvidence>,
 }
 
 fn invalid_shape() -> ProtocolError {
@@ -1752,13 +1845,17 @@ fn validate_request(wire: &WireRequest) -> Result<ValidatedRequest, ProtocolErro
             | WireCommand::DispatchHandoff
             | WireCommand::Abort
             | WireCommand::ReleaseAfterAbort
+            | WireCommand::ReconcileHandoff
     );
     let uses_attempt = command == WireCommand::RecordPbsReceipt;
     let uses_receipt = command == WireCommand::RecordPbsReceipt;
     let uses_pin = matches!(
         command,
-        WireCommand::VerifyPbsContinuity | WireCommand::DispatchHandoff
+        WireCommand::VerifyPbsContinuity
+            | WireCommand::DispatchHandoff
+            | WireCommand::ReconcileHandoff
     );
+    let uses_reconcile = command == WireCommand::ReconcileHandoff;
     let check_field = |present: bool, required: bool| -> Result<(), ProtocolError> {
         match (required, present) {
             (true, true) | (false, false) => Ok(()),
@@ -1770,6 +1867,7 @@ fn validate_request(wire: &WireRequest) -> Result<ValidatedRequest, ProtocolErro
     check_field(wire.expected_attempt.is_some(), uses_attempt)?;
     check_field(wire.receipt.is_some(), uses_receipt)?;
     check_field(wire.expected_pin.is_some(), uses_pin)?;
+    check_field(wire.reconcile.is_some(), uses_reconcile)?;
 
     let operation = match &wire.operation {
         Some(operation) => Some(operation_from_wire(operation)?),
@@ -1798,6 +1896,31 @@ fn validate_request(wire: &WireRequest) -> Result<ValidatedRequest, ProtocolErro
         Some(pin) => Some(pin_from_wire(pin)?),
         None => None,
     };
+    let reconcile = match &wire.reconcile {
+        Some(reconcile) => {
+            let evidence = match reconcile.outcome {
+                TerminalOutcome::Updated => {
+                    if reconcile.rollback.is_some() {
+                        return Err(invalid_shape());
+                    }
+                    ReconciliationEvidence::Updated
+                }
+                TerminalOutcome::RolledBack => {
+                    let rollback = reconcile.rollback.clone().ok_or_else(invalid_shape)?;
+                    if rollback.record_id.is_nil()
+                        || rollback.database_oid == 0
+                        || rollback.record_result != "RolledBack"
+                        || rollback.record_phase != "done"
+                    {
+                        return Err(invalid_shape());
+                    }
+                    ReconciliationEvidence::RolledBack(rollback)
+                }
+            };
+            Some(evidence)
+        }
+        None => None,
+    };
     if let (Some(operation), Some(attempt)) = (&operation, &expected_attempt)
         && !binding_matches_request(&attempt.binding, operation)
     {
@@ -1815,6 +1938,7 @@ fn validate_request(wire: &WireRequest) -> Result<ValidatedRequest, ProtocolErro
         expected_attempt,
         receipt,
         expected_pin,
+        reconcile,
     })
 }
 
@@ -1889,10 +2013,17 @@ const REFUSED_ERROR_CODES: &[&str] = &[
     "coordinator_handoff_blocked",
     "coordinator_handoff_already_consumed",
     "coordinator_receipt_rejected",
+    "coordinator_reconcile_not_allowed",
+    "coordinator_reconcile_conflict",
+    "coordinator_outcome_mismatch",
     "maintenance_invalid_request",
     "maintenance_installation_mismatch",
     "maintenance_coordinator_conflict",
     "maintenance_stale_round",
+    "maintenance_not_reconcilable",
+    "maintenance_reconcile_conflict",
+    "maintenance_already_reconciled",
+    "maintenance_unresolved_work",
     "maintenance_not_owner",
     "maintenance_scope_mismatch",
     "maintenance_generation_changed",
@@ -1957,6 +2088,7 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
                     }
                 }
             }
+            let mut history_max = 0i64;
             if let Some(last) = &status.last_aborted {
                 validate_binding(last).map_err(|_| ())?;
                 if last.installation_id != status.installation_id
@@ -1964,20 +2096,37 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
                 {
                     return Err(());
                 }
-                match &status.active {
-                    Some(active) => {
-                        if last.round >= active.binding.round {
-                            return Err(());
-                        }
-                    }
-                    None => {
-                        if last.round != status.maximum_round {
-                            return Err(());
-                        }
-                    }
+                history_max = history_max.max(last.round);
+                if let Some(active) = &status.active
+                    && last.round >= active.binding.round
+                {
+                    return Err(());
                 }
             }
-            if status.active.is_none() && status.last_aborted.is_none() && status.maximum_round != 0
+            if let Some(last) = &status.last_reconciled {
+                validate_reconciled(last, status.installation_id).map_err(|_| ())?;
+                if last.binding.installation_id != status.installation_id
+                    || last.binding.restore_generation != status.restore_generation
+                {
+                    return Err(());
+                }
+                history_max = history_max.max(last.binding.round);
+                if let Some(active) = &status.active
+                    && last.binding.round >= active.binding.round
+                {
+                    return Err(());
+                }
+            }
+            if status.active.is_none()
+                && status.last_aborted.is_none()
+                && status.last_reconciled.is_none()
+                && status.maximum_round != 0
+            {
+                return Err(());
+            }
+            if status.active.is_none()
+                && (status.last_aborted.is_some() || status.last_reconciled.is_some())
+                && status.maximum_round != history_max
             {
                 return Err(());
             }
@@ -2076,6 +2225,15 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
                 return Err(());
             }
             if released.released != released.blockers.is_empty() {
+                return Err(());
+            }
+        }
+        WireResult::Reconciled(reconciled) => {
+            let evidence = request.reconcile.as_ref().ok_or(())?;
+            if reconciled.outcome != evidence.outcome() || reconciled.blockers.len() > 32 {
+                return Err(());
+            }
+            if reconciled.released != reconciled.blockers.is_empty() {
                 return Err(());
             }
         }

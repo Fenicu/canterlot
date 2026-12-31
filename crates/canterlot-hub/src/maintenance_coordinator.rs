@@ -13,6 +13,7 @@
 
 use std::path::PathBuf;
 
+use canterlot_proto::job_quiet;
 use sqlx::PgPool;
 use uuid::Uuid;
 
@@ -20,12 +21,13 @@ use crate::{
     config::{DeploymentKind, HubConfig},
     installation::Installation,
     maintenance::{
-        self, AttemptKind, HandoffState, MaintenanceError, MaintenanceOwner, MaintenanceStart,
-        MaintenanceState,
+        self, AttemptKind, HandoffState, MaintenanceError, MaintenanceMember, MaintenanceOwner,
+        MaintenanceStart, MaintenanceState, TerminalOutcome,
     },
     maintenance_external::{
         self, DeploymentTarget, ExternalError, ExternalPhase, ExternalStore, LockedRecordView,
-        OperationBinding, PbsSnapshotReceipt, PinnedSnapshot, SnapshotAttempt,
+        OperationBinding, PbsSnapshotReceipt, PinnedSnapshot, ReconciledRecord,
+        ReconciliationEvidence, SnapshotAttempt, check_receipt_for_attempt,
     },
     maintenance_quiet::{self, HandoffDecision, HandoffError, QuietBlocker},
     maintenance_startup::{self, StartupReconcileError, StartupSnapshot},
@@ -89,6 +91,7 @@ pub enum CoordinatorBlocker {
     NotAborted,
     NoActiveFence,
     QuietNotReady,
+    WorkerVersionMismatch,
 }
 
 /// Безопасный код ошибки координатора. Сырые ошибки базы, файловой системы и
@@ -105,6 +108,9 @@ pub enum CoordinatorError {
     ReleaseNotMatched,
     NoActiveOperation,
     AlreadyVerified,
+    ReconcileNotAllowed,
+    ReconcileConflict,
+    OutcomeMismatch,
     HandoffIntentRecorded,
     PendingAttempt,
     NotOwner,
@@ -139,6 +145,9 @@ impl CoordinatorError {
             Self::ReleaseNotMatched => "coordinator_release_not_matched",
             Self::NoActiveOperation => "coordinator_no_active_operation",
             Self::AlreadyVerified => "coordinator_already_verified",
+            Self::ReconcileNotAllowed => "coordinator_reconcile_not_allowed",
+            Self::ReconcileConflict => "coordinator_reconcile_conflict",
+            Self::OutcomeMismatch => "coordinator_outcome_mismatch",
             Self::HandoffIntentRecorded => "coordinator_handoff_intent_recorded",
             Self::PendingAttempt => "coordinator_pending_attempt",
             Self::NotOwner => "coordinator_not_owner",
@@ -176,6 +185,10 @@ pub enum MaintenanceFailure {
     InstallationMismatch,
     CoordinatorConflict,
     StaleRound,
+    NotReconcilable,
+    ReconcileConflict,
+    AlreadyReconciled,
+    UnresolvedWork,
     NotOwner,
     ScopeMismatch,
     GenerationChanged,
@@ -197,6 +210,10 @@ impl MaintenanceFailure {
             Self::InstallationMismatch => "maintenance_installation_mismatch",
             Self::CoordinatorConflict => "maintenance_coordinator_conflict",
             Self::StaleRound => "maintenance_stale_round",
+            Self::NotReconcilable => "maintenance_not_reconcilable",
+            Self::ReconcileConflict => "maintenance_reconcile_conflict",
+            Self::AlreadyReconciled => "maintenance_already_reconciled",
+            Self::UnresolvedWork => "maintenance_unresolved_work",
             Self::NotOwner => "maintenance_not_owner",
             Self::ScopeMismatch => "maintenance_scope_mismatch",
             Self::GenerationChanged => "maintenance_generation_changed",
@@ -220,6 +237,10 @@ impl From<MaintenanceError> for CoordinatorError {
             MaintenanceError::InstallationMismatch => MaintenanceFailure::InstallationMismatch,
             MaintenanceError::CoordinatorConflict => MaintenanceFailure::CoordinatorConflict,
             MaintenanceError::StaleRound => MaintenanceFailure::StaleRound,
+            MaintenanceError::NotReconcilable => MaintenanceFailure::NotReconcilable,
+            MaintenanceError::ReconcileConflict => MaintenanceFailure::ReconcileConflict,
+            MaintenanceError::AlreadyReconciled => MaintenanceFailure::AlreadyReconciled,
+            MaintenanceError::UnresolvedWork => MaintenanceFailure::UnresolvedWork,
             MaintenanceError::NotOwner => MaintenanceFailure::NotOwner,
             MaintenanceError::ScopeMismatch => MaintenanceFailure::ScopeMismatch,
             MaintenanceError::GenerationChanged => MaintenanceFailure::GenerationChanged,
@@ -258,6 +279,8 @@ impl From<ExternalError> for CoordinatorError {
             ExternalError::Busy => Self::StoreBusy,
             ExternalError::ReceiptRejected(_) => Self::ReceiptRejected,
             ExternalError::HandoffIntentRecorded => Self::HandoffIntentRecorded,
+            ExternalError::ReconcileNotAllowed => Self::ReconcileNotAllowed,
+            ExternalError::ReconcileConflict => Self::ReconcileConflict,
             ExternalError::Io(_) => Self::StoreIo,
             ExternalError::TaskFailed => Self::StoreTaskFailed,
             ExternalError::Maintenance(error) => Self::from(error),
@@ -304,6 +327,13 @@ pub struct ReleaseOutcome {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ReconcileOutcome {
+    pub outcome: TerminalOutcome,
+    pub released: bool,
+    pub blockers: Vec<CoordinatorBlocker>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoordinatorActive {
     pub binding: OperationBinding,
     pub phase: ExternalPhase,
@@ -319,6 +349,7 @@ pub struct CoordinatorStatus {
     pub maximum_round: i64,
     pub active: Option<CoordinatorActive>,
     pub last_aborted: Option<OperationBinding>,
+    pub last_reconciled: Option<ReconciledRecord>,
 }
 
 #[derive(Clone)]
@@ -341,6 +372,31 @@ fn owner_of(request: &OperationRequest) -> MaintenanceOwner {
         coordinator_generation: request.coordinator_generation,
         carrier_id: request.carrier_id,
     }
+}
+
+struct ReconcileSnapshot {
+    latest_round: i64,
+    view: maintenance::MaintenanceView,
+    database_oid: u32,
+}
+
+fn scope_snapshot_error(reason: &str) -> CoordinatorError {
+    CoordinatorError::from(match reason {
+        "installation_changed" => MaintenanceError::InstallationMismatch,
+        "generation_changed" => MaintenanceError::GenerationChanged,
+        _ => MaintenanceError::MembershipChanged,
+    })
+}
+
+fn reconcile_blockers(view: &maintenance::MaintenanceView) -> Vec<CoordinatorBlocker> {
+    let mut blockers = Vec::new();
+    if view.unresolved_attempts > 0 {
+        blockers.push(CoordinatorBlocker::UnresolvedAttempts);
+    }
+    if view.pending_undelivered_starts > 0 {
+        blockers.push(CoordinatorBlocker::PendingStarts);
+    }
+    blockers
 }
 
 fn check_binding_for_request(
@@ -401,6 +457,7 @@ fn map_quiet_blockers(blockers: Vec<QuietBlocker>) -> Vec<CoordinatorBlocker> {
             QuietBlocker::JournalInvalid { .. } => CoordinatorBlocker::JournalInvalid,
             QuietBlocker::JournalNotCurrent { .. } => CoordinatorBlocker::JournalNotCurrent,
             QuietBlocker::EvidenceChanged { .. } => CoordinatorBlocker::EvidenceChanged,
+            QuietBlocker::WorkerVersionMismatch { .. } => CoordinatorBlocker::WorkerVersionMismatch,
         };
         push_blocker(&mut mapped, code);
     }
@@ -620,6 +677,376 @@ impl MaintenanceCoordinator {
         Ok(true)
     }
 
+    async fn reconcile_snapshot(
+        &self,
+        owner: &MaintenanceOwner,
+        binding: &OperationBinding,
+    ) -> Result<ReconcileSnapshot, CoordinatorError> {
+        let mut tx = crate::db::begin_with(
+            &self.pool,
+            "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
+        )
+        .await
+        .map_err(|error| CoordinatorError::from(MaintenanceError::Db(error)))?;
+        let result: Result<ReconcileSnapshot, CoordinatorError> = async {
+            let installation: Option<(Uuid, Uuid, Uuid)> = sqlx::query_as(
+                "select installation_id, restore_generation, owner_id
+                   from installation where singleton",
+            )
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(|error| CoordinatorError::from(MaintenanceError::Db(error)))?;
+            let Some((installation_id, restore_generation, owner_id)) = installation else {
+                return Err(CoordinatorError::IdentityMismatch);
+            };
+            if installation_id != self.installation.installation_id
+                || owner_id != self.installation.owner_id
+                || installation_id != owner.installation_id
+                || installation_id != binding.installation_id
+            {
+                return Err(CoordinatorError::IdentityMismatch);
+            }
+            if restore_generation != self.installation.restore_generation
+                || restore_generation != binding.restore_generation
+            {
+                return Err(CoordinatorError::RestoreGenerationMismatch);
+            }
+            let Some(view) =
+                maintenance::inspect_round_in_tx(&mut tx, installation_id, owner.round)
+                    .await
+                    .map_err(|error| CoordinatorError::from(MaintenanceError::Db(error)))?
+            else {
+                return Err(CoordinatorError::from(MaintenanceError::NotFound));
+            };
+            if view.owner != *owner {
+                return Err(CoordinatorError::from(MaintenanceError::NotOwner));
+            }
+            if view.restore_generation != binding.restore_generation {
+                return Err(CoordinatorError::RestoreGenerationMismatch);
+            }
+            if job_quiet::scope_digest_hex(&view.scope_digest) != binding.scope_digest {
+                return Err(CoordinatorError::from(MaintenanceError::ScopeMismatch));
+            }
+            let mut members: Vec<crate::maintenance_external::BoundMember> = view
+                .members
+                .iter()
+                .map(|member| crate::maintenance_external::BoundMember {
+                    machine_id: member.machine_id,
+                    role: member.role.clone(),
+                    admission_generation: member.admission_generation,
+                })
+                .collect();
+            members.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            if members != binding.members {
+                return Err(CoordinatorError::from(MaintenanceError::MembershipChanged));
+            }
+            let latest_round: i64 = sqlx::query_scalar(
+                "select coalesce(max(round), 0) from maintenance_fences
+                  where installation_id=$1",
+            )
+            .bind(installation_id)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| CoordinatorError::from(MaintenanceError::Db(error)))?;
+            let oid: i64 = sqlx::query_scalar(
+                "select oid::bigint from pg_database
+                  where datname=current_database()",
+            )
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|error| CoordinatorError::from(MaintenanceError::Db(error)))?;
+            let database_oid = u32::try_from(oid).map_err(|_| CoordinatorError::InvalidState)?;
+            Ok(ReconcileSnapshot {
+                latest_round,
+                view,
+                database_oid,
+            })
+        }
+        .await;
+        match result {
+            Ok(snapshot) => {
+                tx.commit()
+                    .await
+                    .map_err(|error| CoordinatorError::from(MaintenanceError::Db(error)))?;
+                Ok(snapshot)
+            }
+            Err(error) => {
+                let _ = tx.rollback().await;
+                Err(error)
+            }
+        }
+    }
+
+    fn check_rollback_database(
+        snapshot: &ReconcileSnapshot,
+        evidence: &ReconciliationEvidence,
+    ) -> Result<(), CoordinatorError> {
+        if let ReconciliationEvidence::RolledBack(rollback) = evidence
+            && snapshot.database_oid != rollback.database_oid
+        {
+            return Err(CoordinatorError::OutcomeMismatch);
+        }
+        Ok(())
+    }
+
+    fn validate_pending_reconcile_view(
+        snapshot: &ReconcileSnapshot,
+        owner: &MaintenanceOwner,
+    ) -> Result<Vec<CoordinatorBlocker>, CoordinatorError> {
+        if snapshot.latest_round != owner.round
+            || snapshot.view.state != MaintenanceState::Held
+            || snapshot.view.handoff != HandoffState::Unknown
+        {
+            return Err(CoordinatorError::from(MaintenanceError::NotReconcilable));
+        }
+        if snapshot.view.scope_changed || snapshot.view.scope_reason.is_some() {
+            return Err(scope_snapshot_error(
+                snapshot
+                    .view
+                    .scope_reason
+                    .as_deref()
+                    .unwrap_or("membership_changed"),
+            ));
+        }
+        Ok(reconcile_blockers(&snapshot.view))
+    }
+
+    pub async fn reconcile_handoff(
+        &self,
+        request: &OperationRequest,
+        expected_pin: &PinnedSnapshot,
+        evidence: &ReconciliationEvidence,
+    ) -> Result<ReconcileOutcome, CoordinatorError> {
+        self.validate_request(request)?;
+        check_binding_for_request(&expected_pin.binding, request)?;
+        if expected_pin.attempt_id.is_nil()
+            || expected_pin.issued_unix <= 0
+            || expected_pin.issued_unix > 9_999_999_999
+        {
+            return Err(CoordinatorError::InvalidInput);
+        }
+        check_receipt_for_attempt(
+            &expected_pin.receipt,
+            &expected_pin.binding,
+            expected_pin.attempt_id,
+            expected_pin.issued_unix,
+        )
+        .map_err(|_| CoordinatorError::ReceiptRejected)?;
+        maintenance_external::validate_evidence_for_binding(evidence, &expected_pin.binding)
+            .map_err(|_| CoordinatorError::InvalidInput)?;
+        let outcome = evidence.outcome();
+        let expected_version = match evidence {
+            ReconciliationEvidence::Updated => {
+                if request.target.version != env!("CARGO_PKG_VERSION") {
+                    return Err(CoordinatorError::OutcomeMismatch);
+                }
+                request.target.version.clone()
+            }
+            ReconciliationEvidence::RolledBack(rollback) => {
+                if rollback.record_target != request.target.version
+                    || rollback.record_previous != env!("CARGO_PKG_VERSION")
+                    || rollback.record_previous == rollback.record_target
+                    || rollback.record_result != "RolledBack"
+                    || rollback.record_phase != "done"
+                {
+                    return Err(CoordinatorError::OutcomeMismatch);
+                }
+                rollback.record_previous.clone()
+            }
+        };
+        let external = self
+            .store
+            .inspect()
+            .await?
+            .ok_or(CoordinatorError::StoreMissingRecord)?;
+        if external.installation_id != self.installation.installation_id {
+            return Err(CoordinatorError::IdentityMismatch);
+        }
+        let owner = owner_of(request);
+        let history_match = external
+            .last_reconciled
+            .as_ref()
+            .filter(|record| {
+                maintenance_external::reconciled_matches(record, expected_pin, evidence)
+            })
+            .cloned();
+        let snapshot = self
+            .reconcile_snapshot(&owner, &expected_pin.binding)
+            .await?;
+        Self::check_rollback_database(&snapshot, evidence)?;
+        let mut terminal_recorded = false;
+        if history_match.is_some() {
+            match snapshot.view.state {
+                MaintenanceState::Reconciled => {
+                    if snapshot.view.terminal_outcome != Some(outcome)
+                        || snapshot.view.handoff != HandoffState::Unknown
+                    {
+                        return Err(CoordinatorError::ReconcileConflict);
+                    }
+                    return Ok(ReconcileOutcome {
+                        outcome,
+                        released: true,
+                        blockers: Vec::new(),
+                    });
+                }
+                MaintenanceState::Held => {
+                    if external.binding.is_some() {
+                        return Err(CoordinatorError::ReconcileConflict);
+                    }
+                    terminal_recorded = true;
+                }
+                MaintenanceState::Aborted => {
+                    return Err(CoordinatorError::ReconcileConflict);
+                }
+            }
+        } else {
+            if let Some(last) = external.last_reconciled.as_ref()
+                && last.binding == expected_pin.binding
+                && last.attempt_id == expected_pin.attempt_id
+                && last.issued_unix == expected_pin.issued_unix
+                && last.receipt == expected_pin.receipt
+            {
+                return Err(CoordinatorError::ReconcileConflict);
+            }
+            if external.phase != Some(ExternalPhase::HandoffIntent) {
+                return Err(CoordinatorError::ReconcileNotAllowed);
+            }
+            let Some(binding) = external.binding.as_ref() else {
+                return Err(CoordinatorError::ReconcileNotAllowed);
+            };
+            check_binding_for_request(binding, request)?;
+            if binding != &expected_pin.binding
+                || external.attempt_id != Some(expected_pin.attempt_id)
+                || external.attempt_issued_unix != Some(expected_pin.issued_unix)
+                || external.receipt.as_ref() != Some(&expected_pin.receipt)
+            {
+                return Err(CoordinatorError::BindingMismatch);
+            }
+        }
+        let blockers = Self::validate_pending_reconcile_view(&snapshot, &owner)?;
+        if !blockers.is_empty() {
+            return Ok(ReconcileOutcome {
+                outcome,
+                released: false,
+                blockers,
+            });
+        }
+        let quiet = maintenance_quiet::verify_reconciled_worker_quiet(
+            &self.pool,
+            &self.registry,
+            &owner,
+            &expected_version,
+        )
+        .await?;
+        if !quiet.ready {
+            let mut blockers = map_quiet_blockers(quiet.blockers);
+            if blockers.is_empty() {
+                blockers.push(CoordinatorBlocker::QuietNotReady);
+            }
+            return Ok(ReconcileOutcome {
+                outcome,
+                released: false,
+                blockers,
+            });
+        }
+        if !terminal_recorded {
+            let recorded = self
+                .store
+                .commit_reconciled(&owner, expected_pin, evidence)
+                .await?;
+            if !maintenance_external::reconciled_matches(&recorded, expected_pin, evidence) {
+                return Err(CoordinatorError::StoreContradiction);
+            }
+            let fresh = self
+                .reconcile_snapshot(&owner, &expected_pin.binding)
+                .await?;
+            Self::check_rollback_database(&fresh, evidence)?;
+            let blockers = Self::validate_pending_reconcile_view(&fresh, &owner)?;
+            if !blockers.is_empty() {
+                return Ok(ReconcileOutcome {
+                    outcome,
+                    released: false,
+                    blockers,
+                });
+            }
+            let quiet = maintenance_quiet::verify_reconciled_worker_quiet(
+                &self.pool,
+                &self.registry,
+                &owner,
+                &expected_version,
+            )
+            .await?;
+            if !quiet.ready {
+                let mut blockers = map_quiet_blockers(quiet.blockers);
+                if blockers.is_empty() {
+                    blockers.push(CoordinatorBlocker::QuietNotReady);
+                }
+                return Ok(ReconcileOutcome {
+                    outcome,
+                    released: false,
+                    blockers,
+                });
+            }
+        }
+        let release = maintenance_quiet::release_worker_after_reconcile(
+            &self.pool,
+            &self.registry,
+            &owner,
+            &expected_version,
+        )
+        .await?;
+        if !release.released {
+            let mut blockers = map_quiet_blockers(release.blockers);
+            if blockers.is_empty() {
+                blockers.push(CoordinatorBlocker::QuietNotReady);
+            }
+            return Ok(ReconcileOutcome {
+                outcome,
+                released: false,
+                blockers,
+            });
+        }
+        let members: Vec<MaintenanceMember> = expected_pin
+            .binding
+            .members
+            .iter()
+            .map(|member| MaintenanceMember {
+                machine_id: member.machine_id,
+                role: member.role.clone(),
+                admission_generation: member.admission_generation,
+            })
+            .collect();
+        let terminal = match maintenance::reconcile_terminal(
+            &self.pool,
+            &owner,
+            &members,
+            &snapshot.view.scope_digest,
+            outcome,
+        )
+        .await
+        {
+            Ok(view) => view,
+            Err(MaintenanceError::UnresolvedWork) => {
+                return Ok(ReconcileOutcome {
+                    outcome,
+                    released: false,
+                    blockers: vec![CoordinatorBlocker::UnresolvedAttempts],
+                });
+            }
+            Err(error) => return Err(error.into()),
+        };
+        if terminal.state != MaintenanceState::Reconciled
+            || terminal.terminal_outcome != Some(outcome)
+        {
+            return Err(CoordinatorError::InvalidState);
+        }
+        Ok(ReconcileOutcome {
+            outcome,
+            released: true,
+            blockers: Vec::new(),
+        })
+    }
+
     pub async fn status(&self) -> Result<CoordinatorStatus, CoordinatorError> {
         let (locked, snapshot) = self.lock_checked().await?;
         let external = locked.view();
@@ -642,6 +1069,12 @@ impl MaintenanceCoordinator {
         {
             return Err(CoordinatorError::IdentityMismatch);
         }
+        let last_reconciled = external.and_then(|view| view.last_reconciled.clone());
+        if let Some(last) = last_reconciled.as_ref()
+            && last.binding.installation_id != self.installation.installation_id
+        {
+            return Err(CoordinatorError::IdentityMismatch);
+        }
         drop(locked);
         Ok(CoordinatorStatus {
             installation_id: self.installation.installation_id,
@@ -649,6 +1082,7 @@ impl MaintenanceCoordinator {
             maximum_round,
             active,
             last_aborted,
+            last_reconciled,
         })
     }
 

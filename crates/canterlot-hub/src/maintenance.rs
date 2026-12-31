@@ -12,7 +12,7 @@
 //! закрытым; таймера, автоматического снятия и публичного способа возобновления нет.
 
 use chrono::{DateTime, Utc};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use sqlx::{FromRow, PgConnection, PgPool};
@@ -69,6 +69,32 @@ pub struct MaintenanceStart {
 pub enum MaintenanceState {
     Held,
     Aborted,
+    Reconciled,
+}
+
+/// Подтверждённый терминальный исход сверки после намерения передачи.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalOutcome {
+    Updated,
+    RolledBack,
+}
+
+impl TerminalOutcome {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Updated => "updated",
+            Self::RolledBack => "rolled_back",
+        }
+    }
+
+    fn parse(value: &str) -> Option<Self> {
+        match value {
+            "updated" => Some(Self::Updated),
+            "rolled_back" => Some(Self::RolledBack),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -148,6 +174,8 @@ pub struct MaintenanceView {
     pub updated_at: DateTime<Utc>,
     pub aborted_at: Option<DateTime<Utc>>,
     pub handoff_unknown_at: Option<DateTime<Utc>>,
+    pub terminal_outcome: Option<TerminalOutcome>,
+    pub reconciled_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug)]
@@ -189,6 +217,14 @@ pub enum MaintenanceError {
     NotWithdrawable,
     #[error("maintenance withdrawal evidence conflicts with this request")]
     WithdrawalConflict,
+    #[error("maintenance fence cannot be reconciled from this state")]
+    NotReconcilable,
+    #[error("maintenance fence was already reconciled with another outcome or binding")]
+    ReconcileConflict,
+    #[error("maintenance fence was already reconciled")]
+    AlreadyReconciled,
+    #[error("maintenance known work is not finished; fence remains held")]
+    UnresolvedWork,
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
 }
@@ -211,6 +247,8 @@ pub(crate) struct FenceRow {
     updated_at: DateTime<Utc>,
     aborted_at: Option<DateTime<Utc>>,
     handoff_unknown_at: Option<DateTime<Utc>>,
+    terminal_outcome: Option<String>,
+    reconciled_at: Option<DateTime<Utc>>,
 }
 
 #[derive(Clone, Debug, FromRow)]
@@ -421,7 +459,7 @@ pub(crate) async fn fetch_fence_in_tx(
         "select installation_id, round, operation_id, coordinator_id,
                 coordinator_generation, restore_generation, carrier_id, scope_digest,
                 state, handoff, reason, abort_reason, created_at, updated_at,
-                aborted_at, handoff_unknown_at
+                aborted_at, handoff_unknown_at, terminal_outcome, reconciled_at
            from maintenance_fences
           where installation_id=$1 and round=$2",
     )
@@ -440,7 +478,7 @@ pub(crate) async fn lock_fence_in_tx(
         "select installation_id, round, operation_id, coordinator_id,
                 coordinator_generation, restore_generation, carrier_id, scope_digest,
                 state, handoff, reason, abort_reason, created_at, updated_at,
-                aborted_at, handoff_unknown_at
+                aborted_at, handoff_unknown_at, terminal_outcome, reconciled_at
            from maintenance_fences
           where installation_id=$1 and round=$2
           for update",
@@ -459,7 +497,7 @@ async fn fetch_active_in_tx(
         "select installation_id, round, operation_id, coordinator_id,
                 coordinator_generation, restore_generation, carrier_id, scope_digest,
                 state, handoff, reason, abort_reason, created_at, updated_at,
-                aborted_at, handoff_unknown_at
+                aborted_at, handoff_unknown_at, terminal_outcome, reconciled_at
            from maintenance_fences
           where installation_id=$1 and state='held'
           order by round desc limit 1",
@@ -497,10 +535,10 @@ pub(crate) async fn member_rows_in_tx(
 }
 
 fn parse_state(value: &str) -> MaintenanceState {
-    if value == "aborted" {
-        MaintenanceState::Aborted
-    } else {
-        MaintenanceState::Held
+    match value {
+        "aborted" => MaintenanceState::Aborted,
+        "reconciled" => MaintenanceState::Reconciled,
+        _ => MaintenanceState::Held,
     }
 }
 
@@ -1079,6 +1117,11 @@ pub(crate) async fn build_view(
         updated_at: fence.updated_at,
         aborted_at: fence.aborted_at,
         handoff_unknown_at: fence.handoff_unknown_at,
+        terminal_outcome: fence
+            .terminal_outcome
+            .as_deref()
+            .and_then(TerminalOutcome::parse),
+        reconciled_at: fence.reconciled_at,
     })
 }
 
@@ -1193,7 +1236,7 @@ async fn begin_inner(
                     "select exists(
                        select 1 from maintenance_fences
                         where installation_id=$1 and round=$2
-                          and state='aborted' and handoff='none')",
+                          and state in ('aborted', 'reconciled'))",
                 )
                 .bind(installation_id)
                 .bind(max_round)
@@ -1445,7 +1488,7 @@ pub(crate) async fn inspect_in_tx(
         "select installation_id, round, operation_id, coordinator_id,
                 coordinator_generation, restore_generation, carrier_id, scope_digest,
                 state, handoff, reason, abort_reason, created_at, updated_at,
-                aborted_at, handoff_unknown_at
+                aborted_at, handoff_unknown_at, terminal_outcome, reconciled_at
            from maintenance_fences
           where installation_id=$1
           order by round desc limit 1",
@@ -1464,6 +1507,188 @@ pub(crate) async fn inspect_in_tx(
 pub async fn inspect(pool: &PgPool) -> Result<Option<MaintenanceView>, MaintenanceError> {
     let mut conn = pool.acquire().await?;
     Ok(inspect_in_tx(&mut conn).await?)
+}
+
+pub(crate) async fn inspect_round_in_tx(
+    conn: &mut PgConnection,
+    installation_id: Uuid,
+    round: i64,
+) -> Result<Option<MaintenanceView>, sqlx::Error> {
+    let Some(fence) = fetch_fence_in_tx(conn, installation_id, round).await? else {
+        return Ok(None);
+    };
+    Ok(Some(build_view(conn, &fence).await?))
+}
+
+/// Перевести удерживаемый запрет после намерения передачи в точный терминальный
+/// исход. Нижний уровень не проверяет внешние доказательства исхода и доказательства
+/// тишины: это делает координатор до вызова; здесь сверяются точная привязка,
+/// состав, область и отсутствие незавершённой работы под общей очередью замков.
+pub async fn reconcile_terminal(
+    pool: &PgPool,
+    owner: &MaintenanceOwner,
+    expected_members: &[MaintenanceMember],
+    expected_scope_digest: &[u8],
+    outcome: TerminalOutcome,
+) -> Result<MaintenanceView, MaintenanceError> {
+    validate_owner(owner)?;
+    let owner = owner.clone();
+    let expected_scope_digest = expected_scope_digest.to_vec();
+    let mut expected = expected_members.to_vec();
+    expected.sort_by_key(|member| (member.machine_id, member.role.clone()));
+    if expected.is_empty()
+        || !expected
+            .iter()
+            .any(|member| member.role == "carrier" && member.machine_id == owner.carrier_id)
+        || scope_digest(&expected).as_slice() != expected_scope_digest.as_slice()
+    {
+        return Err(MaintenanceError::ScopeMismatch);
+    }
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            lock_maintenance(conn).await?;
+            let Some((installation_id, _)) = installation_in_tx(conn).await? else {
+                return Err(MaintenanceError::InstallationMismatch);
+            };
+            if owner.installation_id != installation_id {
+                return Err(MaintenanceError::InstallationMismatch);
+            }
+            let Some(pre_fence) = fetch_fence_in_tx(conn, installation_id, owner.round).await?
+            else {
+                return Err(MaintenanceError::NotFound);
+            };
+            verify_owner(&pre_fence, &owner)?;
+            let mut stored = member_rows_in_tx(conn, installation_id, owner.round).await?;
+            stored.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            if stored != expected
+                || pre_fence.scope_digest.as_slice() != expected_scope_digest.as_slice()
+                || pre_fence.restore_generation.is_nil()
+            {
+                return Err(MaintenanceError::ScopeMismatch);
+            }
+            if pre_fence.state == "reconciled" {
+                return if pre_fence.terminal_outcome.as_deref() == Some(outcome.as_str()) {
+                    Ok(build_view(conn, &pre_fence).await?)
+                } else {
+                    Err(MaintenanceError::ReconcileConflict)
+                };
+            }
+            if pre_fence.state != "held" {
+                return Err(MaintenanceError::NotReconcilable);
+            }
+            if pre_fence.handoff != "unknown" {
+                return Err(MaintenanceError::NotReconcilable);
+            }
+            let mut machine_ids: Vec<Uuid> =
+                stored.iter().map(|member| member.machine_id).collect();
+            machine_ids.push(pre_fence.carrier_id);
+            machine_ids.sort_unstable();
+            machine_ids.dedup();
+            for machine_id in &machine_ids {
+                lock_machine(conn, *machine_id).await?;
+            }
+            for machine_id in &machine_ids {
+                let locked: Option<Uuid> = if *machine_id == pre_fence.carrier_id {
+                    sqlx::query_scalar("select id from machines where id=$1 for update")
+                        .bind(*machine_id)
+                        .fetch_optional(&mut *conn)
+                        .await?
+                } else {
+                    sqlx::query_scalar("select id from machines where id=$1 for share")
+                        .bind(*machine_id)
+                        .fetch_optional(&mut *conn)
+                        .await?
+                };
+                if locked.is_none() {
+                    return Err(MaintenanceError::MembershipChanged);
+                }
+            }
+            let Some((locked_installation, locked_restore)): Option<(Uuid, Uuid)> = sqlx::query_as(
+                "select installation_id, restore_generation from installation
+                      where singleton for share",
+            )
+            .fetch_optional(&mut *conn)
+            .await?
+            else {
+                return Err(MaintenanceError::InstallationMismatch);
+            };
+            if locked_installation != installation_id
+                || locked_installation != owner.installation_id
+            {
+                return Err(MaintenanceError::InstallationMismatch);
+            }
+            let Some(fence) = lock_fence_in_tx(conn, installation_id, owner.round).await? else {
+                return Err(MaintenanceError::NotFound);
+            };
+            verify_owner(&fence, &owner)?;
+            if fence.restore_generation != locked_restore {
+                return Err(MaintenanceError::GenerationChanged);
+            }
+            if fence.state == "reconciled" {
+                return if fence.terminal_outcome.as_deref() == Some(outcome.as_str())
+                    && fence.scope_digest.as_slice() == expected_scope_digest.as_slice()
+                {
+                    Ok(build_view(conn, &fence).await?)
+                } else {
+                    Err(MaintenanceError::ReconcileConflict)
+                };
+            }
+            if fence.state != "held" || fence.handoff != "unknown" {
+                return Err(MaintenanceError::NotReconcilable);
+            }
+            let mut current = membership_in_tx(conn, fence.carrier_id).await?;
+            current.sort_by_key(|member| (member.machine_id, member.role.clone()));
+            if current != stored
+                || fence.scope_digest.as_slice() != scope_digest(&current).as_slice()
+                || fence.scope_digest.as_slice() != expected_scope_digest.as_slice()
+            {
+                return Err(MaintenanceError::MembershipChanged);
+            }
+            let view = build_view(conn, &fence).await?;
+            if view.unresolved_attempts > 0 || view.pending_undelivered_starts > 0 {
+                return Err(MaintenanceError::UnresolvedWork);
+            }
+            let changed = sqlx::query(
+                "update maintenance_fences
+                    set state='reconciled', terminal_outcome=$3,
+                        reconciled_at=clock_timestamp(), updated_at=clock_timestamp()
+                  where installation_id=$1 and round=$2
+                    and operation_id=$4 and coordinator_id=$5
+                    and coordinator_generation=$6 and carrier_id=$7
+                    and restore_generation=$8 and scope_digest=$9
+                    and state='held' and handoff='unknown'",
+            )
+            .bind(installation_id)
+            .bind(owner.round)
+            .bind(outcome.as_str())
+            .bind(owner.operation_id)
+            .bind(owner.coordinator_id)
+            .bind(owner.coordinator_generation)
+            .bind(owner.carrier_id)
+            .bind(fence.restore_generation)
+            .bind(&fence.scope_digest)
+            .execute(&mut *conn)
+            .await?;
+            if changed.rows_affected() != 1 {
+                return Err(MaintenanceError::ReconcileConflict);
+            }
+            for member in &stored {
+                sqlx::query("select pg_notify('canterlot_outbox', $1)")
+                    .bind(member.machine_id.to_string())
+                    .execute(&mut *conn)
+                    .await?;
+            }
+            sqlx::query("select pg_notify('canterlot_place', $1)")
+                .bind(fence.carrier_id.to_string())
+                .execute(&mut *conn)
+                .await?;
+            let updated = fetch_fence_in_tx(conn, installation_id, owner.round)
+                .await?
+                .ok_or(MaintenanceError::NotFound)?;
+            Ok(build_view(conn, &updated).await?)
+        })
+    })
+    .await
 }
 
 /// Пометить передачу как неопределённую. Запрет при этом остаётся закрытым навсегда до
@@ -1501,6 +1726,9 @@ pub async fn mark_handoff_unknown(
             }
             if let Some(reason) = scope_changed_reason_in_tx(conn, &fence).await? {
                 return Err(scope_error(&reason));
+            }
+            if fence.state == "reconciled" {
+                return Err(MaintenanceError::AlreadyReconciled);
             }
             if fence.state != "held" {
                 return Err(MaintenanceError::StaleRound);
@@ -1574,6 +1802,9 @@ pub async fn abort_pre_handoff(
             }
             if fence.state == "aborted" {
                 return Ok(build_view(conn, &fence).await?);
+            }
+            if fence.state == "reconciled" {
+                return Err(MaintenanceError::AlreadyReconciled);
             }
             if fence.handoff == "unknown" {
                 return Err(MaintenanceError::HandoffUnknown);
@@ -1894,7 +2125,7 @@ pub(crate) async fn active_block_in_tx(
         "select f.installation_id, f.round, f.operation_id, f.coordinator_id,
                 f.coordinator_generation, f.restore_generation, f.carrier_id, f.scope_digest,
                 f.state, f.handoff, f.reason, f.abort_reason, f.created_at, f.updated_at,
-                f.aborted_at, f.handoff_unknown_at
+                f.aborted_at, f.handoff_unknown_at, f.terminal_outcome, f.reconciled_at
            from maintenance_fences f
           where f.state='held'
             and (f.carrier_id = $2::uuid
@@ -1931,13 +2162,16 @@ pub(crate) async fn pause_overlap_in_tx(
     end: DateTime<Utc>,
 ) -> Result<chrono::Duration, sqlx::Error> {
     let intervals: Vec<(DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
-        "select f.created_at, f.aborted_at
+        "select f.created_at,
+                case when f.state='held' then null
+                     else coalesce(f.aborted_at, f.reconciled_at) end
            from maintenance_fences f
            join maintenance_fence_members m
              on m.installation_id=f.installation_id and m.round=f.round
           where m.machine_id=$1
             and f.created_at < $3
-            and (f.aborted_at is null or f.aborted_at > $2)
+            and (f.state='held'
+                 or coalesce(f.aborted_at, f.reconciled_at) > $2)
           order by f.created_at, f.round",
     )
     .bind(carrier_id)
@@ -1993,7 +2227,9 @@ pub(crate) async fn pause_intervals_in_tx(
     now: DateTime<Utc>,
 ) -> Result<Vec<MachinePauseInterval>, sqlx::Error> {
     sqlx::query_as(
-        "select m.machine_id, f.created_at, f.aborted_at
+        "select m.machine_id, f.created_at,
+                case when f.state='held' then null
+                     else coalesce(f.aborted_at, f.reconciled_at) end
            from maintenance_fences f
            join maintenance_fence_members m
              on m.installation_id=f.installation_id and m.round=f.round
@@ -2078,7 +2314,7 @@ async fn owner_status_in_tx(
         "select f.installation_id, f.round, f.operation_id, f.coordinator_id,
                 f.coordinator_generation, f.restore_generation, f.carrier_id, f.scope_digest,
                 f.state, f.handoff, f.reason, f.abort_reason, f.created_at, f.updated_at,
-                f.aborted_at, f.handoff_unknown_at
+                f.aborted_at, f.handoff_unknown_at, f.terminal_outcome, f.reconciled_at
            from maintenance_fences f
            join machines carrier on carrier.id = f.carrier_id and carrier.owner_id = $1
           where f.state = 'held'
