@@ -63,6 +63,22 @@ flock на всю команду), временный файл — DIR/.maintena
 каталоге: следующий раунд требует нового каталога сеанса. Статус хаба никогда
 не усыновляет чужую операцию.
 
+Перед продолжением сохранённых opened/prepare_waiting и перед явным abort
+helper делает отдельный read-only status и требует точного совпадения
+сохранённой привязки, а для известной фазы/попытки — и их точного значения;
+чужой, пропавший, сменившийся или intent-статус отвергается до мутации, а
+статус никогда не сохраняется и не доказывает тишину. Для потерянного prepare
+(этапы preparing/prepare_uncertain с неизвестной попыткой) явный abort
+разрешён при той же точной привязке и pre-intent фазе (bound, pbs_pending,
+pbs_verified); неизвестный attempt_id из статуса не усыновляется, а сам
+неопределённый prepare не повторяется. Журнал этапов сжимает только
+повторяющиеся циклы ожидания (preparing/prepare_waiting) и выпуска
+(releasing/aborted_blocked), сохраняя смысловые этапы и прерванное последнее
+состояние; digest области проверяется по ролям, machine_id и поколениям
+допуска, а вложенная привязка попытки сверяется целиком. Ответ ограничен теми
+же 256 КиБ (плюс точный финальный перевод строки), локальное состояние и
+временные файлы открываются неблокирующе без перехода по ссылкам.
+
 Ручная сверка (manual reconciliation): этапы opening/preparing/aborting/releasing
 и uncertain-записи (open_uncertain, prepare_uncertain, abort_uncertain,
 release_uncertain), оставшиеся после обрыва или негодного ответа, helper не
@@ -1915,9 +1931,16 @@ def cmd_release(conn, args):
         return 3
 
 
+class SafeArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise LocalFailure("usage_error")
+
+
 def build_parser():
-    parser = argparse.ArgumentParser(prog="installer-maintenance.py")
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser = SafeArgumentParser(prog="installer-maintenance.py")
+    sub = parser.add_subparsers(
+        dest="command", required=True, parser_class=SafeArgumentParser
+    )
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--hub-ssh", required=True)
     common.add_argument("--compose", required=True)
@@ -1939,9 +1962,9 @@ def build_parser():
 
 
 def main(argv=None):
-    parser = build_parser()
-    args = parser.parse_args(argv)
     try:
+        parser = build_parser()
+        args = parser.parse_args(argv)
         conn = parse_connection(args)
         return args.handler(conn, args)
     except LocalFailure as err:
