@@ -254,6 +254,20 @@ struct DispatchReady {
     running: RunningTransport,
 }
 
+type WithdrawalSnapshot = (
+    Uuid,
+    Uuid,
+    i64,
+    Uuid,
+    Uuid,
+    Uuid,
+    Uuid,
+    i32,
+    Uuid,
+    i32,
+    String,
+);
+
 async fn prepare_dispatch_flow(
     pool: &PgPool,
     hub: &TestHub,
@@ -267,6 +281,21 @@ async fn prepare_dispatch_flow(
     let target = external_target(EXTERNAL_BUILD_A);
     let request = request_for(hub, &owner, &target);
     let operation = operation_json(&request);
+
+    let (pending_job, pending_command) =
+        insert_unresolved_job(pool, hub.installation.owner_id, machine.machine_id, false).await;
+    let updated = sqlx::query(
+        "update commands
+            set payload = payload || jsonb_build_object(
+                'workdir','/tmp/w','shell','true','env','[]'::jsonb,
+                'timeout_seconds',60,'lease','none')
+          where id=$1",
+    )
+    .bind(pending_command)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(updated.rows_affected(), 1);
 
     let opened = rpc_call(
         &socket,
@@ -301,19 +330,31 @@ async fn prepare_dispatch_flow(
     assert_eq!(replayed["result"]["payload"]["replayed"], json!(true));
     assert_eq!(replayed["result"]["payload"]["binding"], binding);
 
-    let (pending_job, pending_command) =
-        insert_unresolved_job(pool, hub.installation.owner_id, machine.machine_id, false).await;
-    sqlx::query(
-        "update commands
-            set payload = payload || jsonb_build_object(
-                'workdir','/tmp/w','shell','true','env','[]'::jsonb,
-                'timeout_seconds',60,'lease','none')
-          where id=$1",
-    )
-    .bind(pending_command)
-    .execute(pool)
-    .await
-    .unwrap();
+    let captured = maintenance::inspect(pool).await.unwrap().unwrap();
+    assert_eq!(captured.pending_undelivered_starts, 1, "{captured:?}");
+    assert_eq!(captured.unresolved_attempts, 1, "{captured:?}");
+    assert_eq!(captured.attempts.len(), 1, "{captured:?}");
+    let captured_attempt = captured
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == pending_job)
+        .expect("pending start captured at open")
+        .clone();
+    assert_eq!(captured_attempt.attempt, 1);
+    assert_eq!(captured_attempt.machine_id, machine.machine_id);
+    assert_eq!(captured_attempt.issue, AttemptKind::PendingUndeliveredStart);
+    assert_eq!(captured_attempt.command_id, Some(pending_command));
+    assert_eq!(captured_attempt.command_dispatch_attempt, Some(0));
+    assert_eq!(
+        captured_attempt.command_kind.as_deref(),
+        Some("start_inplace_job")
+    );
+    assert_eq!(
+        captured_attempt.command_delivery_state.as_deref(),
+        Some("pending")
+    );
+    assert!(captured_attempt.command_claimed_at.is_none());
+    assert!(!captured_attempt.resolved);
 
     let waiting = rpc_call(
         &socket,
@@ -329,6 +370,12 @@ async fn prepare_dispatch_flow(
             .any(|blocker| blocker == "coordinator_pending_start_parked"),
         "{blockers:?}"
     );
+    assert!(
+        blockers
+            .iter()
+            .any(|blocker| blocker == "coordinator_missing_session"),
+        "{blockers:?}"
+    );
     let pending_state: String = sqlx::query_scalar("select state from jobs where id=$1")
         .bind(pending_job)
         .fetch_one(pool)
@@ -337,6 +384,65 @@ async fn prepare_dispatch_flow(
     assert_eq!(pending_state, "queued");
     let fence = maintenance::inspect(pool).await.unwrap().unwrap();
     assert_eq!(fence.pending_undelivered_starts, 0, "{fence:?}");
+    assert_eq!(fence.unresolved_attempts, 0, "{fence:?}");
+    let resolved_attempt = fence
+        .attempts
+        .iter()
+        .find(|attempt| attempt.job_id == pending_job)
+        .expect("same captured pending attempt")
+        .clone();
+    assert_eq!(resolved_attempt.attempt, captured_attempt.attempt);
+    assert_eq!(resolved_attempt.command_id, captured_attempt.command_id);
+    assert_eq!(resolved_attempt.issue, AttemptKind::PendingUndeliveredStart);
+    assert!(resolved_attempt.resolved);
+    assert_eq!(
+        resolved_attempt.current_job_state.as_deref(),
+        Some("queued")
+    );
+    let command_state: (String, Option<String>, i32, Option<String>) = sqlx::query_as(
+        "select delivery_state, last_status, last_status_rank, result->>'status'
+           from commands where id=$1",
+    )
+    .bind(pending_command)
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert_eq!(command_state.0, "completed");
+    assert_eq!(
+        command_state.1.as_deref(),
+        Some("withdrawn_before_delivery")
+    );
+    assert_eq!(command_state.2, 3);
+    assert_eq!(
+        command_state.3.as_deref(),
+        Some("withdrawn_before_delivery")
+    );
+    let withdrawals: Vec<WithdrawalSnapshot> = sqlx::query_as(
+        "select command_id, installation_id, round, operation_id, coordinator_id,
+                    coordinator_generation, job_id, attempt, machine_id,
+                    command_dispatch_attempt, reason
+               from maintenance_fence_withdrawals order by command_id",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(withdrawals.len(), 1);
+    assert_eq!(
+        withdrawals[0],
+        (
+            pending_command,
+            hub.installation.installation_id,
+            request.round,
+            request.operation_id,
+            request.coordinator_id,
+            request.coordinator_generation,
+            pending_job,
+            1,
+            machine.machine_id,
+            0,
+            "installer_park_undelivered".to_owned(),
+        )
+    );
 
     let process = Uuid::now_v7();
     let lease = Uuid::now_v7();
