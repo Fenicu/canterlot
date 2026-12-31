@@ -16,6 +16,7 @@ use canterlot_hub::{
     testkit::{self, TestClient},
 };
 use canterlot_proto::worker::v1::worker_data_client::WorkerDataClient;
+use chrono::TimeDelta;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tonic::{
@@ -2302,4 +2303,293 @@ async fn go_native_pair_actions_deadline_during_write_rolls_back() {
     assert_eq!(scope_snapshot(&f).await, before_scope);
     assert!(scheduler.still_held().await);
     scheduler.release().await;
+}
+fn recovery_launch_declarations() -> pb::GoDeclarations {
+    let (_, profile, revision) = source_pins()
+        .into_iter()
+        .find(|(account, _, _)| account.as_str() == "usage-main")
+        .expect("usage-main pin");
+    let mut declarations = declarations();
+    declarations.launches.push(pb::GoLaunchDeclaration {
+        harness: "opencode".into(),
+        account: "usage-main".into(),
+        profile_id: profile.to_string(),
+        binding_revision: revision.to_string(),
+        catalog_state: pb::GoCatalogState::Ready as i32,
+        models: vec![MODEL.into()],
+        model_details: vec![model(MODEL, &["medium", "high"], "medium")],
+    });
+    declarations
+}
+
+async fn recovery_preview(f: &Fixture, account: &str, machine: Uuid) -> Value {
+    let response = pwa_client(f)
+        .send(
+            Method::POST,
+            "/api/v1/go-accounts/conversion/preview",
+            None,
+            Some(json!({
+                "kind": "recovery",
+                "account": account,
+                "polling_machine_id": machine.to_string(),
+            })),
+        )
+        .await;
+    assert_eq!(
+        response.status.as_u16(),
+        200,
+        "recovery preview failed: {}",
+        String::from_utf8_lossy(&response.body)
+    );
+    response.json()
+}
+
+async fn recovery_confirm(
+    f: &Fixture,
+    account: &str,
+    machine: Uuid,
+    key: &str,
+    same_subscription: bool,
+) -> (u16, Value) {
+    let preview = recovery_preview(f, account, machine).await;
+    assert_eq!(preview["blockers"], json!([]), "{preview}");
+    let response = pwa_client(f)
+        .send(
+            Method::POST,
+            "/api/v1/go-accounts/conversion/confirm",
+            Some(key),
+            Some(json!({
+                "kind": "recovery",
+                "account": account,
+                "preview_id": preview["preview_id"],
+                "confirmation_id": preview["confirmation_id"],
+                "expected": preview["expected"],
+                "same_subscription": same_subscription,
+            })),
+        )
+        .await;
+    let status = response.status.as_u16();
+    let value = response.json::<Value>();
+    (status, value)
+}
+
+#[tokio::test]
+async fn recovered_pair_native_confirmation_matches_owner_allow_without_implicit_grants() {
+    let pool = testkit::db().await;
+    let (mut f, _data_tx, _data_down) =
+        Fixture::with_start_data_scheduler_session_tools(pool, catalog(), long_scheduler()).await;
+    f.report("with-launch", recovery_launch_declarations(), catalog())
+        .await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+
+    for _ in 0..3 {
+        let at = f.now().await;
+        let _ = f.reading_at(PI.1, at, at).await;
+    }
+    sqlx::query(
+        "insert into quota_pair_lifecycle(owner_id,provider,account,mode,origin)
+         values($1,'opencode','usage-pi','legacy','fresh')",
+    )
+    .bind(owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let installed_on = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+        "select installed_on from _sqlx_migrations where version=215 and success",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let old = installed_on - TimeDelta::seconds(2);
+    sqlx::query(
+        "update quota_pair_lifecycle set updated_at=$2
+          where owner_id=$1 and provider='opencode' and account='usage-pi'",
+    )
+    .bind(owner)
+    .bind(old)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    for (attempt, historical_at) in [
+        (1_i64, old - TimeDelta::minutes(10)),
+        (2_i64, old - TimeDelta::minutes(5)),
+    ] {
+        let updated = sqlx::query(
+            "update go_usage_snapshots
+                set poll_kind=null, activation_epoch=null, confirmation_id=null,
+                    source_revision=null, completion_boundary=0,
+                    hub_started_at=$3, worker_fetched_at=$3, hub_received_at=$3
+              where owner_id=$1 and provider='opencode' and account='usage-pi' and attempt=$2",
+        )
+        .bind(owner)
+        .bind(attempt)
+        .bind(historical_at)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+    }
+    sqlx::query(
+        "insert into go_account_permissions
+           (owner_id,provider,account,auto_enabled,delegates_allowed,revision)
+         values($1,'opencode','usage-pi',true,true,4)",
+    )
+    .bind(owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+
+    let pwa = pwa_client(&f);
+    let before_refusal: Value = sqlx::query_scalar(
+        "select jsonb_build_object(
+           'lifecycle', (select jsonb_build_object('mode',mode,'origin',origin,'polling',polling_machine_id)
+              from quota_pair_lifecycle where owner_id=$1 and account='usage-pi'),
+           'snapshots', (select count(*) from go_usage_snapshots where owner_id=$1 and account='usage-pi'),
+           'pins', (select count(*) from go_confirmed_source_pins where owner_id=$1 and account='usage-pi'),
+           'permissions', (select jsonb_build_object('auto',auto_enabled,'delegates',delegates_allowed,'revision',revision)
+              from go_account_permissions where owner_id=$1 and provider='opencode' and account='usage-pi'))",
+    )
+    .bind(owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let (status, _) = recovery_confirm(&f, PI.1, machine, "missing-continuity", false).await;
+    assert_eq!(status, 422);
+    let after_refusal: Value = sqlx::query_scalar(
+        "select jsonb_build_object(
+           'lifecycle', (select jsonb_build_object('mode',mode,'origin',origin,'polling',polling_machine_id)
+              from quota_pair_lifecycle where owner_id=$1 and account='usage-pi'),
+           'snapshots', (select count(*) from go_usage_snapshots where owner_id=$1 and account='usage-pi'),
+           'pins', (select count(*) from go_confirmed_source_pins where owner_id=$1 and account='usage-pi'),
+           'permissions', (select jsonb_build_object('auto',auto_enabled,'delegates',delegates_allowed,'revision',revision)
+              from go_account_permissions where owner_id=$1 and provider='opencode' and account='usage-pi'))",
+    )
+    .bind(owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(after_refusal, before_refusal);
+
+    let (status, recovered) = recovery_confirm(&f, PI.1, machine, "recovery-owner", true).await;
+    assert_eq!(status, 200, "{recovered}");
+    let rights: (bool, bool, i64) = sqlx::query_as(
+        "select auto_enabled,delegates_allowed,revision
+           from go_account_permissions where owner_id=$1 and account='usage-pi'",
+    )
+    .bind(owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(rights, (false, false, 5));
+    let pin_count: i64 = sqlx::query_scalar(
+        "select count(*) from go_confirmed_source_pins where owner_id=$1 and account='usage-pi'",
+    )
+    .bind(owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(pin_count, 1);
+    let before_named: Value = pwa_pair(&pwa, PI.0).await;
+    assert!(
+        before_named["live_revision"].is_null(),
+        "recovery trial must not enable native pairing before a named measurement: {before_named}"
+    );
+    assert_eq!(before_named["approved"], false);
+    assert_eq!(before_named["delegates_allowed"], false);
+    assert_eq!(before_named["owner_auto_allowed"], false);
+    assert_eq!(before_named["delegate_auto_allowed"], false);
+
+    let first_at = f.now().await;
+    let first_named = f.reading_at(PI.1, first_at, first_at).await;
+    assert!(first_named.attempt > 3);
+    let pairing = pwa_pair(&pwa, PI.0).await;
+    assert!(pairing["live_revision"].is_string(), "{pairing}");
+    assert_eq!(pairing["approved"], false);
+    assert_eq!(pairing["delegates_allowed"], false);
+    assert_eq!(pairing["owner_auto_allowed"], false);
+    assert_eq!(pairing["delegate_auto_allowed"], false);
+
+    let pi_selector = selector(&f, PI.0, "pi", PI.1);
+    let read = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({"setting": "go_native_pair", "go_pair": pi_selector}),
+    )
+    .await;
+    assert_eq!(read["value"]["linked"], false);
+    assert_eq!(read["value"]["harness"], "pi");
+    assert_eq!(read["value"]["profile"], PI.0);
+    assert_eq!(read["value"]["usage_source"], PI.1);
+    assert_eq!(read["value"]["delegates_allowed"], false);
+    assert_eq!(read["value"]["owner_auto_allowed"], false);
+    assert_eq!(read["value"]["delegate_auto_allowed"], false);
+    assert_eq!(read["value"]["paid_readiness"], "not_established");
+    let proposal = json!({
+        "setting": "go_native_pair",
+        "go_pair": pi_selector,
+        "after": {"action": "confirm"},
+        "reason": "synthetic recovered owner link",
+        "base_revision": read["revision"],
+        "read_proof": read["read_proof"],
+        "operation_key": "recovered-pair-confirm-1",
+    });
+    let response = call_tool(&f, execution, generation, "settings.propose", &proposal).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    assert_eq!(pending["status"], "pending_approval");
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(active_approvals(&f, PI.0).await, 0);
+    assert_eq!(f.eligible(PI.0).await, Eligibility::Unapproved);
+
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    assert_eq!(active_approvals(&f, PI.0).await, 0);
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "decision_applied");
+    let facts = approval_facts(&f, PI.0).await;
+    assert_eq!(facts.state, "active");
+    assert_eq!(facts.harness, "pi");
+    assert_eq!(facts.profile, PI.0);
+    assert_eq!(facts.usage_source, PI.1);
+    assert_eq!(facts.owner_auto, None);
+    assert_eq!(facts.delegate_auto, None);
+    assert_eq!(facts.delegation, None);
+    assert_eq!(facts.auto_revision, 0);
+    assert_eq!(facts.delegation_revision, 0);
+    let bound = pwa_pair(&pwa, PI.0).await;
+    assert_eq!(bound["approved"], true);
+    assert_eq!(bound["delegates_allowed"], false);
+    assert_eq!(bound["owner_auto_allowed"], false);
+    assert_eq!(bound["delegate_auto_allowed"], false);
+    let rights_after_pair: (bool, bool, i64) = sqlx::query_as(
+        "select auto_enabled,delegates_allowed,revision
+           from go_account_permissions where owner_id=$1 and account='usage-pi'",
+    )
+    .bind(owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    assert_eq!(rights_after_pair, (false, false, 5));
+
+    let receipt = match f.eligible(PI.0).await {
+        Eligibility::AwaitingFreshPoll(receipt) => receipt,
+        other => panic!("pair confirmation must wait for a fresh named measurement: {other:?}"),
+    };
+    let binding = binding_for_profile(&f, &receipt, PI.0).await;
+    assert!(
+        !proves(&f, &binding).await,
+        "approval alone must not prove paid use before the next measurement"
+    );
+    let second_at = f.now().await;
+    let second_named = f.reading_at(PI.1, second_at, second_at).await;
+    assert!(second_named.attempt > first_named.attempt);
+    assert_eq!(second_named.attempt as i64, receipt.attempt_floor + 1);
+    assert!(matches!(
+        f.eligible(PI.0).await,
+        Eligibility::Fresh(active) if active.request_id == receipt.request_id
+    ));
+    assert!(proves(&f, &binding).await);
 }

@@ -200,6 +200,7 @@ async fn recovery_rechecks_history_connection_and_source_under_locks(pool: PgPoo
              insert into go_usage_snapshots select * from original;"
         ).execute(&pool).await?;
     }
+    assert_eq!(history(&pool).await?, (3, 1, 0, 0));
     assert_eq!(preview(&owner, "recovery").await["blockers"], json!([]));
     sqlx::query("update machine_harnesses set account='secondary' where machine_id=$1 and provider='opencode'")
         .bind(LEGACY).execute(&pool).await?;
@@ -340,6 +341,42 @@ async fn recovery_rejects_source_round_trip_and_foreign_owner(pool: PgPool) -> R
         .await?,
         3
     );
+    assert_eq!(history(&pool).await?, (3, 1, 0, 0));
+    Ok(())
+}
+
+#[sqlx::test(migrations = false)]
+async fn recovery_rejects_changed_or_missing_catalog_generation(pool: PgPool) -> Result {
+    let (hub, _scheduler, owner, _dir, link) = upgraded(&pool).await?;
+    let view = preview(&owner, "recovery").await;
+    assert_eq!(view["blockers"], json!([]));
+    let changed = sqlx::query(
+        "update go_native_pair_generations set generation=generation+1
+          where owner_id=$1 and usage_source=$2",
+    )
+    .bind(OWNER)
+    .bind(B)
+    .execute(&pool)
+    .await?;
+    assert_eq!(changed.rows_affected(), 1);
+    blocked(&preview(&owner, "recovery").await, "recovery_catalog");
+    confirm(&owner, &view, "catalog-generation", true, 409).await;
+    let restored = sqlx::query(
+        "update go_native_pair_generations set generation=generation-1
+          where owner_id=$1 and usage_source=$2",
+    )
+    .bind(OWNER)
+    .bind(B)
+    .execute(&pool)
+    .await?;
+    assert_eq!(restored.rows_affected(), 1);
+    assert_eq!(preview(&owner, "recovery").await["blockers"], json!([]));
+    let mut missing = pi_report(&hub, &link);
+    missing.go_native_catalog = None;
+    publish_source(&hub, &link, missing).await?;
+    blocked(&preview(&owner, "recovery").await, "catalog_missing");
+    confirm(&owner, &view, "catalog-missing", true, 409).await;
+    assert_eq!(history(&pool).await?, (3, 1, 0, 0));
     Ok(())
 }
 
@@ -411,6 +448,23 @@ fn pi_pair(view: &Value) -> &Value {
 async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: PgPool) -> Result {
     let (hub, scheduler, owner, _dir, link) = staged::setup(&pool, true, true).await?;
     let prior = staged::preserved(&pool).await?;
+    sqlx::query(
+        "insert into free_tier_exhaustions
+           (machine_id,harness,provider,model,resets_at,observed_at,account)
+         values($1,'opencode','synthetic-prohibition','synthetic-prohibition/free',
+                clock_timestamp()+interval '1 day',clock_timestamp(),'')",
+    )
+    .bind(SOURCE)
+    .execute(&pool)
+    .await?;
+    let prohibition_before: Value = sqlx::query_scalar(
+        "select to_jsonb(f) from free_tier_exhaustions f
+          where machine_id=$1 and harness='opencode'
+            and provider='synthetic-prohibition' and account=''",
+    )
+    .bind(SOURCE)
+    .fetch_one(&pool)
+    .await?;
     let stale = preview(&owner, "recovery").await;
     assert_eq!(stale["blockers"], json!([]));
     let catalog = hub
@@ -438,8 +492,23 @@ async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: Pg
         values($1,'opencode','secondary',true,true)").bind(OWNER).execute(&pool).await?;
     let view = preview(&owner, "recovery").await;
     assert_eq!(view["blockers"], json!([]));
+    let rights_before: (bool, bool) = sqlx::query_as(
+        "select auto_enabled,delegates_allowed
+        from go_account_permissions where account='secondary'",
+    )
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(rights_before, (true, true));
+    let before_recovery = history(&pool).await?;
+    confirm(&owner, &view, "missing-continuity", false, 422).await;
+    assert_eq!(history(&pool).await?, before_recovery);
     let registered = confirm(&owner, &view, "recover", true, 200).await;
-    assert!(pi_pair(&registered)["live_revision"].is_null());
+    let registered_pair = pi_pair(&registered);
+    assert!(registered_pair["live_revision"].is_null());
+    assert_eq!(registered_pair["approved"], false);
+    assert_eq!(registered_pair["delegates_allowed"], false);
+    assert_eq!(registered_pair["owner_auto_allowed"], false);
+    assert_eq!(registered_pair["delegate_auto_allowed"], false);
     let rights: (bool, bool, i64, i64) = sqlx::query_as(
         "select auto_enabled,delegates_allowed,auto_epoch,delegate_epoch
         from go_account_permissions where account='secondary'",
@@ -448,15 +517,27 @@ async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: Pg
     .await?;
     assert_eq!(rights, (false, false, 1, 1));
     assert_eq!(history(&pool).await?, (3, 4, 0, 1));
+    let prohibition_after: Value = sqlx::query_scalar(
+        "select to_jsonb(f) from free_tier_exhaustions f
+          where machine_id=$1 and harness='opencode'
+            and provider='synthetic-prohibition' and account=''",
+    )
+    .bind(SOURCE)
+    .fetch_one(&pool)
+    .await?;
+    assert_eq!(prohibition_after, prohibition_before);
     age_round(&pool).await?;
     scheduled(&hub, &scheduler, &mut link, &["main"]).await?;
     restart::retire(&hub, &owner, &link, "other", Uuid::now_v7()).await?;
     scheduled(&hub, &scheduler, &mut link, &[]).await?;
     restart::retire(&hub, &owner, &old, "owner", Uuid::now_v7()).await?;
-    assert!(
-        pi_pair(&inventory(&owner).await)["live_revision"].is_null(),
-        "trial must not enable the separate Pi binding"
-    );
+    let before_first_named = inventory(&owner).await;
+    let unmeasured_pair = pi_pair(&before_first_named);
+    assert!(unmeasured_pair["live_revision"].is_null());
+    assert_eq!(unmeasured_pair["approved"], false);
+    assert_eq!(unmeasured_pair["delegates_allowed"], false);
+    assert_eq!(unmeasured_pair["owner_auto_allowed"], false);
+    assert_eq!(unmeasured_pair["delegate_auto_allowed"], false);
     scheduled(&hub, &scheduler, &mut link, &[B]).await?;
     let ready = inventory(&owner).await;
     exhausted(&ready);
@@ -464,6 +545,8 @@ async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: Pg
     assert!(pair["live_revision"].is_string(), "{pair}");
     assert_eq!(pair["approved"], false);
     assert_eq!(pair["delegates_allowed"], false);
+    assert_eq!(pair["owner_auto_allowed"], false);
+    assert_eq!(pair["delegate_auto_allowed"], false);
     let res = owner
         .send(
             Method::PUT,
@@ -474,6 +557,11 @@ async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: Pg
         .await;
     assert_eq!(res.status.as_u16(), 204);
     let waiting = inventory(&owner).await;
+    let bound_pair = pi_pair(&waiting);
+    assert_eq!(bound_pair["approved"], true);
+    assert_eq!(bound_pair["delegates_allowed"], false);
+    assert_eq!(bound_pair["owner_auto_allowed"], false);
+    assert_eq!(bound_pair["delegate_auto_allowed"], false);
     assert!(
         waiting["native_choices"]
             .as_array()
@@ -485,6 +573,11 @@ async fn recovered_pi_needs_retirement_then_two_distinct_named_readings(pool: Pg
     scheduled(&hub, &scheduler, &mut link, &PAIRS).await?;
     let measured = inventory(&owner).await;
     exhausted(&measured);
+    let measured_pair = pi_pair(&measured);
+    assert_eq!(measured_pair["approved"], true);
+    assert_eq!(measured_pair["delegates_allowed"], false);
+    assert_eq!(measured_pair["owner_auto_allowed"], false);
+    assert_eq!(measured_pair["delegate_auto_allowed"], false);
     assert_eq!(history(&pool).await?, (3, 4, 2, 1));
     Box::pin(delivery::selected(&hub, &owner, link, &[(B, "pi")])).await?;
     let independent: bool = sqlx::query_scalar(

@@ -5,12 +5,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use canterlot_hub::{
-    config::{LimitsConfig, MemoryConfig, SessionToolsConfig},
+    config::{LimitsConfig, MemoryConfig, SchedulerConfig, SessionToolsConfig},
     executions,
     session_tools::{self, Caller, ToolContext},
     testkit,
 };
 use canterlot_proto::worker::v1::worker_data_client::WorkerDataClient;
+use chrono::TimeDelta;
 use serde_json::{Value, json};
 use tokio_util::sync::CancellationToken;
 use tonic::{
@@ -858,4 +859,202 @@ async fn go_profiles_live_choice_status_distinguishes_no_evidence_and_verified_z
     assert_choice_schema(&zero_after["choice_status"]);
     assert_eq!(zero_after["choice_status"]["entries_total"], 0);
     assert_eq!(zero_after["choice_status"]["models_total"], 0);
+}
+fn recovery_launch_declarations() -> pb::GoDeclarations {
+    let (_, profile, revision) = source_pins()
+        .into_iter()
+        .find(|(account, _, _)| account.as_str() == "usage-main")
+        .expect("usage-main pin");
+    let mut declarations = declarations();
+    declarations.launches.push(pb::GoLaunchDeclaration {
+        harness: "opencode".into(),
+        account: "usage-main".into(),
+        profile_id: profile.to_string(),
+        binding_revision: revision.to_string(),
+        catalog_state: pb::GoCatalogState::Ready as i32,
+        models: vec![MODEL.into()],
+        model_details: vec![model(MODEL, &["medium", "high"], "medium")],
+    });
+    declarations
+}
+
+fn recovery_scheduler() -> SchedulerConfig {
+    SchedulerConfig {
+        idle_poll: Duration::from_secs(3600),
+        ..Default::default()
+    }
+}
+
+async fn recovery_evidence_counts(f: &Fixture) -> Value {
+    sqlx::query_scalar(
+        "select jsonb_build_object(
+           'lifecycle', (select count(*) from quota_pair_lifecycle where owner_id=$1),
+           'snapshots', (select count(*) from go_usage_snapshots where owner_id=$1),
+           'pins', (select count(*) from go_confirmed_source_pins where owner_id=$1),
+           'approvals', (select count(*) from go_native_owner_approvals where owner_id=$1),
+           'permissions', (select count(*) from go_account_permissions where owner_id=$1)
+         )",
+    )
+    .bind(f.scope().owner)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn go_profiles_live_rolled_back_pair_points_to_recovery_not_registration() {
+    let pool = testkit::db().await;
+    let (mut f, _data_tx, _data_down) =
+        Fixture::with_start_data_scheduler_session_tools(pool, catalog(), recovery_scheduler())
+            .await;
+    f.report("with-launch", recovery_launch_declarations(), catalog())
+        .await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (_, execution, generation) = reader(&f, owner, "ask", None).await;
+
+    for _ in 0..3 {
+        let at = f.now().await;
+        let _ = f.reading_at("usage-pi", at, at).await;
+    }
+    sqlx::query(
+        "insert into quota_pair_lifecycle(owner_id,provider,account,mode,origin)
+         values($1,'opencode','usage-pi','legacy','fresh')",
+    )
+    .bind(owner)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let installed_on = sqlx::query_scalar::<_, chrono::DateTime<chrono::Utc>>(
+        "select installed_on from _sqlx_migrations where version=215 and success",
+    )
+    .fetch_one(&f.pool)
+    .await
+    .unwrap();
+    let old = installed_on - TimeDelta::seconds(2);
+    sqlx::query(
+        "update quota_pair_lifecycle set updated_at=$2
+          where owner_id=$1 and provider='opencode' and account='usage-pi'",
+    )
+    .bind(owner)
+    .bind(old)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let historical_first = old - TimeDelta::minutes(10);
+    let historical_second = old - TimeDelta::minutes(5);
+    for (attempt, historical_at) in [(1_i64, historical_first), (2_i64, historical_second)] {
+        let updated = sqlx::query(
+            "update go_usage_snapshots
+                set poll_kind=null, activation_epoch=null, confirmation_id=null,
+                    source_revision=null, completion_boundary=0,
+                    hub_started_at=$3, worker_fetched_at=$3, hub_received_at=$3
+              where owner_id=$1 and provider='opencode' and account='usage-pi' and attempt=$2",
+        )
+        .bind(owner)
+        .bind(attempt)
+        .bind(historical_at)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(updated.rows_affected(), 1);
+    }
+
+    let before = recovery_evidence_counts(&f).await;
+    let profile = read_account(&f, execution, generation, "usage-pi").await;
+    assert_eq!(profile["lifecycle"]["mode"], "legacy");
+    assert_eq!(profile["lifecycle"]["origin"], "fresh");
+    assert!(profile["lifecycle"]["polling_machine_id"].is_null());
+    assert_eq!(profile["evidence"], "trial");
+    let steps = profile["next_steps"].as_array().expect("next steps");
+    assert!(
+        steps.iter().all(|step| step != "register_named_pair"),
+        "rolled-back pair must not suggest fresh registration: {steps:?}"
+    );
+    assert!(
+        steps.iter().any(|step| step == "preview_recovery"),
+        "rolled-back pair must point to recovery preview: {steps:?}"
+    );
+
+    let fresh = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({
+            "setting": "go_conversion",
+            "go_conversion": {
+                "kind": "fresh",
+                "account": "usage-pi",
+                "polling_machine_id": machine.to_string(),
+            },
+        }),
+    )
+    .await;
+    assert_eq!(fresh["value"]["status"], "conflicted", "{fresh}");
+    assert!(
+        fresh["value"]["blocker_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "lifecycle_conflict")
+    );
+    let conversion = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({
+            "setting": "go_conversion",
+            "go_conversion": {
+                "kind": "conversion",
+                "account": "usage-pi",
+                "polling_machine_id": machine.to_string(),
+            },
+        }),
+    )
+    .await;
+    assert_ne!(conversion["value"]["status"], "ready", "{conversion}");
+    assert!(
+        conversion["value"]["blocker_codes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "legacy_scopes_missing")
+    );
+    let recovery = read_ok(
+        &f,
+        execution,
+        generation,
+        json!({
+            "setting": "go_conversion",
+            "go_conversion": {
+                "kind": "recovery",
+                "account": "usage-pi",
+                "polling_machine_id": machine.to_string(),
+            },
+        }),
+    )
+    .await;
+    assert_eq!(recovery["value"]["status"], "ready", "{recovery}");
+    assert_eq!(
+        recovery["value"]["proposed"]["effect"],
+        "recover_unused_pair"
+    );
+    assert_eq!(recovery["value"]["recovery"]["evidence_ready"], true);
+    assert_eq!(
+        recovery["value"]["recovery"]["subscription_continuity"],
+        json!({"confirmed": false, "owner_only": true, "available_via_mcp": false})
+    );
+    assert!(
+        recovery["value"]["recovery"]["future_steps"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(
+                |step| step["code"] == "owner_confirm_subscription_continuity"
+                    && step["owner_only"] == true
+                    && step["available_via_mcp"] == false
+                    && step["performed"] == false
+            )
+    );
+    assert_eq!(recovery_evidence_counts(&f).await, before);
 }
