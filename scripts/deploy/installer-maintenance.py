@@ -216,6 +216,7 @@ BLOCKERS = {
     "coordinator_not_aborted",
     "coordinator_no_active_fence",
     "coordinator_quiet_not_ready",
+    "coordinator_worker_version_mismatch",
 }
 
 UNCERTAIN_CODES = {
@@ -289,6 +290,9 @@ REFUSED_CODES = {
     "coordinator_handoff_blocked",
     "coordinator_handoff_already_consumed",
     "coordinator_receipt_rejected",
+    "coordinator_reconcile_not_allowed",
+    "coordinator_reconcile_conflict",
+    "coordinator_outcome_mismatch",
     "maintenance_invalid_request",
     "maintenance_installation_mismatch",
     "maintenance_coordinator_conflict",
@@ -299,6 +303,10 @@ REFUSED_CODES = {
     "maintenance_membership_changed",
     "maintenance_active_hold",
     "maintenance_handoff_unknown",
+    "maintenance_not_reconcilable",
+    "maintenance_reconcile_conflict",
+    "maintenance_already_reconciled",
+    "maintenance_unresolved_work",
     "maintenance_carrier_not_carrier",
     "maintenance_carrier_not_found",
     "maintenance_not_found",
@@ -338,6 +346,12 @@ STAGES = {
     "snapshot_pinned",
     "dispatch_intent",
     "handoff_dispatched",
+    "reconcile_intent",
+    "reconcile_waiting",
+    "reconcile_refused",
+    "reconcile_uncertain",
+    "reconciled_updated",
+    "reconciled_rolled_back",
 }
 TRANSITIONS = {
     "opening": {"opened", "open_refused", "open_uncertain"},
@@ -360,9 +374,21 @@ TRANSITIONS = {
     "pin_uncertain": {"aborting"},
     "snapshot_pinned": {"aborting", "dispatch_intent"},
     "dispatch_intent": {"handoff_dispatched"},
-    "handoff_dispatched": set(),
+    "handoff_dispatched": {"reconcile_intent"},
+    "reconcile_intent": {
+        "reconcile_waiting", "reconcile_refused", "reconcile_uncertain",
+        "reconciled_updated", "reconciled_rolled_back",
+    },
+    "reconcile_waiting": {"reconcile_intent"},
+    "reconcile_refused": {"reconcile_intent"},
+    "reconcile_uncertain": {"reconcile_intent"},
+    "reconciled_updated": set(),
+    "reconciled_rolled_back": set(),
 }
-REFUSAL_STAGES = {"open_refused", "prepare_refused", "abort_refused", "release_refused", "pin_refused"}
+REFUSAL_STAGES = {
+    "open_refused", "prepare_refused", "abort_refused", "release_refused",
+    "pin_refused", "reconcile_refused",
+}
 HANDOFF_AMBIGUOUS_REFUSALS = {
     "coordinator_handoff_intent_recorded",
     "coordinator_handoff_already_consumed",
@@ -373,8 +399,14 @@ STATE_KEYS = {
     "format", "installation_id", "restore_generation", "carrier_id", "target",
     "operation", "stage", "phase", "binding", "attempt_id", "attempt",
     "waiting_blockers", "abort", "release", "refusal_code", "history", "snapshot",
-    "pbs",
+    "pbs", "reconcile",
 }
+RECONCILE_KEYS = {"outcome", "rollback", "released", "blockers"}
+ROLLBACK_EVIDENCE_KEYS = {
+    "record_id", "record_target", "record_previous", "record_result",
+    "record_phase", "database_oid",
+}
+RECONCILED_KEYS = {"outcome", "binding", "attempt_id", "issued_unix", "receipt"}
 SNAPSHOT_KEYS = {"intent", "archive", "receipt", "pin"}
 SNAPSHOT_INTENT_KEYS = {"attempt_id", "issued_unix", "notes", "started_unix"}
 SNAPSHOT_ARCHIVE_KEYS = {"volid", "notes", "started_unix", "snapshot_record_sha256"}
@@ -623,6 +655,115 @@ def p_result(value):
     return {"released": released, "blockers": blockers}
 
 
+def p_reconciled_payload(value, expected_outcome):
+    if type(value) is not dict or set(value.keys()) != {"outcome", "released", "blockers"}:
+        raise ValueError("reconciled")
+    outcome = value["outcome"]
+    if type(outcome) is not str or outcome not in ("updated", "rolled_back"):
+        raise ValueError("reconciled outcome")
+    if outcome != expected_outcome:
+        raise ResponseFailure("response_mismatch")
+    released = p_bool(value["released"])
+    blockers = p_blockers(value["blockers"])
+    if released != (len(blockers) == 0):
+        raise ValueError("reconciled release")
+    return {"outcome": outcome, "released": released, "blockers": blockers}
+
+
+def p_rollback_evidence(value):
+    if type(value) is not dict or set(value.keys()) != ROLLBACK_EVIDENCE_KEYS:
+        raise ValueError("rollback")
+    record_id = p_uuid(value["record_id"])
+    target = value["record_target"]
+    previous = value["record_previous"]
+    if not valid_version(target) or not valid_version(previous) or target == previous:
+        raise ValueError("rollback version")
+    if value["record_result"] != "RolledBack" or value["record_phase"] != "done":
+        raise ValueError("rollback terminal")
+    oid = p_int(value["database_oid"], 1, 4294967295)
+    return {
+        "record_id": record_id,
+        "record_target": target,
+        "record_previous": previous,
+        "record_result": "RolledBack",
+        "record_phase": "done",
+        "database_oid": oid,
+    }
+
+
+def check_rollback_for_binding(rollback, binding):
+    if rollback is None:
+        return
+    if rollback["record_target"] != binding["target"]["version"]:
+        raise ValueError("rollback target")
+    if rollback["record_previous"] == rollback["record_target"]:
+        raise ValueError("rollback previous")
+
+
+def p_reconcile_state(value):
+    if type(value) is not dict or set(value.keys()) != RECONCILE_KEYS:
+        raise ValueError("reconcile")
+    outcome = value["outcome"]
+    if type(outcome) is not str or outcome not in ("updated", "rolled_back"):
+        raise ValueError("reconcile outcome")
+    rollback_value = value["rollback"]
+    rollback = None if rollback_value is None else p_rollback_evidence(rollback_value)
+    if outcome == "updated" and rollback is not None:
+        raise ValueError("reconcile rollback")
+    if outcome == "rolled_back" and rollback is None:
+        raise ValueError("reconcile rollback")
+    released_value = value["released"]
+    if released_value is None:
+        released = None
+    else:
+        released = p_bool(released_value)
+    blockers = p_blockers(value["blockers"])
+    if released is True and blockers:
+        raise ValueError("reconcile release")
+    if released is False and not blockers:
+        raise ValueError("reconcile release")
+    if released is None and blockers:
+        raise ValueError("reconcile release")
+    return {
+        "outcome": outcome,
+        "rollback": rollback,
+        "released": released,
+        "blockers": blockers,
+    }
+
+
+def p_reconciled_record(value):
+    if type(value) is not dict:
+        raise ValueError("reconciled")
+    allowed = RECONCILED_KEYS | {"rollback"}
+    if not set(value.keys()) <= allowed or not RECONCILED_KEYS <= set(value.keys()):
+        raise ValueError("reconciled")
+    outcome = value["outcome"]
+    if type(outcome) is not str or outcome not in ("updated", "rolled_back"):
+        raise ValueError("reconciled outcome")
+    binding = p_binding(value["binding"])
+    attempt_id = p_uuid(value["attempt_id"])
+    issued = p_int(value["issued_unix"], 1, MAX_UNIX)
+    receipt = p_receipt(value["receipt"])
+    check_receipt_for_attempt(receipt, binding, attempt_id, issued)
+    rollback_value = value.get("rollback")
+    rollback = None if rollback_value is None else p_rollback_evidence(rollback_value)
+    if outcome == "updated" and rollback is not None:
+        raise ValueError("reconciled rollback")
+    if outcome == "rolled_back":
+        if rollback is None:
+            raise ValueError("reconciled rollback")
+        check_rollback_for_binding(rollback, binding)
+    return {
+        "outcome": outcome,
+        "binding": binding,
+        "attempt_id": attempt_id,
+        "issued_unix": issued,
+        "receipt": receipt,
+        "rollback": rollback,
+    }
+
+
 def p_volid(value):
     if (
         type(value) is not str
@@ -751,7 +892,8 @@ def p_status_payload(value):
     if type(value) is not dict:
         raise ValueError("status")
     expected = {"installation_id", "restore_generation", "maximum_round", "active", "last_aborted"}
-    if set(value.keys()) != expected:
+    optional = {"last_reconciled"}
+    if not expected <= set(value.keys()) or not set(value.keys()) <= expected | optional:
         raise ValueError("status")
     installation = p_uuid(value["installation_id"])
     restore = p_uuid(value["restore_generation"])
@@ -785,9 +927,30 @@ def p_status_payload(value):
         if active is not None:
             if not last["round"] < active["binding"]["round"]:
                 raise ValueError("last round")
-        elif last["round"] != maximum:
+        elif last["round"] > maximum:
             raise ValueError("last round")
-    if active is None and last is None and maximum != 0:
+    reconciled = None
+    if "last_reconciled" in value:
+        reconciled = p_reconciled_record(value["last_reconciled"])
+        if (
+            reconciled["binding"]["installation_id"] != installation
+            or reconciled["binding"]["restore_generation"] != restore
+        ):
+            raise ValueError("reconciled identity")
+        if active is not None:
+            if not reconciled["binding"]["round"] < active["binding"]["round"]:
+                raise ValueError("reconciled round")
+        elif reconciled["binding"]["round"] > maximum:
+            raise ValueError("reconciled round")
+    history_rounds = []
+    if last is not None:
+        history_rounds.append(last["round"])
+    if reconciled is not None:
+        history_rounds.append(reconciled["binding"]["round"])
+    history_max = max(history_rounds) if history_rounds else 0
+    if active is None and not history_rounds and maximum != 0:
+        raise ValueError("maximum")
+    if active is None and history_rounds and maximum != history_max:
         raise ValueError("maximum")
     return {
         "installation_id": installation,
@@ -795,6 +958,7 @@ def p_status_payload(value):
         "maximum_round": maximum,
         "active": active,
         "last_aborted": last,
+        "last_reconciled": reconciled,
     }
 
 
@@ -1569,7 +1733,7 @@ def validate_response_error(value):
 
 
 def rpc_call(conn, command, operation, validator, expected_attempt=None,
-             receipt=None, expected_pin=None):
+             receipt=None, expected_pin=None, reconcile=None):
     request_id = str(uuid.uuid4())
     request = {"version": PROTOCOL_VERSION, "request_id": request_id, "command": command}
     if operation is not None:
@@ -1580,6 +1744,8 @@ def rpc_call(conn, command, operation, validator, expected_attempt=None,
         request["receipt"] = receipt
     if expected_pin is not None:
         request["expected_pin"] = expected_pin
+    if reconcile is not None:
+        request["reconcile"] = reconcile
     try:
         payload_bytes = json.dumps(request, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     except (TypeError, ValueError, RecursionError):
@@ -1662,6 +1828,7 @@ def rpc_call(conn, command, operation, validator, expected_attempt=None,
         "dispatch_handoff": {"dispatched"},
         "abort": {"aborted"},
         "release_after_abort": {"release_result"},
+        "reconcile_handoff": {"reconciled"},
     }[command]
     if outcome not in allowed:
         raise ResponseFailure("response_mismatch")
@@ -1673,7 +1840,7 @@ def rpc_call(conn, command, operation, validator, expected_attempt=None,
         raise ResponseFailure("response_invalid")
     if outcome == "waiting":
         expected_exit = 3
-    elif outcome in ("aborted", "release_result") and payload.get("released") is False:
+    elif outcome in ("aborted", "release_result", "reconciled") and payload.get("released") is False:
         expected_exit = 3
     else:
         expected_exit = 0
@@ -2123,13 +2290,8 @@ def parse_state(value):
     if type(value) is not dict:
         raise LocalFailure("state_corrupt")
     incoming_keys = set(value.keys())
-    allowed_keys = {
-        frozenset(STATE_KEYS),
-        frozenset(STATE_KEYS - {"snapshot"}),
-        frozenset(STATE_KEYS - {"pbs"}),
-        frozenset(STATE_KEYS - {"snapshot", "pbs"}),
-    }
-    if frozenset(incoming_keys) not in allowed_keys:
+    required_keys = STATE_KEYS - {"snapshot", "pbs", "reconcile"}
+    if not required_keys <= incoming_keys or not incoming_keys <= STATE_KEYS:
         raise LocalFailure("state_corrupt")
     try:
         if type(value["format"]) is not int or value["format"] != 1:
@@ -2161,6 +2323,8 @@ def parse_state(value):
         snapshot = None if snapshot_value is None else p_snapshot(snapshot_value)
         pbs_value = value.get("pbs")
         pbs = None if pbs_value is None else p_pbs_binding(pbs_value)
+        reconcile_value = value.get("reconcile")
+        reconcile = None if reconcile_value is None else p_reconcile_state(reconcile_value)
         binding_value = value["binding"]
         binding = None if binding_value is None else p_binding(binding_value)
         attempt_id_value = value["attempt_id"]
@@ -2208,7 +2372,7 @@ def parse_state(value):
     # Общие инварианты привязки и фазы.
     if stage in {"opening", "open_refused", "open_uncertain"}:
         if any(item is not None for item in (
-            phase, binding, attempt_id, attempt, waiting, abort, release
+            phase, binding, attempt_id, attempt, waiting, abort, release, reconcile
         )):
             raise LocalFailure("state_corrupt")
     else:
@@ -2303,8 +2467,64 @@ def parse_state(value):
         need(refusal is None and abort is None and release is None)
     elif stage in {"dispatch_intent", "handoff_dispatched"}:
         need(phase == "pbs_verified" and attempt is not None and attempt_id is not None)
+        need(refusal is None and abort is None and release is None and reconcile is None)
+        need(snapshot is not None and snapshot["pin"] is not None)
+    elif stage == "reconcile_intent":
+        need(phase == "pbs_verified" and attempt is not None and attempt_id is not None)
         need(refusal is None and abort is None and release is None)
         need(snapshot is not None and snapshot["pin"] is not None)
+        need(reconcile is not None and reconcile["released"] is None)
+        need(reconcile["blockers"] == [])
+        if reconcile["rollback"] is not None:
+            try:
+                check_rollback_for_binding(reconcile["rollback"], binding)
+            except ValueError:
+                raise LocalFailure("state_corrupt")
+    elif stage == "reconcile_waiting":
+        need(phase == "pbs_verified" and attempt is not None and attempt_id is not None)
+        need(refusal is None and abort is None and release is None)
+        need(snapshot is not None and snapshot["pin"] is not None)
+        need(reconcile is not None and reconcile["released"] is False)
+        need(reconcile["blockers"])
+        if reconcile["rollback"] is not None:
+            try:
+                check_rollback_for_binding(reconcile["rollback"], binding)
+            except ValueError:
+                raise LocalFailure("state_corrupt")
+    elif stage == "reconcile_refused":
+        need(phase == "pbs_verified" and attempt is not None and attempt_id is not None)
+        need(abort is None and release is None)
+        need(snapshot is not None and snapshot["pin"] is not None)
+        need(reconcile is not None and reconcile["released"] is None)
+        if reconcile["rollback"] is not None:
+            try:
+                check_rollback_for_binding(reconcile["rollback"], binding)
+            except ValueError:
+                raise LocalFailure("state_corrupt")
+    elif stage == "reconcile_uncertain":
+        need(phase == "pbs_verified" and attempt is not None and attempt_id is not None)
+        need(abort is None and release is None)
+        need(snapshot is not None and snapshot["pin"] is not None)
+        need(reconcile is not None and reconcile["released"] is None)
+        if reconcile["rollback"] is not None:
+            try:
+                check_rollback_for_binding(reconcile["rollback"], binding)
+            except ValueError:
+                raise LocalFailure("state_corrupt")
+    elif stage in {"reconciled_updated", "reconciled_rolled_back"}:
+        need(phase == "pbs_verified" and attempt is not None and attempt_id is not None)
+        need(refusal is None and abort is None and release is None)
+        need(snapshot is not None and snapshot["pin"] is not None)
+        need(reconcile is not None and reconcile["released"] is True)
+        need(reconcile["blockers"] == [])
+        if stage == "reconciled_updated":
+            need(reconcile["outcome"] == "updated" and reconcile["rollback"] is None)
+        else:
+            need(reconcile["outcome"] == "rolled_back" and reconcile["rollback"] is not None)
+            try:
+                check_rollback_for_binding(reconcile["rollback"], binding)
+            except ValueError:
+                raise LocalFailure("state_corrupt")
 
     if attempt is not None:
         need(stage in {
@@ -2314,6 +2534,8 @@ def parse_state(value):
             "capture_uncertain", "snapshot_captured", "snapshot_failed",
             "pinning", "pin_refused", "pin_uncertain", "snapshot_pinned",
             "dispatch_intent", "handoff_dispatched",
+            "reconcile_intent", "reconcile_waiting", "reconcile_refused",
+            "reconcile_uncertain", "reconciled_updated", "reconciled_rolled_back",
         })
         if binding is None or attempt["binding"] != binding:
             raise LocalFailure("state_corrupt")
@@ -2394,6 +2616,15 @@ def parse_state(value):
             need(not has_snapshot_pinned)
             need(snapshot is None or snapshot["pin"] is None)
 
+    reconcile_stages = {
+        "reconcile_intent", "reconcile_waiting", "reconcile_refused",
+        "reconcile_uncertain", "reconciled_updated", "reconciled_rolled_back",
+    }
+    if stage in reconcile_stages:
+        need(reconcile is not None)
+    else:
+        need(reconcile is None)
+
     return {
         "format": 1,
         "installation_id": installation,
@@ -2413,6 +2644,7 @@ def parse_state(value):
         "history": list(history),
         "snapshot": snapshot,
         "pbs": pbs,
+        "reconcile": reconcile,
     }
 
 
@@ -2541,6 +2773,7 @@ def make_opening_state(inputs, round_no, pbs_binding=None):
         "history": ["opening"],
         "snapshot": None,
         "pbs": pbs_binding,
+        "reconcile": None,
     }
 
 
@@ -3244,6 +3477,299 @@ def cmd_handoff(conn, args):
         except Exception:
             return emit_uncertain("state_write_failed")
 
+def parse_rollback_args(args):
+    outcome = args.outcome
+    if outcome not in ("updated", "rolled_back"):
+        raise LocalFailure("invalid_outcome")
+    flags = {
+        "record_id": args.rollback_record_id,
+        "record_target": args.rollback_record_target,
+        "record_previous": args.rollback_record_previous,
+        "record_result": args.rollback_record_result,
+        "record_phase": args.rollback_record_phase,
+        "database_oid": args.rollback_database_oid,
+    }
+    supplied = [value for value in flags.values() if value not in (None, "")]
+    if outcome == "updated":
+        if supplied:
+            raise LocalFailure("unexpected_rollback_evidence")
+        return None
+    if len(supplied) != len(flags):
+        raise LocalFailure("incomplete_rollback_evidence")
+    oid = flags["database_oid"]
+    if type(oid) is not str or not oid.isascii() or not oid.isdigit() or len(oid) > 10:
+        raise LocalFailure("invalid_rollback_evidence")
+    value = dict(flags)
+    value["database_oid"] = int(oid)
+    try:
+        return p_rollback_evidence(value)
+    except ValueError:
+        raise LocalFailure("invalid_rollback_evidence")
+
+
+def reconcile_matches_state(saved, outcome, rollback):
+    return (
+        saved is not None
+        and saved["outcome"] == outcome
+        and saved["rollback"] == rollback
+    )
+
+
+def validate_reconcile_pin(session, state, settings):
+    snapshot = state.get("snapshot")
+    if snapshot is None or snapshot.get("archive") is None or snapshot.get("receipt") is None or snapshot.get("pin") is None:
+        raise LocalFailure("state_corrupt")
+    check_pbs_binding(state, settings)
+    validate_snapshot_file(session, state)
+    pin = snapshot["pin"]
+    if (
+        pin["binding"] != state["binding"]
+        or pin["attempt_id"] != state["attempt_id"]
+        or pin["issued_unix"] != state["attempt"]["issued_unix"]
+        or pin["receipt"] != snapshot["receipt"]
+    ):
+        raise LocalFailure("state_corrupt")
+    return pin
+
+
+def check_reconcile_pre_status(status, state, outcome, rollback):
+    round_no = state["operation"]["round"]
+    binding = state["binding"]
+    pin = state["snapshot"]["pin"]
+    if status["maximum_round"] < round_no:
+        raise LocalFailure("status_round_mismatch")
+    last = status["last_aborted"]
+    if last is not None and last["round"] >= round_no:
+        raise LocalFailure("status_abort_conflict")
+    terminal_match = False
+    reconciled = status["last_reconciled"]
+    if reconciled is not None:
+        same_pin = (
+            reconciled["binding"] == binding
+            and reconciled["attempt_id"] == pin["attempt_id"]
+            and reconciled["issued_unix"] == pin["issued_unix"]
+            and reconciled["receipt"] == pin["receipt"]
+        )
+        if same_pin:
+            if reconciled["outcome"] != outcome or reconciled.get("rollback") != rollback:
+                raise LocalFailure("reconcile_history_conflict")
+            terminal_match = True
+        elif reconciled["binding"]["round"] >= round_no:
+            raise LocalFailure("reconcile_history_conflict")
+    active = status["active"]
+    if active is not None:
+        if terminal_match:
+            raise LocalFailure("reconcile_history_conflict")
+        if active["binding"] != binding:
+            raise LocalFailure("status_binding_mismatch")
+        if active["attempt_id"] != state["attempt_id"]:
+            raise LocalFailure("status_attempt_mismatch")
+        if active["phase"] != "handoff_intent":
+            raise LocalFailure("status_phase_mismatch")
+        return terminal_match
+    if terminal_match:
+        return terminal_match
+    raise LocalFailure("status_no_active_operation")
+
+
+def verify_reconciled_status(status, state, outcome, rollback):
+    binding = state["binding"]
+    pin = state["snapshot"]["pin"]
+    if status["active"] is not None:
+        raise ResponseFailure("reconcile_conflict")
+    reconciled = status["last_reconciled"]
+    if reconciled is None:
+        raise ResponseFailure("reconcile_conflict")
+    if (
+        reconciled["binding"] != binding
+        or reconciled["attempt_id"] != pin["attempt_id"]
+        or reconciled["issued_unix"] != pin["issued_unix"]
+        or reconciled["receipt"] != pin["receipt"]
+        or reconciled["outcome"] != outcome
+        or reconciled.get("rollback") != rollback
+    ):
+        raise ResponseFailure("reconcile_conflict")
+
+
+def emit_reconciled(outcome):
+    emit_lines("reconciled", [("update_outcome", outcome), ("released", "yes")])
+    return 0
+
+
+def cmd_reconcile(conn, args):
+    inputs = parse_prepare_inputs(args)
+    settings = parse_pbs_settings(args)
+    rollback = parse_rollback_args(args)
+    outcome = args.outcome
+    wire_reconcile = {"outcome": outcome}
+    if rollback is not None:
+        wire_reconcile["rollback"] = rollback
+    with Session(args.session_dir) as session:
+        try:
+            state = session.load_state()
+        except LocalFailure as err:
+            if err.code == "state_phase_intent":
+                return emit_uncertain("state_handoff_intent")
+            raise
+        if state is None:
+            raise LocalFailure("state_missing")
+        check_state_inputs(state, inputs)
+        stage = state["stage"]
+        if stage in {"reconciled_updated", "reconciled_rolled_back"}:
+            if not reconcile_matches_state(state["reconcile"], outcome, rollback):
+                raise LocalFailure("state_reconcile_mismatch")
+            return emit_reconciled(outcome)
+        if stage == "dispatch_intent":
+            return emit_uncertain("state_uncertain")
+        if stage == "handoff_dispatched":
+            pass
+        elif stage in {
+            "reconcile_intent", "reconcile_waiting", "reconcile_refused",
+            "reconcile_uncertain",
+        }:
+            if not reconcile_matches_state(state["reconcile"], outcome, rollback):
+                raise LocalFailure("state_reconcile_mismatch")
+        elif stage in {
+            "opening", "open_uncertain", "preparing", "prepare_uncertain",
+            "capturing", "capture_intent", "capture_uncertain", "pinning",
+            "pin_uncertain",
+        }:
+            return emit_uncertain("state_uncertain")
+        else:
+            raise LocalFailure("state_terminal")
+        try:
+            pin = validate_reconcile_pin(session, state, settings)
+        except LocalFailure:
+            raise
+        try:
+            status = call_status(conn, state["installation_id"], state["restore_generation"])
+            check_reconcile_pre_status(status, state, outcome, rollback)
+        except (HubRefused, HubUncertain, ResponseFailure) as err:
+            return emit_hub_failure(err)
+        except LocalFailure as err:
+            if err.code.startswith("status_") or err.code.startswith("reconcile_"):
+                raise
+            raise
+        initial = {
+            "outcome": outcome,
+            "rollback": rollback,
+            "released": None,
+            "blockers": [],
+        }
+        if stage != "reconcile_intent":
+            try:
+                state = transition(state, "reconcile_intent", reconcile=initial)
+                session.save_state(state)
+            except LocalFailure:
+                return emit_uncertain("state_write_failed")
+        else:
+            initial = state["reconcile"]
+
+        def validator(payload, _outcome):
+            return p_reconciled_payload(payload, outcome)
+
+        try:
+            result = rpc_call(
+                conn,
+                "reconcile_handoff",
+                operation_request_from_state(state),
+                validator,
+                expected_pin=pin,
+                reconcile=wire_reconcile,
+            )
+        except HubRefused as err:
+            new_state = transition(state, "reconcile_refused", refusal_code=err.code)
+            if not save_after_rpc(session, new_state):
+                return emit_uncertain("state_write_failed")
+            return emit_refused(err.code)
+        except (HubUncertain, ResponseFailure) as err:
+            new_state = transition(
+                state, "reconcile_uncertain", refusal_code=None,
+                reconcile={"outcome": outcome, "rollback": rollback,
+                           "released": None, "blockers": []},
+            )
+            if not save_after_rpc(session, new_state):
+                return emit_uncertain("state_write_failed")
+            return emit_uncertain(err.code)
+        if not result["released"]:
+            saved = {
+                "outcome": outcome,
+                "rollback": rollback,
+                "released": False,
+                "blockers": result["blockers"],
+            }
+            new_state = transition(state, "reconcile_waiting", reconcile=saved)
+            if not save_after_rpc(session, new_state):
+                return emit_uncertain("state_write_failed")
+            emit_lines("waiting", [
+                ("reconcile_outcome", outcome),
+                ("released", "no"),
+                ("blockers", ",".join(result["blockers"])),
+            ])
+            return 3
+        try:
+            after = call_status(conn, state["installation_id"], state["restore_generation"])
+            verify_reconciled_status(after, state, outcome, rollback)
+        except (HubRefused, HubUncertain, ResponseFailure) as err:
+            saved = {
+                "outcome": outcome,
+                "rollback": rollback,
+                "released": None,
+                "blockers": [],
+            }
+            new_state = transition(
+                state, "reconcile_uncertain", refusal_code=None, reconcile=saved
+            )
+            if not save_after_rpc(session, new_state):
+                return emit_uncertain("state_write_failed")
+            return emit_uncertain(err.code)
+        final_state = "reconciled_updated" if outcome == "updated" else "reconciled_rolled_back"
+        saved = {
+            "outcome": outcome,
+            "rollback": rollback,
+            "released": True,
+            "blockers": [],
+        }
+        try:
+            new_state = transition(state, final_state, reconcile=saved)
+            session.save_state(new_state)
+        except LocalFailure:
+            return emit_uncertain("state_write_failed")
+        return emit_reconciled(outcome)
+
+
+def cmd_check_reconciled(conn, args):
+    del conn
+    inputs = parse_prepare_inputs(args)
+    settings = parse_pbs_settings(args)
+    with Session(args.session_dir) as session:
+        try:
+            state = session.load_state()
+        except LocalFailure as err:
+            if err.code == "state_phase_intent":
+                return emit_refused("coordinator_reconcile_not_allowed")
+            raise
+        if state is None:
+            raise LocalFailure("state_missing")
+        check_state_inputs(state, inputs)
+        stage = state["stage"]
+        if stage == "reconciled_rolled_back":
+            return emit_refused("maintenance_reconcile_conflict")
+        if stage != "reconciled_updated":
+            return emit_refused("coordinator_reconcile_not_allowed")
+        reconcile = state["reconcile"]
+        if (
+            reconcile is None
+            or reconcile["outcome"] != "updated"
+            or reconcile["rollback"] is not None
+            or reconcile["released"] is not True
+            or reconcile["blockers"]
+        ):
+            raise LocalFailure("state_corrupt")
+        validate_reconcile_pin(session, state, settings)
+        return emit_reconciled("updated")
+
+
 def cmd_abort(conn, args):
     inputs = parse_prepare_inputs(args)
     with Session(args.session_dir) as session:
@@ -3430,6 +3956,27 @@ def build_parser():
         command.add_argument("--max-age-hours", required=True)
         command.add_argument("--snapshot-wait-seconds", required=True)
         command.add_argument("--snapshot-poll-seconds", required=True)
+        command.set_defaults(handler=handler)
+    for name, handler in (("reconcile", cmd_reconcile), ("check-reconciled", cmd_check_reconciled)):
+        command = sub.add_parser(name, parents=[common])
+        command.add_argument("--session-dir", required=True)
+        command.add_argument("--carrier-id", required=True)
+        command.add_argument("--version", required=True)
+        command.add_argument("--build-identity", required=True)
+        command.add_argument("--proxmox-ssh", required=True)
+        command.add_argument("--proxmox-node", required=True)
+        command.add_argument("--ct-id", required=True)
+        command.add_argument("--pbs-storage", required=True)
+        command.add_argument("--max-age-hours", required=True)
+        command.add_argument("--snapshot-wait-seconds", required=True)
+        command.add_argument("--snapshot-poll-seconds", required=True)
+        if name == "reconcile":
+            command.add_argument("--outcome", required=True)
+            for flag in (
+                "rollback-record-id", "rollback-record-target", "rollback-record-previous",
+                "rollback-record-result", "rollback-record-phase", "rollback-database-oid",
+            ):
+                command.add_argument("--" + flag, default="")
         command.set_defaults(handler=handler)
     return parser
 
