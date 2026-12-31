@@ -4988,7 +4988,7 @@ async fn apply_go_permissions(
         delegates_allowed: delegates_after,
         base_revision: facts.permission_revision,
     };
-    let mut savepoint = conn.begin().await?;
+    let mut savepoint = conn.begin().await?; // db::begin: savepoint
     if let Err(error) = go_permissions::set_writer_flag(&mut savepoint, true).await {
         savepoint.rollback().await?;
         return Err(error.into());

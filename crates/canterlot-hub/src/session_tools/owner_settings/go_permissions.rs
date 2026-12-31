@@ -1316,14 +1316,10 @@ pub(crate) async fn revalidate(
     }
     let projection = projection_for(&facts);
     let revision = js_safe_revision(&projection);
-    if revision != expected.visible_revision
-        || settings_evidence::projection_hash(&projection, revision) != expected.projection_hash
-        || expected.basis["projection"] != projection
-        || !settings_evidence::dependencies_live_match(conn, &expected.basis).await?
-    {
-        return Ok(false);
-    }
-    Ok(true)
+    Ok(revision == expected.visible_revision
+        && settings_evidence::projection_hash(&projection, revision) == expected.projection_hash
+        && expected.basis["projection"] == projection
+        && settings_evidence::dependencies_live_match(conn, &expected.basis).await?)
 }
 
 fn answer_for(
