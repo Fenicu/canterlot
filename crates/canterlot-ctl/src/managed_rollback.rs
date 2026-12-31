@@ -8,6 +8,7 @@ use std::{
     fmt::Write as _,
     fs,
     io::Read as _,
+    os::unix::fs::MetadataExt as _,
     path::Path,
 };
 
