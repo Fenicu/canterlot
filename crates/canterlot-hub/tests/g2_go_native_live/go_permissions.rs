@@ -2259,3 +2259,133 @@ async fn go_permissions_command_tracking_ignores_unrelated_commands_and_keeps_ca
     assert!(scheduler.still_held().await);
     scheduler.release().await;
 }
+
+#[tokio::test]
+async fn go_permissions_evidence_does_not_retain_purged_chat_and_stale_consent() {
+    let pool = testkit::db().await;
+    let (f, mut scheduler) = permissions_fixture(pool).await;
+    let owner = f.scope().owner;
+    let (caller, execution, generation) = reader(&f, owner, "ask", None).await;
+    set_permissions_row(&f, "usage-main", true, true, 1, 0, 0).await;
+    let affected = seed_named_chat(&f, owner, "usage-main").await;
+    let (command, input) =
+        seed_unissued_command(&f, affected, "usage-main", "go_input", "owner", "auto").await;
+    assert!(input.is_some());
+    let approval = add_approval(&f, "usage-main", "pending", affected).await;
+
+    let main_read = read_permissions(&f, execution, generation, "usage-main").await;
+    assert_eq!(main_read["value_complete"], true, "{main_read}");
+    assert_eq!(
+        main_read["value"]["affected"]["unissued_operations"]["total"], 1,
+        "{main_read}"
+    );
+    assert_eq!(
+        main_read["value"]["affected"]["conversations"]["bound"], 1,
+        "{main_read}"
+    );
+    assert_eq!(
+        main_read["value"]["affected"]["explicit_approvals"],
+        json!({"pending": 1, "granted": 0})
+    );
+    let pi_read = read_permissions(&f, execution, generation, "usage-pi").await;
+    assert_eq!(pi_read["value_complete"], true, "{pi_read}");
+
+    let args = proposal(
+        "usage-main",
+        json!({"delegates_allowed": false}),
+        &main_read,
+        "synthetic purged affected chat consent",
+        "go-perm-purged-chat-consent",
+    );
+    let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+
+    canterlot_hub::deletion::trash(
+        &f.pool,
+        owner,
+        affected,
+        "go-perm-trash-affected",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+    let directory = testkit::scratch_dir().unwrap();
+    let (_config, blobs) = testkit::test_blob_store(directory.path());
+    canterlot_hub::deletion::purge(
+        &f.pool,
+        blobs.as_ref(),
+        owner,
+        affected,
+        chrono::DateTime::<Utc>::MAX_UTC,
+        "go-perm-purge-affected",
+        Uuid::now_v7(),
+    )
+    .await
+    .unwrap();
+
+    for needle in [
+        affected.to_string(),
+        command.to_string(),
+        approval.to_string(),
+    ] {
+        let dependencies: i64 = sqlx::query_scalar(
+            "select count(*) from settings_dependency_generations
+              where strpos(scope_key,$1)>0",
+        )
+        .bind(&needle)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(dependencies, 0, "dependency leak for {needle}");
+        let proofs: i64 = sqlx::query_scalar(
+            "select count(*) from settings_read_proofs t
+              where strpos(t::text,$1)>0",
+        )
+        .bind(&needle)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(proofs, 0, "proof leak for {needle}");
+        let proposals: i64 = sqlx::query_scalar(
+            "select count(*) from settings_proposal_bases t
+              where strpos(t::text,$1)>0",
+        )
+        .bind(&needle)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(proposals, 0, "proposal leak for {needle}");
+    }
+
+    assert_eq!(decide(&f, caller, request, "allow").await, 200);
+    run_settings_change_job(&f, caller, request).await;
+    assert_eq!(request_state(&f, request).await, "setting_changed");
+    assert_eq!(
+        permissions_row(&f, "usage-main").await,
+        Some((true, true, 1, 0, 0))
+    );
+    assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+
+    let unrelated_args = proposal(
+        "usage-pi",
+        json!({"auto_enabled": true}),
+        &pi_read,
+        "synthetic unrelated proof after purge",
+        "go-perm-unrelated-proof",
+    );
+    let response = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.propose",
+        &unrelated_args,
+    )
+    .await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let unrelated: Value = serde_json::from_str(&response.result_json).unwrap();
+    assert_eq!(unrelated["status"], "pending_approval");
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
+}
