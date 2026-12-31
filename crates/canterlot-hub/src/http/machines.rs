@@ -381,6 +381,7 @@ pub(crate) async fn load_stored(
         let mut v: Value = m.try_get("value")?;
         let at: Option<DateTime<Utc>> = m.try_get("observed_at")?;
         let received: Option<DateTime<Utc>> = m.try_get("received_at")?;
+        let at = crate::machine_info::trusted_observation(at, received, Utc::now());
         v["observed_at"] = json!(at.map(conversations::time));
         v["received_at"] = json!(received.map(conversations::time));
         let disk_low = v["disks"].as_array().is_some_and(|ds| {

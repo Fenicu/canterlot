@@ -1,3 +1,4 @@
+import { sampleAgeMs } from '#lib/stores/metrics-time.js';
 import { http } from '#lib/api/http.js';
 import { fmt } from '#lib/format/ru.js';
 
@@ -459,10 +460,12 @@ export function metricsLive(
 	now: number,
 	storeInvalidated = false
 ): MetricsLiveState {
-	const observedAgeMs = liveAge(metrics.observed_age_ms, generatedAt, now);
+	const observedAgeMs = sampleAgeMs(metrics, Date.parse(generatedAt)) === null
+		? null
+		: liveAge(metrics.observed_age_ms, generatedAt, now);
 	const receivedAgeMs = liveAge(metrics.received_age_ms, generatedAt, now);
 	let state = metrics.state;
-	if (storeInvalidated || metrics.invalidated) {
+	if (metrics.invalidated || (storeInvalidated && observedAgeMs !== null)) {
 		state = 'invalidated';
 	} else if (metrics.state === 'missing') {
 		state = 'missing';

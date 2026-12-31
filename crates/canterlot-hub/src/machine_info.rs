@@ -1160,10 +1160,22 @@ pub async fn apply_metrics(
     apply_metrics_with_registry(pool, owner_id, machine_id, m, None, sample, correlation_id).await
 }
 
-/// Окно правдоподобия часов машины без сверенного смещения: выборка, снятая
-/// заметно раньше приёма или в будущем, не доказывает свежесть условия.
+/// Границы правдоподобия проверяем в часах хаба на момент приёма.
 const SAMPLE_TIME_MAX_AGE: TimeDelta = TimeDelta::hours(24);
-const SAMPLE_TIME_MAX_AHEAD: TimeDelta = TimeDelta::minutes(5);
+// Замер смещения включает задержку передачи. Допускаем небольшую
+// погрешность сверки, но не скачок часов на минуты.
+pub(crate) const SAMPLE_TIME_MAX_AHEAD: TimeDelta = TimeDelta::seconds(5);
+
+/// Для уже записанных выборок проверяем исходный приём даже после того,
+/// как часы хаба догнали ошибочную отметку. У старых строк приёма может не быть.
+pub(crate) fn trusted_observation(
+    observed: Option<DateTime<Utc>>,
+    received: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> Option<DateTime<Utc>> {
+    let reference = received.map_or(now, |at| at.min(now));
+    observed.filter(|at| *at - reference <= SAMPLE_TIME_MAX_AHEAD)
+}
 
 /// Время выборки в часах хаба: смещение сеанса, если оно известно, иначе
 /// собственные часы выборки в пределах правдоподобия. Нулевая или нелепая
@@ -1293,13 +1305,15 @@ pub(crate) async fn apply_metrics_with_registry(
          where machine_metrics.sample_link is distinct from excluded.sample_link
             or excluded.machine_time_ms=0
             or machine_metrics.machine_time_ms<excluded.machine_time_ms
-            or (machine_metrics.observed_at is null and excluded.observed_at is not null)")
+            or (excluded.observed_at is not null and (machine_metrics.observed_at is null
+                or machine_metrics.observed_at > machine_metrics.received_at + $15::bigint * interval '1 second'))")
         .bind(machine_id).bind(m.machine_time_ms as i64)
         .bind(m.cpu_cores as i32).bind(m.cpu_permille as i32)
         .bind(m.mem_total_bytes as i64).bind(m.mem_available_bytes as i64)
         .bind(m.load1_centi as i32).bind(m.load5_centi as i32).bind(m.load15_centi as i32)
         .bind(json!(disks)).bind(json!(executions)).bind(observed_at)
         .bind(sample.received).bind(sample.link.map(|link| link.key))
+        .bind(SAMPLE_TIME_MAX_AHEAD.num_seconds())
         .execute(&mut *conn).await?.rows_affected();
     if stored == 0 {
         return Ok(ignored("stale_sample"));
@@ -1649,6 +1663,25 @@ pub async fn run_status_projection_with(
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn sample_time_checks_skew_at_receipt_before_write_lag() {
+        let received = DateTime::from_timestamp_millis(100_000_000).unwrap();
+        let sample = |ms| sample_observed_at(None, Uuid::nil(), ms, received);
+        assert_eq!(sample(0), None);
+        assert_eq!(sample(1), None);
+        assert_eq!(sample(100_003_000), Some(received + TimeDelta::seconds(3)));
+        assert_eq!(sample(100_120_000), None);
+        let later = received + TimeDelta::minutes(3);
+        assert_eq!(
+            trusted_observation(
+                Some(received + TimeDelta::minutes(2)),
+                Some(received),
+                later
+            ),
+            None
+        );
+    }
 
     #[test]
     fn dropped_execution_warning_is_rate_limited() {

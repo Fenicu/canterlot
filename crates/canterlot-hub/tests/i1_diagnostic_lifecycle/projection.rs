@@ -387,7 +387,11 @@ async fn reconnect_recalibrates_clock_without_refreshing_delayed_sample() {
     let seed = wire::installed_wire_seed(&pool, &hub).await;
     let client = TestClient::in_process(http::router(hub.app().clone())).as_owner();
     let journal = Uuid::now_v7();
-    for (clock, time, stale_expected) in [(9_000_000, 8_800_000, true), (1000, 1000, false)] {
+    for (clock, time, stale_expected, known) in [
+        (9_000_000, 8_800_000, true, true),
+        (9_000_000, 9_120_000, true, false),
+        (1000, 1000, false, true),
+    ] {
         let mut peer = wire::connect_with(&hub, &seed, journal, &["pilot_v1"], clock).await;
         peer.tx
             .send(ControlUp {
@@ -416,7 +420,7 @@ async fn reconnect_recalibrates_clock_without_refreshing_delayed_sample() {
         .unwrap();
         let card = view(&client, seed.machine_id).await;
         assert_eq!(card["metrics"]["machine_time_ms"], time);
-        assert!(card["metrics"]["observed_at"].is_string());
+        assert_eq!(card["metrics"]["observed_at"].is_string(), known);
         assert_eq!(stale(&card), stale_expected);
         disconnect(peer).await;
     }
@@ -440,7 +444,8 @@ async fn stale_and_unknown_times_match_the_live_payload() {
             .fetch_one(&pool)
             .await
             .unwrap();
-    for time in [0, 1, old, 0] {
+    let future = old + 3_600_000 + 120_000;
+    for time in [0, 1, future, old, 0] {
         let outcome = machine_info::apply_metrics(
             &pool,
             seed.owner_id,

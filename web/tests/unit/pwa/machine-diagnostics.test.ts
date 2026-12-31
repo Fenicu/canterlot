@@ -79,6 +79,9 @@ describe('machine diagnostics presentation', () => {
 			stale_after_ms: 5000
 		};
 		const at = (offset: number) => Date.parse(generated) + offset;
+		expect(
+			metricsLive({ ...base, received_at: '2025-12-31T23:57:59.000Z', received_age_ms: 121_000 }, generated, at(100))
+		).toMatchObject({ state: 'unknown_time', stale: true, observedAgeMs: null });
 		expect(metricsLive(base, generated, at(3999))).toMatchObject({
 			state: 'fresh',
 			stale: false,

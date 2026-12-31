@@ -6,6 +6,7 @@
   import { browserRuntime } from '#lib/app/browser.js';
   import type { Runtime } from '#lib/app/runtime.js';
   import { loadConfig } from '#lib/api/config.js';
+  import { sampleAgeMs } from '#lib/stores/metrics-time.js';
   import type { MachineRecord } from '#lib/stores/machines.svelte.js';
   import { ApiError } from '#lib/api/http.js';
   import { pendingMachines, putMachineArchive, putMachineRemoteWork, revokeMachineAccess, revokePending } from '#lib/api/client.js';
@@ -71,7 +72,8 @@
   const goMissing = $derived(goMissingMachines(machines).find((item) => item.machine_id === machine?.id) ?? null);
   let loginOpen = $state(false);
   const metrics = $derived(machine?.metrics);
-  const stale = $derived(Boolean(metrics && (!metrics.observed_at || now - Date.parse(metrics.observed_at) >= config.metrics_stale_after_secs * 1000 || machine?.warnings.includes('metrics_stale'))));
+  const metricsAge = $derived(metrics ? sampleAgeMs(metrics, now) : null);
+  const stale = $derived(Boolean(metrics && (metricsAge === null || metricsAge >= config.metrics_stale_after_secs * 1000 || machine?.warnings.includes('metrics_stale'))));
   const limits = $derived(diskLimits(config));
   const memory = $derived(metrics?.mem_total_bytes);
   const usedMemory = $derived(memory !== undefined && metrics?.mem_available_bytes !== undefined ? memory - metrics.mem_available_bytes : null);

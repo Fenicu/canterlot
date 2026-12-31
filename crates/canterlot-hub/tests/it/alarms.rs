@@ -3963,6 +3963,35 @@ async fn machine_condition_ignores_stale_metrics() {
     assert_eq!(state, "fired");
 }
 
+#[tokio::test]
+async fn machine_condition_ignores_clock_jump_before_arming_and_recovers() {
+    let pool = canterlot_hub::testkit::db().await;
+    let f = Fx::new(pool).await;
+    // Часы ушли вперёд до взвода, а сама выборка задержалась в пути.
+    let delayed = metrics_with(120_000, 50.0, 0.5, 20.0);
+    f.arm_machine("freed", Some(40.0), Some(2.0), Some(10.0))
+        .await
+        .unwrap();
+    let fresh = metrics_with(1, 50.0, 0.5, 20.0);
+    assert!(fresh.machine_time_ms < delayed.machine_time_ms);
+    for (sample, expected) in [(delayed, "armed"), (fresh, "fired")] {
+        assert_eq!(
+            machine_info::apply_metrics(&f.pool, f.owner, f.machine, &sample, Uuid::now_v7())
+                .await
+                .unwrap(),
+            machine_info::MetricsOutcome::Stored
+        );
+        let state: String = sqlx::query_scalar(
+            "select state from alarms where conversation_id=$1 and condition->>'kind'='machine'",
+        )
+        .bind(f.orchestrator)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(state, expected);
+    }
+}
+
 /// Свежесть машинного условия считается по времени самой выборки, а не по
 /// моменту приёма: задержанная выборка, снятая до взвода, условие не выполняет.
 #[tokio::test]

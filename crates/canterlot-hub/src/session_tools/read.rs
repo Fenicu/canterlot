@@ -224,9 +224,11 @@ fn within_budget(mut rows: Vec<Value>, count: usize) -> (Vec<Value>, usize) {
 async fn processes(conn: &mut PgConnection, id: Uuid) -> Result<Vec<Value>, sqlx::Error> {
     let metrics: Option<(Value, DateTime<Utc>)> = sqlx::query_as(
         "select mm.executions,mm.observed_at from machine_metrics mm
-         join conversations c on c.machine_id=mm.machine_id where c.id=$1 and mm.observed_at is not null and not mm.invalidated",
+         join conversations c on c.machine_id=mm.machine_id where c.id=$1 and mm.observed_at is not null and not mm.invalidated
+            and mm.observed_at <= least(mm.received_at,statement_timestamp()) + $2::bigint * interval '1 second'",
     )
     .bind(id)
+    .bind(crate::machine_info::SAMPLE_TIME_MAX_AHEAD.num_seconds())
     .fetch_optional(&mut *conn)
     .await?;
     let Some((executions, observed_at)) = metrics else {
