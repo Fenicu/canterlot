@@ -74,6 +74,12 @@ export function snapshotMachines(
   );
 }
 
+export function maintenanceStatus(
+  opts?: RequestOptions,
+): Promise<HttpResponse<Ok<operations["get__api_v1_maintenance"]>>> {
+  return http("GET", "/api/v1/maintenance", undefined, opts);
+}
+
 export function modelBenchmarks(
   opts?: RequestOptions,
 ): Promise<HttpResponse<Ok<operations["get__api_v1_model_benchmarks"]>>> {

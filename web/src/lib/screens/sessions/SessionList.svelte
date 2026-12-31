@@ -55,6 +55,7 @@
   import type TrashSection from './TrashSection.svelte';
   import TrashToast from './TrashToast.svelte';
   import UpdatesBanner from './UpdatesBanner.svelte';
+  import MaintenanceBanner from '#lib/maintenance/MaintenanceBanner.svelte';
   import { installation } from '#lib/pwa/register.js';
   import { openSearch } from '#lib/search/open.svelte.js';
 
@@ -585,6 +586,7 @@
     {/if}
   </div>
   {#if runtime}<UpdatesBanner {runtime} />{/if}
+  {#if runtime?.maintenance}<MaintenanceBanner store={runtime.maintenance} context="list" />{/if}
   {#if searchOpen && !rail}
     <SearchBar bind:value={query} onreset={resetSearch} />
   {/if}

@@ -68,7 +68,7 @@
 		{/if}
 		{#each shown as job (job.id)}
 			{@const facts = jobFacts(job)}
-			{@const status = jobWord(facts)}
+			{@const status = jobWord(facts, runtime.maintenance?.isAffectedJob(job.id) ?? false)}
 			{@const cancel = job.cancel_requested && !isTerminal(job.state)}
 			<a href={resolve(jobHref(job.id) as '/')} onclick={onnavigate} data-job={job.id}>
 				<span class="title">{job.title?.trim() || 'Задача'} · {job.id.slice(-8)}</span>

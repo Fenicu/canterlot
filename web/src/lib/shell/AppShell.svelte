@@ -196,6 +196,19 @@
     return () => window.clearInterval(timer);
   });
 
+  // Проекция обслуживания одна на приложение: общая каденция, пока вкладка видна,
+  // и немедленное обновление при переподключении.
+  $effect(() => {
+    const rt = runtime;
+    if (!rt) return;
+    rt.maintenance.open();
+  });
+  $effect(() => {
+    const rt = runtime;
+    if (!rt) return;
+    rt.maintenance.observePhase(rt.connection.status.phase);
+  });
+
   // Об обрыве уже сказано пять секунд назад — картина замирает, пока связь не вернётся.
   $effect(() => {
     const status = runtime?.connection.status;
@@ -228,9 +241,13 @@
     const retryRuntime = () => {
       if (!runtime && !document.hidden) loadRuntime();
     };
+    const refreshMaintenance = () => runtime?.maintenance.refresh();
     window.addEventListener('online', retryRuntime);
     window.addEventListener('pageshow', retryRuntime);
     document.addEventListener('visibilitychange', retryRuntime);
+    window.addEventListener('focus', refreshMaintenance);
+    window.addEventListener('online', refreshMaintenance);
+    window.addEventListener('pageshow', refreshMaintenance);
     const changed = () => { updateState = update?.state ?? 'idle'; updateMessage = update?.message ?? ''; };
     const incompatible = () => update?.incompatible();
     const checkUpdate = () => { void update?.check().catch(() => undefined); };
@@ -263,6 +280,7 @@
     const stopTransitions = watchTransitions();
     const visibility = () => {
       document.documentElement.toggleAttribute('data-background', document.hidden);
+      runtime?.maintenance.setVisible(!document.hidden);
       if (document.hidden && update?.state === 'available') void applyUpdate(false);
       else if (!document.hidden) void update?.check().catch(() => undefined);
     };
@@ -294,6 +312,9 @@
       window.removeEventListener('online', retryRuntime);
       window.removeEventListener('pageshow', retryRuntime);
       document.removeEventListener('visibilitychange', retryRuntime);
+      window.removeEventListener('focus', refreshMaintenance);
+      window.removeEventListener('online', refreshMaintenance);
+      window.removeEventListener('pageshow', refreshMaintenance);
       window.removeEventListener('canterlot:incompatible', incompatible);
       window.removeEventListener(UPDATE_CHECK_EVENT, checkUpdate);
       window.removeEventListener('focus', checkUpdate);

@@ -29,7 +29,7 @@
 </script>
 
 {#snippet row(job: JobFacts)}
-  {@const word = jobWord(job)}
+  {@const word = jobWord(job, runtime.maintenance?.isAffectedJob(job.id) ?? false)}
   {@const note = offlineNote(job)}
   {@const took = durationWord(job.durationMs)}
   {@const source = sourceLine(job.source)}

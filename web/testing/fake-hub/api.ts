@@ -25,6 +25,7 @@ import {
 	type FakeLimitSourceWait
 } from './limit-sources';
 import { FakeGoAccounts } from './go-accounts';
+import { emptyMaintenanceStatus, type FakeMaintenanceStatus } from './maintenance';
 
 type PresetSummary = components['schemas']['PresetSummary'];
 type MessageSnippet = components['schemas']['MessageSnippet'];
@@ -321,6 +322,10 @@ export class FakeHubApi {
 	/** Лента обновлений и моделей, которую раздаёт фиктивный хаб. */
 	updates: FakeUpdate[] = [];
 	readonly updatesCalls: { limit?: number; cursor?: string | null; machine?: string | null; kind?: string | null }[] = [];
+	/** Владельческая проекция обслуживания: активный охват и свои задачи в очереди. */
+	maintenance: FakeMaintenanceStatus = emptyMaintenanceStatus();
+	/** Сбой маршрута обслуживания для проверки старого хаба или обрыва связи. */
+	maintenanceFailure: 'missing' | 'network' | null = null;
 	/** Выпуск canterlot и состояние обновлялки, как их отдаёт `GET /api/v1/hub-release`. */
 	hubRelease: components['schemas']['UpdatesView'] = {
 		current: '1.0.0',

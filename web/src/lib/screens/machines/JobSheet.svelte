@@ -109,7 +109,7 @@
   });
 
   const title = $derived(job ? jobLabel(job.title, job.shell) || 'Задача' : 'Задача');
-  const word = $derived(facts ? jobWord(facts) : null);
+  const word = $derived(facts ? jobWord(facts, runtime.maintenance?.isAffectedJob(jobId) ?? false) : null);
   const elapsed = $derived(job && !terminal && job.started_at ? fmt.duration(Math.max(0, now - Date.parse(job.started_at))) : '');
   const took = $derived(job ? durationWord(job.duration_ms) : '');
   const note = $derived(facts ? offlineNote(facts) : '');

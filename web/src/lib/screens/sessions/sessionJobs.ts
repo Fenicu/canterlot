@@ -13,8 +13,19 @@ export function sessionJobsTotal(jobs: SessionJobs | null | undefined): number {
  * Короткая подпись фоновых задач для шапки и строки списка. Название задачи — только
  * её display title от `job_run`, никогда не команда оболочки или вывод. Терминальные
  * состояния в сводку не входят: после последней задачи подпись гаснет.
+ * `waitingUpdate` — сколько задач разговора ждут завершения обслуживания на затронутой машине.
  */
-export function sessionJobsText(jobs: SessionJobs | null | undefined): string | null {
+export function sessionJobsText(jobs: SessionJobs | null | undefined, waitingUpdate = 0): string | null {
+  if (waitingUpdate > 0) {
+    const parts: string[] = [];
+    if (jobs && jobs.running > 0) parts.push(`Выполняется: ${jobs.running}`);
+    if (jobs && jobs.preparing > 0) parts.push(`Готовится: ${jobs.preparing}`);
+    if (jobs && jobs.collecting > 0) parts.push(`Завершается: ${jobs.collecting}`);
+    const otherWaiting = Math.max(0, (jobs?.waiting ?? 0) - waitingUpdate);
+    if (otherWaiting > 0) parts.push(`В очереди: ${otherWaiting}`);
+    parts.push(waitingUpdate === 1 ? 'Ожидает завершения обновления' : `Ожидает завершения обновления: ${waitingUpdate}`);
+    return parts.join(' · ');
+  }
   const total = sessionJobsTotal(jobs);
   if (!jobs || total === 0) return null;
   if (total === 1 && jobs.running === 1) {

@@ -4,6 +4,7 @@
 	import { ApiError } from '#lib/api/http.js';
 	import { resolve } from '$app/paths';
 	import type { ChatStore } from '#lib/stores/chat.svelte.js';
+	import type { MaintenanceStore } from '#lib/stores/maintenance.svelte.js';
 	import type { InterruptControl } from '#lib/composer/interrupt.svelte.js';
 	import type { Activity } from '#lib/screens/sessions/activityText.js';
 	import StateChip from './StateChip.svelte';
@@ -92,7 +93,8 @@
 		onOpenLogin,
 		parentTitle = null,
 		childRunning = 0,
-		hasChildren = false
+		hasChildren = false,
+		maintenance = null
 	}: {
 		chat: ChatStore;
 		providers?: ProviderLimits[];
@@ -129,6 +131,8 @@
 		hasChildren?: boolean;
 		/** Прерывание идущего хода; есть, только пока ход идёт. */
 		interrupt?: InterruptControl | null;
+		/** Проекция обслуживания: задачи разговора в очереди на затронутой машине. */
+		maintenance?: MaintenanceStore | null;
 	} = $props();
 	const today = $derived(ticker.day);
 
@@ -219,7 +223,7 @@
 	));
 	// Обычный ход уже обозначен рядом с заголовком. Фоновая работа в простое сохраняет счётчик.
 	const markOnly = $derived(stateLine.live && (chat.activity as Activity | null)?.state === 'working');
-	const jobLine = $derived(sessionJobsText(chat.jobs));
+	const jobLine = $derived(sessionJobsText(chat.jobs, maintenance?.affectedConversationCount(chat.id) ?? 0));
 	const harnessTitle = $derived(detail?.harness?.title || 'Claude Code');
 	const machineName = $derived(detail?.machine?.name || 'workstation');
 	const provider = $derived(detail?.harness?.provider || 'claude');
