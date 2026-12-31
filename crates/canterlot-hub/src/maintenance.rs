@@ -2065,7 +2065,7 @@ pub async fn owner_status(
     owner_id: Uuid,
 ) -> Result<MaintenanceStatusView, sqlx::Error> {
     let mut tx = crate::snapshot::begin(pool).await?;
-    let view = owner_status_in_tx(&mut *tx, owner_id).await?;
+    let view = owner_status_in_tx(&mut tx, owner_id).await?;
     tx.commit().await?;
     Ok(view)
 }

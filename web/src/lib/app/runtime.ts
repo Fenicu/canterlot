@@ -19,7 +19,6 @@ import { staleness } from "#lib/pwa/sync-state.js";
 import { sweepShares } from "#lib/pwa/share.js";
 import { ListStore, type ListSnapshot } from "#lib/stores/list.svelte.js";
 import { MaintenanceStore } from "#lib/stores/maintenance.svelte.js";
-import type { MaintenanceStatusView } from "#lib/maintenance/status.js";
 import { applyBookmarkChange, dropConversationBookmarks } from "#lib/bookmarks/store.svelte.js";
 import {
   MachinesStore,
@@ -228,10 +227,7 @@ export async function createRuntime(deps: RuntimeDeps): Promise<Runtime> {
     machines.open();
     const maintenance = new MaintenanceStore({
       connection,
-      api: async () => {
-        const response = await maintenanceStatus();
-        return { data: response.data as unknown as MaintenanceStatusView };
-      },
+      api: async () => ({ data: (await maintenanceStatus()).data }),
       now: deps.clock.now,
       schedule: deps.schedule,
       visible: () =>

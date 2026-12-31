@@ -91,9 +91,10 @@
     display: flex;
     align-items: center;
     min-height: var(--target);
-    border-radius: var(--radius-pill);
+    border-radius: var(--radius-sm);
     color: var(--accent-link);
     font-size: var(--fs-meta);
+    overflow-wrap: anywhere;
     cursor: pointer;
   }
   .details summary:focus-visible { outline: var(--focus-width) solid var(--accent); outline-offset: var(--s1); }
