@@ -1390,9 +1390,19 @@ def parse_vzdump_output(raw, settings):
     archive_names = re.findall(
         r"creating (?:vzdump archive|Proxmox Backup Server archive) '([^']+)'", text
     )
-    fallback_names = re.findall(
-        r"ct/" + re.escape(settings["ct_id"]) + r"/[0-9T:.-]+Z", text
+    token_boundary = r"[A-Za-z0-9_.:/\-+]"
+    fallback_re = re.compile(
+        r"(?<!"
+        + token_boundary
+        + r")((?:[A-Za-z0-9_.-]+:(?:backup/)?)?ct/"
+        + re.escape(settings["ct_id"])
+        + r"/"
+        + PBS_TIME_RE.pattern
+        + r")(?!"
+        + token_boundary
+        + r")"
     )
+    fallback_names = [match.group(1) for match in fallback_re.finditer(text)]
     candidates = archive_names if archive_names else fallback_names
     if not candidates:
         raise ProbeFailure("snapshot_capture_invalid")
