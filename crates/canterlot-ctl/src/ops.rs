@@ -243,8 +243,11 @@ pub struct ManagedRollbackProof {
     pub maintenance_round: i64,
     pub maintenance_coordinator_id: Uuid,
     pub maintenance_coordinator_generation: Uuid,
+    pub maintenance_carrier_id: Uuid,
     pub installation_id: Uuid,
     pub restore_generation: Uuid,
+    pub scope_digest: String,
+    pub external_record_sha256: String,
     pub target_version: String,
     pub target_build_identity: String,
     pub original_database_oid: u32,
@@ -254,11 +257,21 @@ pub struct ManagedRollbackProof {
     pub queue_boundary: Option<QueueBoundary>,
 }
 
+fn lowercase_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
 impl ManagedRollbackProof {
     pub fn is_complete(&self) -> bool {
-        self.dump_sha256
-            .as_deref()
-            .is_some_and(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+        lowercase_hex(&self.scope_digest, 64)
+            && lowercase_hex(&self.external_record_sha256, 64)
+            && self
+                .dump_sha256
+                .as_deref()
+                .is_some_and(|sha| lowercase_hex(sha, 64))
             && self.queue_boundary.is_some()
     }
 }

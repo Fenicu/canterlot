@@ -47,7 +47,12 @@ pub struct ManagedBinding {
     pub scope_digest: String,
     pub target_version: String,
     pub target_build_identity: String,
+    pub external_record_sha256: String,
 }
+
+const RECORD_FORMAT: u32 = 1;
+const MAX_VOLID_BYTES: usize = 512;
+const MAX_NOTES_BYTES: usize = 256;
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,8 +62,7 @@ struct StoredRecord {
     #[serde(default)]
     current: Option<StoredCurrent>,
     #[serde(default)]
-    #[allow(dead_code)]
-    last_aborted: Option<serde_json::Value>,
+    last_aborted: Option<StoredBinding>,
 }
 
 #[derive(Deserialize)]
@@ -67,14 +71,11 @@ struct StoredCurrent {
     phase: String,
     binding: StoredBinding,
     #[serde(default)]
-    #[allow(dead_code)]
     attempt_id: Option<Uuid>,
     #[serde(default)]
-    #[allow(dead_code)]
     attempt_issued_unix: Option<i64>,
     #[serde(default)]
-    #[allow(dead_code)]
-    receipt: Option<serde_json::Value>,
+    receipt: Option<StoredReceipt>,
 }
 
 #[derive(Deserialize)]
@@ -107,111 +108,291 @@ struct StoredTarget {
     build_identity: String,
 }
 
-fn is_hex(value: &str, len: usize) -> bool {
-    value.len() == len && value.bytes().all(|b| b.is_ascii_hexdigit())
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredReceipt {
+    attempt_id: Uuid,
+    snapshot_record_sha256: String,
+    identity: StoredSnapshotIdentity,
 }
 
-fn valid_binding(binding: StoredBinding) -> Result<ManagedBinding, &'static str> {
-    let StoredBinding {
-        installation_id: id,
-        operation_id: operation,
-        round,
-        coordinator_id: coordinator,
-        coordinator_generation,
-        carrier_id: carrier,
-        restore_generation: restore,
-        members: raw_members,
-        scope_digest,
-        target,
-    } = binding;
-    if id.is_nil()
-        || operation.is_nil()
-        || coordinator.is_nil()
-        || coordinator_generation.is_nil()
-        || carrier.is_nil()
-        || restore.is_nil()
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredSnapshotIdentity {
+    volid: String,
+    notes: String,
+    started_unix: i64,
+    verified_unix: i64,
+}
+
+fn is_hex(value: &str, len: usize) -> bool {
+    value.len() == len
+        && value
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn scope_digest_hex(members: &[ManagedMember]) -> String {
+    let mut sorted = members.to_vec();
+    sorted.sort_by_key(|member| (member.machine_id, member.role.clone()));
+    let mut hasher = Sha256::new();
+    hasher.update(b"canterlot-maintenance-scope-v1\n");
+    for member in sorted {
+        hasher.update(member.role.as_bytes());
+        hasher.update([0]);
+        hasher.update(member.machine_id.as_bytes());
+        hasher.update(member.admission_generation.to_be_bytes());
+        hasher.update([0]);
+    }
+    hex_lower(&hasher.finalize())
+}
+
+fn valid_binding(binding: &StoredBinding) -> Result<ManagedBinding, &'static str> {
+    if binding.installation_id.is_nil()
+        || binding.operation_id.is_nil()
+        || binding.coordinator_id.is_nil()
+        || binding.coordinator_generation.is_nil()
+        || binding.carrier_id.is_nil()
+        || binding.restore_generation.is_nil()
     {
         return Err("maintenance_record_invalid");
     }
-    if round <= 0 {
+    if binding.round <= 0 {
         return Err("maintenance_record_invalid");
     }
-    if !is_hex(&scope_digest, 64) {
+    if !is_hex(&binding.scope_digest, 64) {
         return Err("maintenance_record_invalid");
     }
-    if Version::parse(&target.version).is_err() {
+    if Version::parse(&binding.target.version).is_err()
+        || !is_hex(&binding.target.build_identity, 40)
+    {
         return Err("maintenance_record_invalid");
     }
-    if !is_hex(&target.build_identity, 40) {
+    if binding.members.is_empty() {
         return Err("maintenance_record_invalid");
     }
-    if raw_members.is_empty() {
-        return Err("maintenance_record_invalid");
-    }
-    let mut members = Vec::with_capacity(raw_members.len());
-    let mut seen = BTreeSet::new();
-    for member in raw_members {
+    let mut members = Vec::with_capacity(binding.members.len());
+    let mut previous_machine: Option<Uuid> = None;
+    let mut carrier_count = 0usize;
+    for member in &binding.members {
         if member.machine_id.is_nil()
-            || member.admission_generation <= 0
+            || member.admission_generation < 0
             || !matches!(member.role.as_str(), "carrier" | "runner")
-            || !seen.insert(member.machine_id)
         {
             return Err("maintenance_record_invalid");
         }
+        if previous_machine == Some(member.machine_id) {
+            return Err("maintenance_record_invalid");
+        }
+        if let Some(previous) = previous_machine
+            && member.machine_id < previous
+        {
+            return Err("maintenance_record_invalid");
+        }
+        previous_machine = Some(member.machine_id);
+        if member.role == "carrier" {
+            carrier_count += 1;
+            if member.machine_id != binding.carrier_id {
+                return Err("maintenance_record_invalid");
+            }
+        }
         members.push(ManagedMember {
             machine_id: member.machine_id,
-            role: member.role,
+            role: member.role.clone(),
             admission_generation: member.admission_generation,
         });
     }
-    members.sort_by(|a, b| (a.machine_id, a.role.as_str()).cmp(&(b.machine_id, b.role.as_str())));
-    if !members
-        .iter()
-        .any(|member| member.machine_id == carrier && member.role == "carrier")
-    {
+    if carrier_count != 1 {
+        return Err("maintenance_record_invalid");
+    }
+    if scope_digest_hex(&members) != binding.scope_digest {
         return Err("maintenance_record_invalid");
     }
     Ok(ManagedBinding {
-        installation_id: id,
-        operation_id: operation,
-        round,
-        coordinator_id: coordinator,
-        coordinator_generation,
-        carrier_id: carrier,
-        restore_generation: restore,
+        installation_id: binding.installation_id,
+        operation_id: binding.operation_id,
+        round: binding.round,
+        coordinator_id: binding.coordinator_id,
+        coordinator_generation: binding.coordinator_generation,
+        carrier_id: binding.carrier_id,
+        restore_generation: binding.restore_generation,
         members,
-        scope_digest: scope_digest.to_ascii_lowercase(),
-        target_version: target.version,
-        target_build_identity: target.build_identity.to_ascii_lowercase(),
+        scope_digest: binding.scope_digest.clone(),
+        target_version: binding.target.version.clone(),
+        target_build_identity: binding.target.build_identity.clone(),
+        external_record_sha256: String::new(),
     })
 }
 
+fn valid_volid(volid: &str) -> bool {
+    !volid.is_empty()
+        && volid.len() <= MAX_VOLID_BYTES
+        && volid.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'/' | b':' | b'.' | b'_' | b'-')
+        })
+}
+
+fn valid_notes(notes: &str) -> bool {
+    !notes.is_empty()
+        && notes.len() <= MAX_NOTES_BYTES
+        && notes.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':' | b'+')
+        })
+}
+
+fn check_receipt_for_attempt(
+    receipt: &StoredReceipt,
+    build_identity: &str,
+    attempt_id: Uuid,
+    issued_unix: i64,
+) -> Result<(), &'static str> {
+    if attempt_id.is_nil() || issued_unix <= 0 {
+        return Err("maintenance_record_invalid");
+    }
+    if receipt.attempt_id != attempt_id || receipt.attempt_id.is_nil() {
+        return Err("maintenance_record_invalid");
+    }
+    if !is_hex(&receipt.snapshot_record_sha256, 64) {
+        return Err("maintenance_record_invalid");
+    }
+    let identity = &receipt.identity;
+    if !valid_volid(&identity.volid) || !valid_notes(&identity.notes) {
+        return Err("maintenance_record_invalid");
+    }
+    if identity.started_unix <= 0
+        || identity.started_unix > 9_999_999_999
+        || identity.verified_unix < identity.started_unix
+        || identity.verified_unix > 9_999_999_999
+    {
+        return Err("maintenance_record_invalid");
+    }
+    let expected_notes = format!("pre-{}-{attempt_id}", &build_identity[..12]);
+    if identity.notes != expected_notes || identity.started_unix < issued_unix {
+        return Err("maintenance_record_invalid");
+    }
+    Ok(())
+}
+
+fn validate_current(current: &StoredCurrent) -> Result<ManagedBinding, &'static str> {
+    let binding = valid_binding(&current.binding)?;
+    match current.phase.as_str() {
+        "bound" => {
+            if current.attempt_id.is_some()
+                || current.attempt_issued_unix.is_some()
+                || current.receipt.is_some()
+            {
+                return Err("maintenance_record_invalid");
+            }
+        }
+        "pbs_pending" => {
+            let Some(attempt_id) = current.attempt_id else {
+                return Err("maintenance_record_invalid");
+            };
+            let Some(issued) = current.attempt_issued_unix else {
+                return Err("maintenance_record_invalid");
+            };
+            if attempt_id.is_nil() || issued <= 0 || current.receipt.is_some() {
+                return Err("maintenance_record_invalid");
+            }
+        }
+        "pbs_verified" | "handoff_intent" => {
+            let Some(attempt_id) = current.attempt_id else {
+                return Err("maintenance_record_invalid");
+            };
+            let Some(issued) = current.attempt_issued_unix else {
+                return Err("maintenance_record_invalid");
+            };
+            let Some(receipt) = current.receipt.as_ref() else {
+                return Err("maintenance_record_invalid");
+            };
+            check_receipt_for_attempt(receipt, &binding.target_build_identity, attempt_id, issued)?;
+        }
+        _ => return Err("maintenance_record_invalid"),
+    }
+    Ok(binding)
+}
+
+fn validate_record(
+    record: &StoredRecord,
+) -> Result<Option<(String, ManagedBinding)>, &'static str> {
+    if record.format != RECORD_FORMAT || record.installation_id.is_nil() {
+        return Err("maintenance_record_invalid");
+    }
+    if record.current.is_none() && record.last_aborted.is_none() {
+        return Err("maintenance_record_invalid");
+    }
+    let current = match record.current.as_ref() {
+        Some(current) => {
+            let binding = validate_current(current)?;
+            if binding.installation_id != record.installation_id {
+                return Err("maintenance_record_invalid");
+            }
+            if let Some(last) = record.last_aborted.as_ref() {
+                let last = valid_binding(last)?;
+                if last.installation_id != record.installation_id {
+                    return Err("maintenance_record_invalid");
+                }
+                if binding.round <= last.round {
+                    return Err("maintenance_record_invalid");
+                }
+            }
+            Some((current.phase.clone(), binding))
+        }
+        None => {
+            let Some(last) = record.last_aborted.as_ref() else {
+                return Err("maintenance_record_invalid");
+            };
+            let last = valid_binding(last)?;
+            if last.installation_id != record.installation_id {
+                return Err("maintenance_record_invalid");
+            }
+            None
+        }
+    };
+    Ok(current)
+}
+
 fn read_external(layout: &Layout) -> Result<Option<ManagedBinding>, &'static str> {
-    let path = layout.hub_data().join(EXTERNAL_RECORD_FILE);
+    let dir = layout.hub_data();
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) if !meta.file_type().is_symlink() && meta.is_dir() => {}
+        Ok(_) | Err(_) => return Err("maintenance_record_unsafe"),
+    }
+    let path = dir.join(EXTERNAL_RECORD_FILE);
     let meta = match fs::symlink_metadata(&path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(_) => return Err("maintenance_record_unreadable"),
     };
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_RECORD_BYTES {
+    if meta.file_type().is_symlink()
+        || !meta.is_file()
+        || meta.nlink() != 1
+        || meta.len() > MAX_RECORD_BYTES
+    {
         return Err("maintenance_record_unsafe");
     }
     let bytes = fs::read(&path).map_err(|_| "maintenance_record_unreadable")?;
+    if bytes.len() as u64 > MAX_RECORD_BYTES {
+        return Err("maintenance_record_unsafe");
+    }
     let record: StoredRecord =
         serde_json::from_slice(&bytes).map_err(|_| "maintenance_record_invalid")?;
-    if record.format != 1 {
-        return Err("maintenance_record_invalid");
-    }
-    let Some(current) = record.current else {
+    let validated = validate_record(&record)?;
+    let Some((phase, mut binding)) = validated else {
         return Ok(None);
     };
-    if current.phase != "handoff_intent" {
+    if phase != "handoff_intent" {
         return Err("maintenance_phase_mismatch");
     }
-    let binding = valid_binding(current.binding)?;
-    if binding.installation_id != record.installation_id {
-        return Err("maintenance_record_invalid");
-    }
+    binding.external_record_sha256 = hex_lower(&Sha256::digest(&bytes));
     Ok(Some(binding))
 }
 
@@ -230,7 +411,7 @@ fn binding_matches_hold(
         || fence.coordinator_generation != binding.coordinator_generation
         || fence.carrier_id != binding.carrier_id
         || fence.restore_generation != binding.restore_generation
-        || fence.scope_digest.to_ascii_lowercase() != binding.scope_digest
+        || fence.scope_digest != binding.scope_digest
     {
         return Err("maintenance_hold_binding_mismatch");
     }
@@ -301,8 +482,11 @@ pub fn proof_from_binding(
         maintenance_round: binding.round,
         maintenance_coordinator_id: binding.coordinator_id,
         maintenance_coordinator_generation: binding.coordinator_generation,
+        maintenance_carrier_id: binding.carrier_id,
         installation_id: binding.installation_id,
         restore_generation: binding.restore_generation,
+        scope_digest: binding.scope_digest.clone(),
+        external_record_sha256: binding.external_record_sha256.clone(),
         target_version: binding.target_version.clone(),
         target_build_identity: binding.target_build_identity.clone(),
         original_database_oid,
@@ -316,8 +500,11 @@ pub fn proof_matches_binding(proof: &ManagedRollbackProof, binding: &ManagedBind
         && proof.maintenance_round == binding.round
         && proof.maintenance_coordinator_id == binding.coordinator_id
         && proof.maintenance_coordinator_generation == binding.coordinator_generation
+        && proof.maintenance_carrier_id == binding.carrier_id
         && proof.installation_id == binding.installation_id
         && proof.restore_generation == binding.restore_generation
+        && proof.scope_digest == binding.scope_digest
+        && proof.external_record_sha256 == binding.external_record_sha256
         && proof.target_version == binding.target_version
         && proof.target_build_identity == binding.target_build_identity
 }
