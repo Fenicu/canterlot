@@ -134,7 +134,9 @@ capture_intent/capture_uncertain, pinning/pin_uncertain и uncertain-запис�
 состояние хаба и внешнюю запись операции (без доверия одному status), сохранить
 исходный файл сеанса и snapshot.json как свидетельство и только после
 подтверждённой сверки использовать новый каталог сеанса. Удалять или править
-запись сеанса и snapshot.json вручную нельзя.
+запись сеанса и snapshot.json вручную нельзя. После передачи только явная
+команда reconcile (updated или proven rolled_back) снимает удержание; старые
+abort/release остаются до-намеренными.
 
 Контракт следующего шага: prepare по-прежнему только готовит одну попытку и
 никогда не запускает по ней бэкап на следующем вызове. snapshot — отдельная
@@ -146,7 +148,16 @@ capture_intent/capture_uncertain, pinning/pin_uncertain и uncertain-запис�
 использования: только она после всех локальных, PBS- и свежих hub-проверок
 печатает verified; это не dispatch_handoff. dispatch_handoff — одноразовая
 передача после точной проверки; обновление установщика, восстановление и
-rollout в этом helper не реализованы.
+rollout helper не выполняет.
+  reconcile — явная сверка после передачи с точной operation, исходным expected_pin
+    и исходом updated|rolled_back; перед RPC проверяет неизменный snapshot.json,
+    pin и status с точной привязкой/терминальной историей, сохраняет точный запрос
+    и не допускает успех из waiting/отказа/неизвестности; успех требует
+    released=yes и совпадающего last_reconciled в свежем status, затем сохраняется
+    как reconciled_updated|reconciled_rolled_back. Точный повтор продолжает только
+    сверку и не повторяет prepare, снимок, receipt, open или dispatch.
+  check-reconciled — только чтение локального состояния: успех лишь для
+    подтверждённого reconciled_updated; откат и незавершённая сверка отвергаются.
 """
 import argparse
 import errno
