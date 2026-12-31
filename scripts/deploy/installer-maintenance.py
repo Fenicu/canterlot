@@ -140,9 +140,12 @@ capture_intent/capture_uncertain, pinning/pin_uncertain и uncertain-запис�
 никогда не запускает по ней бэкап на следующем вызове. snapshot — отдельная
 внутренняя точка входа для installer.sh window: она сама проводит свежую
 подготовку и ровно один PBS-снимок, а при pending продолжает проверку того же
-архива. verify — отдельная точка входа для повторного использования: только
-она после всех локальных, PBS- и свежих hub-проверок печатает verified; это не
-dispatch_handoff. dispatch_handoff, обновление установщика, восстановление и
+архива. snapshot-prepare и snapshot-capture разделяют закрытие допуска и
+ожидание тишины от самого vzdump, чтобы установщик мог проверить локальный
+процесс ровно перед снимком. verify — отдельная точка входа для повторного
+использования: только она после всех локальных, PBS- и свежих hub-проверок
+печатает verified; это не dispatch_handoff. dispatch_handoff — одноразовая
+передача после точной проверки; обновление установщика, восстановление и
 rollout в этом helper не реализованы.
 """
 import argparse
@@ -312,6 +315,7 @@ STAGES = {
     "preparing",
     "prepare_waiting",
     "prepared",
+    "snapshot_prepared",
     "pending",
     "prepare_refused",
     "prepare_uncertain",
@@ -338,10 +342,11 @@ STAGES = {
 TRANSITIONS = {
     "opening": {"opened", "open_refused", "open_uncertain"},
     "opened": {"preparing", "aborting"},
-    "preparing": {"prepare_waiting", "prepared", "pending", "prepare_refused",
-                  "prepare_uncertain", "aborting"},
+    "preparing": {"prepare_waiting", "prepared", "snapshot_prepared", "pending",
+                  "prepare_refused", "prepare_uncertain", "aborting"},
     "prepare_waiting": {"preparing", "aborting"},
     "prepared": {"aborting", "capture_intent"},
+    "snapshot_prepared": {"aborting", "capture_intent"},
     "pending": {"aborting"},
     "prepare_uncertain": {"aborting"},
     "aborting": {"aborted_released", "aborted_blocked", "abort_refused", "abort_uncertain"},
@@ -358,6 +363,11 @@ TRANSITIONS = {
     "handoff_dispatched": set(),
 }
 REFUSAL_STAGES = {"open_refused", "prepare_refused", "abort_refused", "release_refused", "pin_refused"}
+HANDOFF_AMBIGUOUS_REFUSALS = {
+    "coordinator_handoff_intent_recorded",
+    "coordinator_handoff_already_consumed",
+    "maintenance_handoff_unknown",
+}
 
 STATE_KEYS = {
     "format", "installation_id", "restore_generation", "carrier_id", "target",
@@ -2244,7 +2254,7 @@ def parse_state(value):
     elif stage == "prepare_waiting":
         need(phase == "bound" and waiting is not None and refusal is None and abort is None and release is None)
         need(attempt is None and attempt_id is None)
-    elif stage == "prepared":
+    elif stage in {"prepared", "snapshot_prepared"}:
         need(phase == "pbs_pending" and attempt is not None and attempt_id is not None)
         need(refusal is None and abort is None and release is None)
     elif stage == "pending":
@@ -2298,7 +2308,7 @@ def parse_state(value):
 
     if attempt is not None:
         need(stage in {
-            "prepared", "aborting", "aborted_released", "aborted_blocked",
+            "prepared", "snapshot_prepared", "aborting", "aborted_released", "aborted_blocked",
             "abort_refused", "abort_uncertain", "releasing", "released",
             "release_refused", "release_uncertain", "capture_intent",
             "capture_uncertain", "snapshot_captured", "snapshot_failed",
@@ -2362,7 +2372,7 @@ def parse_state(value):
             need(pin["issued_unix"] == attempt["issued_unix"])
             need(pin["receipt"] == receipt)
 
-    has_prepared = "prepared" in history
+    has_prepared = "prepared" in history or "snapshot_prepared" in history
     has_pending = "pending" in history
     has_snapshot_pinned = "snapshot_pinned" in history
     if phase is None:
@@ -2585,7 +2595,7 @@ def emit_prepare_result(result):
     raise LocalFailure("state_corrupt")
 
 
-def do_prepare_step(session, conn, state):
+def do_prepare_step(session, conn, state, prepared_stage="prepared"):
     operation = operation_request_from_state(state)
     preparing = transition(state, "preparing")
     # Запись preparing идёт до RPC: обрыв после отправки не позволит повторить шаг.
@@ -2618,7 +2628,7 @@ def do_prepare_step(session, conn, state):
         attempt = data
         new_state = transition(
             preparing,
-            "prepared",
+            prepared_stage,
             phase="pbs_pending",
             attempt_id=attempt["attempt_id"],
             attempt=attempt,
@@ -2657,7 +2667,8 @@ def do_prepare_step(session, conn, state):
     )
 
 
-def fresh_prepare_locked(session, conn, inputs, pbs_binding=None):
+def fresh_prepare_locked(session, conn, inputs, pbs_binding=None,
+                         prepared_stage="prepared"):
     try:
         status = call_status(
             conn, inputs["installation_id"], inputs["restore_generation"]
@@ -2709,7 +2720,8 @@ def fresh_prepare_locked(session, conn, inputs, pbs_binding=None):
     )
     if not save_after_rpc(session, opened_state):
         return make_prepare_result("uncertain", 4, code="state_write_failed")
-    return do_prepare_step(session, conn, opened_state)
+    return do_prepare_step(session, conn, opened_state,
+                           prepared_stage=prepared_stage)
 
 
 def cmd_prepare(conn, args):
@@ -2861,7 +2873,7 @@ def snapshot_continue_verify(session, conn, state, settings):
 
 def capture_fresh_attempt(session, conn, state, settings):
     attempt = state["attempt"]
-    if attempt is None or state["stage"] != "prepared":
+    if attempt is None or state["stage"] not in {"prepared", "snapshot_prepared"}:
         raise LocalFailure("state_corrupt")
     if state.get("snapshot") is not None:
         raise LocalFailure("state_corrupt")
@@ -2922,7 +2934,8 @@ def capture_fresh_attempt(session, conn, state, settings):
     return snapshot_continue_verify(session, conn, captured_state, settings)
 
 
-def resume_snapshot_waiting(session, conn, state, settings):
+def resume_snapshot_waiting(session, conn, state, settings,
+                            prepared_stage="prepared", capture=True):
     if state.get("snapshot") is not None:
         raise LocalFailure("state_corrupt")
     if state.get("pbs") is None:
@@ -2934,9 +2947,11 @@ def resume_snapshot_waiting(session, conn, state, settings):
         verify_status_for_state(conn, state)
     except (HubRefused, HubUncertain, ResponseFailure) as err:
         return emit_hub_failure(err)
-    result = do_prepare_step(session, conn, state)
+    result = do_prepare_step(session, conn, state, prepared_stage=prepared_stage)
     if result["outcome"] == "prepared":
-        return capture_fresh_attempt(session, conn, result["state"], settings)
+        if capture:
+            return capture_fresh_attempt(session, conn, result["state"], settings)
+        return emit_prepare_result(result)
     return emit_prepare_result(result)
 
 
@@ -2969,7 +2984,7 @@ def cmd_snapshot(conn, args):
             "capture_intent", "capture_uncertain", "pinning", "pin_uncertain",
         }:
             return emit_uncertain("state_uncertain")
-        if stage == "prepared":
+        if stage in {"prepared", "snapshot_prepared"}:
             raise LocalFailure("state_prepared")
         if stage == "pending":
             raise LocalFailure("state_pending")
@@ -3024,6 +3039,92 @@ def managed_verify_checks(session, conn, state, settings):
     return pin
 
 
+def cmd_snapshot_prepare(conn, args):
+    inputs = parse_prepare_inputs(args)
+    settings = parse_pbs_settings(args)
+    with Session(args.session_dir) as session:
+        state = session.load_state()
+        if state is None:
+            if session.snapshot_exists():
+                raise LocalFailure("snapshot_present")
+            binding = pbs_binding_from_settings(settings)
+            result = fresh_prepare_locked(
+                session, conn, inputs, pbs_binding=binding,
+                prepared_stage="snapshot_prepared")
+            return emit_prepare_result(result)
+        check_state_inputs(state, inputs)
+        if state.get("pbs") is not None:
+            check_pbs_binding(state, settings)
+        stage = state["stage"]
+        if stage == "snapshot_pinned":
+            raise LocalFailure("state_pinned")
+        if stage == "prepare_waiting":
+            return resume_snapshot_waiting(
+                session, conn, state, settings,
+                prepared_stage="snapshot_prepared", capture=False)
+        if stage in {
+            "opening", "preparing", "open_uncertain", "prepare_uncertain",
+            "capture_intent", "capture_uncertain", "pinning", "pin_uncertain",
+            "dispatch_intent", "handoff_dispatched",
+        }:
+            return emit_uncertain("state_uncertain")
+        if stage in {"prepared", "snapshot_prepared"}:
+            raise LocalFailure("state_prepared")
+        if stage == "pending":
+            raise LocalFailure("state_pending")
+        if stage == "snapshot_failed":
+            raise LocalFailure("state_failed")
+        if stage in REFUSAL_STAGES:
+            raise LocalFailure("state_refused")
+        raise LocalFailure("state_terminal")
+
+
+def cmd_snapshot_capture(conn, args):
+    inputs = parse_prepare_inputs(args)
+    settings = parse_pbs_settings(args)
+    with Session(args.session_dir) as session:
+        state = session.load_state()
+        if state is None:
+            raise LocalFailure("state_missing")
+        check_state_inputs(state, inputs)
+        if state.get("pbs") is not None:
+            check_pbs_binding(state, settings)
+        stage = state["stage"]
+        if stage == "snapshot_pinned":
+            raise LocalFailure("state_pinned")
+        if stage == "prepared":
+            raise LocalFailure("state_prepared")
+        if stage == "snapshot_captured":
+            return snapshot_continue_verify(session, conn, state, settings)
+        if stage in {
+            "opening", "preparing", "prepare_waiting", "open_uncertain",
+            "prepare_uncertain", "capture_intent", "capture_uncertain",
+            "pinning", "pin_uncertain", "dispatch_intent", "handoff_dispatched",
+        }:
+            return emit_uncertain("state_uncertain")
+        if stage == "pending":
+            raise LocalFailure("state_pending")
+        if stage == "snapshot_failed":
+            raise LocalFailure("state_failed")
+        if stage in REFUSAL_STAGES:
+            raise LocalFailure("state_refused")
+        if stage != "snapshot_prepared":
+            raise LocalFailure("state_terminal")
+        try:
+            verify_status_for_state(conn, state)
+        except LocalFailure as err:
+            if err.code == "status_phase_intent":
+                return emit_uncertain("state_handoff_intent")
+            raise
+        except HubRefused as err:
+            if err.code in HANDOFF_AMBIGUOUS_REFUSALS:
+                return emit_uncertain(err.code)
+            return emit_refused(err.code)
+        except (HubUncertain, ResponseFailure) as err:
+            return emit_uncertain(err.code)
+        return capture_fresh_attempt(session, conn, state, settings)
+
+
 def cmd_verify(conn, args):
     inputs = parse_prepare_inputs(args)
     settings = parse_pbs_settings(args)
@@ -3065,7 +3166,12 @@ def cmd_handoff(conn, args):
     inputs = parse_prepare_inputs(args)
     settings = parse_pbs_settings(args)
     with Session(args.session_dir) as session:
-        state = session.load_state()
+        try:
+            state = session.load_state()
+        except LocalFailure as err:
+            if err.code == "state_phase_intent":
+                return emit_uncertain("state_handoff_intent")
+            raise
         if state is None:
             raise LocalFailure("state_missing")
         check_state_inputs(state, inputs)
@@ -3076,8 +3182,8 @@ def cmd_handoff(conn, args):
             "aborting", "abort_refused", "abort_uncertain", "aborted_released",
             "aborted_blocked", "releasing", "released", "release_refused",
             "release_uncertain", "opening", "open_refused", "opened",
-            "preparing", "prepare_waiting", "prepared", "pending",
-            "prepare_refused", "prepare_uncertain", "snapshot_failed",
+            "preparing", "prepare_waiting", "prepared", "snapshot_prepared",
+            "pending", "prepare_refused", "prepare_uncertain", "snapshot_failed",
             "pin_refused",
         }:
             raise LocalFailure("state_terminal")
@@ -3093,42 +3199,50 @@ def cmd_handoff(conn, args):
             return emit_uncertain(err.code)
         except SnapshotRefusal as err:
             return emit_refused(err.code)
+        except LocalFailure as err:
+            if err.code == "status_phase_intent":
+                return emit_uncertain("state_handoff_intent")
+            raise
         except HubRefused as err:
+            if err.code in HANDOFF_AMBIGUOUS_REFUSALS:
+                return emit_uncertain(err.code)
             return emit_refused(err.code)
         except (HubUncertain, ResponseFailure) as err:
             return emit_uncertain(err.code)
         try:
             intent_state = transition(state, "dispatch_intent")
             session.save_state(intent_state)
-        except LocalFailure:
+        except Exception:
             return emit_uncertain("state_write_failed")
 
         def dispatch_validator(payload, _outcome):
             return p_verified_payload(payload, pin)
 
         try:
-            rpc_call(
-                conn,
-                "dispatch_handoff",
-                operation_request_from_state(intent_state),
-                dispatch_validator,
-                expected_pin=pin,
-            )
-        except HubRefused as err:
-            return emit_uncertain(err.code)
-        except (HubUncertain, ResponseFailure) as err:
-            return emit_uncertain(err.code)
-        try:
-            final_state = transition(intent_state, "handoff_dispatched")
-            session.save_state(final_state)
-        except LocalFailure:
+            try:
+                rpc_call(
+                    conn,
+                    "dispatch_handoff",
+                    operation_request_from_state(intent_state),
+                    dispatch_validator,
+                    expected_pin=pin,
+                )
+            except HubRefused as err:
+                return emit_uncertain(err.code)
+            except (HubUncertain, ResponseFailure) as err:
+                return emit_uncertain(err.code)
+            try:
+                final_state = transition(intent_state, "handoff_dispatched")
+                session.save_state(final_state)
+            except LocalFailure:
+                return emit_uncertain("state_write_failed")
+            emit_lines("dispatched", [
+                ("attempt_id", state["attempt_id"]),
+                ("snapshot", state["snapshot"]["archive"]["volid"]),
+            ])
+            return 0
+        except Exception:
             return emit_uncertain("state_write_failed")
-        emit_lines("dispatched", [
-            ("attempt_id", state["attempt_id"]),
-            ("snapshot", state["snapshot"]["archive"]["volid"]),
-        ])
-        return 0
-
 
 def cmd_abort(conn, args):
     inputs = parse_prepare_inputs(args)
@@ -3140,7 +3254,7 @@ def cmd_abort(conn, args):
         stage = state["stage"]
         safe_stages = {
             "opened", "preparing", "prepare_waiting", "prepared",
-            "pending", "prepare_uncertain", "snapshot_captured",
+            "snapshot_prepared", "pending", "prepare_uncertain", "snapshot_captured",
             "snapshot_failed", "snapshot_pinned", "pin_refused", "pin_uncertain",
         }
         if stage in {"aborting", "abort_uncertain", "capture_intent",
@@ -3299,7 +3413,11 @@ def build_parser():
         command.add_argument("--version", required=True)
         command.add_argument("--build-identity", required=True)
         command.set_defaults(handler=handler)
-    for name, handler in (("snapshot", cmd_snapshot), ("verify", cmd_verify), ("handoff", cmd_handoff)):
+    for name, handler in (
+        ("snapshot", cmd_snapshot), ("snapshot-prepare", cmd_snapshot_prepare),
+        ("snapshot-capture", cmd_snapshot_capture), ("verify", cmd_verify),
+        ("handoff", cmd_handoff),
+    ):
         command = sub.add_parser(name, parents=[common])
         command.add_argument("--session-dir", required=True)
         command.add_argument("--carrier-id", required=True)

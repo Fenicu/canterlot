@@ -561,6 +561,15 @@ class Case:
     def verify_args(self, **overrides):
         return self.with_pbs("verify", **overrides)
 
+    def snapshot_prepare_args(self, **overrides):
+        return self.with_pbs("snapshot-prepare", **overrides)
+
+    def snapshot_capture_args(self, **overrides):
+        return self.with_pbs("snapshot-capture", **overrides)
+
+    def handoff_args(self, **overrides):
+        return self.with_pbs("handoff", **overrides)
+
     def script(self, *items):
         self.responses = list(items)
         with open(os.path.join(self.fake, "responses.json"), "w", encoding="utf-8") as file:
@@ -3362,6 +3371,143 @@ def test_pbs_vzdump_fallback_tokens(case):
     finally:
         local.cleanup()
 
+
+def test_snapshot_prepare_capture_and_handoff_ambiguity(case):
+    # Отдельная подготовка закрывает допуск и доводит очередь до тишины, но
+    # не снимает vzdump: снимок начинается только после отдельной проверки
+    # локального процесса и явной команды capture.
+    local = Case()
+    try:
+        issued = int(time.time()) - 2
+        local.script(
+            {"kind": "status", "payload": status_payload(0)},
+            {"kind": "open"},
+            {"kind": "prepare_prepared", "attempt_id": ATTEMPT, "issued_unix": issued},
+        )
+        prepared = local.run(local.snapshot_prepare_args())
+        equal("snapshot-prepare exit", prepared.returncode, 0)
+        lines = parse_lines(prepared.stdout)
+        equal("snapshot-prepare outcome", lines.get("outcome"), "prepared")
+        equal("snapshot-prepare attempt", lines.get("attempt_id"), ATTEMPT)
+        state = local.state()
+        equal("snapshot-prepare stage", state["stage"], "snapshot_prepared")
+        equal("snapshot-prepare phase", state["phase"], "pbs_pending")
+        ok("snapshot-prepare leaves no snapshot file", not os.path.exists(local.snapshot_path))
+        commands = [json.loads(call["stdin"])["command"] for call in local.calls()
+                    if call["argv"][0] != "-n"]
+        equal("snapshot-prepare commands", commands,
+              ["status", "open", "prepare_pbs_snapshot"])
+        ok("snapshot-prepare no vzdump",
+           all("vzdump" not in call["argv"][-1] for call in local.calls()))
+
+        before_calls = len(local.calls())
+        ordinary = local.run(local.snapshot_args())
+        equal("prepared snapshot refused without guard", ordinary.returncode, 2)
+        ok("prepared snapshot reports state_prepared",
+           "state_prepared" in ordinary.stderr, ordinary.stderr)
+        equal("prepared snapshot no new rpc", len(local.calls()), before_calls)
+        ok("prepared snapshot still no file", not os.path.exists(local.snapshot_path))
+
+        local.script(
+            {"kind": "status_state", "phase": "pbs_pending", "attempt_id": ATTEMPT},
+            SLOT_FREE,
+            vzdump_ok(),
+            {"kind": "pbs_content", "verification": "ok"},
+            {"kind": "status_state", "phase": "pbs_pending", "attempt_id": ATTEMPT},
+            {"kind": "pin"},
+        )
+        captured = local.run(local.snapshot_capture_args())
+        equal("snapshot-capture exit", captured.returncode, 0)
+        captured_lines = parse_lines(captured.stdout)
+        equal("snapshot-capture outcome", captured_lines.get("outcome"), "verified")
+        equal("snapshot-capture snapshot", captured_lines.get("snapshot"), VOLID)
+        equal("snapshot-capture final stage", local.state()["stage"], "snapshot_pinned")
+        ok("snapshot-capture wrote snapshot", os.path.exists(local.snapshot_path))
+        all_calls = local.calls()
+        equal("snapshot-capture one vzdump",
+              sum(1 for call in all_calls
+                  if call["argv"][0] == "-n" and " vzdump " in " " + call["argv"][-1] + " "),
+              1)
+        equal("snapshot-capture one pin rpc",
+              sum(1 for call in all_calls if call["argv"][0] != "-n"
+                  and json.loads(call["stdin"])["command"] == "record_pbs_receipt"),
+              1)
+    finally:
+        local.cleanup()
+
+    # Точный статус handoff_intent на хабе и возможный параллельный захват
+    # считаются неопределённостью (rc4), а не отказом до намерения (rc2/rc1).
+    for name, responses, expected_code in [
+        ("status intent",
+         [
+             {"kind": "pbs_content", "verification": "ok"},
+             {"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT},
+         ],
+         "state_handoff_intent"),
+        ("verify intent refusal",
+         [
+             {"kind": "pbs_content", "verification": "ok"},
+             {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
+             {"kind": "error", "error_kind": "refused",
+              "code": "coordinator_handoff_intent_recorded"},
+         ],
+         "coordinator_handoff_intent_recorded"),
+    ]:
+        local = Case()
+        try:
+            run_snapshot_success(local)
+            local.script(*responses)
+            before_calls = len(local.calls())
+            result = local.run(local.handoff_args())
+            equal(name + " handoff exit", result.returncode, 4)
+            lines = parse_lines(result.stdout)
+            equal(name + " handoff outcome", lines.get("outcome"), "uncertain")
+            equal(name + " handoff code", lines.get("code"), expected_code)
+            new_calls = local.calls()[before_calls:]
+            ok(name + " handoff no dispatch rpc",
+               all(call["argv"][0] == "-n" or json.loads(call["stdin"])["command"] != "dispatch_handoff"
+                   for call in new_calls))
+            equal(name + " handoff state remains pinned", local.state()["stage"], "snapshot_pinned")
+        finally:
+            local.cleanup()
+
+    # Неожиданная ошибка helper/IO после сохранённого намерения не должна
+    # превращаться в rc2/rc1: только outcome=uncertain и rc4 без запуска update.
+    module = load_helper_module()
+    old_env = dict(os.environ)
+    original_rpc = module.rpc_call
+    local = Case()
+    try:
+        run_snapshot_success(local)
+        local.script(
+            {"kind": "pbs_content", "verification": "ok"},
+            {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
+            {"kind": "verify"},
+        )
+        os.environ.update(local.env)
+
+        def fail_after_intent(conn, command, operation, validator, **kwargs):
+            if command == "dispatch_handoff":
+                raise RuntimeError("synthetic post-intent failure")
+            return original_rpc(conn, command, operation, validator, **kwargs)
+
+        module.rpc_call = fail_after_intent
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(local.handoff_args())
+        equal("post-intent exception exit", code, 4)
+        lines = parse_lines(out.getvalue())
+        equal("post-intent exception outcome", lines.get("outcome"), "uncertain")
+        equal("post-intent exception code", lines.get("code"), "state_write_failed")
+        ok("post-intent exception no traceback", "Traceback" not in err.getvalue(), err.getvalue())
+        equal("post-intent exception intent saved", local.state()["stage"], "dispatch_intent")
+    finally:
+        module.rpc_call = original_rpc
+        local.cleanup()
+        os.environ.clear()
+        os.environ.update(old_env)
+
 def main():
     if not os.path.exists(HELPER):
         ok("helper exists", False, "missing " + HELPER)
@@ -3405,6 +3551,8 @@ def main():
         ("pbs fallback tokens", test_pbs_vzdump_fallback_tokens),
         ("pbs binding identity", test_pbs_binding_immutable_identity),
         ("snapshot probe time", test_snapshot_probe_time_binding),
+        ("snapshot prepare capture handoff ambiguity",
+         test_snapshot_prepare_capture_and_handoff_ambiguity),
     ]
     if len(sys.argv) > 1:
         tests = [item for item in tests if sys.argv[1] in item[0]]
