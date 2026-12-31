@@ -988,6 +988,7 @@ async fn quiet_reconcile_status_and_post_handoff_release_proof_work_after_bindin
     assert_eq!(checked.code, "ok", "{checked:?}");
     assert_eq!(checked.state, JobQuietFenceState::Closed as i32);
     assert_eq!(checked.drain, JobQuietDrainState::Drained as i32);
+    assert_eq!(checked.worker_version, env!("CARGO_PKG_VERSION"));
 
     let mut release = request(&hello, JobQuietAction::Release, 1);
     release.release_proof = format!("post_handoff_reconcile:{}", scope_hex(0x11));

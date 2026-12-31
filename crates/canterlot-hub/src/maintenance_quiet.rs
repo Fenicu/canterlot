@@ -180,7 +180,9 @@ impl QuietSessionState {
             let _ = pending.waiter.send(Ok(reply.clone()));
             return true;
         }
-        let ready = quiet_reply_is_ready(reply);
+        let ready = quiet_reply_is_ready(reply)
+            || (request.action == JobQuietAction::Reconcile as i32
+                && reconcile_reply_is_ready(reply));
         let delivered = pending.waiter.send(Ok(reply.clone())).is_ok();
         if ready && delivered {
             self.proof = Some(reply.clone());
@@ -202,11 +204,8 @@ impl QuietSessionState {
     }
 }
 
-fn quiet_reply_is_ready(reply: &JobQuietReply) -> bool {
-    reply.code == CODE_OK
-        && reply.state == JobQuietFenceState::Closed as i32
-        && reply.drain == JobQuietDrainState::Drained as i32
-        && reply.pending_jobs == 0
+fn quiet_counts_empty(reply: &JobQuietReply) -> bool {
+    reply.pending_jobs == 0
         && reply.unknown_jobs == 0
         && reply.pending_leases == 0
         && reply.pending_fallbacks == 0
@@ -221,6 +220,22 @@ fn quiet_reply_is_ready(reply: &JobQuietReply) -> bool {
         && reply.pending_uploads == 0
         && reply.tracked_jobs == 0
         && reply.uploading_jobs == 0
+}
+
+fn quiet_reply_is_ready(reply: &JobQuietReply) -> bool {
+    reply.code == CODE_OK
+        && reply.state == JobQuietFenceState::Closed as i32
+        && reply.drain == JobQuietDrainState::Drained as i32
+        && quiet_counts_empty(reply)
+}
+
+fn reconcile_reply_is_ready(reply: &JobQuietReply) -> bool {
+    reply.code == CODE_OK
+        && quiet_counts_empty(reply)
+        && ((reply.state == JobQuietFenceState::Closed as i32
+            && reply.drain == JobQuietDrainState::Drained as i32)
+            || (reply.state == JobQuietFenceState::Open as i32
+                && reply.drain == JobQuietDrainState::Open as i32))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -280,6 +295,9 @@ pub enum QuietBlocker {
     EvidenceChanged {
         machine_id: Uuid,
     },
+    WorkerVersionMismatch {
+        machine_id: Uuid,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -329,6 +347,7 @@ struct QuietBoundary {
     scope_digest: Vec<u8>,
     members: Vec<(Uuid, i64)>,
     expectations: Vec<QuietExpectation>,
+    expected_worker_version: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,10 +355,19 @@ enum BoundaryPurpose {
     HeldQuiet,
     Release,
     HandoffCommitted,
+    ReconcileHeld,
+    ReconcileRelease,
 }
 
 impl BoundaryPurpose {
     fn requires_closed_proof(self) -> bool {
+        matches!(
+            self,
+            Self::HeldQuiet | Self::HandoffCommitted | Self::ReconcileHeld
+        )
+    }
+
+    fn requires_current_fence_generations(self) -> bool {
         matches!(self, Self::HeldQuiet | Self::HandoffCommitted)
     }
 }
@@ -411,6 +439,27 @@ fn boundary_view_blockers(
         }
         BoundaryPurpose::HandoffCommitted => {
             if view.state != MaintenanceState::Held {
+                blockers.push(QuietBlocker::FenceNotHeld);
+            }
+            if view.handoff != HandoffState::Unknown {
+                blockers.push(QuietBlocker::HandoffNotUnknown);
+            }
+            if view.unresolved_attempts > 0 {
+                blockers.push(QuietBlocker::UnresolvedAttempts {
+                    count: view.unresolved_attempts,
+                });
+            }
+            if view.pending_undelivered_starts > 0 {
+                blockers.push(QuietBlocker::PendingStarts {
+                    count: view.pending_undelivered_starts,
+                });
+            }
+        }
+        BoundaryPurpose::ReconcileHeld | BoundaryPurpose::ReconcileRelease => {
+            if !matches!(
+                view.state,
+                MaintenanceState::Held | MaintenanceState::Reconciled
+            ) {
                 blockers.push(QuietBlocker::FenceNotHeld);
             }
             if view.handoff != HandoffState::Unknown {
@@ -564,9 +613,20 @@ async fn validate_expectations_in_tx(
             });
             continue;
         }
+        if boundary
+            .expected_worker_version
+            .as_ref()
+            .is_some_and(|expected| reply.worker_version.as_str() != expected.as_str())
+        {
+            blockers.push(QuietBlocker::WorkerVersionMismatch {
+                machine_id: expectation.machine_id,
+            });
+            continue;
+        }
         if purpose.requires_closed_proof() {
-            if reply.fence_process_generation != reply.process_generation
-                || reply.fence_lease_generation != reply.lease_generation
+            if purpose.requires_current_fence_generations()
+                && (reply.fence_process_generation != reply.process_generation
+                    || reply.fence_lease_generation != reply.lease_generation)
             {
                 blockers.push(QuietBlocker::GenerationMismatch {
                     machine_id: expectation.machine_id,
@@ -580,26 +640,36 @@ async fn validate_expectations_in_tx(
                 });
                 continue;
             }
-            if reply.state != JobQuietFenceState::Closed as i32 {
-                blockers.push(QuietBlocker::WorkerNotQuiet {
-                    machine_id: expectation.machine_id,
-                    reason: "not_closed",
-                });
-                continue;
-            }
-            if reply.drain != JobQuietDrainState::Drained as i32 {
-                blockers.push(QuietBlocker::WorkerNotQuiet {
-                    machine_id: expectation.machine_id,
-                    reason: "not_drained",
-                });
-                continue;
-            }
-            if !quiet_reply_is_ready(reply) {
-                blockers.push(QuietBlocker::WorkerNotQuiet {
-                    machine_id: expectation.machine_id,
-                    reason: "pending_evidence",
-                });
-                continue;
+            if purpose == BoundaryPurpose::ReconcileHeld {
+                if !reconcile_reply_is_ready(reply) {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "pending_evidence",
+                    });
+                    continue;
+                }
+            } else {
+                if reply.state != JobQuietFenceState::Closed as i32 {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "not_closed",
+                    });
+                    continue;
+                }
+                if reply.drain != JobQuietDrainState::Drained as i32 {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "not_drained",
+                    });
+                    continue;
+                }
+                if !quiet_reply_is_ready(reply) {
+                    blockers.push(QuietBlocker::WorkerNotQuiet {
+                        machine_id: expectation.machine_id,
+                        reason: "pending_evidence",
+                    });
+                    continue;
+                }
             }
             if let Some(blocker) = journal_boundary(
                 conn,
@@ -733,11 +803,19 @@ impl Drop for ProbeGuard {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeProof {
+    PreHandoffAbort,
+    Reconcile,
+}
+
 async fn probe(
     pool: &PgPool,
     registry: &Registry,
     owner: &MaintenanceOwner,
     action: JobQuietAction,
+    proof_kind: ProbeProof,
+    expected_worker_version: Option<&str>,
 ) -> Result<QuietReadiness, MaintenanceError> {
     let Some(view) = load_view(pool).await? else {
         return Ok(QuietReadiness {
@@ -746,10 +824,11 @@ async fn probe(
             token: None,
         });
     };
-    let purpose = if action == JobQuietAction::Release {
-        BoundaryPurpose::Release
-    } else {
-        BoundaryPurpose::HeldQuiet
+    let purpose = match (action, proof_kind) {
+        (JobQuietAction::Reconcile, _) => BoundaryPurpose::ReconcileHeld,
+        (JobQuietAction::Release, ProbeProof::Reconcile) => BoundaryPurpose::ReconcileRelease,
+        (JobQuietAction::Release, ProbeProof::PreHandoffAbort) => BoundaryPurpose::Release,
+        _ => BoundaryPurpose::HeldQuiet,
     };
     let members: Vec<(Uuid, i64)> = {
         let mut sorted = view.members.clone();
@@ -765,6 +844,7 @@ async fn probe(
         scope_digest: view.scope_digest.clone(),
         members: members.clone(),
         expectations: Vec::new(),
+        expected_worker_version: expected_worker_version.map(str::to_owned),
     };
     let mut blockers = boundary_view_blockers(&view, &initial_boundary, purpose);
     let begin_with_work_only = action == JobQuietAction::Begin
@@ -823,7 +903,10 @@ async fn probe(
             process_generation: peer.process_generation.clone(),
             lease_generation: peer.lease_generation.clone(),
             release_proof: if action == JobQuietAction::Release {
-                job_quiet::release_proof(&view.scope_digest)
+                match proof_kind {
+                    ProbeProof::PreHandoffAbort => job_quiet::release_proof(&view.scope_digest),
+                    ProbeProof::Reconcile => job_quiet::reconcile_release_proof(&view.scope_digest),
+                }
             } else {
                 String::new()
             },
@@ -923,6 +1006,13 @@ async fn probe(
             });
             continue;
         }
+        if expected_worker_version.is_some_and(|expected| reply.worker_version.as_str() != expected)
+        {
+            blockers.push(QuietBlocker::WorkerVersionMismatch {
+                machine_id: member.machine_id,
+            });
+            continue;
+        }
         evidence.push(QuietExpectation {
             machine_id: member.machine_id,
             connection_id: peer.connection_id,
@@ -945,6 +1035,7 @@ async fn probe(
         scope_digest: view.scope_digest.clone(),
         members,
         expectations: evidence,
+        expected_worker_version: expected_worker_version.map(str::to_owned),
     };
     blockers = validate_boundary(pool, registry, &boundary, purpose).await?;
     if !blockers.is_empty() {
@@ -954,7 +1045,7 @@ async fn probe(
             token: None,
         });
     }
-    if action == JobQuietAction::Release {
+    if matches!(action, JobQuietAction::Release | JobQuietAction::Reconcile) {
         guard.disarm();
         return Ok(QuietReadiness {
             ready: true,
@@ -990,7 +1081,15 @@ pub async fn begin_worker_quiet(
     registry: &Registry,
     owner: &MaintenanceOwner,
 ) -> Result<QuietReadiness, MaintenanceError> {
-    probe(pool, registry, owner, JobQuietAction::Begin).await
+    probe(
+        pool,
+        registry,
+        owner,
+        JobQuietAction::Begin,
+        ProbeProof::PreHandoffAbort,
+        None,
+    )
+    .await
 }
 
 /// Свежий запрос состояния без изменения запрета; готовность считается только по
@@ -1000,7 +1099,15 @@ pub async fn check_worker_quiet(
     registry: &Registry,
     owner: &MaintenanceOwner,
 ) -> Result<QuietReadiness, MaintenanceError> {
-    probe(pool, registry, owner, JobQuietAction::Status).await
+    probe(
+        pool,
+        registry,
+        owner,
+        JobQuietAction::Status,
+        ProbeProof::PreHandoffAbort,
+        None,
+    )
+    .await
 }
 
 /// Освободить допуск воркера только по доказанной отмене этого раунда до передачи.
@@ -1009,7 +1116,58 @@ pub async fn release_worker_after_abort(
     registry: &Registry,
     owner: &MaintenanceOwner,
 ) -> Result<QuietRelease, MaintenanceError> {
-    let readiness = probe(pool, registry, owner, JobQuietAction::Release).await?;
+    let readiness = probe(
+        pool,
+        registry,
+        owner,
+        JobQuietAction::Release,
+        ProbeProof::PreHandoffAbort,
+        None,
+    )
+    .await?;
+    Ok(QuietRelease {
+        released: readiness.ready,
+        blockers: readiness.blockers,
+    })
+}
+
+/// Свежая проверка живых участников после намерения передачи: точный связанный
+/// запрет, отсутствие незавершённой работы и совпадающая версия воркера. Переживает
+/// законный рестарт процесса и аренды, не принимая старые доказательства сессии.
+pub async fn verify_reconciled_worker_quiet(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+    expected_worker_version: &str,
+) -> Result<QuietReadiness, MaintenanceError> {
+    probe(
+        pool,
+        registry,
+        owner,
+        JobQuietAction::Reconcile,
+        ProbeProof::Reconcile,
+        Some(expected_worker_version),
+    )
+    .await
+}
+
+/// Освободить точные запреты участников после подтверждённой сверки, отдельным
+/// доказательством `post_handoff_reconcile`; состояния `aborted` не требуется.
+pub async fn release_worker_after_reconcile(
+    pool: &PgPool,
+    registry: &Registry,
+    owner: &MaintenanceOwner,
+    expected_worker_version: &str,
+) -> Result<QuietRelease, MaintenanceError> {
+    let readiness = probe(
+        pool,
+        registry,
+        owner,
+        JobQuietAction::Release,
+        ProbeProof::Reconcile,
+        Some(expected_worker_version),
+    )
+    .await?;
     Ok(QuietRelease {
         released: readiness.ready,
         blockers: readiness.blockers,
@@ -1065,6 +1223,7 @@ fn boundary_from_proof(token: &VerifiedQuiet) -> QuietBoundary {
                 reply: member.reply.clone(),
             })
             .collect(),
+        expected_worker_version: None,
     }
 }
 

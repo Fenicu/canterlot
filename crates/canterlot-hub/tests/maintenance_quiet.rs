@@ -69,6 +69,7 @@ enum Mode {
     PendingFactWrite,
     MalformedChallenge,
     Silent,
+    SilentRelease,
     Hold,
 }
 
@@ -86,6 +87,8 @@ struct ReplyState {
     held: Mutex<Option<JobQuietRequest>>,
     release_held: Notify,
     last_ack: Mutex<Option<u64>>,
+    fence_open: AtomicUsize,
+    worker_version: Mutex<String>,
 }
 
 struct QuietPeer {
@@ -192,6 +195,8 @@ impl QuietPeer {
             held: Mutex::new(None),
             release_held: Notify::new(),
             last_ack: Mutex::new(None),
+            fence_open: AtomicUsize::new(0),
+            worker_version: Mutex::new(env!("CARGO_PKG_VERSION").to_owned()),
         });
         let reply_tx = tx.clone();
         let task_state = state.clone();
@@ -205,7 +210,11 @@ impl QuietPeer {
                         task_state.requests.lock().unwrap().push(request.clone());
                         task_state.seen.fetch_add(1, Ordering::SeqCst);
                         let mode = *task_state.mode.lock().unwrap();
-                        if mode == Mode::Silent {
+                        if mode == Mode::Silent
+                            || (mode == Mode::SilentRelease
+                                && JobQuietAction::try_from(request.action).ok()
+                                    == Some(JobQuietAction::Release))
+                        {
                             continue;
                         }
                         let (request, reply_mode) = if mode == Mode::Hold {
@@ -258,6 +267,10 @@ impl QuietPeer {
 
     fn set_sequence(&self, seq: u64) {
         *self.state.last_seq.lock().unwrap() = seq;
+    }
+
+    fn set_worker_version(&self, version: &str) {
+        *self.state.worker_version.lock().unwrap() = version.to_owned();
     }
 
     fn requests(&self) -> Vec<JobQuietRequest> {
@@ -359,19 +372,27 @@ fn make_reply(request: &JobQuietRequest, state: &ReplyState, mode: Mode) -> JobQ
         cj_acknowledged_seq: seq,
         scope_digest: request.scope_digest.clone(),
         code: "ok".into(),
+        worker_version: state.worker_version.lock().unwrap().clone(),
         ..Default::default()
     };
     if mode == Mode::PendingFactWrite {
         reply.pending_fact_writes = 1;
     }
-    if JobQuietAction::try_from(request.action).ok() == Some(JobQuietAction::Release) {
-        reply.state = if request.release_proof.is_empty() {
-            JobQuietFenceState::Closed as i32
-        } else {
-            JobQuietFenceState::Open as i32
-        };
+    let action = JobQuietAction::try_from(request.action).ok();
+    if action == Some(JobQuietAction::Reconcile) {
+        if state.fence_open.load(Ordering::SeqCst) != 0 {
+            reply.state = JobQuietFenceState::Open as i32;
+            reply.drain = JobQuietDrainState::Open as i32;
+        }
+    }
+    if action == Some(JobQuietAction::Release) {
         if request.release_proof.is_empty() {
+            reply.state = JobQuietFenceState::Closed as i32;
             reply.code = "proof_required".into();
+        } else {
+            state.fence_open.store(1, Ordering::SeqCst);
+            reply.state = JobQuietFenceState::Open as i32;
+            reply.drain = JobQuietDrainState::Open as i32;
         }
     }
     reply
@@ -3272,7 +3293,7 @@ const EXTERNAL_BUILD_SAME_PREFIX: &str = "0123456789ab22222222222222222222222222
 
 fn external_target(build_identity: &str) -> DeploymentTarget {
     DeploymentTarget {
-        version: "1.2.3".into(),
+        version: env!("CARGO_PKG_VERSION").into(),
         build_identity: build_identity.into(),
     }
 }

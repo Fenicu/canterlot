@@ -211,6 +211,7 @@ async fn failed_report_commit_changes_nothing_and_can_be_retried() {
 
 use canterlot_hub::maintenance::{
     self, AttemptKind, HandoffState, MaintenanceError, MaintenanceOwner, MaintenanceState,
+    TerminalOutcome,
 };
 use canterlot_hub::outbox::{self, CommandRow};
 
@@ -3580,4 +3581,160 @@ async fn retired_command_unknown_check_requires_exact_marker_and_evidence() {
     let lost = fx.job(job).await;
     assert_eq!(lost.state, "lost", "{lost:?}");
     assert_eq!(lost.end_reason.as_deref(), Some("unknown_to_worker"));
+}
+
+#[tokio::test]
+async fn reconciled_release_resumes_queue_once_cancels_and_keeps_other_hold() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    let view = maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+    maintenance::mark_handoff_unknown(&fx.pool, &request)
+        .await
+        .unwrap();
+    let released_job = job_id(&submit_remote(&fx, "echo once", "none").await);
+    assert_eq!(fx.state(released_job).await, "queued");
+    let canceled_job = job_id(&submit_remote(&fx, "echo cancel", "none").await);
+    assert_eq!(
+        fx.call("job.cancel", json!({"job_id": canceled_job}))
+            .await
+            .unwrap()["state"],
+        "canceled"
+    );
+    assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 0);
+    let waiting = fx
+        .call(
+            "job.run",
+            json!({
+                "machine": "auto",
+                "shell": "echo wait",
+                "source": {"repo": "/srv/src/app", "rev": REV},
+                "placement": ["runner"],
+                "wait_seconds": 0
+            }),
+        )
+        .await
+        .unwrap();
+    let waiting_id = job_id(&waiting);
+    assert_eq!(fx.state(waiting_id).await, "waiting_runner");
+
+    let terminal = maintenance::reconcile_terminal(
+        &fx.pool,
+        &request,
+        &view.members,
+        &view.scope_digest,
+        TerminalOutcome::Updated,
+    )
+    .await
+    .unwrap();
+    assert_eq!(terminal.state, MaintenanceState::Reconciled);
+    assert_eq!(terminal.terminal_outcome, Some(TerminalOutcome::Updated));
+    assert!(terminal.reconciled_at.is_some());
+    sqlx::query(
+        "update maintenance_fences
+            set created_at=now()-interval '2 hours',
+                reconciled_at=now()-interval '1 hour'
+          where installation_id=$1 and round=$2",
+    )
+    .bind(request.installation_id)
+    .bind(request.round)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update jobs
+            set created_at=now()-interval '2 hours',
+                placement_waiting_since=now()-interval '2 hours'
+          where id=$1",
+    )
+    .bind(waiting_id)
+    .execute(&fx.pool)
+    .await
+    .unwrap();
+    let canceled = sweep::waiting_timeout_sweep(&fx.pool, Duration::from_secs(60), Utc::now())
+        .await
+        .unwrap();
+    assert_eq!(canceled, 1, "reconciled pause ends at reconciled_at");
+    assert_eq!(fx.state(waiting_id).await, "canceled");
+
+    sweep::dispatch_machine(&fx.pool, fx.b).await.unwrap();
+    assert_eq!(fx.state(released_job).await, "dispatched");
+    assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 1);
+    assert_eq!(fx.state(canceled_job).await, "canceled");
+    sweep::dispatch_machine(&fx.pool, fx.b).await.unwrap();
+    assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 1);
+
+    let next = owner(&fx, 2, Uuid::now_v7(), Uuid::now_v7()).await;
+    let second = maintenance::begin(&fx.pool, &next, "upgrade 2")
+        .await
+        .unwrap();
+    assert_eq!(second.state, MaintenanceState::Held);
+    let third = job_id(&submit_remote(&fx, "echo third", "none").await);
+    assert_eq!(fx.state(third).await, "queued");
+    let old_retry = maintenance::reconcile_terminal(
+        &fx.pool,
+        &request,
+        &view.members,
+        &view.scope_digest,
+        TerminalOutcome::Updated,
+    )
+    .await
+    .unwrap();
+    assert_eq!(old_retry.state, MaintenanceState::Reconciled);
+    let latest = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(
+        (latest.owner.round, latest.state),
+        (2, MaintenanceState::Held)
+    );
+    sweep::dispatch_machine(&fx.pool, fx.b).await.unwrap();
+    assert_eq!(fx.state(third).await, "queued");
+    assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 1);
+}
+
+#[tokio::test]
+async fn reconcile_terminal_blocks_while_captured_work_is_unknown() {
+    let pool = canterlot_hub::testkit::db().await;
+    let fx = Fx::new(pool).await;
+    bind_runner(&fx).await;
+    fx.switch(true).await;
+    let job = job_id(&submit_remote(&fx, "echo work", "none").await);
+    assert_eq!(fx.state(job).await, "dispatched");
+    let request = owner(&fx, 1, Uuid::now_v7(), Uuid::now_v7()).await;
+    let view = maintenance::begin(&fx.pool, &request, "upgrade")
+        .await
+        .unwrap();
+    assert_eq!(view.unresolved_attempts, 1, "{view:?}");
+    maintenance::mark_handoff_unknown(&fx.pool, &request)
+        .await
+        .unwrap();
+    let refused = maintenance::reconcile_terminal(
+        &fx.pool,
+        &request,
+        &view.members,
+        &view.scope_digest,
+        TerminalOutcome::Updated,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused, MaintenanceError::UnresolvedWork);
+    let held = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
+    assert_eq!(held.state, MaintenanceState::Held);
+    assert_eq!(held.handoff, HandoffState::Unknown);
+    fx.finished(fx.b, job, JobOutcome::Succeeded, Some(0)).await;
+    let terminal = maintenance::reconcile_terminal(
+        &fx.pool,
+        &request,
+        &view.members,
+        &view.scope_digest,
+        TerminalOutcome::Updated,
+    )
+    .await
+    .unwrap();
+    assert_eq!(terminal.state, MaintenanceState::Reconciled);
+    assert_eq!(terminal.unresolved_attempts, 0);
+    assert_eq!(fx.commands(fx.b, "start_inplace_job").await, 1);
 }

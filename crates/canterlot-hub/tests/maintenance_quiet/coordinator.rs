@@ -2,7 +2,7 @@ use super::*;
 
 use canterlot_hub::maintenance_coordinator::{
     CoordinatorBlocker, CoordinatorError, MaintenanceCoordinator, OperationRequest,
-    PreparePbsOutcome,
+    PreparePbsOutcome, ReconcileOutcome,
 };
 use canterlot_hub::maintenance_startup::StartupReconcileError;
 
@@ -1065,5 +1065,638 @@ async fn coordinator_continuity_rechecks_live_peer_after_pause_without_consuming
         maintenance::inspect(&pool).await.unwrap().unwrap().handoff,
         maintenance::HandoffState::None
     );
+    finish_hub(hub).await;
+}
+
+use canterlot_hub::maintenance::{TerminalOutcome, reconcile_terminal};
+use canterlot_hub::maintenance_external::{
+    PinnedSnapshot, ReconciliationEvidence, RollbackEvidence,
+};
+use canterlot_hub::maintenance_quiet::release_worker_after_reconcile;
+
+async fn dispatch_direct(
+    coordinator: &MaintenanceCoordinator,
+    request: &OperationRequest,
+    owner: &MaintenanceOwner,
+    target: &DeploymentTarget,
+) -> PinnedSnapshot {
+    coordinator.open(request).await.unwrap();
+    let attempt = match coordinator.prepare_pbs_snapshot(request).await.unwrap() {
+        PreparePbsOutcome::Prepared(attempt) => *attempt,
+        other => panic!("expected prepared attempt: {other:?}"),
+    };
+    let receipt = external_receipt(&attempt, target);
+    let pinned = coordinator
+        .record_pbs_receipt(request, &attempt, &receipt)
+        .await
+        .unwrap();
+    let decision = coordinator
+        .dispatch_handoff(request, &pinned)
+        .await
+        .unwrap();
+    assert_eq!(decision.owner(), owner);
+    pinned
+}
+
+#[tokio::test]
+async fn coordinator_reconcile_updated_after_restart_releases_once_and_keeps_new_round() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let target = external_target(EXTERNAL_BUILD_A);
+    let request = operation_request(&hub, &owner, &target);
+    coordinator.open(&request).await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let attempt = match coordinator.prepare_pbs_snapshot(&request).await.unwrap() {
+        PreparePbsOutcome::Prepared(attempt) => *attempt,
+        other => panic!("expected prepared attempt: {other:?}"),
+    };
+    let receipt = external_receipt(&attempt, &target);
+    let pinned = coordinator
+        .record_pbs_receipt(&request, &attempt, &receipt)
+        .await
+        .unwrap();
+    coordinatordecision(&coordinator, &request, &pinned, &owner).await;
+    peer.close(&hub, machine.machine_id).await;
+
+    let intent_bytes = std::fs::read(external_record_path(&dir)).unwrap();
+    let missing = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(!missing.released);
+    assert!(
+        missing
+            .blockers
+            .contains(&CoordinatorBlocker::MissingSession),
+        "{missing:?}"
+    );
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        intent_bytes
+    );
+    assert_eq!(
+        maintenance::inspect(&pool).await.unwrap().unwrap().handoff,
+        maintenance::HandoffState::Unknown
+    );
+
+    // Законный рестарт воркера: новое соединение, процесс и аренда, старые поколения
+    // запрета на диске. Свежая сверка не требует прежней сессии или токена.
+    let process2 = Uuid::now_v7();
+    let lease2 = Uuid::now_v7();
+    let restarted = QuietPeer::connect(
+        &hub,
+        &machine,
+        PeerSpec {
+            journal,
+            last_seq: 4,
+            process_generation: process2,
+            lease_generation: lease2,
+            fence_process_generation: process,
+            fence_lease_generation: lease,
+            offer_quiet: true,
+        },
+    )
+    .await;
+    restarted.set_worker_version("0.0.1");
+    let wrong_version = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(!wrong_version.released);
+    assert!(
+        wrong_version
+            .blockers
+            .contains(&CoordinatorBlocker::WorkerVersionMismatch),
+        "{wrong_version:?}"
+    );
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        intent_bytes
+    );
+    restarted.set_worker_version(env!("CARGO_PKG_VERSION"));
+
+    let reconciled = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert_eq!(
+        reconciled,
+        ReconcileOutcome {
+            outcome: TerminalOutcome::Updated,
+            released: true,
+            blockers: Vec::new(),
+        }
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Reconciled);
+    assert_eq!(fence.terminal_outcome, Some(TerminalOutcome::Updated));
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    assert!(fence.reconciled_at.is_some());
+    let record = ExternalStore::open(dir.path())
+        .await
+        .unwrap()
+        .inspect()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(record.phase.is_none());
+    assert!(record.binding.is_none());
+    assert!(record.last_aborted.is_none());
+    let last = record.last_reconciled.expect("durable outcome");
+    assert_eq!(last.outcome, TerminalOutcome::Updated);
+    assert_eq!(last.binding, pinned.binding);
+    assert_eq!(last.attempt_id, pinned.attempt_id);
+    assert_eq!(last.issued_unix, pinned.issued_unix);
+    assert_eq!(last.receipt, pinned.receipt);
+    let terminal_bytes = std::fs::read(external_record_path(&dir)).unwrap();
+
+    let replay = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(replay.released);
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        terminal_bytes
+    );
+    let after_replay = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(after_replay.reconciled_at, fence.reconciled_at);
+    assert_eq!(
+        after_replay.state,
+        maintenance::MaintenanceState::Reconciled
+    );
+
+    // Новый раунд не наследует старый исход и не снимается повтором старой сверки.
+    let owner2 = owner_for(&hub, machine.machine_id, 2).await;
+    let request2 = operation_request(&hub, &owner2, &target);
+    coordinator.open(&request2).await.unwrap();
+    let latest_before = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(latest_before.owner.round, 2);
+    assert_eq!(latest_before.state, maintenance::MaintenanceState::Held);
+    assert_eq!(latest_before.handoff, maintenance::HandoffState::None);
+    let old_retry = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(old_retry.released);
+    assert_eq!(
+        maintenance::inspect(&pool).await.unwrap().unwrap(),
+        latest_before
+    );
+    let record_after = ExternalStore::open(dir.path())
+        .await
+        .unwrap()
+        .inspect()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        record_after.binding.as_ref().map(|binding| binding.round),
+        Some(2)
+    );
+    assert_eq!(
+        record_after
+            .last_reconciled
+            .as_ref()
+            .map(|item| item.binding.round),
+        Some(1)
+    );
+    restarted.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+async fn coordinatordecision(
+    coordinator: &MaintenanceCoordinator,
+    request: &OperationRequest,
+    pinned: &PinnedSnapshot,
+    owner: &MaintenanceOwner,
+) {
+    let decision = coordinator.dispatch_handoff(request, pinned).await.unwrap();
+    assert_eq!(decision.owner(), owner);
+}
+
+#[tokio::test]
+async fn coordinator_reconcile_partial_release_retries_and_startup_keeps_pending_hold() {
+    let pool = testkit::db().await;
+    let (hub, carrier, runner, carrier_journal, runner_journal) = setup_two_members(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let owner = owner_for(&hub, carrier.machine_id, 1).await;
+    let target = external_target(EXTERNAL_BUILD_A);
+    let request = operation_request(&hub, &owner, &target);
+    coordinator.open(&request).await.unwrap();
+    let process_a = Uuid::now_v7();
+    let lease_a = Uuid::now_v7();
+    let process_b = Uuid::now_v7();
+    let lease_b = Uuid::now_v7();
+    let peer_a = QuietPeer::connect(
+        &hub,
+        &carrier,
+        peer_spec(carrier_journal, process_a, lease_a, 4),
+    )
+    .await;
+    let peer_b = QuietPeer::connect(
+        &hub,
+        &runner,
+        peer_spec(runner_journal, process_b, lease_b, 4),
+    )
+    .await;
+    let pinned = dispatch_direct(&coordinator, &request, &owner, &target).await;
+    let intent_bytes = std::fs::read(external_record_path(&dir)).unwrap();
+
+    peer_b.set_mode(Mode::Silent);
+    let incomplete = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(!incomplete.released);
+    assert!(
+        incomplete
+            .blockers
+            .contains(&CoordinatorBlocker::RequestFailed),
+        "{incomplete:?}"
+    );
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        intent_bytes
+    );
+    assert_eq!(
+        maintenance::inspect(&pool).await.unwrap().unwrap().handoff,
+        maintenance::HandoffState::Unknown
+    );
+    peer_b.set_mode(Mode::SilentRelease);
+
+    let partial = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(!partial.released);
+    assert!(
+        partial
+            .blockers
+            .contains(&CoordinatorBlocker::RequestFailed),
+        "{partial:?}"
+    );
+    let pending_record = std::fs::read(external_record_path(&dir)).unwrap();
+    assert_ne!(pending_record, intent_bytes);
+    let pending_view = ExternalStore::open(dir.path())
+        .await
+        .unwrap()
+        .inspect()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(pending_view.phase.is_none());
+    assert!(pending_view.binding.is_none());
+    assert_eq!(
+        pending_view
+            .last_reconciled
+            .as_ref()
+            .map(|item| item.outcome),
+        Some(TerminalOutcome::Updated)
+    );
+    let held = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(held.state, maintenance::MaintenanceState::Held);
+    assert_eq!(held.handoff, maintenance::HandoffState::Unknown);
+    let config = startup_installer_config(&dir);
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
+    assert_eq!(maintenance::inspect(&pool).await.unwrap().unwrap(), held);
+
+    peer_b.set_mode(Mode::Drained);
+    let completed = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap();
+    assert!(completed.released, "{completed:?}");
+    assert!(completed.blockers.is_empty());
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        pending_record
+    );
+    let terminal = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(terminal.state, maintenance::MaintenanceState::Reconciled);
+    assert_eq!(terminal.terminal_outcome, Some(TerminalOutcome::Updated));
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
+
+    sqlx::query(
+        "update maintenance_fences
+            set terminal_outcome='rolled_back'
+          where installation_id=$1 and round=$2",
+    )
+    .bind(owner.installation_id)
+    .bind(owner.round)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .expect_err("mismatched durable outcome must block startup");
+    assert_eq!(refused, StartupReconcileError::StateMismatch);
+    sqlx::query(
+        "update maintenance_fences
+            set terminal_outcome='updated'
+          where installation_id=$1 and round=$2",
+    )
+    .bind(owner.installation_id)
+    .bind(owner.round)
+    .execute(&pool)
+    .await
+    .unwrap();
+    reconcile_installer_startup(&pool, &config, &hub.installation)
+        .await
+        .unwrap();
+
+    peer_a.close(&hub, carrier.machine_id).await;
+    peer_b.close(&hub, runner.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn coordinator_reconcile_rollback_requires_exact_evidence_and_ties_to_pin() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let target = DeploymentTarget {
+        version: "9.9.9".into(),
+        build_identity: EXTERNAL_BUILD_A.into(),
+    };
+    let request = operation_request(&hub, &owner, &target);
+    coordinator.open(&request).await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let attempt = match coordinator.prepare_pbs_snapshot(&request).await.unwrap() {
+        PreparePbsOutcome::Prepared(attempt) => *attempt,
+        other => panic!("expected prepared attempt: {other:?}"),
+    };
+    let receipt = external_receipt(&attempt, &target);
+    let pinned = coordinator
+        .record_pbs_receipt(&request, &attempt, &receipt)
+        .await
+        .unwrap();
+    let before_intent = std::fs::read(external_record_path(&dir)).unwrap();
+    let oid: i64 =
+        sqlx::query_scalar("select oid::bigint from pg_database where datname=current_database()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let database_oid = u32::try_from(oid).unwrap();
+    let evidence = ReconciliationEvidence::RolledBack(RollbackEvidence {
+        record_id: Uuid::now_v7(),
+        record_target: "9.9.9".into(),
+        record_previous: env!("CARGO_PKG_VERSION").into(),
+        record_result: "RolledBack".into(),
+        record_phase: "done".into(),
+        database_oid,
+    });
+    let early = coordinator
+        .reconcile_handoff(&request, &pinned, &evidence)
+        .await
+        .unwrap_err();
+    assert_eq!(early, CoordinatorError::ReconcileNotAllowed);
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        before_intent
+    );
+    let decision = coordinator
+        .dispatch_handoff(&request, &pinned)
+        .await
+        .unwrap();
+    assert_eq!(decision.owner(), &owner);
+    drop(decision);
+
+    let updated = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap_err();
+    assert_eq!(updated, CoordinatorError::OutcomeMismatch);
+
+    let wrong_oid = ReconciliationEvidence::RolledBack(RollbackEvidence {
+        database_oid: database_oid.wrapping_add(1),
+        ..match &evidence {
+            ReconciliationEvidence::RolledBack(rollback) => rollback.clone(),
+            _ => unreachable!(),
+        }
+    });
+    let refused = coordinator
+        .reconcile_handoff(&request, &pinned, &wrong_oid)
+        .await
+        .unwrap_err();
+    assert_eq!(refused, CoordinatorError::OutcomeMismatch);
+    assert_eq!(
+        maintenance::inspect(&pool).await.unwrap().unwrap().handoff,
+        maintenance::HandoffState::Unknown
+    );
+    let wrong_target = ReconciliationEvidence::RolledBack(RollbackEvidence {
+        record_target: "8.8.8".into(),
+        ..match &evidence {
+            ReconciliationEvidence::RolledBack(rollback) => rollback.clone(),
+            _ => unreachable!(),
+        }
+    });
+    let refused = coordinator
+        .reconcile_handoff(&request, &pinned, &wrong_target)
+        .await
+        .unwrap_err();
+    assert_eq!(refused, CoordinatorError::InvalidInput);
+
+    let completed = coordinator
+        .reconcile_handoff(&request, &pinned, &evidence)
+        .await
+        .unwrap();
+    assert_eq!(
+        completed,
+        ReconcileOutcome {
+            outcome: TerminalOutcome::RolledBack,
+            released: true,
+            blockers: Vec::new(),
+        }
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Reconciled);
+    assert_eq!(fence.terminal_outcome, Some(TerminalOutcome::RolledBack));
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    let record = ExternalStore::open(dir.path())
+        .await
+        .unwrap()
+        .inspect()
+        .await
+        .unwrap()
+        .unwrap();
+    let last = record.last_reconciled.expect("rollback outcome");
+    assert_eq!(last.outcome, TerminalOutcome::RolledBack);
+    assert_eq!(last.rollback, evidence.rollback().cloned());
+    let idempotent = coordinator
+        .reconcile_handoff(&request, &pinned, &evidence)
+        .await
+        .unwrap();
+    assert!(idempotent.released);
+    let conflicting = coordinator
+        .reconcile_handoff(&request, &pinned, &wrong_oid)
+        .await
+        .unwrap_err();
+    assert_eq!(conflicting, CoordinatorError::ReconcileConflict);
+    // Старое снятие до передачи не открывает терминальный раунд.
+    let abort = maintenance::abort_pre_handoff(&pool, &owner, "late")
+        .await
+        .unwrap_err();
+    assert_eq!(abort, maintenance::MaintenanceError::AlreadyReconciled);
+    peer.close(&hub, machine.machine_id).await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn direct_reconcile_terminal_is_owner_scoped_and_requires_unknown_work_clear() {
+    let pool = testkit::db().await;
+    let (hub, machine, _journal) = setup(&pool).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let view = maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    let refused = reconcile_terminal(
+        &pool,
+        &owner,
+        &view.members,
+        &view.scope_digest,
+        TerminalOutcome::Updated,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused, maintenance::MaintenanceError::NotReconcilable);
+    maintenance::mark_handoff_unknown(&pool, &owner)
+        .await
+        .unwrap();
+    let mut wrong_members = view.members.clone();
+    wrong_members[0].admission_generation += 1;
+    let refused = reconcile_terminal(
+        &pool,
+        &owner,
+        &wrong_members,
+        &view.scope_digest,
+        TerminalOutcome::Updated,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused, maintenance::MaintenanceError::ScopeMismatch);
+    let terminal = reconcile_terminal(
+        &pool,
+        &owner,
+        &view.members,
+        &view.scope_digest,
+        TerminalOutcome::Updated,
+    )
+    .await
+    .unwrap();
+    assert_eq!(terminal.state, maintenance::MaintenanceState::Reconciled);
+    assert_eq!(terminal.terminal_outcome, Some(TerminalOutcome::Updated));
+    let repeated = reconcile_terminal(
+        &pool,
+        &owner,
+        &view.members,
+        &view.scope_digest,
+        TerminalOutcome::Updated,
+    )
+    .await
+    .unwrap();
+    assert_eq!(repeated.reconciled_at, terminal.reconciled_at);
+    let conflict = reconcile_terminal(
+        &pool,
+        &owner,
+        &view.members,
+        &view.scope_digest,
+        TerminalOutcome::RolledBack,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict, maintenance::MaintenanceError::ReconcileConflict);
+    let released =
+        release_worker_after_reconcile(&pool, &hub.registry, &owner, env!("CARGO_PKG_VERSION"))
+            .await
+            .unwrap();
+    assert!(!released.released);
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn coordinator_reconcile_blocks_old_db_contradiction_and_changed_membership() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let target = external_target(EXTERNAL_BUILD_A);
+    let request = operation_request(&hub, &owner, &target);
+    coordinator.open(&request).await.unwrap();
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let pinned = dispatch_direct(&coordinator, &request, &owner, &target).await;
+    let intent_bytes = std::fs::read(external_record_path(&dir)).unwrap();
+
+    sqlx::query(
+        "update maintenance_fences
+            set handoff='none', handoff_unknown_at=null
+          where installation_id=$1 and round=$2",
+    )
+    .bind(owner.installation_id)
+    .bind(owner.round)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "maintenance_not_reconcilable");
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        intent_bytes
+    );
+    assert_eq!(
+        maintenance::inspect(&pool).await.unwrap().unwrap().handoff,
+        maintenance::HandoffState::None
+    );
+    sqlx::query(
+        "update maintenance_fences
+            set handoff='unknown', handoff_unknown_at=clock_timestamp()
+          where installation_id=$1 and round=$2",
+    )
+    .bind(owner.installation_id)
+    .bind(owner.round)
+    .execute(&pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "update machines
+            set remote_admission_generation = remote_admission_generation + 1
+          where id=$1",
+    )
+    .bind(machine.machine_id)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let refused = coordinator
+        .reconcile_handoff(&request, &pinned, &ReconciliationEvidence::Updated)
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code(), "maintenance_membership_changed");
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        intent_bytes
+    );
+    assert_eq!(
+        maintenance::inspect(&pool).await.unwrap().unwrap().state,
+        maintenance::MaintenanceState::Held
+    );
+    peer.close(&hub, machine.machine_id).await;
     finish_hub(hub).await;
 }

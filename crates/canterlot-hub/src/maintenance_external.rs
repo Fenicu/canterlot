@@ -27,7 +27,7 @@ use crate::{
     db,
     maintenance::{
         self, HandoffState, MaintenanceError, MaintenanceMember, MaintenanceOwner,
-        MaintenanceState, MaintenanceView,
+        MaintenanceState, MaintenanceView, TerminalOutcome,
     },
     maintenance_quiet::{self, HandoffDecision, HandoffError, QuietBlocker, VerifiedQuiet},
     session::Registry,
@@ -126,6 +126,57 @@ pub struct PinnedSnapshot {
     pub receipt: PbsSnapshotReceipt,
 }
 
+/// Неконфиденциальные факты записи операции установщика о подтверждённом локальном
+/// откате: идентификатор записи, её цель и прежняя версия, терминальные результат и
+/// фаза, а также OID восстановленной базы. Сам файл записи и дамп хаб не читает; их
+/// подлинность и целостность проверяет носитель до вызова сверки.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RollbackEvidence {
+    pub record_id: Uuid,
+    pub record_target: String,
+    pub record_previous: String,
+    pub record_result: String,
+    pub record_phase: String,
+    pub database_oid: u32,
+}
+
+/// Аргумент явной сверки после намерения передачи.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReconciliationEvidence {
+    Updated,
+    RolledBack(RollbackEvidence),
+}
+
+impl ReconciliationEvidence {
+    pub fn outcome(&self) -> TerminalOutcome {
+        match self {
+            Self::Updated => TerminalOutcome::Updated,
+            Self::RolledBack(_) => TerminalOutcome::RolledBack,
+        }
+    }
+
+    pub fn rollback(&self) -> Option<&RollbackEvidence> {
+        match self {
+            Self::Updated => None,
+            Self::RolledBack(evidence) => Some(evidence),
+        }
+    }
+}
+
+/// Долговечный терминальный исход сверки в записи вне заменяемой базы.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReconciledRecord {
+    pub outcome: TerminalOutcome,
+    pub binding: OperationBinding,
+    pub attempt_id: Uuid,
+    pub issued_unix: i64,
+    pub receipt: PbsSnapshotReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rollback: Option<RollbackEvidence>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExternalPhase {
     Bound,
@@ -143,6 +194,7 @@ pub struct ExternalOperationView {
     pub attempt_issued_unix: Option<i64>,
     pub receipt: Option<PbsSnapshotReceipt>,
     pub last_aborted: Option<OperationBinding>,
+    pub last_reconciled: Option<ReconciledRecord>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -165,6 +217,10 @@ pub enum ExternalError {
     QuietBlocked(Vec<QuietBlocker>),
     #[error("pending snapshot attempt {0} requires reconciliation")]
     PendingAttempt(Uuid),
+    #[error("reconciliation is not allowed from the recorded operation state")]
+    ReconcileNotAllowed,
+    #[error("reconciliation conflicts with the recorded terminal outcome")]
+    ReconcileConflict,
     #[error("external maintenance store is busy")]
     Busy,
     #[error("PBS receipt rejected: {0}")]
@@ -194,6 +250,8 @@ struct StoredRecord {
     installation_id: Uuid,
     current: Option<StoredCurrent>,
     last_aborted: Option<OperationBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_reconciled: Option<ReconciledRecord>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -411,6 +469,7 @@ impl ExternalStore {
                     receipt: None,
                 }),
                 last_aborted: None,
+                last_reconciled: None,
             };
             self.write_record(&next, &lock).await?;
             return Ok(binding);
@@ -425,11 +484,22 @@ impl ExternalStore {
             }
             return Err(ExternalError::Contradiction("operation_already_recorded"));
         }
-        let Some(last) = record.last_aborted.as_ref() else {
+        let mut last_aborted = None;
+        let mut last_reconciled = None;
+        if let Some(last) = record.last_aborted.as_ref() {
+            if binding.round <= last.round {
+                return Err(ExternalError::Contradiction("aborted_round_not_newer"));
+            }
+            last_aborted = Some(last.clone());
+        }
+        if let Some(last) = record.last_reconciled.as_ref() {
+            if binding.round <= last.binding.round {
+                return Err(ExternalError::Contradiction("aborted_round_not_newer"));
+            }
+            last_reconciled = Some(last.clone());
+        }
+        if last_aborted.is_none() && last_reconciled.is_none() {
             return Err(ExternalError::Corrupt("empty_record"));
-        };
-        if binding.round <= last.round {
-            return Err(ExternalError::Contradiction("aborted_round_not_newer"));
         }
         let next = StoredRecord {
             format: record.format,
@@ -441,7 +511,8 @@ impl ExternalStore {
                 attempt_issued_unix: None,
                 receipt: None,
             }),
-            last_aborted: Some(last.clone()),
+            last_aborted,
+            last_reconciled,
         };
         self.write_record(&next, &lock).await?;
         Ok(binding)
@@ -534,6 +605,7 @@ impl ExternalStore {
                 receipt: None,
             }),
             last_aborted: record.last_aborted,
+            last_reconciled: record.last_reconciled,
         };
         self.write_record(&next, &lock).await?;
         drop(lock);
@@ -660,6 +732,7 @@ impl ExternalStore {
                 receipt: Some(receipt.clone()),
             }),
             last_aborted: record.last_aborted,
+            last_reconciled: record.last_reconciled,
         };
         self.write_record(&next, &lock).await?;
         drop(lock);
@@ -799,6 +872,7 @@ impl ExternalStore {
                 receipt: current.receipt.clone(),
             }),
             last_aborted: record.last_aborted,
+            last_reconciled: record.last_reconciled,
         };
         self.write_record(&next, &lock).await?;
         drop(lock);
@@ -901,8 +975,8 @@ impl ExternalStore {
         if binding.target != *target || binding.installation_id != owner.installation_id {
             return Err(ExternalError::Contradiction("binding_target"));
         }
-        let last_aborted = match locked.view() {
-            None => None,
+        let (last_aborted, last_reconciled) = match locked.view() {
+            None => (None, None),
             Some(view) => {
                 if view.installation_id != owner.installation_id {
                     return Err(ExternalError::Contradiction("installation_mismatch"));
@@ -910,14 +984,24 @@ impl ExternalStore {
                 if view.binding.is_some() {
                     return Err(ExternalError::Contradiction("operation_already_recorded"));
                 }
-                let last = view
-                    .last_aborted
-                    .as_ref()
-                    .ok_or(ExternalError::Corrupt("empty_record"))?;
-                if binding.round <= last.round {
-                    return Err(ExternalError::Contradiction("aborted_round_not_newer"));
+                let mut last_aborted = None;
+                let mut last_reconciled = None;
+                if let Some(last) = view.last_aborted.as_ref() {
+                    if binding.round <= last.round {
+                        return Err(ExternalError::Contradiction("aborted_round_not_newer"));
+                    }
+                    last_aborted = Some(last.clone());
                 }
-                Some(last.clone())
+                if let Some(last) = view.last_reconciled.as_ref() {
+                    if binding.round <= last.binding.round {
+                        return Err(ExternalError::Contradiction("aborted_round_not_newer"));
+                    }
+                    last_reconciled = Some(last.clone());
+                }
+                if last_aborted.is_none() && last_reconciled.is_none() {
+                    return Err(ExternalError::Corrupt("empty_record"));
+                }
+                (last_aborted, last_reconciled)
             }
         };
         let next = StoredRecord {
@@ -931,6 +1015,7 @@ impl ExternalStore {
                 receipt: None,
             }),
             last_aborted,
+            last_reconciled,
         };
         self.write_record(&next, &locked._lock).await?;
         Ok(binding)
@@ -978,10 +1063,161 @@ impl ExternalStore {
             installation_id: record_installation,
             current: None,
             last_aborted: Some(binding.clone()),
+            last_reconciled: locked.view().and_then(|view| view.last_reconciled.clone()),
         };
         self.write_record(&next, &locked._lock).await?;
         Ok(binding)
     }
+
+    /// Зафиксировать терминальный исход после намерения передачи под замком записи.
+    /// Точная активная привязка и пин заменяются durable-исходом; повтор того же
+    /// исхода идемпотентен, даже если уже открыт следующий раунд.
+    pub(crate) async fn commit_reconciled(
+        &self,
+        owner: &MaintenanceOwner,
+        expected_pin: &PinnedSnapshot,
+        evidence: &ReconciliationEvidence,
+    ) -> Result<ReconciledRecord, ExternalError> {
+        maintenance::validate_owner(owner)?;
+        validate_binding(&expected_pin.binding).map_err(ExternalError::InvalidInput)?;
+        if expected_pin.attempt_id.is_nil()
+            || expected_pin.issued_unix <= 0
+            || expected_pin.issued_unix > 9_999_999_999
+        {
+            return Err(ExternalError::InvalidInput("attempt"));
+        }
+        if !expected_pin.binding.matches_owner(owner) {
+            return Err(ExternalError::NotOwner);
+        }
+        check_receipt_for_attempt(
+            &expected_pin.receipt,
+            &expected_pin.binding,
+            expected_pin.attempt_id,
+            expected_pin.issued_unix,
+        )
+        .map_err(ExternalError::InvalidInput)?;
+        validate_evidence_for_binding(evidence, &expected_pin.binding)
+            .map_err(ExternalError::InvalidInput)?;
+        let lock = self.lock().await?;
+        let record = self
+            .read_record()
+            .await?
+            .ok_or(ExternalError::MissingRecord)?;
+        if record.installation_id != owner.installation_id {
+            return Err(ExternalError::Contradiction("installation_mismatch"));
+        }
+        if let Some(existing) = record.last_reconciled.as_ref()
+            && reconciled_matches(existing, expected_pin, evidence)
+        {
+            return Ok(existing.clone());
+        }
+        let Some(current) = record.current.as_ref() else {
+            return Err(ExternalError::ReconcileConflict);
+        };
+        require_owner(&current.binding, owner)?;
+        if current.binding != expected_pin.binding
+            || current.attempt_id != Some(expected_pin.attempt_id)
+            || current.attempt_issued_unix != Some(expected_pin.issued_unix)
+            || current.receipt.as_ref() != Some(&expected_pin.receipt)
+        {
+            return Err(ExternalError::Contradiction("expected_pin_mismatch"));
+        }
+        if current_phase(current).map_err(ExternalError::Corrupt)? != ExternalPhase::HandoffIntent {
+            return Err(ExternalError::ReconcileNotAllowed);
+        }
+        let reconciled = ReconciledRecord {
+            outcome: evidence.outcome(),
+            binding: current.binding.clone(),
+            attempt_id: expected_pin.attempt_id,
+            issued_unix: expected_pin.issued_unix,
+            receipt: expected_pin.receipt.clone(),
+            rollback: evidence.rollback().cloned(),
+        };
+        validate_reconciled(&reconciled, record.installation_id)
+            .map_err(ExternalError::Contradiction)?;
+        let next = StoredRecord {
+            format: record.format,
+            installation_id: record.installation_id,
+            current: None,
+            last_aborted: record.last_aborted,
+            last_reconciled: Some(reconciled.clone()),
+        };
+        self.write_record(&next, &lock).await?;
+        Ok(reconciled)
+    }
+}
+
+pub(crate) fn reconciled_matches(
+    record: &ReconciledRecord,
+    expected_pin: &PinnedSnapshot,
+    evidence: &ReconciliationEvidence,
+) -> bool {
+    record.outcome == evidence.outcome()
+        && record.binding == expected_pin.binding
+        && record.attempt_id == expected_pin.attempt_id
+        && record.issued_unix == expected_pin.issued_unix
+        && record.receipt == expected_pin.receipt
+        && record.rollback == evidence.rollback().cloned()
+}
+
+pub(crate) fn validate_evidence_for_binding(
+    evidence: &ReconciliationEvidence,
+    binding: &OperationBinding,
+) -> Result<(), &'static str> {
+    let ReconciliationEvidence::RolledBack(rollback) = evidence else {
+        return Ok(());
+    };
+    if rollback.record_id.is_nil()
+        || !validate_version(&rollback.record_target)
+        || !validate_version(&rollback.record_previous)
+        || rollback.record_result != "RolledBack"
+        || rollback.record_phase != "done"
+        || rollback.database_oid == 0
+    {
+        return Err("rollback_evidence");
+    }
+    if rollback.record_target != binding.target.version
+        || rollback.record_previous == rollback.record_target
+    {
+        return Err("rollback_evidence_target");
+    }
+    Ok(())
+}
+
+pub(crate) fn validate_reconciled(
+    record: &ReconciledRecord,
+    installation_id: Uuid,
+) -> Result<(), &'static str> {
+    validate_binding(&record.binding)?;
+    if record.binding.installation_id != installation_id {
+        return Err("installation_mismatch");
+    }
+    if record.attempt_id.is_nil() || record.issued_unix <= 0 || record.issued_unix > 9_999_999_999 {
+        return Err("reconciled_attempt");
+    }
+    check_receipt_for_attempt(
+        &record.receipt,
+        &record.binding,
+        record.attempt_id,
+        record.issued_unix,
+    )?;
+    match record.outcome {
+        TerminalOutcome::Updated => {
+            if record.rollback.is_some() {
+                return Err("reconciled_rollback");
+            }
+        }
+        TerminalOutcome::RolledBack => {
+            let Some(rollback) = record.rollback.as_ref() else {
+                return Err("reconciled_rollback");
+            };
+            validate_evidence_for_binding(
+                &ReconciliationEvidence::RolledBack(rollback.clone()),
+                &record.binding,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_store_dir(dir: &Path) -> Result<(), ExternalError> {
@@ -1320,7 +1556,8 @@ fn validate_record(record: &StoredRecord) -> Result<(), &'static str> {
     if record.installation_id.is_nil() {
         return Err("installation_id");
     }
-    if record.current.is_none() && record.last_aborted.is_none() {
+    if record.current.is_none() && record.last_aborted.is_none() && record.last_reconciled.is_none()
+    {
         return Err("empty_record");
     }
     if let Some(current) = record.current.as_ref() {
@@ -1337,12 +1574,21 @@ fn validate_record(record: &StoredRecord) -> Result<(), &'static str> {
                 return Err("aborted_round_order");
             }
         }
+        if let Some(last) = record.last_reconciled.as_ref() {
+            validate_reconciled(last, record.installation_id)?;
+            if current.binding.round <= last.binding.round {
+                return Err("aborted_round_order");
+            }
+        }
     }
     if let Some(last) = record.last_aborted.as_ref() {
         validate_binding(last)?;
         if last.installation_id != record.installation_id {
             return Err("installation_mismatch");
         }
+    }
+    if let Some(last) = record.last_reconciled.as_ref() {
+        validate_reconciled(last, record.installation_id)?;
     }
     Ok(())
 }
@@ -1356,6 +1602,7 @@ fn view_from_record(record: StoredRecord) -> ExternalOperationView {
         attempt_issued_unix: None,
         receipt: None,
         last_aborted: record.last_aborted,
+        last_reconciled: record.last_reconciled,
     };
     if let Some(current) = record.current {
         view.phase = current_phase(&current).ok();

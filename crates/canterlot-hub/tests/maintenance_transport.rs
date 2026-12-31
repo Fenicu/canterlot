@@ -1111,10 +1111,7 @@ async fn client_accepts_reconcile_handoff_requests_and_replies() {
     let operation = sample_operation();
     let pin = pin_for(&operation);
     for (outcome, reconcile) in [
-        (
-            "updated",
-            json!({"outcome": "updated"}),
-        ),
+        ("updated", json!({"outcome": "updated"})),
         (
             "rolled_back",
             json!({
@@ -1155,10 +1152,8 @@ async fn client_accepts_reconcile_handoff_requests_and_replies() {
                 }
             }
         });
-        let (task, count) =
-            bind_fake(&socket, serde_json::to_vec(&reply).unwrap()).await;
-        let (code, stdout, stderr) =
-            client(&config, request.to_string().as_bytes()).await;
+        let (task, count) = bind_fake(&socket, serde_json::to_vec(&reply).unwrap()).await;
+        let (code, stdout, stderr) = client(&config, request.to_string().as_bytes()).await;
         assert_eq!(code, 0, "stderr: {stderr}");
         assert!(stderr.is_empty(), "{stderr}");
         assert_eq!(serde_json::from_slice::<Value>(&stdout).unwrap(), reply);

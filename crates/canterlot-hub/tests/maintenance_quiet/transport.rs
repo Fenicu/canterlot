@@ -274,12 +274,12 @@ async fn prepare_dispatch_flow(
     machine: &NewMachine,
     journal: Uuid,
     dir: &tempfile::TempDir,
+    target: &DeploymentTarget,
 ) -> DispatchReady {
     let running = start_transport(pool, hub, dir).await;
     let socket = running.layout.socket();
     let owner = owner_for(hub, machine.machine_id, 1).await;
-    let target = external_target(EXTERNAL_BUILD_A);
-    let request = request_for(hub, &owner, &target);
+    let request = request_for(hub, &owner, target);
     let operation = operation_json(&request);
 
     let (pending_job, pending_command) =
@@ -319,7 +319,10 @@ async fn prepare_dispatch_flow(
         binding["operation_id"],
         json!(request.operation_id.to_string())
     );
-    assert_eq!(binding["target"]["build_identity"], json!(EXTERNAL_BUILD_A));
+    assert_eq!(
+        binding["target"]["build_identity"],
+        json!(target.build_identity)
+    );
 
     let replayed = rpc_call(
         &socket,
@@ -550,7 +553,15 @@ async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_on
         peer,
         mut running,
         ..
-    } = prepare_dispatch_flow(&pool, &hub, &machine, journal, &dir).await;
+    } = prepare_dispatch_flow(
+        &pool,
+        &hub,
+        &machine,
+        journal,
+        &dir,
+        &external_target(EXTERNAL_BUILD_A),
+    )
+    .await;
     let socket = running.layout.socket();
 
     let dispatch = json!({
@@ -617,7 +628,15 @@ async fn transport_db_control_flow_dispatches_once_and_refuses_replay_after_succ
         pin,
         peer,
         mut running,
-    } = prepare_dispatch_flow(&pool, &hub, &machine, journal, &dir).await;
+    } = prepare_dispatch_flow(
+        &pool,
+        &hub,
+        &machine,
+        journal,
+        &dir,
+        &external_target(EXTERNAL_BUILD_A),
+    )
+    .await;
     let socket = running.layout.socket();
     let request_id = Uuid::now_v7();
     let dispatch = json!({
@@ -1300,6 +1319,202 @@ async fn transport_rejects_positional_structs_and_mismatched_pins_before_coordin
     );
     let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
     assert_eq!(fence.handoff, maintenance::HandoffState::None);
+    peer.close(&hub, machine.machine_id).await;
+    running.stop().await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn transport_reconcile_handoff_updates_once_and_keeps_old_paths_pre_intent() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let DispatchReady {
+        operation,
+        pin,
+        peer,
+        mut running,
+        ..
+    } = prepare_dispatch_flow(
+        &pool,
+        &hub,
+        &machine,
+        journal,
+        &dir,
+        &external_target(EXTERNAL_BUILD_A),
+    )
+    .await;
+    let socket = running.layout.socket();
+    let reconcile = json!({
+        "version": 1,
+        "request_id": Uuid::now_v7().to_string(),
+        "command": "reconcile_handoff",
+        "operation": operation,
+        "expected_pin": pin,
+        "reconcile": {"outcome": "updated"},
+    });
+    let early = rpc_call(&socket, &reconcile).await;
+    assert_eq!(error_code(&early), "coordinator_reconcile_not_allowed");
+
+    let dispatch = json!({
+        "version": 1,
+        "request_id": Uuid::now_v7().to_string(),
+        "command": "dispatch_handoff",
+        "operation": operation,
+        "expected_pin": pin,
+    });
+    let dispatched = rpc_call(&socket, &dispatch).await;
+    assert_eq!(dispatched["ok"], json!(true), "{dispatched}");
+    assert_eq!(dispatched["result"]["outcome"], json!("dispatched"));
+    let intent_bytes = std::fs::read(external_record_path(&dir)).unwrap();
+    let replay = rpc_call(&socket, &dispatch).await;
+    assert_eq!(error_code(&replay), "coordinator_handoff_intent_recorded");
+
+    let reconciled = rpc_call(&socket, &reconcile).await;
+    assert_eq!(reconciled["ok"], json!(true), "{reconciled}");
+    assert_eq!(reconciled["result"]["outcome"], json!("reconciled"));
+    assert_eq!(
+        reconciled["result"]["payload"],
+        json!({"outcome": "updated", "released": true, "blockers": []})
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Reconciled);
+    assert_eq!(
+        fence.terminal_outcome,
+        Some(canterlot_hub::maintenance::TerminalOutcome::Updated)
+    );
+    let contract = ExternalStore::open(dir.path())
+        .await
+        .unwrap()
+        .inspect()
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(contract.phase.is_none());
+    assert!(contract.binding.is_none());
+    assert_eq!(
+        contract.last_reconciled.as_ref().map(|item| item.outcome),
+        Some(canterlot_hub::maintenance::TerminalOutcome::Updated)
+    );
+    let terminal_bytes = std::fs::read(external_record_path(&dir)).unwrap();
+    assert_ne!(terminal_bytes, intent_bytes);
+    let retry = rpc_call(&socket, &reconcile).await;
+    assert_eq!(retry["ok"], json!(true), "{retry}");
+    assert_eq!(
+        std::fs::read(external_record_path(&dir)).unwrap(),
+        terminal_bytes
+    );
+    let abort = rpc_call(
+        &socket,
+        &request_with("abort", Uuid::now_v7(), Some(&operation)),
+    )
+    .await;
+    assert_eq!(
+        error_code(&abort),
+        "coordinator_no_active_operation",
+        "{abort}"
+    );
+    let release = rpc_call(
+        &socket,
+        &request_with("release_after_abort", Uuid::now_v7(), Some(&operation)),
+    )
+    .await;
+    assert_eq!(
+        error_code(&release),
+        "coordinator_release_not_matched",
+        "{release}"
+    );
+    let replay_dispatch = rpc_call(&socket, &dispatch).await;
+    assert!(
+        !replay_dispatch["ok"].as_bool().unwrap(),
+        "{replay_dispatch}"
+    );
+    assert_eq!(
+        maintenance::inspect(&pool).await.unwrap().unwrap().state,
+        maintenance::MaintenanceState::Reconciled
+    );
+    peer.close(&hub, machine.machine_id).await;
+    running.stop().await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn transport_reconcile_handoff_rollback_requires_exact_evidence_and_pin() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let target = DeploymentTarget {
+        version: "9.9.9".into(),
+        build_identity: EXTERNAL_BUILD_A.into(),
+    };
+    let DispatchReady {
+        operation,
+        pin,
+        peer,
+        mut running,
+        ..
+    } = prepare_dispatch_flow(&pool, &hub, &machine, journal, &dir, &target).await;
+    let socket = running.layout.socket();
+    let dispatch = json!({
+        "version": 1,
+        "request_id": Uuid::now_v7().to_string(),
+        "command": "dispatch_handoff",
+        "operation": operation,
+        "expected_pin": pin,
+    });
+    let dispatched = rpc_call(&socket, &dispatch).await;
+    assert_eq!(dispatched["ok"], json!(true), "{dispatched}");
+
+    let oid: i64 =
+        sqlx::query_scalar("select oid::bigint from pg_database where datname=current_database()")
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    let database_oid = u32::try_from(oid).unwrap();
+    let mut wrong = json!({
+        "version": 1,
+        "request_id": Uuid::now_v7().to_string(),
+        "command": "reconcile_handoff",
+        "operation": operation,
+        "expected_pin": pin,
+        "reconcile": {
+            "outcome": "rolled_back",
+            "rollback": {
+                "record_id": Uuid::now_v7().to_string(),
+                "record_target": "9.9.9",
+                "record_previous": env!("CARGO_PKG_VERSION"),
+                "record_result": "RolledBack",
+                "record_phase": "done",
+                "database_oid": database_oid.wrapping_add(1)
+            }
+        }
+    });
+    let refused = rpc_call(&socket, &wrong).await;
+    assert_eq!(error_code(&refused), "coordinator_outcome_mismatch");
+    let conflicting = rpc_call(&socket, &dispatch).await;
+    assert_eq!(
+        error_code(&conflicting),
+        "coordinator_handoff_intent_recorded"
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+
+    wrong["reconcile"]["rollback"]["database_oid"] = json!(database_oid);
+    wrong["request_id"] = json!(Uuid::now_v7().to_string());
+    let good = rpc_call(&socket, &wrong).await;
+    assert_eq!(good["ok"], json!(true), "{good}");
+    assert_eq!(
+        good["result"]["payload"],
+        json!({"outcome": "rolled_back", "released": true, "blockers": []})
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Reconciled);
+    assert_eq!(
+        fence.terminal_outcome,
+        Some(canterlot_hub::maintenance::TerminalOutcome::RolledBack)
+    );
+    let retry = rpc_call(&socket, &wrong).await;
+    assert_eq!(retry["ok"], json!(true), "{retry}");
     peer.close(&hub, machine.machine_id).await;
     running.stop().await;
     finish_hub(hub).await;
