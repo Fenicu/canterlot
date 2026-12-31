@@ -113,6 +113,9 @@ STABLE_SHA256=""
 WINDOW_SHA256=""
 WITH_BACKUP=no
 PREVIOUS_WINDOW=""
+MAINTENANCE_DIR=""
+ALLOW_MANAGED_ACTIVITY=no
+MAINTENANCE_MIN_VERSION="1.83.0"
 MAX_AGE="${INSTALLER_SNAPSHOT_MAX_AGE_H:-24}"
 GRPC_PORT="${INSTALLER_GRPC_PORT:-7443}"
 SNAPSHOT_WAIT="${INSTALLER_SNAPSHOT_WAIT_S:-900}"
@@ -610,7 +613,9 @@ window_checks() {
     check_worker_pid current
     check_caller_context "${TMP}/window-executions.json"
     check_worker_live 0 ""
-    reject_activity "${TMP}/window-executions.json"
+    if [[ ${ALLOW_MANAGED_ACTIVITY:-no} != yes ]]; then
+        reject_activity "${TMP}/window-executions.json"
+    fi
     compat_check_supervisors "${TMP}/window-status.facts" "${current}/bin/canterlot-worker"
     fetch_ops "$(host_path "${HUB_OPS}")" "${TMP}/window-hub-ops"
     python3 -I "${SCRIPT_DIR}/installer-evidence.py" ops-baseline --dir "${TMP}/window-hub-ops" \
@@ -625,6 +630,153 @@ window_checks() {
     worker_digest="$(file_fact "${TMP}/window-worker-baseline.facts" worker_ops_digest)"
     [[ -n ${worker_digest} && ${worker_digest} == "$(file_fact "$(session_stable_facts)" worker_ops_digest)" ]] \
         || die "the worker operation records changed since the stable snapshot"
+}
+
+maintenance_session_dir() {
+    if [[ -n ${MAINTENANCE_DIR} ]]; then
+        printf '%s' "${MAINTENANCE_DIR}"
+    else
+        printf '%s' "${SESSION}"
+    fi
+}
+
+maintenance_managed_mode() {
+    local stable prev
+    stable="$(session_stable_facts)"
+    [[ -f ${stable} && ! -L ${stable} ]] \
+        || die "no pinned stable snapshot for the maintenance mode decision"
+    prev="$(file_fact "${stable}" hub_previous)"
+    [[ ${prev} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || die "the pinned stable snapshot names no installed version for maintenance"
+    (( $(version_key "${prev}") >= $(version_key "${MAINTENANCE_MIN_VERSION}") ))
+}
+
+maintenance_build_identity() {
+    local facts source
+    facts="$(session_compat_facts)"
+    [[ -f ${facts} && ! -L ${facts} ]] \
+        || die "no pinned spec-compat facts for the maintenance build identity"
+    source="$(file_fact "${facts}" source_sha)"
+    [[ ${source} =~ ^[0-9a-f]{40}$ && ${source:0:12} == "${SHA12}" ]] \
+        || die "the pinned build identity does not match --sha12 ${SHA12}"
+    printf '%s' "${source}"
+}
+
+maintenance_run() {
+    local out="$1" cmd="$2" session_dir="$3" stable install restore carrier build rc=0
+    [[ -n ${session_dir} && ${session_dir} != - ]] || die "the maintenance session directory is invalid"
+    if [[ -e ${session_dir} || -L ${session_dir} ]]; then
+        [[ -d ${session_dir} && ! -L ${session_dir} ]] \
+            || die "the maintenance session path is not a safe directory"
+    fi
+    stable="$(session_stable_facts)"
+    [[ -f ${stable} && ! -L ${stable} ]] || die "no pinned stable snapshot for the maintenance operation"
+    install="$(file_fact "${stable}" ops_installation_id)"
+    restore="$(file_fact "${stable}" ops_restore_generation)"
+    local uuid_re='^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$'
+    [[ ${install} =~ ${uuid_re} ]] || die "the pinned installation id for maintenance is invalid"
+    [[ ${restore} =~ ${uuid_re} ]] || die "the pinned restore generation for maintenance is invalid"
+    carrier="$(worker_machine_id)"
+    [[ ${carrier} =~ ${uuid_re} ]] || die "cannot read the carrier machine_id for maintenance"
+    build="$(maintenance_build_identity)"
+    mkdir -p -- "${session_dir}" || die "cannot create the maintenance session directory"
+    [[ -d ${session_dir} && ! -L ${session_dir} ]] \
+        || die "the maintenance session path is not a safe directory"
+    chmod 700 "${session_dir}"
+    python3 -I "${SCRIPT_DIR}/installer-maintenance.py" "${cmd}" \
+        --hub-ssh "${HUB_SSH}" \
+        --compose "$(host_path "${HUB_COMPOSE}")" \
+        --config "${HUB_CONFIG}" \
+        --session-dir "${session_dir}" \
+        --installation-id "${install}" \
+        --restore-generation "${restore}" \
+        --carrier-id "${carrier}" \
+        --version "${VER}" \
+        --build-identity "${build}" \
+        --proxmox-ssh "${PROXMOX_SSH}" \
+        --proxmox-node "${PROXMOX_NODE}" \
+        --ct-id "${HUB_CTID}" \
+        --pbs-storage "${PBS_STORAGE}" \
+        --max-age-hours "${MAX_AGE}" \
+        --snapshot-wait-seconds "${SNAPSHOT_WAIT}" \
+        --snapshot-poll-seconds "${SNAPSHOT_POLL}" \
+        >"${out}" 2>"${out}.err" || rc=$?
+    return "${rc}"
+}
+
+maintenance_state_stage() {
+    local file="$1"
+    [[ -f ${file} && ! -L ${file} ]] || return 1
+    python3 -I -c 'import json,sys; v=json.load(open(sys.argv[1],encoding="utf-8")); print(v.get("stage",""))' "${file}" 2>/dev/null
+}
+
+managed_window_snapshot() {
+    local maint out rc=0 stage cmd=snapshot wait_count=0 code volid deadline
+    maint="$(maintenance_session_dir)"
+    deadline=$(( $(date -u +%s) + SNAPSHOT_WAIT ))
+    if [[ "$maint" != "$SESSION" && ( -e "${SESSION}/snapshot.json" || -L "${SESSION}/snapshot.json" ) ]]; then
+        if [[ ! -f "${maint}/snapshot.json" || -L "${maint}/snapshot.json" ]]; then
+            die "the window has an inherited snapshot record without managed carrier evidence"
+        fi
+        cmp -s "${SESSION}/snapshot.json" "${maint}/snapshot.json" \
+            || die "the window snapshot record differs from the managed carrier record"
+    fi
+    if [[ -e "${maint}/maintenance-prepare.json" || -L "${maint}/maintenance-prepare.json" ]]; then
+        [[ -f "${maint}/maintenance-prepare.json" && ! -L "${maint}/maintenance-prepare.json" ]] \
+            || die "the managed maintenance state is not a safe regular file"
+        stage="$(maintenance_state_stage "${maint}/maintenance-prepare.json")" \
+            || die "cannot read the managed maintenance state stage"
+        case "${stage}" in
+            snapshot_pinned) cmd=verify ;;
+            dispatch_intent | handoff_dispatched)
+                die "the managed maintenance operation already has a handoff intent; the window never consumes or repeats it" ;;
+            *) cmd=snapshot ;;
+        esac
+    fi
+    while :; do
+        out="${TMP}/maintenance.$$.out"
+        rc=0
+        maintenance_run "${out}" "${cmd}" "${maint}" || rc=$?
+        if ((rc == 0)); then
+            grep -qx 'outcome=verified' "${out}" \
+                || die "the managed maintenance helper returned an unexpected success outcome"
+            break
+        fi
+        if ((rc == 3)) && grep -qx 'outcome=waiting' "${out}"; then
+            wait_count=$((wait_count + 1))
+            (( $(date -u +%s) < deadline )) \
+                || die "the managed maintenance preparation is still waiting after ${SNAPSHOT_WAIT} s"
+            if ((wait_count >= 4)) && [[ ${SNAPSHOT_POLL} =~ ^[0-9]+$ ]] && ((SNAPSHOT_POLL > 0)); then
+                sleep "${SNAPSHOT_POLL}"
+            fi
+            continue
+        fi
+        if ((rc == 3)) && grep -qx 'outcome=pending' "${out}"; then
+            die "the managed PBS snapshot verification is pending; retry the window to continue verification"
+        fi
+        if ((rc == 1 || rc == 2)); then
+            code="$(sed -n 's/^code=//p' "${out}" | head -1)"
+            [[ -n ${code} ]] || code="$(sed -n 's/^error: //p' "${out}.err" | head -1)"
+            die "the managed maintenance operation refused before backup${code:+ (${code})}"
+        fi
+        code="$(sed -n 's/^code=//p' "${out}" | head -1)"
+        log "the managed maintenance outcome is uncertain; manual reconciliation is required${code:+ (${code})}"
+        exit 3
+    done
+    if [[ "$maint" != "$SESSION" ]]; then
+        [[ -f "${maint}/snapshot.json" && ! -L "${maint}/snapshot.json" ]] \
+            || die "the managed carrier snapshot record is missing"
+        cp -- "${maint}/snapshot.json" "${TMP}/managed-snapshot.json" \
+            || die "cannot copy the managed snapshot record into the window"
+        chmod 600 "${TMP}/managed-snapshot.json"
+        install_file_immutable "${TMP}/managed-snapshot.json" "${SESSION}/snapshot.json" \
+            "the managed PBS snapshot record"
+    fi
+    volid="$(sed -n 's/^snapshot=//p' "${out}" | head -1)"
+    [[ -n ${volid} ]] || volid="$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("volid",""))' "${maint}/snapshot.json")"
+    [[ -n ${volid} ]] || die "the managed maintenance reported no snapshot identity"
+    printf 'snapshot=%s\n' "${volid}"
+    rm -f -- "${out}" "${out}.err"
 }
 
 cmd_window() {
@@ -642,8 +794,16 @@ cmd_window() {
         # До PBS проверяем и занятость, и совместимость, но этот набор ещё
         # не разрешает отправку. После PBS перечитываем всё в чистый каталог.
         before=$(fresh_dir before-pbs)
-        (TMP=$before window_checks)
-        snapshot_ensure
+        stable_verify_pinned "${STABLE_SHA256}"
+        if maintenance_managed_mode; then
+            ALLOW_MANAGED_ACTIVITY=yes
+            (TMP=$before window_checks)
+            ALLOW_MANAGED_ACTIVITY=no
+            managed_window_snapshot
+        else
+            (TMP=$before window_checks)
+            snapshot_ensure
+        fi
         pbs_hash=$(file_sha "$SESSION/snapshot.json")
     fi
     window_checks "${before:+$before/window-executions.json}"
@@ -1776,15 +1936,7 @@ cmd_preflight() {
     } | tee "${SESSION}/preflight.facts"
 }
 
-cmd_hub() {
-    require_version
-    need_value DIST "--dist"
-    need_value SESSION "--session"
-    payload_verify_pinned || exit 2
-    recheck_hub
-    snapshot_ensure
-    recheck_hub
-    pre_mutation_worker_check "${HUB_PREVIOUS}"
+hub_remote_update() {
     printf 'dispatched=yes\n'
     local rc=0 verify_rc=0
     set +e
@@ -1816,6 +1968,56 @@ cmd_hub() {
         esac
     fi
     return 3
+}
+
+cmd_hub() {
+    require_version
+    need_value DIST "--dist"
+    need_value SESSION "--session"
+    payload_verify_pinned || exit 2
+    recheck_hub
+    if maintenance_managed_mode; then
+        local expected_pbs maint out rc=0 code
+        [[ -f ${SESSION}/window.facts && ! -L ${SESSION}/window.facts ]] \
+            || die "the managed window facts are missing"
+        expected_pbs="$(file_fact "${SESSION}/window.facts" pbs_sha256)"
+        [[ ${expected_pbs} =~ ^[0-9a-f]{64}$ ]] \
+            || die "the managed window records no PBS snapshot digest"
+        [[ -f ${SESSION}/snapshot.json && ! -L ${SESSION}/snapshot.json \
+            && "$(file_sha "${SESSION}/snapshot.json")" == "${expected_pbs}" ]] \
+            || die "the PBS snapshot record changed after the window"
+        maint="$(maintenance_session_dir)"
+        [[ -f "${maint}/snapshot.json" && ! -L "${maint}/snapshot.json" ]] \
+            || die "the managed PBS snapshot record is missing"
+        cmp -s "${SESSION}/snapshot.json" "${maint}/snapshot.json" \
+            || die "the managed PBS snapshot record differs from the window copy"
+        recheck_hub
+        pre_mutation_worker_check "${HUB_PREVIOUS}"
+        out="${TMP}/maintenance-handoff.out"
+        maintenance_run "${out}" handoff "${maint}" || rc=$?
+        case "${rc}" in
+            0)
+                grep -qx 'outcome=dispatched' "${out}" \
+                    || { log "the managed maintenance handoff returned no dispatched outcome"; exit 3; }
+                ;;
+            1 | 2)
+                code="$(sed -n 's/^code=//p' "${out}" | head -1)"
+                [[ -n ${code} ]] || code="$(sed -n 's/^error: //p' "${out}.err" | head -1)"
+                die "the managed maintenance handoff refused before dispatch${code:+ (${code})}"
+                ;;
+            *)
+                code="$(sed -n 's/^code=//p' "${out}" | head -1)"
+                log "the managed maintenance handoff is uncertain${code:+ (${code})}; manual reconciliation is required"
+                exit 3
+                ;;
+        esac
+        hub_remote_update
+        return $?
+    fi
+    snapshot_ensure
+    recheck_hub
+    pre_mutation_worker_check "${HUB_PREVIOUS}"
+    hub_remote_update
 }
 
 # --- воркер ----------------------------------------------------------------------------
@@ -1998,6 +2200,7 @@ while (($#)); do
         --window-sha256) [[ $command_name == hub ]] || usage; WINDOW_SHA256="${2:?}"; require_sha256 WINDOW_SHA256 "$1"; shift 2 ;;
         --with-backup) [[ $command_name == window ]] || usage; WITH_BACKUP=yes; shift ;;
         --previous-window) [[ $command_name == window ]] || usage; PREVIOUS_WINDOW="${2:?}"; shift 2 ;;
+        --maintenance-dir) [[ $command_name == window || $command_name == hub ]] || usage; MAINTENANCE_DIR="${2:?}"; shift 2 ;;
         --hub-record) HUB_RECORD="${2:-}"; shift 2 ;;
         --worker-record) WORKER_RECORD="${2:-}"; shift 2 ;;
         *) usage ;;

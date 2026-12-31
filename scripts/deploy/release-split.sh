@@ -541,9 +541,30 @@ split_origin() {
     [[ $SITE_ORIGIN_EFF =~ ^https://[^/[:space:]]+$ ]] || split_refuse "effective SITE_ORIGIN is not an https origin"
 }
 
+split_version_key() {
+    local major minor patch
+    IFS=. read -r major minor patch <<<"$1"
+    printf '%d' "$((10#${major} * 1000000000000 + 10#${minor} * 1000000 + 10#${patch}))"
+}
+
+split_maintenance_dir() { printf '%s/maintenance' "$STATE_DIR/installer-$VER"; }
+
+split_managed_maintenance() {
+    local stable="$STATE_DIR/installer-$VER/stable.facts" prev
+    [[ -f $stable && ! -L $stable ]] \
+        || split_fail "the stable snapshot is missing for the maintenance mode decision"
+    prev=$(sed -n 's/^hub_previous=//p' "$stable" | head -1)
+    [[ $prev =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || split_fail "the stable snapshot names no installed version for maintenance"
+    (( $(split_version_key "$prev") >= $(split_version_key 1.83.0) ))
+}
+
 split_installer() {
     if [[ $1 == hub ]]; then
         set -- "$@" --window-sha256 "$(state_get window_sha256)"
+    fi
+    if [[ $1 == window || $1 == hub ]]; then
+        set -- "$@" --maintenance-dir "$(split_maintenance_dir)"
     fi
     if [[ ( $1 == window || $1 == hub ) && $driver != "$repo" ]]; then
         (cd "$repo" && bash "$driver/scripts/deploy/installer.sh" --prepared-here "$@")
@@ -1651,7 +1672,7 @@ split_restore_window() {
 }
 
 split_phase_window() {
-    local out hash baseline prior=$INSTALLER_SESSION name root="$STATE_DIR/installer-$VER" receipt_hash
+    local out hash baseline prior=$INSTALLER_SESSION name root="$STATE_DIR/installer-$VER" receipt_hash managed=no
     local -a previous=()
     case $(split_legacy_phase hub-update) in
         refused) previous=(--previous-window "$prior") ;;
@@ -1667,7 +1688,18 @@ split_phase_window() {
         [[ -f $root/$name && ! -L $root/$name ]] || split_fail "missing or unsafe prepared $name"
         cp -p -- "$root/$name" "$INSTALLER_SESSION/"
     done
-    if [[ -e $prior/snapshot.json || -L $prior/snapshot.json ]]; then
+    if split_managed_maintenance; then
+        managed=yes
+        local maint
+        maint="$(split_maintenance_dir)"
+        if [[ -e $maint || -L $maint ]]; then
+            [[ -d $maint && ! -L $maint ]] || split_fail "the managed maintenance path is not a safe directory"
+        else
+            mkdir -m 700 -- "$maint" || split_fail "cannot create the managed maintenance directory"
+        fi
+        chmod 700 -- "$maint" || split_fail "cannot secure the managed maintenance directory"
+    fi
+    if [[ $managed == no && ( -e $prior/snapshot.json || -L $prior/snapshot.json ) ]]; then
         [[ -f $prior/snapshot.json && ! -L $prior/snapshot.json ]] || split_fail "unsafe PBS snapshot record"
         cp -- "$prior/snapshot.json" "$INSTALLER_SESSION/"
     fi

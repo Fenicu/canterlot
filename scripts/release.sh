@@ -1520,6 +1520,12 @@ phase_stage() {
 
 installer_session() { printf '%s' "${INSTALLER_SESSION:-$STATE_DIR/installer-$VER}"; }
 
+release_version_key() {
+    local major minor patch
+    IFS=. read -r major minor patch <<<"$1"
+    printf '%d' "$((10#${major} * 1000000000000 + 10#${minor} * 1000000 + 10#${patch}))"
+}
+
 # Точный payload, тождество хоста и worker-а; read-only по отношению к стеку.
 phase_payload() {
     local plog="$STATE_DIR/payload-$VER.log" session
@@ -1541,7 +1547,7 @@ phase_payload() {
 }
 
 phase_stage_installer() {
-    local slog="$STATE_DIR/stage-installer-$VER.log" session
+    local slog="$STATE_DIR/stage-installer-$VER.log" session prev compat stable alog
     session=$(installer_session)
     state_set log_stage-installer "$slog"
     if ! scripts/deploy/installer.sh stage --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
@@ -1551,6 +1557,40 @@ phase_stage_installer() {
     installer_facts "$slog"
     [[ -n $(state_get stage_dir) ]] || finish failed_before_cutover 1 "the installer staging left no directory, see $slog"
     [[ $(state_get staged) == "yes" ]] || finish failed_before_cutover 1 "the installer staging is not confirmed, see $slog"
+    [[ -f $session/preflight.facts && ! -L $session/preflight.facts ]] \
+        || finish failed_before_cutover 1 "the installer preflight facts are missing for the maintenance mode decision"
+    prev=$(sed -n 's/^hub_previous=//p' "$session/preflight.facts" | head -1)
+    [[ $prev =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+        || finish failed_before_cutover 1 "the installer preflight names no installed version for maintenance"
+    if (( $(release_version_key "$prev") >= $(release_version_key 1.83.0) )); then
+        alog="$STATE_DIR/compat-$VER.log"
+        if ! scripts/deploy/installer.sh compat-build --session "$session" --version "$VER" --sha12 "$SHA12" \
+            --origin "$SITE_ORIGIN_EFF" >"$alog" 2>&1; then
+            finish failed_before_cutover 1 "the installer compatibility pin failed, see $alog"
+        fi
+        compat=$(sed -n 's/^compat_sha256=//p' "$alog" | head -1)
+        [[ $compat =~ ^[0-9a-f]{64}$ ]] || finish failed_before_cutover 1 "the installer compatibility pin is missing, see $alog"
+        alog="$STATE_DIR/stable-$VER.log"
+        if ! scripts/deploy/installer.sh stable --session "$session" --version "$VER" --sha12 "$SHA12" \
+            --origin "$SITE_ORIGIN_EFF" --compat-sha256 "$compat" >"$alog" 2>&1; then
+            finish failed_before_cutover 1 "the installer stable snapshot failed, see $alog"
+        fi
+        stable=$(sed -n 's/^stable_sha256=//p' "$alog" | head -1)
+        [[ $stable =~ ^[0-9a-f]{64}$ ]] || finish failed_before_cutover 1 "the installer stable snapshot is missing, see $alog"
+        alog="$STATE_DIR/stable-payload-$VER.log"
+        if ! scripts/deploy/installer.sh stable-payload --dist "$DIST_ROOT/$SHA12" --session "$session" \
+            --version "$VER" --sha12 "$SHA12" --origin "$SITE_ORIGIN_EFF" \
+            --compat-sha256 "$compat" --stable-sha256 "$stable" >"$alog" 2>&1; then
+            finish failed_before_cutover 1 "the installer payload pin failed, see $alog"
+        fi
+        alog="$STATE_DIR/window-$VER.log"
+        state_set log_window "$alog"
+        if ! scripts/deploy/installer.sh window --with-backup --dist "$DIST_ROOT/$SHA12" --session "$session" \
+            --version "$VER" --sha12 "$SHA12" --origin "$SITE_ORIGIN_EFF" \
+            --compat-sha256 "$compat" --stable-sha256 "$stable" >"$alog" 2>&1; then
+            finish failed_before_cutover 1 "the managed installer window failed, see $alog"
+        fi
+    fi
     phase_set stage-installer "done"
 }
 
