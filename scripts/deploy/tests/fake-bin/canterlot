@@ -213,6 +213,89 @@ case "${role}" in
             echo "the hub update failed before any change" >&2
             exit 1
         fi
+        if [ -e "${FAKE_ROOT}/state/installer-hub-rolled-back" ]; then
+            python3 - "${FAKE_ROOT}" "${ops}" "${version}" "${previous_version}" "${hub}" <<'PY'
+import datetime, glob, hashlib, json, os, sys, uuid
+root, ops, version, prev, hub = sys.argv[1:6]
+state_paths = glob.glob(os.path.join(root, "repo/.superpowers/deploy/installer-*/maintenance-prepare.json"))
+if len(state_paths) != 1:
+    sys.exit("fake-canterlot: expected one maintenance state for rollback")
+state = json.load(open(state_paths[0], encoding="utf-8"))
+binding = state["binding"]
+operation = state["operation"]
+target = state["target"]
+identity_path = os.path.join(root, "state", "db-identity.txt")
+system, old_oid, installation, restore, owner = open(identity_path, encoding="utf-8").read().strip().split("|")
+old_oid = int(old_oid)
+new_oid = old_oid + 17
+os.makedirs(os.path.join(hub, "var/lib/canterlot/backups"), exist_ok=True)
+dump_path = os.path.join(hub, "var/lib/canterlot/backups", "canterlot-pre-%s-fixture.dump" % version)
+with open(dump_path, "wb") as file:
+    file.write(("fixture rollback dump %s\n" % version).encode("utf-8"))
+dump_sha = hashlib.sha256(open(dump_path, "rb").read()).hexdigest()
+tables = [
+    "commands", "idempotency_keys", "inputs", "job_wait_reservations", "jobs",
+    "maintenance_fence_attempts", "maintenance_fence_members",
+    "maintenance_fence_withdrawals", "maintenance_fences", "scheduled_jobs",
+]
+empty_sha = hashlib.sha256(b"").hexdigest()
+entries = [{"table": name, "rows": 0, "sha256": empty_sha} for name in sorted(tables)]
+canonical = "".join("%s|%d|%s\n" % (e["table"], e["rows"], e["sha256"]) for e in entries)
+queue_sha = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+with open(os.path.join(root, "state", "queue-boundary.txt"), "w", encoding="utf-8") as file:
+    for e in entries:
+        file.write("%s|%d|%s\n" % (e["table"], e["rows"], e["sha256"]))
+now = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
+record_id = str(uuid.uuid4())
+record = {
+    "id": record_id,
+    "kind": "Update",
+    "target": version,
+    "previous": prev,
+    "db_identity": {
+        "system_identifier": system,
+        "database_oid": new_oid,
+        "installation_id": installation,
+        "restore_generation": restore,
+        "owner_id": owner,
+    },
+    "dump": dump_path,
+    "phase": "done",
+    "traffic": "Admitted",
+    "history": [[now, "begin"], [now, "candidate"], [now, "rollback_start"], [now, "done"]],
+    "result": {"RolledBack": {"reason": "fixture candidate failed"}},
+    "workers": [],
+    "details": {
+        "migrations": [], "tables": 12, "reason": "fixture candidate failed",
+        "warnings": [], "manual": [], "created_paths": [], "adopt": {},
+        "managed_rollback": {
+            "maintenance_operation_id": operation["operation_id"],
+            "maintenance_round": operation["round"],
+            "maintenance_coordinator_id": operation["coordinator_id"],
+            "maintenance_coordinator_generation": operation["coordinator_generation"],
+            "maintenance_carrier_id": state["carrier_id"],
+            "installation_id": state["installation_id"],
+            "restore_generation": state["restore_generation"],
+            "scope_digest": binding["scope_digest"],
+            "external_record_sha256": "cd" * 32,
+            "target_version": target["version"],
+            "target_build_identity": target["build_identity"],
+            "original_database_oid": old_oid,
+            "dump_sha256": dump_sha,
+            "queue_boundary": {"sha256": queue_sha, "tables": entries},
+        },
+    },
+}
+os.makedirs(ops, exist_ok=True)
+with open(os.path.join(ops, record_id + ".json"), "w", encoding="utf-8") as file:
+    json.dump(record, file, indent=2)
+    file.write("\n")
+with open(identity_path, "w", encoding="utf-8") as file:
+    file.write("|".join([system, str(new_oid), installation, restore, owner]) + "\n")
+PY
+            echo "the candidate failed and was rolled back locally; the maintenance hold remains" >&2
+            exit 1
+        fi
         finish_hub_tree
         warn='[]'
         [ ! -e "${FAKE_ROOT}/state/installer-hub-warn" ] || warn='["admit: the Caddyfile reload was retried"]'

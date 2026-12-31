@@ -333,6 +333,9 @@ assert_eq "$(rres status)/$(rres published)" "done/yes" "managed result is done 
 assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/1" "resume does not repeat updates"
 assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "resume takes no new backup"
 assert_eq "$(grep -c '^maintenance dispatch_handoff$' "${FAKE_ROOT}/state/calls.log")" "1" "resume does not repeat handoff"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${FAKE_ROOT}/state/calls.log")" "1" "managed update reconciles once"
+maint_stage="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage"])' "${session}/maintenance-prepare.json")"
+assert_eq "${maint_stage}" "reconciled_updated" "managed maintenance reaches the terminal updated state"
 for pin in identity.facts preflight.facts stable.facts window.facts window.manifest snapshot.json; do
     stat -c '%i %Y %s' "${session}/${pin}" >"${FAKE_ROOT}/state/${pin}.after"
     cmp -s "${FAKE_ROOT}/state/${pin}.before" "${FAKE_ROOT}/state/${pin}.after" \
@@ -341,6 +344,162 @@ done
 RVER="${OLD_RVER}"
 INSTALLER_PREV="${OLD_PREV}"
 teardown_case
+case_end
+
+case_begin "managed reconcile waiting holds publication and exact --continue completes without repeats"
+OLD_RVER="$RVER"
+OLD_PREV="${INSTALLER_PREV:-1.0.0}"
+RVER=1.83.1
+INSTALLER_PREV=1.83.0
+setup_installer managed-reconcile-waiting
+write_managed_cargo
+python3 - "${FAKE_ROOT}/state/maintenance-rpc.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+value = json.load(open(path, encoding="utf-8"))
+value["reconcile_partial_times"] = 1
+json.dump(value, open(path, "w", encoding="utf-8"))
+PY
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "partial release holds publication"
+assert_eq "$(rres status)/$(rres published)" "installer_unknown/no" "no publication while the hold is partial"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/1" "updates ran once"
+assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "publication did not run under a partial release"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${FAKE_ROOT}/state/calls.log")" "1" "one reconcile attempt"
+session="${RDIR}/installer-${RVER}"
+maint_stage="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage"])' "${session}/maintenance-prepare.json")"
+assert_eq "${maint_stage}" "reconcile_waiting" "the local state records the partial release"
+assert_eq "$(rstate phase_worker-update)" "started" "the update phase is not marked done before reconciliation"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "exact continuation completes"
+assert_eq "$(rres status)/$(rres published)" "done/yes" "publication happens only after release is confirmed"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/1" "continuation repeats no update"
+assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "continuation takes no backup"
+assert_eq "$(grep -c '^maintenance dispatch_handoff$' "${FAKE_ROOT}/state/calls.log")" "1" "continuation repeats no handoff intent or dispatch"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${FAKE_ROOT}/state/calls.log")" "2" "continuation repeats only the exact reconciliation"
+maint_stage="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage"])' "${session}/maintenance-prepare.json")"
+assert_eq "${maint_stage}" "reconciled_updated" "continuation reaches the terminal updated state"
+assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "1" "publication runs once"
+RVER="${OLD_RVER}"
+INSTALLER_PREV="${OLD_PREV}"
+teardown_case
+case_end
+
+case_begin "managed lost reconcile reply holds publication and exact --continue resumes by idempotent reconciliation"
+OLD_RVER="$RVER"
+OLD_PREV="${INSTALLER_PREV:-1.0.0}"
+RVER=1.83.1
+INSTALLER_PREV=1.83.0
+setup_installer managed-reconcile-lost
+write_managed_cargo
+python3 - "${FAKE_ROOT}/state/maintenance-rpc.json" <<'PY'
+import json, sys
+path = sys.argv[1]
+value = json.load(open(path, encoding="utf-8"))
+value["reconcile_lost_after_commit"] = True
+json.dump(value, open(path, "w", encoding="utf-8"))
+PY
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "lost reconcile reply holds publication"
+assert_eq "$(rres status)/$(rres published)" "installer_unknown/no" "nothing published on lost reconcile reply"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/1" "updates ran once"
+assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "publication withheld"
+session="${RDIR}/installer-${RVER}"
+maint_stage="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage"])' "${session}/maintenance-prepare.json")"
+assert_eq "${maint_stage}" "reconcile_uncertain" "lost reconcile reply is recorded as uncertain"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "exact continuation after lost reconcile reply succeeds"
+assert_eq "$(rres status)/$(rres published)" "done/yes" "release publishes after confirmed reconciliation"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/1" "continuation repeats no update"
+assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "continuation takes no backup"
+assert_eq "$(grep -c '^maintenance dispatch_handoff$' "${FAKE_ROOT}/state/calls.log")" "1" "continuation repeats no dispatch"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${FAKE_ROOT}/state/calls.log")" "2" "continuation repeats only reconciliation"
+assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "1" "publication runs once"
+RVER="${OLD_RVER}"
+INSTALLER_PREV="${OLD_PREV}"
+teardown_case
+case_end
+
+case_begin "managed local rollback is never published and standalone exact reconciliation verifies the ctl record"
+OLD_RVER="$RVER"
+OLD_PREV="${INSTALLER_PREV:-1.0.0}"
+RVER=1.83.1
+INSTALLER_PREV=1.83.0
+setup_installer managed-rollback
+write_managed_cargo
+: >"${FAKE_ROOT}/state/installer-hub-rolled-back"
+run_release ship "${RVER}"
+assert_eq "${RREL_RC}" "1" "a rolled-back hub update stops the release"
+assert_eq "$(rres status)/$(rres published)" "installer_update_failed/no" "rollback is reported as a failed update, never a success"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/0" "the worker is not updated after the hub rollback"
+assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "a rollback is never published"
+session="${RDIR}/installer-${RVER}"
+maint_stage="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage"])' "${session}/maintenance-prepare.json")"
+assert_eq "${maint_stage}" "handoff_dispatched" "the hold remains after the local rollback"
+sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+rollback_rc=0
+(cd "${RREPO}" && bash scripts/deploy/installer.sh reconcile-rollback \
+    --dist "${RDIR}/dist/${sha12}" --version "${RVER}" --sha12 "${sha12}" \
+    --session "${session}" --origin https://hub.canterlot.test) >"${FAKE_ROOT}/state/rollback.out" 2>&1 || rollback_rc=$?
+assert_eq "${rollback_rc}" "0" "standalone rollback reconciliation succeeds with checked proof"
+assert_contains "${FAKE_ROOT}/state/rollback.out" "reconciled=rolled_back" "the output names a reconciled rollback, not a successful update"
+assert_not_contains "${FAKE_ROOT}/state/rollback.out" "dispatched=yes" "rollback reconciliation is not a dispatch"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${FAKE_ROOT}/state/calls.log")" "1" "one explicit rollback reconciliation"
+python3 - "${FAKE_ROOT}/state/maintenance-rpc.json" "${session}/maintenance-prepare.json" <<'PY'
+import json, sys
+rpc = json.load(open(sys.argv[1], encoding="utf-8"))
+state = json.load(open(sys.argv[2], encoding="utf-8"))
+assert rpc["last_reconciled"]["outcome"] == "rolled_back", rpc
+assert rpc["last_reconciled"]["rollback"]["record_result"] == "RolledBack", rpc
+assert rpc["last_reconciled"]["rollback"]["record_phase"] == "done", rpc
+assert state["stage"] == "reconciled_rolled_back", state
+assert state["reconcile"]["outcome"] == "rolled_back", state
+assert state["reconcile"]["released"] is True, state
+PY
+case_ok "the terminal state and wire history carry the exact rolled_back evidence"
+run_release ship "${RVER}" --continue
+assert_eq "${RREL_RC}" "1" "a failed update is still never retried after rollback reconciliation"
+assert_eq "$(rres status)/$(rres published)" "installer_update_failed/no" "the failed release remains unpublishable"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/0" "the failed release repeats no update"
+assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "rollback reconciliation never unlocks publication"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${FAKE_ROOT}/state/calls.log")" "1" "release --continue never invokes rollback reconciliation"
+RVER="${OLD_RVER}"
+INSTALLER_PREV="${OLD_PREV}"
+teardown_case
+case_end
+
+case_begin "standalone rollback reconciliation refuses missing or mismatched dump and queue proof without releasing the hold"
+OLD_RVER="$RVER"
+OLD_PREV="${INSTALLER_PREV:-1.0.0}"
+RVER=1.83.1
+INSTALLER_PREV=1.83.0
+for variant in dump queue missing; do
+    setup_installer "managed-rollback-${variant}"
+    write_managed_cargo
+    : >"${FAKE_ROOT}/state/installer-hub-rolled-back"
+    run_release ship "${RVER}"
+    assert_eq "${RREL_RC}" "1" "${variant}: rollback run stops"
+    session="${RDIR}/installer-${RVER}"
+    dump="${INSTALLER_HUB_ROOT}/var/lib/canterlot/backups/canterlot-pre-${RVER}-fixture.dump"
+    case "${variant}" in
+        dump) printf 'tampered\n' >>"${dump}" ;;
+        queue) printf 'jobs|1|%064d\n' 1 >"${FAKE_ROOT}/state/queue-boundary.txt" ;;
+        missing) rm -f "${dump}" ;;
+    esac
+    sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+    rollback_rc=0
+    (cd "${RREPO}" && bash scripts/deploy/installer.sh reconcile-rollback \
+        --dist "${RDIR}/dist/${sha12}" --version "${RVER}" --sha12 "${sha12}" \
+        --session "${session}" --origin https://hub.canterlot.test) >"${FAKE_ROOT}/state/rollback-${variant}.out" 2>&1 || rollback_rc=$?
+    [ "${rollback_rc}" != "0" ] && case_ok "${variant}: mismatched rollback proof is refused" || case_fail "${variant}: mismatched proof was accepted"
+    assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${FAKE_ROOT}/state/calls.log")" "0" "${variant}: no reconciliation RPC on bad proof"
+    maint_stage="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["stage"])' "${session}/maintenance-prepare.json")"
+    assert_eq "${maint_stage}" "handoff_dispatched" "${variant}: the hold remains closed"
+    assert_eq "$(grep -c '^publish-release ' "${FAKE_ROOT}/state/calls.log")" "0" "${variant}: nothing is published"
+    teardown_case
+done
+RVER="${OLD_RVER}"
+INSTALLER_PREV="${OLD_PREV}"
 case_end
 
 case_begin "--continue after a failed proxy check republishes without repeating the updates"
