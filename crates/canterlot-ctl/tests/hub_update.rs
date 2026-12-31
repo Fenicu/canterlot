@@ -1784,3 +1784,288 @@ async fn managed_rollback_binds_exact_receipt_and_scope_across_phases() {
         );
     }
 }
+
+/// Запись в восстановленную копию после снятия её границы и до обмена запрещает
+/// обмен: запрещать писателей нужно на обеих сторонах, а не только на живой базе.
+#[tokio::test]
+async fn managed_rollback_refuses_restored_copy_writer_at_swap_boundary() {
+    let (fx, _binding) = managed_fixture();
+    fx.add_job(
+        "01900000-0000-7000-8000-000000000171",
+        "echo baseline",
+        "queued",
+    );
+    fx.world().fail.insert("candidate");
+    let race = "01900000-0000-7000-8000-000000000172";
+    {
+        let mut world = fx.world();
+        let race = race.to_owned();
+        world.lock_hook = Some(Box::new(move |w| {
+            let Some(restore) = w
+                .dbs
+                .keys()
+                .find(|name| name.starts_with("canterlot_restore_"))
+                .cloned()
+            else {
+                return;
+            };
+            w.put_row(
+                &restore,
+                "jobs",
+                &race,
+                &[
+                    ("id", &race),
+                    ("owner_id", OWNER),
+                    ("state", "queued"),
+                    ("shell", "restore-race-secret-do-not-record"),
+                ],
+            );
+        }));
+    }
+    let err = fx.update().await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous refusal, got {err}");
+    };
+    assert_eq!(rec.phase, "rollback_swap");
+    assert_eq!(fx.count("swap"), 0, "no swap after a restored-copy write");
+    assert_eq!(fx.world().dbs["canterlot"], LIVE_OID);
+    let restore = rec.details.restore_db.clone().unwrap();
+    assert!(fx.world().dbs.contains_key(&restore));
+    assert_eq!(
+        fx.world()
+            .allow_connections
+            .get("canterlot")
+            .copied()
+            .unwrap_or(true),
+        true
+    );
+    assert_eq!(
+        fx.world()
+            .allow_connections
+            .get(&restore)
+            .copied()
+            .unwrap_or(true),
+        true
+    );
+    assert!(
+        fx.world().row(&restore, "jobs", race).is_some(),
+        "the raced restored copy is preserved for reconciliation"
+    );
+    assert_managed_hold_present(&fx);
+    let manual = rec.details.manual.join("\n");
+    assert!(manual.contains("jobs"), "{manual}");
+    assert!(!manual.contains("restore-race-secret-do-not-record"));
+}
+
+/// Прерывание после запрета подключений к обеим базам, но до переименования:
+/// продолжение заново открывает проверенную сторону, блокирует обе и сверяет
+/// границы перед обменом.
+#[tokio::test]
+async fn managed_rollback_resumes_after_both_connections_blocked_before_swap() {
+    let (fx, _binding) = managed_fixture();
+    let baseline = "01900000-0000-7000-8000-000000000181";
+    fx.add_job(baseline, "echo baseline", "queued");
+    fx.world().fail.insert("candidate");
+    let crashed = fx
+        .update_crashing(|w, cmd| {
+            let restore_locked = w.dbs.keys().any(|name| {
+                name.starts_with("canterlot_restore_")
+                    && w.allow_connections.get(name) == Some(&false)
+            });
+            w.allow_connections.get("canterlot") == Some(&false)
+                && restore_locked
+                && stdin(cmd).starts_with("begin;")
+        })
+        .await;
+    assert!(
+        crashed,
+        "first run must stop after both databases were locked out"
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "rollback_swap");
+    let restore = open.details.restore_db.clone().unwrap();
+    {
+        let world = fx.world();
+        assert_eq!(world.dbs["canterlot"], LIVE_OID);
+        assert_eq!(world.allow_connections.get("canterlot"), Some(&false));
+        assert_eq!(world.allow_connections.get(&restore), Some(&false));
+    }
+    let rec = finished(fx.update().await.unwrap());
+    assert!(
+        matches!(rec.result, Some(OpResult::RolledBack { .. })),
+        "{rec:#?}"
+    );
+    assert_eq!(fx.count("swap"), 1);
+    assert_eq!(fx.world().hub.as_deref(), Some(OLD));
+    assert_eq!(
+        fx.world().dbs["canterlot"],
+        rec.details.restore_oid.unwrap()
+    );
+    let failed = rec.details.failed_db.clone().unwrap();
+    assert_eq!(fx.world().allow_connections.get("canterlot"), Some(&true));
+    assert_eq!(fx.world().allow_connections.get(&failed), Some(&true));
+    assert!(
+        fx.world().row("canterlot", "jobs", baseline).is_some(),
+        "restored queue must survive the resumed swap"
+    );
+    assert_managed_hold_present(&fx);
+}
+
+/// Прерывание после обмена имён, но до возврата подключений к восстановленной
+/// живой базе: продолжение проверяет и открывает только доказанные стороны.
+#[tokio::test]
+async fn managed_rollback_resumes_after_swap_before_access_restored() {
+    let (fx, _binding) = managed_fixture();
+    let baseline = "01900000-0000-7000-8000-000000000191";
+    fx.add_job(baseline, "echo baseline", "queued");
+    fx.world().fail.insert("candidate");
+    let crashed = fx
+        .update_crashing(|w, cmd| {
+            w.swapped
+                && w.allow_connections.get("canterlot") == Some(&false)
+                && stdin(cmd).contains("-- canterlot allow connections")
+        })
+        .await;
+    assert!(
+        crashed,
+        "first run must stop after swapping before reopening either side"
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "rollback_swap");
+    let restore_oid = open.details.restore_oid.unwrap();
+    let failed = open.details.failed_db.clone().unwrap();
+    {
+        let world = fx.world();
+        assert_eq!(world.dbs["canterlot"], restore_oid);
+        assert_eq!(world.dbs[&failed], LIVE_OID);
+        assert_eq!(world.allow_connections.get("canterlot"), Some(&false));
+        assert_eq!(
+            world.allow_connections.get(&failed),
+            Some(&false),
+            "the saved source is still locked out until resumed safely"
+        );
+    }
+    let rec = finished(fx.update().await.unwrap());
+    assert!(
+        matches!(rec.result, Some(OpResult::RolledBack { .. })),
+        "{rec:#?}"
+    );
+    assert_eq!(fx.count("swap"), 1, "resume must not swap a second time");
+    assert_eq!(fx.world().hub.as_deref(), Some(OLD));
+    assert_eq!(fx.world().allow_connections.get("canterlot"), Some(&true));
+    assert_eq!(fx.world().allow_connections.get(&failed), Some(&true));
+    assert!(fx.world().row("canterlot", "jobs", baseline).is_some());
+    assert_managed_hold_present(&fx);
+}
+
+/// Отказ запрета подключений на восстановленной копии до обмена возвращает
+/// доступ проверенным сторонам и не меняет базы.
+#[tokio::test]
+async fn managed_rollback_restores_access_after_lock_failure_before_swap() {
+    let (fx, _binding) = managed_fixture();
+    fx.add_job(
+        "01900000-0000-7000-8000-000000000201",
+        "echo baseline",
+        "queued",
+    );
+    fx.world().fail.insert("candidate");
+    fx.world().fail.insert("lock_restore");
+    let err = fx.update().await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous refusal, got {err}");
+    };
+    assert_eq!(rec.phase, "rollback_swap");
+    assert_eq!(fx.count("swap"), 0);
+    assert_eq!(fx.world().dbs["canterlot"], LIVE_OID);
+    let restore = rec.details.restore_db.clone().unwrap();
+    assert!(fx.world().dbs.contains_key(&restore));
+    assert_eq!(fx.world().allow_connections.get("canterlot"), Some(&true));
+    assert_eq!(fx.world().allow_connections.get(&restore), Some(&true));
+    assert_eq!(fx.world().hub, None);
+    assert_managed_hold_present(&fx);
+    assert!(!rec.details.manual.is_empty());
+}
+
+/// Незнакомый OID под живым именем не открывается и не обменивается; копия и
+/// исходные базы остаются для ручной сверки.
+#[tokio::test]
+async fn managed_rollback_does_not_touch_unrecognized_database_oids() {
+    let (fx, _binding) = managed_fixture();
+    fx.add_job(
+        "01900000-0000-7000-8000-000000000211",
+        "echo baseline",
+        "queued",
+    );
+    fx.world().fail.insert("candidate");
+    let crashed = fx
+        .update_crashing(|w, cmd| {
+            let restore_locked = w.dbs.keys().any(|name| {
+                name.starts_with("canterlot_restore_")
+                    && w.allow_connections.get(name) == Some(&false)
+            });
+            w.allow_connections.get("canterlot") == Some(&false)
+                && restore_locked
+                && stdin(cmd).starts_with("begin;")
+        })
+        .await;
+    assert!(crashed, "first run must stop after locking both sides");
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    let restore = open.details.restore_db.clone().unwrap();
+    {
+        let mut world = fx.world();
+        world.dbs.insert("canterlot".into(), 99_999);
+        world.allow_connections.insert("canterlot".into(), false);
+    }
+    let before = fx.events().len();
+    let err = fx.update().await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous refusal, got {err}");
+    };
+    assert_eq!(rec.phase, "rollback_swap");
+    assert_eq!(fx.count("swap"), 0);
+    assert_eq!(fx.world().dbs["canterlot"], 99_999);
+    assert_eq!(fx.world().allow_connections.get("canterlot"), Some(&false));
+    assert!(fx.world().dbs.contains_key(&restore));
+    assert!(
+        !fx.events()[before..]
+            .iter()
+            .any(|event| event == "allow connections canterlot true"),
+        "an unrecognized OID must not be opened: {:?}",
+        &fx.events()[before..]
+    );
+    assert!(!rec.details.manual.is_empty());
+}
+
+/// Неполное доказательство границы очереди не разрешает запуск прежнего хаба на
+/// восстановленной копии.
+#[tokio::test]
+async fn managed_rollback_refuses_to_start_with_missing_queue_proof() {
+    let (fx, _binding) = managed_fixture();
+    fx.add_job(
+        "01900000-0000-7000-8000-000000000221",
+        "echo baseline",
+        "queued",
+    );
+    fx.world().fail.insert("candidate");
+    assert!(
+        fx.update_crashing(|w, cmd| {
+            w.swapped && has(cmd, &["up", "-d", "--force-recreate", "--no-deps", "hub"])
+        })
+        .await
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "rollback_start");
+    let path = fx.layout.ops_dir().join(format!("{}.json", open.id.0));
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["details"]["managed_rollback"]["queue_boundary"] = serde_json::Value::Null;
+    fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    let err = fx.update().await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous refusal, got {err}");
+    };
+    assert_eq!(rec.phase, "rollback_start");
+    assert_eq!(fx.count(&format!("up hub {OLD}")), 0);
+    assert_eq!(fx.world().hub, None);
+    assert_managed_hold_present(&fx);
+    assert!(!rec.details.manual.is_empty());
+}

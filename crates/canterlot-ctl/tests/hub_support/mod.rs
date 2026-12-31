@@ -677,6 +677,9 @@ impl World {
             return failed();
         }
         if lower.contains("-- canterlot maintenance exists") {
+            if self.fail.contains("maintenance") {
+                return failed();
+            }
             return ok(if self.maintenance_tables {
                 "t\n"
             } else {
@@ -684,11 +687,21 @@ impl World {
             });
         }
         if lower.contains("-- canterlot maintenance hold") {
-            if !self.maintenance_tables {
+            if !self.maintenance_tables || self.fail.contains("maintenance") {
                 return failed();
             }
             let data = self.data.get(db).cloned().unwrap_or_default();
             return ok(maintenance_output(&data));
+        }
+        if lower.contains("-- canterlot database access") {
+            let mut out = String::new();
+            for (name, oid) in &self.dbs {
+                if sql.contains(&format!("'{name}'")) {
+                    let allow = self.allow_connections.get(name).copied().unwrap_or(true);
+                    let _ = writeln!(out, "{name}|{oid}|{}", if allow { "t" } else { "f" });
+                }
+            }
+            return ok(out);
         }
         if lower.contains("-- canterlot active sessions") {
             return ok(format!("{}\n", self.active_sessions));
@@ -699,6 +712,9 @@ impl World {
                 return failed();
             };
             let allow = lower.contains("allow_connections true");
+            if allow && self.fail.contains("allow") {
+                return failed();
+            }
             self.allow_connections.insert(name.clone(), allow);
             self.events
                 .push(format!("allow connections {name} {allow}"));
@@ -708,7 +724,20 @@ impl World {
             if let Some(hook) = self.lock_hook.take() {
                 hook(self);
             }
-            if self.active_sessions > 0 || self.fail.contains("lock") {
+            let expected_oid = sql
+                .lines()
+                .find(|line| line.contains("-- canterlot lock boundary"))
+                .and_then(|line| line.split_whitespace().last())
+                .and_then(|value| value.parse::<u32>().ok());
+            if expected_oid.is_some_and(|oid| self.dbs.get(db) != Some(&oid)) {
+                return failed();
+            }
+            let per_db_fail = if db == "canterlot" {
+                self.fail.contains("lock_live")
+            } else {
+                self.fail.contains("lock_restore")
+            };
+            if self.active_sessions > 0 || self.fail.contains("lock") || per_db_fail {
                 return failed();
             }
             let Some(data) = self.data.get(db).cloned() else {
@@ -792,6 +821,24 @@ impl World {
             let [from1, to1, from2, to2] = names.as_slice() else {
                 return failed();
             };
+            if let Some(line) = sql
+                .lines()
+                .find(|line| line.contains("-- canterlot swap guard"))
+            {
+                let numbers: Vec<u32> = line
+                    .split_whitespace()
+                    .filter_map(|word| word.parse::<u32>().ok())
+                    .collect();
+                let [orig, restore_oid] = numbers.as_slice() else {
+                    return failed();
+                };
+                if self.dbs.get(from1) != Some(orig)
+                    || self.dbs.get(from2) != Some(restore_oid)
+                    || self.dbs.contains_key(to1)
+                {
+                    return failed();
+                }
+            }
             let mut dbs = self.dbs.clone();
             let mut data = self.data.clone();
             let mut allowed = self.allow_connections.clone();
