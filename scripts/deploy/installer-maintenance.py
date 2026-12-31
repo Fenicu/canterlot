@@ -83,6 +83,7 @@ helper не вызываются.
 import argparse
 import errno
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -108,8 +109,8 @@ TEMP_FILE = ".maintenance-prepare.tmp"
 I64_MAX = 9_223_372_036_854_775_807
 MAX_UNIX = 9_999_999_999
 NIL_UUID = "00000000-0000-0000-0000-000000000000"
-UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
-HOST_RE = re.compile(r"^[A-Za-z0-9._@:%\[\]-]+$")
+UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+HOST_RE = re.compile(r"[A-Za-z0-9._@:%\[\]-]+")
 HEX = set("0123456789abcdef")
 
 BLOCKERS = {
@@ -304,7 +305,7 @@ class HubUncertain(Exception):
 
 
 def p_uuid(value):
-    if type(value) is not str or not UUID_RE.match(value) or value == NIL_UUID:
+    if type(value) is not str or UUID_RE.fullmatch(value) is None or value == NIL_UUID:
         raise ValueError("uuid")
     return value
 
@@ -412,6 +413,8 @@ def p_binding(value):
         })
     if carrier_count != 1:
         raise ValueError("carrier")
+    if scope != scope_digest_hex(parsed_members):
+        raise ValueError("scope digest")
     return {
         "installation_id": installation,
         "operation_id": operation_id,
@@ -424,6 +427,22 @@ def p_binding(value):
         "scope_digest": scope,
         "target": target,
     }
+
+
+def scope_digest_hex(members):
+    ordered = sorted(
+        members,
+        key=lambda member: (uuid.UUID(member["machine_id"]).bytes, member["role"]),
+    )
+    hasher = hashlib.sha256()
+    hasher.update(b"canterlot-maintenance-scope-v1\n")
+    for member in ordered:
+        hasher.update(member["role"].encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(uuid.UUID(member["machine_id"]).bytes)
+        hasher.update(member["admission_generation"].to_bytes(8, "big", signed=True))
+        hasher.update(b"\x00")
+    return hasher.hexdigest()
 
 
 def binding_matches_operation(binding, operation):
@@ -619,7 +638,7 @@ class Connection:
 
 def parse_connection(args):
     host = args.hub_ssh
-    if type(host) is not str or not host or host.startswith("-") or not HOST_RE.match(host):
+    if type(host) is not str or not host or host.startswith("-") or HOST_RE.fullmatch(host) is None:
         raise LocalFailure("invalid_host")
     paths = []
     for value in (args.compose, args.config):
@@ -1197,6 +1216,8 @@ def parse_state(value):
             phase = p_phase(phase_value)
             if phase == "handoff_intent":
                 raise LocalFailure("state_phase_intent")
+            if phase == "pbs_verified":
+                raise LocalFailure("state_corrupt")
         else:
             phase = None
         binding_value = value["binding"]
@@ -1326,6 +1347,24 @@ def parse_state(value):
             "abort_refused", "abort_uncertain", "releasing", "released",
             "release_refused", "release_uncertain",
         })
+        if binding is None or attempt["binding"] != binding:
+            raise LocalFailure("state_corrupt")
+
+    has_prepared = "prepared" in history
+    has_pending = "pending" in history
+    if phase is None:
+        need(not has_prepared and not has_pending)
+        need(attempt_id is None and attempt is None)
+    elif phase == "bound":
+        need(attempt_id is None and attempt is None)
+        need(not has_prepared and not has_pending)
+    elif phase == "pbs_pending":
+        need(attempt_id is not None)
+        need(has_prepared != has_pending)
+        if has_prepared:
+            need(attempt is not None)
+        else:
+            need(attempt is None)
 
     return {
         "format": 1,
