@@ -208,6 +208,14 @@ function jobbed(logic: CardLogic<jobs.JobCallData>): CardLogic<jobs.JobCallData>
   return { ...logic, word: (call, data) => (call.state === 'done' ? jobs.jobCallWord(data) : defaultWord(call)) };
 }
 
+function machineCard(action: string): AnyCard {
+  return card<string>({
+    label: action,
+    parse: () => action,
+    summary: (_call, line) => line
+  });
+}
+
 function releaseCard(action: string): AnyCard {
   return card<string>({
     label: 'Выпуск',
@@ -257,6 +265,8 @@ const REGISTRY: Record<string, AnyCard> = {
   'canterlot.settings_propose_preset': card(settingsProposal),
   'canterlot.opencode_catalog': card(opencodeCatalog),
   'canterlot.settings_propose_opencode': card(settingsProposal),
+  'canterlot.machine_diagnostics': machineCard('Диагностика машины'),
+  'canterlot.machine_config_preflight': machineCard('Проверка конфигурации машины'),
 
   'canterlot.alarm_set': card({ ...alarmSet, icon: family.alarms, word: (call, data) => (data.fired ? { word: 'уже сработал', tone: 'success' } : data.satisfied ? { word: 'уже выполнено', tone: 'success' } : defaultWord(call)) }),
   'canterlot.alarm_cancel': card(marked(family.alarms, alarmCancel)),

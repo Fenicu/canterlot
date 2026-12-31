@@ -518,6 +518,16 @@ describe('fallback', () => {
     expect(resolveCard(call, NOW)).toBeNull();
   });
 
+  it.each([
+    ['machine_diagnostics', { machine: 'raw-machine', cursor: 'raw-cursor' }, 'Диагностика машины'],
+    ['machine_config_preflight', { machine: 'raw-machine' }, 'Проверка конфигурации машины']
+  ] as const)('%s_shows_only_the_read_only_action', (tool, input, line) => {
+    const answer = hub({ config: 'raw-config', output: 'raw-output' });
+    const resolved = resolveCard(made(`mcp__canterlot__${tool}`, input, answer), NOW);
+    expect(resolved).toMatchObject({ line, link: null, word: null });
+    expect(JSON.stringify(resolved?.data)).not.toContain('raw-');
+  });
+
   it('every_registered_card_survives_an_empty_call', () => {
     for (const id of cardIds()) {
       const name = id.startsWith('canterlot.') ? `mcp__canterlot__${id.slice(10) === 'limits' ? 'canterlot_limits' : id.slice(10)}` : id;
