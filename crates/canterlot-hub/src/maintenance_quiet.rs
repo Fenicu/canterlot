@@ -229,6 +229,19 @@ fn quiet_reply_is_ready(reply: &JobQuietReply) -> bool {
         && quiet_counts_empty(reply)
 }
 
+fn worker_version_matches(
+    expected_carrier_version: Option<&str>,
+    carrier_id: Uuid,
+    machine_id: Uuid,
+    reported: &str,
+) -> bool {
+    match expected_carrier_version {
+        None => true,
+        Some(expected) if machine_id == carrier_id => reported == expected,
+        Some(_) => !reported.is_empty() && crate::maintenance_external::validate_version(reported),
+    }
+}
+
 fn reconcile_reply_is_ready(reply: &JobQuietReply) -> bool {
     reply.code == CODE_OK
         && quiet_counts_empty(reply)
@@ -613,11 +626,12 @@ async fn validate_expectations_in_tx(
             });
             continue;
         }
-        if boundary
-            .expected_worker_version
-            .as_ref()
-            .is_some_and(|expected| reply.worker_version.as_str() != expected.as_str())
-        {
+        if !worker_version_matches(
+            boundary.expected_worker_version.as_deref(),
+            boundary.owner.carrier_id,
+            expectation.machine_id,
+            &reply.worker_version,
+        ) {
             blockers.push(QuietBlocker::WorkerVersionMismatch {
                 machine_id: expectation.machine_id,
             });
@@ -1006,8 +1020,12 @@ async fn probe(
             });
             continue;
         }
-        if expected_worker_version.is_some_and(|expected| reply.worker_version.as_str() != expected)
-        {
+        if !worker_version_matches(
+            expected_worker_version,
+            owner.carrier_id,
+            member.machine_id,
+            &reply.worker_version,
+        ) {
             blockers.push(QuietBlocker::WorkerVersionMismatch {
                 machine_id: member.machine_id,
             });

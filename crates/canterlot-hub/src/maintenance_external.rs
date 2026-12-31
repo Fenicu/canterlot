@@ -1341,7 +1341,7 @@ fn write_record_bytes(dir: &Path, bytes: &[u8], pause: WriterPause) -> Result<()
     Ok(())
 }
 
-fn validate_version(text: &str) -> bool {
+pub(crate) fn validate_version(text: &str) -> bool {
     let mut parts = text.split('.');
     let numbers = [
         parts.next().unwrap_or_default(),
