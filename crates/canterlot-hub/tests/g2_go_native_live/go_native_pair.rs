@@ -2376,6 +2376,7 @@ async fn recovery_confirm(
 #[tokio::test]
 async fn recovered_pair_native_confirmation_matches_owner_allow_without_implicit_grants() {
     let pool = testkit::db().await;
+    let mut scheduler = acquire_manual_scheduler(&pool).await;
     let (mut f, _data_tx, _data_down) =
         Fixture::with_start_data_scheduler_session_tools(pool, catalog(), long_scheduler()).await;
     f.report("with-launch", recovery_launch_declarations(), catalog())
@@ -2586,10 +2587,12 @@ async fn recovered_pair_native_confirmation_matches_owner_allow_without_implicit
     let second_at = f.now().await;
     let second_named = f.reading_at(PI.1, second_at, second_at).await;
     assert!(second_named.attempt > first_named.attempt);
-    assert_eq!(second_named.attempt as i64, receipt.attempt_floor + 1);
+    assert_eq!(second_named.attempt, receipt.attempt_floor + 1);
     assert!(matches!(
         f.eligible(PI.0).await,
         Eligibility::Fresh(active) if active.request_id == receipt.request_id
     ));
     assert!(proves(&f, &binding).await);
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
 }
