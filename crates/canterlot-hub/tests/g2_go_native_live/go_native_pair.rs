@@ -2377,9 +2377,21 @@ async fn recovery_confirm(
 async fn recovered_pair_native_confirmation_matches_owner_allow_without_implicit_grants() {
     let pool = testkit::db().await;
     let mut scheduler = acquire_manual_scheduler(&pool).await;
+    let mut catalog = catalog();
+    let pi_entry = catalog
+        .entries
+        .iter_mut()
+        .find(|entry| {
+            entry.profile_name == PI.0 && entry.harness == "pi" && entry.usage_source == PI.1
+        })
+        .expect("native-pi catalog entry");
+    pi_entry
+        .models
+        .push(model(MODEL, &["medium", "high"], "medium"));
     let (mut f, _data_tx, _data_down) =
-        Fixture::with_start_data_scheduler_session_tools(pool, catalog(), long_scheduler()).await;
-    f.report("with-launch", recovery_launch_declarations(), catalog())
+        Fixture::with_start_data_scheduler_session_tools(pool, catalog.clone(), long_scheduler())
+            .await;
+    f.report("with-launch", recovery_launch_declarations(), catalog)
         .await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
@@ -2580,6 +2592,25 @@ async fn recovered_pair_native_confirmation_matches_owner_allow_without_implicit
         other => panic!("pair confirmation must wait for a fresh named measurement: {other:?}"),
     };
     let binding = binding_for_profile(&f, &receipt, PI.0).await;
+    let candidate = resolve(
+        &f.pool,
+        &f.hub,
+        f.scope().owner,
+        f.scope().machine,
+        f.scope().control,
+        f.scope().restore,
+        PI.0,
+    )
+    .await
+    .expect("live recovered Pi candidate");
+    assert!(
+        candidate
+            .models
+            .iter()
+            .any(|item| item.model == binding.model),
+        "live Pi candidate must advertise the bound paid model: {:?}",
+        candidate.models
+    );
     assert!(
         !proves(&f, &binding).await,
         "approval alone must not prove paid use before the next measurement"
