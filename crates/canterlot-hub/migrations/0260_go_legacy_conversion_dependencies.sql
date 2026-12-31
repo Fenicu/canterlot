@@ -616,34 +616,18 @@ create function settings_bump_go_legacy_schedule_dependency() returns trigger la
 declare
     old_key text;
     new_key text;
+    old_owner uuid;
+    old_target jsonb;
+    new_owner uuid;
+    new_target jsonb;
+    derived_owner uuid;
+    derived_target jsonb;
+    raw_id text;
+    canonical_id text;
+    candidate_key text;
+    slot integer;
 begin
-    if TG_OP = 'INSERT' then
-        if NEW.target->>'kind' in ('existing_session', 'session_report') then
-            perform settings_bump_dependency(
-                'value:go_legacy_schedules_chat:' || NEW.owner_id::text || ':'
-                || (NEW.target->>'conversation_id')
-            );
-        elsif NEW.target->>'kind' = 'new_session' then
-            perform settings_bump_dependency(
-                'value:go_legacy_schedules_machine:' || NEW.owner_id::text || ':'
-                || (NEW.target->>'machine_id')
-            );
-        end if;
-        return NEW;
-    elsif TG_OP = 'DELETE' then
-        if OLD.target->>'kind' in ('existing_session', 'session_report') then
-            perform settings_bump_dependency(
-                'value:go_legacy_schedules_chat:' || OLD.owner_id::text || ':'
-                || (OLD.target->>'conversation_id')
-            );
-        elsif OLD.target->>'kind' = 'new_session' then
-            perform settings_bump_dependency(
-                'value:go_legacy_schedules_machine:' || OLD.owner_id::text || ':'
-                || (OLD.target->>'machine_id')
-            );
-        end if;
-        return OLD;
-    else
+    if TG_OP = 'UPDATE' then
         if NEW.target is not distinct from OLD.target
             and NEW.go_intent is not distinct from OLD.go_intent
             and NEW.go_account is not distinct from OLD.go_account
@@ -651,28 +635,71 @@ begin
         then
             return NEW;
         end if;
-        if OLD.target->>'kind' in ('existing_session', 'session_report') then
-            old_key := 'value:go_legacy_schedules_chat:' || OLD.owner_id::text || ':'
-                || (OLD.target->>'conversation_id');
-        elsif OLD.target->>'kind' = 'new_session' then
-            old_key := 'value:go_legacy_schedules_machine:' || OLD.owner_id::text || ':'
-                || (OLD.target->>'machine_id');
-        end if;
-        if old_key is not null then
-            perform settings_bump_dependency(old_key);
-        end if;
-        if NEW.target->>'kind' in ('existing_session', 'session_report') then
-            new_key := 'value:go_legacy_schedules_chat:' || NEW.owner_id::text || ':'
-                || (NEW.target->>'conversation_id');
-        elsif NEW.target->>'kind' = 'new_session' then
-            new_key := 'value:go_legacy_schedules_machine:' || NEW.owner_id::text || ':'
-                || (NEW.target->>'machine_id');
-        end if;
-        if new_key is not null and (old_key is null or new_key <> old_key) then
-            perform settings_bump_dependency(new_key);
-        end if;
-        return NEW;
     end if;
+    -- Старый ключ существует только у UPDATE/DELETE, новый — у INSERT/UPDATE.
+    if TG_OP in ('UPDATE', 'DELETE') then
+        old_owner := OLD.owner_id;
+        old_target := OLD.target;
+    end if;
+    if TG_OP in ('INSERT', 'UPDATE') then
+        new_owner := NEW.owner_id;
+        new_target := NEW.target;
+    end if;
+    for slot in 1..2 loop
+        if slot = 1 then
+            derived_owner := old_owner;
+            derived_target := old_target;
+        else
+            derived_owner := new_owner;
+            derived_target := new_target;
+        end if;
+        raw_id := null;
+        canonical_id := null;
+        candidate_key := null;
+        if derived_target is not null and jsonb_typeof(derived_target) = 'object' then
+            -- Распознаём только известные виды цели и канонизируем UUID так же, как ключи Rust.
+            if derived_target->>'kind' in ('existing_session', 'session_report') then
+                raw_id := lower(coalesce(derived_target->>'conversation_id', ''));
+            elsif derived_target->>'kind' = 'new_session' then
+                raw_id := lower(coalesce(derived_target->>'machine_id', ''));
+            end if;
+            if raw_id ~ '^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+                canonical_id := raw_id;
+            elsif raw_id ~ '^[0-9a-f]{32}$' then
+                canonical_id := substr(raw_id, 1, 8) || '-' || substr(raw_id, 9, 4) || '-'
+                    || substr(raw_id, 13, 4) || '-' || substr(raw_id, 17, 4) || '-'
+                    || substr(raw_id, 21, 12);
+            elsif raw_id ~ '^\{[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\}$' then
+                canonical_id := substr(raw_id, 2, 36);
+            elsif raw_id ~ '^urn:uuid:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$' then
+                canonical_id := substr(raw_id, 10, 36);
+            end if;
+            if canonical_id is not null then
+                if derived_target->>'kind' in ('existing_session', 'session_report') then
+                    candidate_key := 'value:go_legacy_schedules_chat:'
+                        || derived_owner::text || ':' || canonical_id;
+                elsif derived_target->>'kind' = 'new_session' then
+                    candidate_key := 'value:go_legacy_schedules_machine:'
+                        || derived_owner::text || ':' || canonical_id;
+                end if;
+            end if;
+        end if;
+        if slot = 1 then
+            old_key := candidate_key;
+        else
+            new_key := candidate_key;
+        end if;
+    end loop;
+    if old_key is not null then
+        perform settings_bump_dependency(old_key);
+    end if;
+    if new_key is not null and (old_key is null or new_key <> old_key) then
+        perform settings_bump_dependency(new_key);
+    end if;
+    if TG_OP = 'DELETE' then
+        return OLD;
+    end if;
+    return NEW;
 end;
 $$;
 
