@@ -1233,13 +1233,12 @@ async fn managed_rollback_refuses_stale_dump_with_same_identity() {
         "live source and its late write must stay intact"
     );
     assert_managed_hold_present(&fx);
-    assert_eq!(
+    assert!(
         fx.world()
             .allow_connections
             .get("canterlot")
             .copied()
             .unwrap_or(true),
-        true,
         "refusal must restore connections to the preserved live source"
     );
     assert!(!rec.details.manual.is_empty());
@@ -1348,13 +1347,12 @@ async fn managed_rollback_refuses_writer_race_at_swap_boundary() {
         assert_eq!(fx.count("swap"), 0, "{mode}");
         assert_eq!(fx.world().dbs["canterlot"], LIVE_OID, "{mode}");
         assert!(fx.world().hub.is_none(), "{mode}");
-        assert_eq!(
+        assert!(
             fx.world()
                 .allow_connections
                 .get("canterlot")
                 .copied()
                 .unwrap_or(true),
-            true,
             "{mode}: live source must be connectable after refusal"
         );
         let restore = rec.details.restore_db.clone().unwrap();
@@ -2341,7 +2339,8 @@ async fn managed_rollback_accepts_later_current_with_terminal_history() {
             matches!(rec.result, Some(OpResult::RolledBack { .. })),
             "{outcome}: {rec:#?}"
         );
-        let proof = proof_of(&fx.record_json(&rec.id));
+        let doc = fx.record_json(&rec.id);
+        let proof = proof_of(&doc);
         assert_eq!(
             proof["maintenance_operation_id"].as_str(),
             Some("01900000-0000-7000-8000-0000000000f5"),
@@ -2395,7 +2394,8 @@ async fn managed_rollback_accepts_mixed_aborted_and_terminal_history() {
         matches!(rec.result, Some(OpResult::RolledBack { .. })),
         "{rec:#?}"
     );
-    let proof = proof_of(&fx.record_json(&rec.id));
+    let doc = fx.record_json(&rec.id);
+    let proof = proof_of(&doc);
     assert_eq!(proof["maintenance_round"].as_i64(), Some(3));
 }
 
