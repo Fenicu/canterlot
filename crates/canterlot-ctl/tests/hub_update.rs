@@ -2069,3 +2069,154 @@ async fn managed_rollback_refuses_to_start_with_missing_queue_proof() {
     assert_managed_hold_present(&fx);
     assert!(!rec.details.manual.is_empty());
 }
+
+fn add_stale_rolledback_record(fx: &Fixture) {
+    let stale = "canterlot_failed_0190000000007000800000000000000c";
+    let mut old = OpRecord::new(OpKind::Update, Some(v(NEW)));
+    old.id = ops::OpId("01900000-0000-7000-8000-00000000000c".into());
+    old.details = OpDetails {
+        failed_db: Some(stale.into()),
+        ..OpDetails::default()
+    };
+    old.result = Some(OpResult::RolledBack {
+        reason: "test".into(),
+    });
+    fs::write(
+        fx.layout.ops_dir().join(format!("{}.json", old.id)),
+        serde_json::to_vec(&old).unwrap(),
+    )
+    .unwrap();
+}
+
+/// После фиксации сбой чтения доказательств обслуживания не останавливает уже
+/// опубликованный хаб и не превращает завершение в ручную аварию.
+#[tokio::test]
+async fn managed_post_admit_evidence_read_failure_keeps_serving_hub() {
+    let (fx, _binding) = managed_fixture();
+    add_stale_rolledback_record(&fx);
+    assert!(
+        fx.update_crashing(|w, cmd| {
+            w.hub.as_deref() == Some(NEW) && stdin(cmd).contains("from pg_database")
+        })
+        .await,
+        "first run must stop in post after the new hub is admitted"
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "post");
+    assert_eq!(fx.world().hub.as_deref(), Some(NEW));
+    fs::remove_file(
+        fx.layout
+            .hub_data()
+            .join("maintenance-external-operation.json"),
+    )
+    .unwrap();
+    fx.world().fail.insert("maintenance");
+    let stops = fx.count("stop hub");
+    let rec = finished(fx.update().await.unwrap());
+    assert_eq!(rec.result, Some(OpResult::Done), "{rec:#?}");
+    assert_eq!(fx.world().hub.as_deref(), Some(NEW));
+    assert_eq!(fx.count("stop hub"), stops, "post must not stop the hub");
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+}
+
+/// Неуправляемая установка после фиксации не зависит от чтения обслуживания:
+/// временная ошибка чтения не останавливает новый хаб.
+#[tokio::test]
+async fn unmanaged_post_admit_maintenance_read_failure_finishes() {
+    let fx = Fixture::new();
+    add_stale_rolledback_record(&fx);
+    assert!(
+        fx.update_crashing(|w, cmd| {
+            w.hub.as_deref() == Some(NEW) && stdin(cmd).contains("from pg_database")
+        })
+        .await,
+        "first run must stop in post after the new hub is admitted"
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "post");
+    assert!(open.details.managed_rollback.is_none());
+    fx.world().fail.insert("maintenance");
+    let stops = fx.count("stop hub");
+    let rec = finished(fx.update().await.unwrap());
+    assert_eq!(rec.result, Some(OpResult::Done), "{rec:#?}");
+    assert_eq!(fx.world().hub.as_deref(), Some(NEW));
+    assert_eq!(fx.count("stop hub"), stops, "post must not stop the hub");
+}
+
+/// Прерванный admit после публикации нового хаба остаётся движением вперёд:
+/// последующий сбой чтения свидетельства не гасит работающий хаб.
+#[tokio::test]
+async fn interrupted_managed_admit_after_publication_keeps_serving_hub() {
+    let (fx, _binding) = managed_fixture();
+    assert!(
+        fx.update_crashing(|w, cmd| {
+            let public = format!("up hub {NEW} public");
+            w.hub.as_deref() == Some(NEW)
+                && w.events.iter().any(|event| event.starts_with(&public))
+                && has(cmd, &["exec", "-T", "hub"])
+                && has(cmd, &["probe"])
+        })
+        .await,
+        "first run must stop in admit after publishing the new hub"
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "admit");
+    assert!(matches!(open.traffic, Traffic::Fenced));
+    assert_eq!(fx.world().hub.as_deref(), Some(NEW));
+    fs::remove_file(
+        fx.layout
+            .hub_data()
+            .join("maintenance-external-operation.json"),
+    )
+    .unwrap();
+    fx.world().fail.insert("maintenance");
+    let stops = fx.count("stop hub");
+    let rec = finished(fx.update().await.unwrap());
+    assert_eq!(rec.result, Some(OpResult::Done), "{rec:#?}");
+    assert_eq!(fx.world().hub.as_deref(), Some(NEW));
+    assert_eq!(
+        fx.count("stop hub"),
+        stops,
+        "interrupted admit must not stop the serving hub"
+    );
+    assert!(!web::maintenance_flag(&fx.layout).exists());
+}
+
+/// Управляемый допуск до публикации остаётся закрытым: испорченное свидетельство
+/// на не начатом admit не пропускает хаб в публичное движение.
+#[tokio::test]
+async fn managed_admission_before_publish_stays_fail_closed() {
+    let (fx, _binding) = managed_fixture();
+    assert!(
+        fx.update_crashing(|_, cmd| has(cmd, &["exec", "-T", "caddy"]))
+            .await,
+        "first run must stop in admit before publishing traffic"
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "admit");
+    let path = fx.layout.ops_dir().join(format!("{}.json", open.id.0));
+    let mut doc: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+    doc["details"]["admit_started"] = serde_json::Value::Bool(false);
+    fs::write(&path, serde_json::to_vec(&doc).unwrap()).unwrap();
+    fs::remove_file(
+        fx.layout
+            .hub_data()
+            .join("maintenance-external-operation.json"),
+    )
+    .unwrap();
+    let publics_before = fx.count(&format!("up hub {NEW} public"));
+    let err = fx.update().await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous managed refusal, got {err}");
+    };
+    assert_eq!(rec.phase, "admit");
+    assert_eq!(
+        fx.count(&format!("up hub {NEW} public")),
+        publics_before,
+        "no public publication after failed managed admission evidence"
+    );
+    assert_eq!(fx.world().hub, None);
+    assert!(web::maintenance_flag(&fx.layout).exists());
+    assert_managed_hold_present(&fx);
+    assert!(!rec.details.manual.is_empty());
+}
