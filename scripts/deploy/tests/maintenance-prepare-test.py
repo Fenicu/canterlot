@@ -212,6 +212,8 @@ def scope_digest_for(members):
 if kind == "raw":
     if "stdout_hex" in item:
         out = bytes.fromhex(item["stdout_hex"])
+    elif "stdout_template" in item:
+        out = item["stdout_template"].replace("__REQUEST_ID__", request_id).encode("utf-8")
     else:
         out = item.get("stdout", "").encode("utf-8")
     err = item.get("stderr", "").encode("utf-8")
@@ -1800,9 +1802,10 @@ def test_bad_local_state_and_io_bounds(case):
         ok("nested state no traceback", "Traceback" not in nested_state.stderr)
         equal("nested state no raw", nested_state.stdout, "")
         # Вложенный ответ хаба: без traceback, без эха сырого ответа.
-        raw_nested = ('{"version":1,"request_id":"x","ok":true,"result":'
+        os.unlink(local.state_path)
+        raw_nested = ('{"version":1,"request_id":"__REQUEST_ID__","ok":true,"result":'
                       + "[" * 2000 + '"RAWSECRET"' + "]" * 2000 + "}")
-        local.script({"kind": "raw", "stdout": raw_nested, "exit": 0})
+        local.script({"kind": "raw", "stdout_template": raw_nested, "exit": 0})
         nested_reply = local.run(local.prepare_args())
         equal("nested reply uncertain exit", nested_reply.returncode, 4)
         equal("nested reply code", parse_lines(nested_reply.stdout).get("code"), "response_invalid")
@@ -1893,6 +1896,48 @@ def test_incomplete_io_rejected(case):
         equal("stdin incomplete outcome", lines.get("outcome"), "uncertain")
         equal("stdin incomplete code", lines.get("code"), "transport_failed")
         ok("stdin incomplete no traceback", "Traceback" not in err.getvalue() + out.getvalue())
+
+        local = Case()
+        try:
+            with open(local.state_path, "w", encoding="utf-8") as file:
+                file.write("{}\n")
+            os.chmod(local.state_path, 0o600)
+            os.environ.update(local.env)
+            original_loads = module.json.loads
+
+            def recursive_error(*_args, **_kwargs):
+                raise RecursionError("injected recursion")
+
+            module.json.loads = recursive_error
+            out = io.StringIO()
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = module.main(local.prepare_args())
+            finally:
+                module.json.loads = original_loads
+            equal("state recursion error exit", code, 2)
+            ok("state recursion error code", "state_corrupt" in err.getvalue(), err.getvalue())
+            ok("state recursion no traceback", "Traceback" not in err.getvalue() + out.getvalue())
+
+            local.script({"kind": "status", "payload": status_payload(0)})
+            module.json.loads = recursive_error
+            out = io.StringIO()
+            err = io.StringIO()
+            try:
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = module.main(local.status_args())
+            finally:
+                module.json.loads = original_loads
+            equal("reply recursion error exit", code, 4)
+            lines = parse_lines(out.getvalue())
+            equal("reply recursion outcome", lines.get("outcome"), "uncertain")
+            equal("reply recursion code", lines.get("code"), "response_invalid")
+            ok("reply recursion no traceback", "Traceback" not in err.getvalue() + out.getvalue())
+        finally:
+            local.cleanup()
+            os.environ.clear()
+            os.environ.update(case.env)
     finally:
         os.environ.clear()
         os.environ.update(old_env)
