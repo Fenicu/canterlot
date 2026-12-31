@@ -1331,12 +1331,13 @@ async fn approval_state(f: &Fixture, approval: Uuid) -> Option<String> {
 }
 
 async fn command_state(f: &Fixture, command: Uuid) -> Option<(String, String)> {
-    sqlx::query_as("select delivery_state,last_status from commands where id=$1")
-        .bind(command)
-        .fetch_optional(&f.pool)
-        .await
-        .unwrap()
-        .map(|(state, last): (String, Option<String>)| (state, last.unwrap_or_default()))
+    let row: Option<(String, Option<String>)> =
+        sqlx::query_as("select delivery_state,last_status from commands where id=$1")
+            .bind(command)
+            .fetch_optional(&f.pool)
+            .await
+            .unwrap();
+    row.map(|(state, last)| (state, last.unwrap_or_default()))
 }
 
 async fn input_state(f: &Fixture, input: Uuid) -> Option<String> {
