@@ -163,7 +163,7 @@
 			{#if view.versions.components.length}
 				<ul class="plain" aria-label="Компоненты машины">
 					{#each view.versions.components as component (component.id)}
-						<li>{component.id}: {componentStatusLabel(component.status)}{#if component.installed_version}{' · '}{component.installed_version}{/if}</li>
+						<li>{component.id}: {componentStatusLabel(component.status)}{component.installed_version ? ` · ${component.installed_version}` : ''}</li>
 					{/each}
 				</ul>
 			{/if}
@@ -193,7 +193,7 @@
 			<h4>Безопасные выдержки</h4>
 			<ul class="plain" data-diagnostics-excerpts>
 				{#each view.excerpts as excerpt (excerpt.code)}
-					<li>{eventTitle(excerpt.code)} · {excerpt.occurrences}{#if excerpt.late_occurrences > 0}{' (поздних '}{excerpt.late_occurrences}){/if}</li>
+					<li>{eventTitle(excerpt.code)} · {excerpt.occurrences}{excerpt.late_occurrences > 0 ? ` (поздних ${excerpt.late_occurrences})` : ''}</li>
 				{/each}
 			</ul>
 		{/if}
@@ -236,7 +236,7 @@
 			{#if view.configuration.harnesses.length}
 				<ul class="plain" aria-label="Компоненты конфигурации">
 					{#each view.configuration.harnesses as harness (harness.harness)}
-						<li>{harness.harness}: {checkStatusLabel(harness.status)} · {checkReasonText(harness.status, harness.reason)}{#if harness.installed_version}{' · '}{harness.installed_version}{/if}</li>
+						<li>{harness.harness}: {checkStatusLabel(harness.status)} · {checkReasonText(harness.status, harness.reason)}{harness.installed_version ? ` · ${harness.installed_version}` : ''}</li>
 					{/each}
 				</ul>
 			{/if}
