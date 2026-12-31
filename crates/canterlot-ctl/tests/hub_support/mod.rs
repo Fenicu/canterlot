@@ -749,11 +749,8 @@ impl World {
                 self.events.push(format!("lock direct alter rejected {db}"));
                 return failed();
             }
-            let admin_commands: Vec<&str> = sql
-                .lines()
-                .filter(|line| line.trim_start().starts_with("\\!"))
-                .collect();
-            if admin_commands.is_empty() {
+            let has_admin = sql.lines().any(|line| line.trim_start().starts_with("\\!"));
+            if !has_admin {
                 self.events.push(format!("lock admin missing {db}"));
                 return failed();
             }
