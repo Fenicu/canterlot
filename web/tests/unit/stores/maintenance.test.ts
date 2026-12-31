@@ -242,4 +242,121 @@ describe('MaintenanceStore lifecycle', () => {
 		expect(api).toHaveBeenCalledTimes(1);
 		store.close();
 	});
+
+	it('retains the last active projection through a late inactive response after disconnect', async () => {
+		const saved = active({ handoff_unknown: true, queued_jobs: [{ id: 'job-1', conversation_id: 'conv-1' }] });
+		const api = vi.fn().mockResolvedValueOnce({ data: saved });
+		const { clock, connection, store } = setup(api);
+		store.open();
+		await flush();
+		expect(store.status).toEqual(saved);
+		expect(store.fetchedAt).toBe(0);
+		clock.advance(5_000);
+
+		const late = Promise.withResolvers<{ data: MaintenanceStatusView }>();
+		api.mockReturnValueOnce(late.promise);
+		const read = store.refresh();
+		connection.status.phase = 'reconnecting';
+		store.observePhase('reconnecting');
+		late.resolve({ data: inactive() });
+		await read;
+		await flush();
+
+		expect(api).toHaveBeenCalledTimes(2);
+		expect(store.status).toEqual(saved);
+		expect(store.fetchedAt).toBe(0);
+		expect(store.isStale()).toBe(true);
+
+		connection.status.phase = 'live';
+		const fresh = Promise.withResolvers<{ data: MaintenanceStatusView }>();
+		api.mockReturnValueOnce(fresh.promise);
+		store.observePhase('live');
+		expect(api).toHaveBeenCalledTimes(3);
+		expect(store.status).toEqual(saved);
+		expect(store.fetchedAt).toBe(0);
+		fresh.resolve({ data: inactive() });
+		await flush();
+		expect(store.status).toBeNull();
+		expect(store.fetchedAt).toBeNull();
+		expect(store.isStale()).toBe(false);
+		store.close();
+	});
+
+	it('retains state through a late 404 and offline focus refresh, then clears only after reconnect', async () => {
+		const saved = active({ handoff_unknown: true });
+		const api = vi.fn().mockResolvedValueOnce({ data: saved });
+		const { connection, store } = setup(api);
+		store.open();
+		await flush();
+		expect(store.status).toEqual(saved);
+		expect(store.fetchedAt).toBe(0);
+
+		const late = Promise.withResolvers<{ data: MaintenanceStatusView }>();
+		api.mockReturnValueOnce(late.promise);
+		const read = store.refresh();
+		connection.status.phase = 'reconnecting';
+		store.observePhase('reconnecting');
+		late.reject(Object.assign(new Error('not found'), { status: 404 }));
+		await read;
+		await flush();
+		expect(store.status).toEqual(saved);
+		expect(store.fetchedAt).toBe(0);
+		expect(store.isStale()).toBe(true);
+
+		await store.refresh();
+		await flush();
+		expect(api).toHaveBeenCalledTimes(2);
+		expect(store.status).toEqual(saved);
+		expect(store.fetchedAt).toBe(0);
+		expect(store.isStale()).toBe(true);
+
+		connection.status.phase = 'live';
+		const fresh = Promise.withResolvers<{ data: MaintenanceStatusView }>();
+		api.mockReturnValueOnce(fresh.promise);
+		store.observePhase('live');
+		expect(api).toHaveBeenCalledTimes(3);
+		expect(store.status).toEqual(saved);
+		fresh.resolve({ data: inactive() });
+		await flush();
+		expect(store.status).toBeNull();
+		expect(store.fetchedAt).toBeNull();
+		expect(store.isStale()).toBe(false);
+		store.close();
+	});
+
+	it('degrades on a fresh live 404 and restores polling after a later successful live fetch', async () => {
+		const api = vi
+			.fn()
+			.mockResolvedValueOnce({ data: active({ handoff_unknown: true }) })
+			.mockRejectedValueOnce(Object.assign(new Error('not found'), { status: 404 }))
+			.mockResolvedValue({ data: active() });
+		const { clock, store } = setup(api);
+		store.open();
+		await flush();
+		expect(store.status?.handoff_unknown).toBe(true);
+
+		await clock.advanceAsync(15_000);
+		await flush();
+		expect(api).toHaveBeenCalledTimes(2);
+		expect(store.status).toBeNull();
+		expect(store.fetchedAt).toBeNull();
+		expect(store.isStale()).toBe(false);
+
+		await clock.advanceAsync(60_000);
+		await flush();
+		expect(api).toHaveBeenCalledTimes(2);
+
+		await store.refresh();
+		await flush();
+		expect(api).toHaveBeenCalledTimes(3);
+		expect(store.status?.active).toBe(true);
+		expect(store.fetchedAt).toBe(75_000);
+		expect(store.isStale()).toBe(false);
+
+		await clock.advanceAsync(15_000);
+		await flush();
+		expect(api).toHaveBeenCalledTimes(4);
+		store.close();
+	});
+
 });

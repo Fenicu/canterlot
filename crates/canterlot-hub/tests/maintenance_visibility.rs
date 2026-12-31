@@ -15,6 +15,8 @@ use serde_json::{Value, json};
 use sqlx::PgPool;
 use uuid::Uuid;
 
+const FOREIGN_SESSION_TOKEN: &str = "foreign-session-token-0123456789abcdefghijk";
+
 struct App {
     pool: PgPool,
     router: axum::Router,
@@ -121,6 +123,7 @@ async fn insert_job(
 }
 
 async fn seed_session(pool: &PgPool, owner: Uuid, token: &str) {
+    assert!(owner_auth::token_shape_ok(token));
     sqlx::query(
         "insert into owner_sessions
            (id, owner_id, token_sha256, method, authenticated_at)
@@ -310,16 +313,30 @@ async fn owner_sees_active_scope_and_empty_queue_without_private_details() {
         .await;
     assert_eq!(refused.status, 401);
 
-    let foreign_token = "foreign-session-token-0123456789abcdef";
-    seed_session(&app.pool, other_owner, foreign_token).await;
-    let foreign_client = TestClient::in_process(app.router.clone())
-        .with_session(foreign_token)
+    let malformed = TestClient::in_process(app.router.clone())
+        .with_session("foreign-session-token-0123456789abcdef")
         .with_header("Origin", TEST_ORIGIN)
         .with_header("X-Canterlot-Client", "1");
-    let foreign_body: Value = foreign_client
+    let malformed_refused = malformed
         .send(Method::GET, "/api/v1/maintenance", None, None)
-        .await
-        .json();
+        .await;
+    assert_eq!(malformed_refused.status, 401);
+
+    seed_session(&app.pool, other_owner, FOREIGN_SESSION_TOKEN).await;
+    let foreign_client = TestClient::in_process(app.router.clone())
+        .with_session(FOREIGN_SESSION_TOKEN)
+        .with_header("Origin", TEST_ORIGIN)
+        .with_header("X-Canterlot-Client", "1");
+    let foreign_response = foreign_client
+        .send(Method::GET, "/api/v1/maintenance", None, None)
+        .await;
+    assert_eq!(
+        foreign_response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&foreign_response.body)
+    );
+    let foreign_body: Value = foreign_response.json();
     assert_eq!(foreign_body["active"], false);
     assert_eq!(foreign_body["machines"], json!([]));
     assert_eq!(foreign_body["queued_jobs"], json!([]));
@@ -401,16 +418,21 @@ async fn abort_clears_projection_and_foreign_hold_is_invisible_to_installation_o
     assert_eq!(hidden["queued_jobs"], json!([]));
     assert!(!hidden.to_string().contains("foreign-machine"));
 
-    let foreign_token = "foreign-session-token-0123456789abcdef";
-    seed_session(&app.pool, other_owner, foreign_token).await;
+    seed_session(&app.pool, other_owner, FOREIGN_SESSION_TOKEN).await;
     let foreign_client = TestClient::in_process(app.router.clone())
-        .with_session(foreign_token)
+        .with_session(FOREIGN_SESSION_TOKEN)
         .with_header("Origin", TEST_ORIGIN)
         .with_header("X-Canterlot-Client", "1");
-    let visible: Value = foreign_client
+    let visible_response = foreign_client
         .send(Method::GET, "/api/v1/maintenance", None, None)
-        .await
-        .json();
+        .await;
+    assert_eq!(
+        visible_response.status,
+        200,
+        "{}",
+        String::from_utf8_lossy(&visible_response.body)
+    );
+    let visible: Value = visible_response.json();
     assert_eq!(visible["active"], true);
     assert_eq!(
         machine_names(&visible),
