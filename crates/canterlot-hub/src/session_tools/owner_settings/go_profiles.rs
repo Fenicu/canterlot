@@ -439,7 +439,11 @@ fn blocker_code(code: &str) -> String {
     }
 }
 
-fn next_steps(blockers: &[GoAccountBlockerView], evidence: &str) -> Vec<String> {
+fn next_steps(
+    blockers: &[GoAccountBlockerView],
+    evidence: &str,
+    lifecycle: &crate::go_sources::GoPairLifecycleView,
+) -> Vec<String> {
     let needs_resolution = blockers.iter().any(|blocker| {
         matches!(
             blocker.code.as_str(),
@@ -453,13 +457,37 @@ fn next_steps(blockers: &[GoAccountBlockerView], evidence: &str) -> Vec<String> 
                 | "polling_machine_missing"
         )
     });
+    let legacy_fresh = lifecycle.mode == GoPairLifecycleMode::Legacy
+        && lifecycle.origin.as_deref() == Some("fresh");
+    let recovery_shape = legacy_fresh && lifecycle.polling_machine_id.is_none();
+    let prerequisite_blocked = blockers.iter().any(|blocker| {
+        matches!(
+            blocker.code.as_str(),
+            "snapshot_missing" | "snapshot_stale" | "catalog_missing" | "catalog_stale"
+        )
+    });
+    // Откатанная свежая пара не регистрируется заново и не переводится как
+    // прежний вход: её дальнейший путь определяет только предпросмотр
+    // восстановления, а до снятия общих препятствий шаг не обещает готовность.
+    let lifecycle_step = if recovery_shape {
+        (!prerequisite_blocked).then_some("preview_recovery")
+    } else if legacy_fresh {
+        Some("check_pair_lifecycle")
+    } else {
+        Some("register_named_pair")
+    };
     let mut steps = std::collections::BTreeSet::new();
     if evidence == "trial" && !needs_resolution {
-        steps.insert("register_named_pair");
+        if let Some(step) = lifecycle_step {
+            steps.insert(step);
+        }
     }
     for blocker in blockers {
         let step = match blocker.code.as_str() {
-            "pair_not_named" if !needs_resolution => "register_named_pair",
+            "pair_not_named" if !needs_resolution => match lifecycle_step {
+                Some(step) => step,
+                None => continue,
+            },
             "pair_not_named" => continue,
             "snapshot_missing" | "snapshot_stale" => "wait_for_fresh_measurement",
             "source_missing" | "source_not_ready" | "source_conflict" | "source_mismatch" => {
@@ -736,7 +764,7 @@ fn project_account(
             "last_good_retained": poll.last_good_retained,
         },
         "blockers": blockers,
-        "next_steps": next_steps(&account.blockers, evidence),
+        "next_steps": next_steps(&account.blockers, evidence, &account.lifecycle),
         "incomplete": [],
         "totals": totals,
     })
