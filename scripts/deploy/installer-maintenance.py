@@ -97,7 +97,7 @@ import uuid
 
 PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 128 * 1024
-MAX_RESPONSE_BYTES = 300 * 1024
+MAX_RESPONSE_BYTES = 256 * 1024
 MAX_STATE_BYTES = 64 * 1024
 RPC_DEADLINE_SECONDS = 170.0
 
@@ -614,7 +614,10 @@ def strict_json(text):
     def constant(_value):
         raise ValueError("constant")
 
-    return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+    try:
+        return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
+    except RecursionError:
+        raise ValueError("recursion")
 
 
 def shq(value):
@@ -740,6 +743,9 @@ def run_ssh(conn, payload):
     stdin_open = True
     stdout_open = True
     stderr_open = True
+    stdin_complete = False
+    stdin_failed = False
+    read_error = False
     timed_out = False
     too_large = False
 
@@ -779,10 +785,19 @@ def run_ssh(conn, payload):
                     except BlockingIOError:
                         continue
                     except OSError:
+                        if sent < len(payload):
+                            stdin_failed = True
+                        close_stdin()
+                        continue
+                    if written <= 0:
+                        if sent < len(payload):
+                            stdin_failed = True
                         close_stdin()
                         continue
                     sent += written
                     if sent >= len(payload):
+                        if sent == len(payload):
+                            stdin_complete = True
                         close_stdin()
                 elif tag == "stdout":
                     try:
@@ -790,7 +805,8 @@ def run_ssh(conn, payload):
                     except BlockingIOError:
                         continue
                     except OSError:
-                        chunk = b""
+                        read_error = True
+                        break
                     if not chunk:
                         try:
                             selector.unregister(fd)
@@ -799,7 +815,7 @@ def run_ssh(conn, payload):
                         stdout_open = False
                         continue
                     stdout_data.extend(chunk)
-                    if len(stdout_data) > MAX_RESPONSE_BYTES:
+                    if len(stdout_data) > MAX_RESPONSE_BYTES + 1:
                         too_large = True
                         break
                 else:
@@ -808,15 +824,19 @@ def run_ssh(conn, payload):
                     except BlockingIOError:
                         continue
                     except OSError:
-                        chunk = b""
+                        read_error = True
+                        break
                     if not chunk:
                         try:
                             selector.unregister(fd)
                         except Exception:
                             pass
                         stderr_open = False
-            if too_large:
+            if read_error or too_large:
                 break
+        if read_error:
+            _kill_process_group(proc)
+            return {"read_error": True}
         if timed_out or too_large:
             _kill_process_group(proc)
             return {"timed_out": timed_out, "too_large": too_large}
@@ -829,6 +849,8 @@ def run_ssh(conn, payload):
         except subprocess.TimeoutExpired:
             _kill_process_group(proc)
             return {"timed_out": True}
+        if stdin_failed or not stdin_complete:
+            return {"returncode": returncode, "stdin_incomplete": True}
         return {"returncode": returncode, "stdout": bytes(stdout_data)}
     finally:
         try:
@@ -869,12 +891,16 @@ def rpc_call(conn, command, operation, validator):
         request["operation"] = operation
     try:
         payload_bytes = json.dumps(request, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, RecursionError):
         raise LocalFailure("request_invalid")
     if len(payload_bytes) > MAX_REQUEST_BYTES:
         raise LocalFailure("request_too_large")
     transport = run_ssh(conn, payload_bytes)
     if transport.get("spawn_error"):
+        raise ResponseFailure("transport_failed")
+    if transport.get("read_error"):
+        raise ResponseFailure("transport_failed")
+    if transport.get("stdin_incomplete"):
         raise ResponseFailure("transport_failed")
     if transport.get("timed_out"):
         raise ResponseFailure("rpc_timeout")
@@ -882,6 +908,9 @@ def rpc_call(conn, command, operation, validator):
         raise ResponseFailure("response_too_large")
     returncode = transport.get("returncode")
     raw = transport.get("stdout", b"")
+    if len(raw) > MAX_RESPONSE_BYTES:
+        if not (len(raw) == MAX_RESPONSE_BYTES + 1 and raw.endswith(b"\n")):
+            raise ResponseFailure("response_too_large")
     if not raw:
         if returncode == 2:
             raise ResponseFailure("client_error")
@@ -983,13 +1012,28 @@ class Session:
             or "\x00" in path
         ):
             raise LocalFailure("invalid_session_dir")
-        try:
-            self.dir_fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-        except OSError as err:
-            if err.errno in (errno.ELOOP, errno.ENOTDIR):
-                raise LocalFailure("session_unsafe")
+        parts = [part for part in path.split("/") if part]
+        if any(part in (".", "..") for part in parts):
             raise LocalFailure("invalid_session_dir")
+        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        fd = None
         try:
+            fd = os.open("/", flags)
+            for part in parts:
+                try:
+                    child = os.open(
+                        part,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                        dir_fd=fd,
+                    )
+                except OSError as err:
+                    if err.errno in (errno.ELOOP, errno.ENOTDIR):
+                        raise LocalFailure("session_unsafe")
+                    raise LocalFailure("invalid_session_dir")
+                os.close(fd)
+                fd = child
+            self.dir_fd = fd
+            fd = None
             info = os.fstat(self.dir_fd)
             if (
                 not stat.S_ISDIR(info.st_mode)
@@ -1000,6 +1044,11 @@ class Session:
             self._open_lock()
             return self
         except Exception:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
             self.__exit__(None, None, None)
             raise
 
@@ -1008,7 +1057,7 @@ class Session:
         try:
             self.lock_fd = os.open(
                 LOCK_FILE,
-                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
                 0o600,
                 dir_fd=self.dir_fd,
             )
@@ -1016,7 +1065,9 @@ class Session:
         except FileExistsError:
             try:
                 self.lock_fd = os.open(
-                    LOCK_FILE, os.O_RDWR | os.O_NOFOLLOW, dir_fd=self.dir_fd
+                    LOCK_FILE,
+                    os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK,
+                    dir_fd=self.dir_fd,
                 )
             except OSError:
                 raise LocalFailure("state_unsafe")
@@ -1065,7 +1116,11 @@ class Session:
 
     def _read_state_bytes(self):
         try:
-            fd = os.open(STATE_FILE, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=self.dir_fd)
+            fd = os.open(
+                STATE_FILE,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=self.dir_fd,
+            )
         except FileNotFoundError:
             return None
         except OSError:
@@ -1111,7 +1166,7 @@ class Session:
     def save_state(self, state):
         try:
             body = json.dumps(state, separators=(",", ":"), ensure_ascii=True).encode("utf-8") + b"\n"
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, RecursionError):
             raise LocalFailure("state_write_failed")
         if len(body) > MAX_STATE_BYTES:
             raise LocalFailure("state_write_failed")
@@ -1133,12 +1188,12 @@ class Session:
         try:
             fd = os.open(
                 TEMP_FILE,
-                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW,
+                os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_NONBLOCK,
                 0o600,
                 dir_fd=self.dir_fd,
             )
         except OSError as err:
-            if err.errno == errno.ELOOP:
+            if err.errno in (errno.ELOOP, errno.ENXIO):
                 raise LocalFailure("state_unsafe")
             raise LocalFailure("state_write_failed")
         succeeded = False
@@ -1891,6 +1946,9 @@ def main(argv=None):
         return args.handler(conn, args)
     except LocalFailure as err:
         print("error: " + err.code, file=sys.stderr)
+        return 2
+    except Exception:
+        print("error: internal_error", file=sys.stderr)
         return 2
 
 
