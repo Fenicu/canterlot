@@ -2,16 +2,18 @@
 //! сверка миграций. Живая база `canterlot` никогда не удаляется: удалить можно только
 //! служебную базу отката, а её имя проверяет конструктор `ScratchDb`.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, fmt::Write as _, path::Path};
 
 use async_trait::async_trait;
 use canterlot_dbtools::DumpTools;
 use serde::Deserialize;
+use sha2::{Digest as _, Sha256};
+use uuid::Uuid;
 
 use crate::{
     error::CtlError,
     layout::Layout,
-    ops::OpId,
+    ops::{OpId, QueueBoundary, QueueTableBoundary},
     runner::{Cmd, Runner},
     stack::{cmd, compose, psql, run_ok, stdout},
 };
@@ -489,6 +491,387 @@ pub fn compare_migrations(manifest_json: &str, applied: &[String]) -> Result<(),
         }
     }
     Ok(())
+}
+
+/// Таблицы очереди, команд/попыток и обслуживания, которые обязаны совпадать между
+/// живой базой и восстановленной копией. Ключ — безопасное текстовое выражение без
+/// содержимого полезной нагрузки; сами строки хешируются внутри PostgreSQL.
+const QUEUE_TABLES: &[(&str, &str)] = &[
+    ("commands", "t.id::text"),
+    (
+        "idempotency_keys",
+        "t.owner_id::text || ':' || encode(sha256(convert_to(t.key, 'UTF8')), 'hex')",
+    ),
+    ("inputs", "t.id::text"),
+    ("job_wait_reservations", "t.conversation_id::text"),
+    ("jobs", "t.id::text"),
+    (
+        "maintenance_fence_attempts",
+        "t.installation_id::text || ':' || t.round::text || ':' || t.job_id::text || ':' || t.attempt::text",
+    ),
+    (
+        "maintenance_fence_members",
+        "t.installation_id::text || ':' || t.round::text || ':' || t.machine_id::text || ':' || t.role::text",
+    ),
+    ("maintenance_fence_withdrawals", "t.command_id::text"),
+    (
+        "maintenance_fences",
+        "t.installation_id::text || ':' || t.round::text",
+    ),
+    ("scheduled_jobs", "t.id::text"),
+];
+
+fn hex_bytes(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn queue_boundary_query() -> String {
+    let mut sql = String::new();
+    for (index, (table, key)) in QUEUE_TABLES.iter().enumerate() {
+        if index > 0 {
+            sql.push_str("union all\n");
+        }
+        let _ = write!(
+            sql,
+            "select '{table}', count(*)::text, encode(sha256(convert_to(coalesce(string_agg(k || ':' || h, ',' order by k), ''), 'UTF8')), 'hex') from (select {key} as k, encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex') as h from public.{table} t) s\n"
+        );
+    }
+    sql
+}
+
+fn queue_rows_query() -> String {
+    let mut sql = String::new();
+    for (index, (table, key)) in QUEUE_TABLES.iter().enumerate() {
+        if index > 0 {
+            sql.push_str("union all\n");
+        }
+        let _ = write!(
+            sql,
+            "select '{table}', k, h from (select {key} as k, encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex') as h from public.{table} t) s\n"
+        );
+    }
+    sql
+}
+
+fn parse_boundary(text: &str) -> Result<QueueBoundary, CtlError> {
+    let mut tables = Vec::new();
+    let mut seen = BTreeMap::new();
+    for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
+        let parts: Vec<&str> = line.split('|').collect();
+        let [table, rows, sha256] = parts.as_slice() else {
+            // psql -q не печатает теги команд, но посторонняя строка без разделителей
+            // не должна скрывать пропущенную таблицу: её отсутствие проверится ниже.
+            continue;
+        };
+        if !QUEUE_TABLES.iter().any(|(name, _)| name == table) {
+            continue;
+        }
+        if seen.insert((*table).to_owned(), ()).is_some() {
+            return Err(CtlError::BadOutput("queue boundary duplicate".into()));
+        }
+        let rows: u64 = rows
+            .parse()
+            .map_err(|_| CtlError::BadOutput("queue boundary count".into()))?;
+        if sha256.len() != 64 || !sha256.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err(CtlError::BadOutput("queue boundary digest".into()));
+        }
+        tables.push(QueueTableBoundary {
+            table: (*table).to_owned(),
+            rows,
+            sha256: (*sha256).to_owned(),
+        });
+    }
+    if tables.len() != QUEUE_TABLES.len() {
+        return Err(CtlError::BadOutput("queue boundary tables".into()));
+    }
+    tables.sort_by(|a, b| a.table.cmp(&b.table));
+    let mut canonical = String::new();
+    for table in &tables {
+        let _ = writeln!(canonical, "{}|{}|{}", table.table, table.rows, table.sha256);
+    }
+    Ok(QueueBoundary {
+        sha256: hex_bytes(&Sha256::digest(canonical.as_bytes())),
+        tables,
+    })
+}
+
+/// Отпечаток очереди и связанного с ней состояния базы. Наружу выходят только
+/// счётчики и sha256; строки и их полезная нагрузка остаются в PostgreSQL.
+pub async fn queue_boundary(
+    runner: &dyn Runner,
+    layout: &Layout,
+    database: &str,
+) -> Result<QueueBoundary, CtlError> {
+    let sql = format!("-- canterlot queue boundary\n{};\n", queue_boundary_query());
+    let out = run_ok(runner, "psql queue boundary", psql(layout, database, &sql)).await?;
+    parse_boundary(&stdout(&out))
+}
+
+/// Безопасные ключи и хеши строк для сверки по идентификаторам при отказе; сами
+/// строки и полезная нагрузка не покидают базу.
+pub async fn queue_rows(
+    runner: &dyn Runner,
+    layout: &Layout,
+    database: &str,
+) -> Result<BTreeMap<String, BTreeMap<String, String>>, CtlError> {
+    let sql = format!("-- canterlot queue rows\n{};\n", queue_rows_query());
+    let out = run_ok(runner, "psql queue rows", psql(layout, database, &sql)).await?;
+    let mut rows: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    for line in stdout(&out)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let parts: Vec<&str> = line.splitn(3, '|').collect();
+        let [table, key, hash] = parts.as_slice() else {
+            return Err(CtlError::BadOutput("queue rows row".into()));
+        };
+        if hash.len() != 64 || key.is_empty() {
+            return Err(CtlError::BadOutput("queue rows digest".into()));
+        }
+        rows.entry((*table).to_owned())
+            .or_default()
+            .insert((*key).to_owned(), (*hash).to_owned());
+    }
+    Ok(rows)
+}
+
+fn lock_writers_query(database: &str) -> Result<String, CtlError> {
+    if database != LIVE_DB {
+        ScratchDb::parse(database)?;
+    }
+    let names: Vec<String> = QUEUE_TABLES
+        .iter()
+        .map(|(table, _)| format!("public.{table}"))
+        .collect();
+    let boundary = queue_boundary_query();
+    Ok(format!(
+        "-- canterlot lock boundary
+\
+         do $canterlot_guard$\n\
+         begin\n\
+           if (select count(*) from pg_stat_activity where datname = '{database}' and pid <> pg_backend_pid()) <> 0 then\n\
+             raise exception 'canterlot_other_sessions';\n\
+           end if;\n\
+         end\n\
+         $canterlot_guard$;\n\
+         alter database \"{database}\" allow_connections false;\n\
+         begin;\n\
+         set local lock_timeout = '0';\n\
+         lock table {} in access exclusive mode nowait;\n\
+         do $canterlot_guard$\n\
+         begin\n\
+           if (select count(*) from pg_stat_activity where datname = '{database}' and pid <> pg_backend_pid()) <> 0 then\n\
+             raise exception 'canterlot_other_sessions';\n\
+           end if;\n\
+         end\n\
+         $canterlot_guard$;\n\
+         {};\n\
+         commit;\n",
+        names.join(", "),
+        boundary
+    ))
+}
+
+/// Финальная сверка очереди на живой базе и запрет новых подключений к ней в одной
+/// транзакции: таблицы блокируются от писателей, посторонние сеансы должны
+/// отсутствовать до и после запрета подключений. После успеха `ALTER DATABASE
+/// ALLOW_CONNECTIONS false` не даёт писателям вернуться до обмена имён.
+pub async fn lock_writers_and_boundary(
+    runner: &dyn Runner,
+    layout: &Layout,
+    database: &str,
+) -> Result<QueueBoundary, CtlError> {
+    let sql = lock_writers_query(database)?;
+    let out = run_ok(
+        runner,
+        "psql lock writers boundary",
+        psql(layout, database, &sql),
+    )
+    .await?;
+    parse_boundary(&stdout(&out))
+}
+
+pub async fn active_sessions(
+    runner: &dyn Runner,
+    layout: &Layout,
+    database: &str,
+) -> Result<u64, CtlError> {
+    if database != LIVE_DB {
+        ScratchDb::parse(database)?;
+    }
+    let sql = format!(
+        "-- canterlot active sessions\nselect count(*) from pg_stat_activity where datname = '{database}' and pid <> pg_backend_pid();\n"
+    );
+    let out = run_ok(
+        runner,
+        "psql active sessions",
+        psql(layout, "postgres", &sql),
+    )
+    .await?;
+    stdout(&out)
+        .parse()
+        .map_err(|_| CtlError::BadOutput("active sessions".into()))
+}
+
+pub async fn set_allow_connections(
+    runner: &dyn Runner,
+    layout: &Layout,
+    database: &str,
+    allow: bool,
+) -> Result<(), CtlError> {
+    if database != LIVE_DB {
+        ScratchDb::parse(database)?;
+    }
+    let sql = format!(
+        "-- canterlot allow connections\nalter database \"{database}\" allow_connections {};\n",
+        if allow { "true" } else { "false" }
+    );
+    run_ok(
+        runner,
+        "psql allow connections",
+        psql(layout, "postgres", &sql),
+    )
+    .await?;
+    Ok(())
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaintenanceFence {
+    pub installation_id: Uuid,
+    pub round: i64,
+    pub operation_id: Uuid,
+    pub coordinator_id: Uuid,
+    pub coordinator_generation: Uuid,
+    pub carrier_id: Uuid,
+    pub restore_generation: Uuid,
+    pub state: String,
+    pub handoff: String,
+    pub scope_digest: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct MaintenanceMember {
+    pub machine_id: Uuid,
+    pub role: String,
+    pub admission_generation: i64,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ActiveMaintenance {
+    pub fence: MaintenanceFence,
+    pub members: Vec<MaintenanceMember>,
+}
+
+fn parse_uuid(value: &str) -> Result<Uuid, CtlError> {
+    value
+        .parse::<Uuid>()
+        .map_err(|_| CtlError::BadOutput("maintenance uuid".into()))
+}
+
+/// Активный удерживаемый запрет обслуживания и его точный состав. Для базы без
+/// таблиц обслуживания (старая установка до 1.83.0) возвращает `None`.
+pub async fn active_maintenance(
+    runner: &dyn Runner,
+    layout: &Layout,
+) -> Result<Option<ActiveMaintenance>, CtlError> {
+    let exists = run_ok(
+        runner,
+        "psql maintenance schema",
+        psql(
+            layout,
+            LIVE_DB,
+            "-- canterlot maintenance exists\nselect to_regclass('public.maintenance_fences') is not null;\n",
+        ),
+    )
+    .await?;
+    match stdout(&exists).as_str() {
+        "f" => return Ok(None),
+        "t" => {}
+        _ => return Err(CtlError::BadOutput("maintenance schema".into())),
+    }
+    let sql = "-- canterlot maintenance hold\n\
+        select 'fence', installation_id::text, round::text, operation_id::text, coordinator_id::text, coordinator_generation::text, carrier_id::text, restore_generation::text, state, handoff, encode(scope_digest, 'hex') from public.maintenance_fences where state = 'held' or handoff = 'unknown' order by installation_id, round;\n\
+        select 'member', installation_id::text, round::text, machine_id::text, role, admission_generation::text from public.maintenance_fence_members where (installation_id, round) in (select installation_id, round from public.maintenance_fences where state = 'held' or handoff = 'unknown') order by installation_id, round, machine_id, role;\n";
+    let out = run_ok(runner, "psql maintenance hold", psql(layout, LIVE_DB, sql)).await?;
+    let mut fence: Option<(MaintenanceFence, String)> = None;
+    let mut members = Vec::new();
+    for line in stdout(&out)
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+    {
+        let parts: Vec<&str> = line.split('|').collect();
+        match parts.as_slice() {
+            [
+                "fence",
+                installation,
+                round,
+                operation,
+                coordinator,
+                coordinator_generation,
+                carrier,
+                restore,
+                state,
+                handoff,
+                scope,
+            ] => {
+                if fence.is_some() {
+                    return Err(CtlError::BadOutput("maintenance hold count".into()));
+                }
+                let round: i64 = round
+                    .parse()
+                    .map_err(|_| CtlError::BadOutput("maintenance round".into()))?;
+                if round <= 0 {
+                    return Err(CtlError::BadOutput("maintenance round".into()));
+                }
+                let row = MaintenanceFence {
+                    installation_id: parse_uuid(installation)?,
+                    round,
+                    operation_id: parse_uuid(operation)?,
+                    coordinator_id: parse_uuid(coordinator)?,
+                    coordinator_generation: parse_uuid(coordinator_generation)?,
+                    carrier_id: parse_uuid(carrier)?,
+                    restore_generation: parse_uuid(restore)?,
+                    state: (*state).to_owned(),
+                    handoff: (*handoff).to_owned(),
+                    scope_digest: (*scope).to_owned(),
+                };
+                fence = Some((row, format!("{installation}:{round}")));
+            }
+            ["member", installation, round, machine, role, generation] => {
+                let round = round
+                    .parse::<i64>()
+                    .map_err(|_| CtlError::BadOutput("maintenance member round".into()))?;
+                let admission_generation = generation
+                    .parse::<i64>()
+                    .map_err(|_| CtlError::BadOutput("maintenance member generation".into()))?;
+                members.push((
+                    format!("{installation}:{round}"),
+                    MaintenanceMember {
+                        machine_id: parse_uuid(machine)?,
+                        role: (*role).to_owned(),
+                        admission_generation,
+                    },
+                ));
+            }
+            _ => return Err(CtlError::BadOutput("maintenance hold row".into())),
+        }
+    }
+    let Some((fence, key)) = fence else {
+        return Ok(None);
+    };
+    let mut members: Vec<MaintenanceMember> = members
+        .into_iter()
+        .filter(|(member_key, _)| member_key.as_str() == key.as_str())
+        .map(|(_, member)| member)
+        .collect();
+    members.sort_by(|a, b| (a.machine_id, a.role.as_str()).cmp(&(b.machine_id, b.role.as_str())));
+    Ok(Some(ActiveMaintenance { fence, members }))
 }
 
 #[cfg(test)]

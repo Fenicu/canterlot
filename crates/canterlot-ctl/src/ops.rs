@@ -212,6 +212,57 @@ pub struct AdoptDetails {
     pub native_version: Option<String>,
 }
 
+/// Граница очереди и связанного с ней состояния до обновления: только счётчики и
+/// sha256 строк таблиц, без самих строк и полезной нагрузки. Сравнение точное и
+/// детерминированное; по этим отпечаткам нельзя восстановить содержимое.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueueTableBoundary {
+    pub table: String,
+    pub rows: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct QueueBoundary {
+    pub sha256: String,
+    pub tables: Vec<QueueTableBoundary>,
+}
+
+impl QueueBoundary {
+    pub fn matches(&self, other: &Self) -> bool {
+        self.sha256 == other.sha256 && self.tables == other.tables
+    }
+}
+
+/// Доказательство управляемого локального отката вне заменяемой базы:
+/// привязка к точной операции обслуживания, OID исходной базы, дампу и границе
+/// очереди. Идентификатор операции ctl сюда не входит и с ним не смешивается.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ManagedRollbackProof {
+    pub maintenance_operation_id: Uuid,
+    pub maintenance_round: i64,
+    pub maintenance_coordinator_id: Uuid,
+    pub maintenance_coordinator_generation: Uuid,
+    pub installation_id: Uuid,
+    pub restore_generation: Uuid,
+    pub target_version: String,
+    pub target_build_identity: String,
+    pub original_database_oid: u32,
+    #[serde(default)]
+    pub dump_sha256: Option<String>,
+    #[serde(default)]
+    pub queue_boundary: Option<QueueBoundary>,
+}
+
+impl ManagedRollbackProof {
+    pub fn is_complete(&self) -> bool {
+        self.dump_sha256
+            .as_deref()
+            .is_some_and(|sha| sha.len() == 64 && sha.bytes().all(|b| b.is_ascii_hexdigit()))
+            && self.queue_boundary.is_some()
+    }
+}
+
 /// Подробности обновления хаба, нужные продолжению после сбоя: всё, что откат и проверка
 /// восстановленной базы должны знать о состоянии до обновления.
 #[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -283,6 +334,10 @@ pub struct OpDetails {
     /// для безопасного продолжения вперёд совместимым релизом.
     #[serde(default)]
     pub worker_floor_late_refusal: bool,
+    /// Управляемый локальный откат установщика: доказательство границы очереди
+    /// для B>=1.83.0 -> C. У старых записей и неуправляемых установок пусто.
+    #[serde(default)]
+    pub managed_rollback: Option<ManagedRollbackProof>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]

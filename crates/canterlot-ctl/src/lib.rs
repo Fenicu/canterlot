@@ -16,6 +16,7 @@ pub mod identity;
 pub mod install;
 pub mod join;
 pub mod layout;
+pub mod managed_rollback;
 pub mod ops;
 pub mod release;
 pub mod remove;

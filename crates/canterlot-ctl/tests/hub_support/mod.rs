@@ -57,6 +57,11 @@ pub const QUEUE_TABLES: &[&str] = &[
     "scheduled_jobs",
 ];
 
+pub type RowData = BTreeMap<String, String>;
+pub type TableData = BTreeMap<String, RowData>;
+pub type DbData = BTreeMap<String, TableData>;
+pub type AllData = BTreeMap<String, DbData>;
+
 pub fn v(text: &str) -> Version {
     Version::parse(text).unwrap()
 }
@@ -166,8 +171,8 @@ pub struct World {
     /// Ответ команды от имени воркера: по умолчанию успешный, тест подменяет им отказ.
     pub worker_output: Option<Output>,
     pub next_oid: u32,
-    pub data: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
-    pub dumped_data: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    pub data: AllData,
+    pub dumped_data: Option<DbData>,
     pub maintenance_tables: bool,
     pub active_sessions: u64,
     pub allow_connections: BTreeMap<String, bool>,
@@ -206,7 +211,7 @@ impl Default for World {
     }
 }
 
-fn row_digest(row: &BTreeMap<String, String>) -> String {
+fn row_digest(row: &RowData) -> String {
     let mut text = String::new();
     for (key, value) in row {
         text.push_str(key);
@@ -217,7 +222,7 @@ fn row_digest(row: &BTreeMap<String, String>) -> String {
     hex(&Sha256::digest(text.as_bytes()))
 }
 
-fn boundary_output(data: &BTreeMap<String, BTreeMap<String, String>>) -> String {
+fn boundary_output(data: &DbData) -> String {
     let mut out = String::new();
     for table in QUEUE_TABLES {
         let rows = data.get(*table).cloned().unwrap_or_default();
@@ -237,7 +242,7 @@ fn boundary_output(data: &BTreeMap<String, BTreeMap<String, String>>) -> String 
     out
 }
 
-fn rows_output(data: &BTreeMap<String, BTreeMap<String, String>>) -> String {
+fn rows_output(data: &DbData) -> String {
     let mut out = String::new();
     for table in QUEUE_TABLES {
         let rows = data.get(*table).cloned().unwrap_or_default();
@@ -253,14 +258,14 @@ fn rows_output(data: &BTreeMap<String, BTreeMap<String, String>>) -> String {
     out
 }
 
-fn maintenance_output(data: &BTreeMap<String, BTreeMap<String, String>>) -> String {
+fn maintenance_output(data: &DbData) -> String {
     let mut out = String::new();
     let fences = data.get("maintenance_fences").cloned().unwrap_or_default();
     let members = data
         .get("maintenance_fence_members")
         .cloned()
         .unwrap_or_default();
-    let get = |row: &BTreeMap<String, String>, key: &str| row.get(key).cloned().unwrap_or_default();
+    let get = |row: &RowData, key: &str| row.get(key).cloned().unwrap_or_default();
     for (_, fence) in fences {
         let state = get(&fence, "state");
         let handoff = get(&fence, "handoff");
@@ -302,7 +307,7 @@ fn maintenance_output(data: &BTreeMap<String, BTreeMap<String, String>>) -> Stri
 
 impl World {
     pub fn put_row(&mut self, db: &str, table: &str, key: &str, columns: &[(&str, &str)]) {
-        let row = columns
+        let row: RowData = columns
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
             .collect();
@@ -338,7 +343,7 @@ impl World {
         }
     }
 
-    pub fn row(&self, db: &str, table: &str, key: &str) -> Option<&BTreeMap<String, String>> {
+    pub fn row(&self, db: &str, table: &str, key: &str) -> Option<&RowData> {
         self.data.get(db)?.get(table)?.get(key)
     }
 
@@ -346,7 +351,7 @@ impl World {
         self.data
             .get(db)
             .and_then(|tables| tables.get(table))
-            .map(BTreeMap::len)
+            .map(|rows| rows.len())
             .unwrap_or(0)
     }
 }
@@ -725,6 +730,8 @@ impl World {
             }
             self.dbs.remove(&name);
             self.migrations.remove(&name);
+            self.data.remove(&name);
+            self.allow_connections.remove(&name);
             self.events.push(format!("drop database {name}"));
             return ok("");
         }
@@ -1036,7 +1043,7 @@ impl Fixture {
     pub fn managed_hold(&self, binding: &serde_json::Value) {
         write_external_record(&self.layout, binding);
         let mut world = self.world();
-        install_hold_row(&mut world, binding);
+        install_hold_row(&mut *world, binding);
     }
 
     pub fn add_job(&self, id: &str, shell: &str, state: &str) {

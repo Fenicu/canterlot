@@ -1329,7 +1329,7 @@ async fn managed_rollback_refuses_writer_race_at_swap_boundary() {
                         "jobs",
                         &race,
                         &[
-                            ("id", &race),
+                            ("id", race.as_str()),
                             ("owner_id", OWNER),
                             ("state", "queued"),
                             ("shell", "writer-race-secret-do-not-record"),
