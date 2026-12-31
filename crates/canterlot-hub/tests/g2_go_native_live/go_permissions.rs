@@ -1359,7 +1359,7 @@ async fn conversation_event_count(f: &Fixture, conversation: Uuid, kind: &str) -
 
 #[tokio::test]
 async fn go_permissions_stale_same_count_replacements_and_aba_across_stages() {
-    // Allow-stage same-count approval replacement: old proof must not authorize B.
+    // Подмена одобрения с тем же числом до согласия: старое доказательство не разрешает B.
     {
         let pool = testkit::db().await;
         let (f, mut scheduler) = permissions_fixture(pool).await;
@@ -1411,7 +1411,7 @@ async fn go_permissions_stale_same_count_replacements_and_aba_across_stages() {
         scheduler.release().await;
     }
 
-    // Delayed-execution replacement and ABA on an existing pending approval.
+    // Подмена и возврат состояния ожидающего одобрения при отложенном применении.
     {
         let pool = testkit::db().await;
         let (f, mut scheduler) = permissions_fixture(pool).await;
@@ -1505,7 +1505,7 @@ async fn go_permissions_stale_same_count_replacements_and_aba_across_stages() {
         scheduler.release().await;
     }
 
-    // Same-count chat binding replacement.
+    // Подмена привязки чата с тем же числом.
     {
         let pool = testkit::db().await;
         let (f, mut scheduler) = permissions_fixture(pool).await;
@@ -1554,7 +1554,7 @@ async fn go_permissions_stale_same_count_replacements_and_aba_across_stages() {
         scheduler.release().await;
     }
 
-    // Same-count rule replacement.
+    // Подмена правила с тем же числом.
     {
         let pool = testkit::db().await;
         let (f, mut scheduler) = permissions_fixture(pool).await;
@@ -1607,7 +1607,7 @@ async fn go_permissions_stale_same_count_replacements_and_aba_across_stages() {
         scheduler.release().await;
     }
 
-    // Schedule ABA: change and restore the original bytes, but monotonic deps hold.
+    // Возврат расписания к прежним байтам не отзывает монотонные поколения.
     {
         let pool = testkit::db().await;
         let (f, mut scheduler) = permissions_fixture(pool).await;
@@ -1650,7 +1650,7 @@ async fn go_permissions_stale_same_count_replacements_and_aba_across_stages() {
         scheduler.release().await;
     }
 
-    // Same-count unissued command replacement.
+    // Подмена неисполненной команды с тем же числом.
     {
         let pool = testkit::db().await;
         let (f, mut scheduler) = permissions_fixture(pool).await;
@@ -1699,7 +1699,7 @@ async fn go_permissions_stale_same_count_replacements_and_aba_across_stages() {
         scheduler.release().await;
     }
 
-    // Lifecycle identity ABA across delayed execution.
+    // Возврат жизненного цикла к прежним байтам при отложенном применении.
     {
         let pool = testkit::db().await;
         let (f, mut scheduler) = permissions_fixture(pool).await;
@@ -1746,7 +1746,7 @@ async fn go_permissions_stale_same_count_replacements_and_aba_across_stages() {
 
 #[tokio::test]
 async fn go_permissions_oversized_scope_and_trusted_context_fail_closed() {
-    // Oversized scope: bounded incomplete read, no proof and no proposal.
+    // Слишком большая область: ограниченное неполное чтение без доказательства и предложения.
     {
         let pool = testkit::db().await;
         let (f, mut scheduler) = permissions_fixture(pool).await;
@@ -1811,7 +1811,7 @@ async fn go_permissions_oversized_scope_and_trusted_context_fail_closed() {
         scheduler.release().await;
     }
 
-    // Missing trusted caller context: read and proposal fail without side effects.
+    // Нет доверенного контекста вызывающего: чтение и предложение отказывают без побочных действий.
     {
         let pool = testkit::db().await;
         let (f, mut scheduler) = permissions_fixture(pool).await;
@@ -1851,7 +1851,7 @@ async fn go_permissions_oversized_scope_and_trusted_context_fail_closed() {
         scheduler.release().await;
     }
 
-    // Restore-generation mismatch between trusted caller context and installation.
+    // Поколение восстановления контекста не совпадает с установкой.
     {
         let pool = testkit::db().await;
         let (f, mut scheduler) = permissions_fixture(pool).await;
@@ -2090,6 +2090,172 @@ async fn go_permissions_deadline_during_write_rolls_back_everything() {
         permissions_row(&f, "usage-main").await,
         Some((true, true, 1, 0, 0))
     );
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
+}
+
+fn command_dependency_key(command: Uuid) -> String {
+    format!("value:go_permissions_command:{command}")
+}
+
+async fn dependency_generation(f: &Fixture, key: &str) -> i64 {
+    sqlx::query_scalar(
+        "select coalesce((select generation from settings_dependency_generations
+                           where scope_key=$1),0)",
+    )
+    .bind(key)
+    .fetch_one(&f.pool)
+    .await
+    .unwrap()
+}
+
+async fn insert_non_go_command(f: &Fixture, conversation: Uuid) -> Uuid {
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,
+                              dispatch_attempt)
+         values($1,$2,$3,'interrupt','{}'::jsonb,'pending',0)",
+    )
+    .bind(command)
+    .bind(f.machine.machine_id)
+    .bind(conversation)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    command
+}
+
+#[tokio::test]
+async fn go_permissions_command_tracking_ignores_unrelated_commands_and_keeps_candidate_monotonic()
+{
+    let pool = testkit::db().await;
+    let (f, mut scheduler) = permissions_fixture(pool).await;
+    let owner = f.scope().owner;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    set_permissions_row(&f, "usage-main", true, false, 1, 0, 0).await;
+    let chat = seed_named_chat(&f, owner, "usage-main").await;
+    let (candidate, input) =
+        seed_unissued_command(&f, chat, "usage-main", "go_input", "owner", "auto").await;
+    let input = input.expect("go_input has an input row");
+    let common_key = format!("value:go_permissions_scope:{owner}:usage-main");
+    let common_before = dependency_generation(&f, &common_key).await;
+
+    // Обычная чужая команда не создаёт строку зависимости и не двигает область.
+    let unrelated = insert_non_go_command(&f, conversation).await;
+    assert_eq!(
+        dependency_generation(&f, &command_dependency_key(unrelated)).await,
+        0
+    );
+    assert_eq!(dependency_generation(&f, &common_key).await, common_before);
+    sqlx::query("update commands set delivery_state='completed' where id=$1")
+        .bind(unrelated)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        dependency_generation(&f, &command_dependency_key(unrelated)).await,
+        0
+    );
+    assert_eq!(dependency_generation(&f, &common_key).await, common_before);
+    sqlx::query("delete from commands where id=$1")
+        .bind(unrelated)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        dependency_generation(&f, &command_dependency_key(unrelated)).await,
+        0
+    );
+    assert_eq!(dependency_generation(&f, &common_key).await, common_before);
+
+    // Положительный контроль: подходящая go_input-команда двигает поколение
+    // при захвате и смене доставки, а возврат прежних значений не откатывает его.
+    let candidate_key = command_dependency_key(candidate);
+    let g0 = dependency_generation(&f, &candidate_key).await;
+    assert!(g0 > 0, "tracked go_input must have a command dependency");
+    sqlx::query("update commands set dispatch_claimed_at=clock_timestamp() where id=$1")
+        .bind(candidate)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let g1 = dependency_generation(&f, &candidate_key).await;
+    assert!(g1 > g0);
+    sqlx::query("update commands set dispatch_claimed_at=null where id=$1")
+        .bind(candidate)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let g2 = dependency_generation(&f, &candidate_key).await;
+    assert!(g2 > g1);
+    sqlx::query("update commands set delivery_state='stored_on_machine' where id=$1")
+        .bind(candidate)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let g3 = dependency_generation(&f, &candidate_key).await;
+    assert!(g3 > g2);
+    sqlx::query("update commands set delivery_state='pending' where id=$1")
+        .bind(candidate)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let g4 = dependency_generation(&f, &candidate_key).await;
+    assert!(g4 > g3);
+    let common_before_traffic = dependency_generation(&f, &common_key).await;
+
+    let read = read_permissions(&f, execution, generation, "usage-main").await;
+    assert_eq!(read["value_complete"], true, "{read}");
+    assert_eq!(
+        read["value"]["affected"]["unissued_operations"]["total"], 1,
+        "{read}"
+    );
+    let args = proposal(
+        "usage-main",
+        json!({"auto_enabled": false}),
+        &read,
+        "synthetic unrelated command traffic",
+        "go-perm-unrelated-traffic",
+    );
+    let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+
+    let unrelated_again = insert_non_go_command(&f, conversation).await;
+    sqlx::query("update commands set delivery_state='completed' where id=$1")
+        .bind(unrelated_again)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    sqlx::query("delete from commands where id=$1")
+        .bind(unrelated_again)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        dependency_generation(&f, &command_dependency_key(unrelated_again)).await,
+        0
+    );
+    assert_eq!(
+        dependency_generation(&f, &common_key).await,
+        common_before_traffic
+    );
+
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "decision_applied");
+    assert_eq!(
+        permissions_row(&f, "usage-main").await,
+        Some((false, false, 2, 1, 0))
+    );
+    assert_eq!(
+        command_state(&f, candidate).await,
+        Some((
+            "completed".to_owned(),
+            "rejected_before_transmission".to_owned()
+        ))
+    );
+    assert_eq!(input_state(&f, input).await.as_deref(), Some("rejected"));
     assert!(scheduler.still_held().await);
     scheduler.release().await;
 }
