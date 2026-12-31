@@ -139,6 +139,7 @@ setup_case() {
     HARNESS_SIDS=()
     mkdir -p "${FAKE_ROOT}/fake-bin" "${FAKE_ROOT}/state" "${FAKE_ROOT}/tmp"
     cp "${HARNESS_DIR}"/fake-bin/* "${FAKE_ROOT}/fake-bin/" 2>/dev/null || true
+    cp "${HARNESS_DIR}/maintenance-rpc.py" "${FAKE_ROOT}/fake-bin/maintenance-rpc"
     chmod +x "${FAKE_ROOT}"/fake-bin/*
     export PATH="${FAKE_ROOT}/fake-bin:${PATH}"
     export TMPDIR="${FAKE_ROOT}/tmp"

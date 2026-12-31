@@ -200,20 +200,23 @@ case "${role}" in
             || { echo "fake-canterlot: colocated worker is configured" >&2; exit 71; }
         ops="${hub}/var/lib/canterlot/ops"
         mkdir -p "${ops}"
+        previous_version="$(readlink "${hub}/opt/canterlot/hub/current" 2>/dev/null || true)"
+        previous_version="${previous_version##*/}"
+        [[ ${previous_version} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || previous_version="1.0.0"
         if [ -e "${FAKE_ROOT}/state/installer-hub-needs-owner" ]; then
-            write_record "${ops}" hub "${version}" 1.0.0 NeedsOwner "" "" '["owner step"]' "" >/dev/null
+            write_record "${ops}" hub "${version}" "${previous_version}" NeedsOwner "" "" '["owner step"]' "" >/dev/null
             echo "the hub update needs the owner" >&2
             exit 1
         fi
         if [ -e "${FAKE_ROOT}/state/installer-hub-fail" ]; then
-            write_record "${ops}" hub "${version}" 1.0.0 FailedBeforeChange "" "" "" "" >/dev/null
+            write_record "${ops}" hub "${version}" "${previous_version}" FailedBeforeChange "" "" "" "" >/dev/null
             echo "the hub update failed before any change" >&2
             exit 1
         fi
         finish_hub_tree
         warn='[]'
         [ ! -e "${FAKE_ROOT}/state/installer-hub-warn" ] || warn='["admit: the Caddyfile reload was retried"]'
-        record="$(write_record "${ops}" hub "${version}" 1.0.0 Done \
+        record="$(write_record "${ops}" hub "${version}" "${previous_version}" Done \
             "begin,prepare,fence,dump,candidate,admit,post,done" "${dump}" "${warn}" "")"
         python3 -I -c 'import json,sys
 r=json.load(open(sys.argv[2],encoding="utf-8")); i=r.get("db_identity") or {}

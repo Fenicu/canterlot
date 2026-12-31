@@ -155,6 +155,10 @@ if [ "${1:-}" = "compose" ]; then
                 hub:test)
                     [ "${2:-}" = "-S" ] && test -S "${3:-}" ;;
                 "hub:/opt/canterlot/hub/current/bin/canterlot-hub")
+                    if [ "${2:-}" = "maintenance-rpc" ]; then
+                        shift 2
+                        exec maintenance-rpc "$@"
+                    fi
                     [ "${2:-}" = "probe" ] || { echo "fake-docker: unsupported hub exec $*" >&2; exit 99; }
                     version="$(cat "${FAKE_ROOT}/state/container-hub-version" 2>/dev/null || echo 1.0.0)"
                     printf '{"ready":true,"version":"%s","status":{}}\n' "${version}"

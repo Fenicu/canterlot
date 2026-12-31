@@ -337,7 +337,7 @@ make_release_repo() {
     cp "${REPO_ROOT}/scripts/deploy/deploy.conf" "${REPO_ROOT}/scripts/deploy/traps.sh" \
         "${REPO_ROOT}/scripts/deploy/lib.sh" "${REPO_ROOT}/scripts/deploy/release-split.sh" "${RREPO}/scripts/deploy/"
     # Драйвер установщика — настоящий: подменены только транспорт и утилита на хосте.
-    cp "${REPO_ROOT}/scripts/deploy/installer.sh" "${REPO_ROOT}/scripts/deploy/installer-evidence.py" \
+    cp "${REPO_ROOT}/scripts/deploy/installer.sh" "${REPO_ROOT}/scripts/deploy/installer-maintenance.py" "${REPO_ROOT}/scripts/deploy/installer-evidence.py" \
         "${REPO_ROOT}/scripts/deploy/installer-payload.py" "${REPO_ROOT}/scripts/deploy/expectations.py" \
         "${RREPO}/scripts/deploy/"
     chmod +x "${RREPO}/scripts/deploy/installer-evidence.py" "${RREPO}/scripts/deploy/installer-payload.py"
