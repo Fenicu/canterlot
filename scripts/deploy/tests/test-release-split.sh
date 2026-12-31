@@ -102,8 +102,8 @@ case "${cmd}" in
         [[ "${compat:-}" =~ ^[0-9a-f]{64}$ ]] || exit 2
         [[ ! -e "${FAKE_ROOT}/state/stable-fail" ]] || exit 2
         if [[ ! -f "${session}/stable.facts" ]]; then
-            printf 'format=1\nversion=%s\nsha12=%s\nhub_previous=1.0.0\nworker_previous_link=releases/111111111111\nops_digest=%064d\ndb_identity=ok\ncompat_sha256=%s\n' \
-                "${ver}" "${sha12}" 1 "${compat}" >"${session}/stable.facts"
+            printf 'format=1\nversion=%s\nsha12=%s\nhub_previous=%s\nworker_previous_link=releases/111111111111\nops_digest=%064d\ndb_identity=ok\ncompat_sha256=%s\n' \
+                "${ver}" "${sha12}" "${FAKE_HUB_PREVIOUS:-1.0.0}" 1 "${compat}" >"${session}/stable.facts"
         fi
         [[ ! -e "${FAKE_ROOT}/state/stable-drift" ]] || echo 'drift=yes' >>"${session}/stable.facts"
         if [[ -e "${FAKE_ROOT}/state/hub-was-updated" ]]; then echo 'hub_updated=yes' >>"${session}/stable.facts"; fi
@@ -190,6 +190,11 @@ case "${cmd}" in
         ;;
     hub-verify | worker-verify)
         printf '%s_record=record-%s\n' "${cmd%-verify}" "${cmd%-verify}"
+        ;;
+    reconcile)
+        echo "reconcile $session ${window_hash:-}" >>"${FAKE_ROOT}/state/calls.log"
+        [[ ! -e "${FAKE_ROOT}/state/reconcile-fail" ]] || exit 3
+        printf 'reconciled=yes\nmaintenance_update=updated\n'
         ;;
     verify) [[ ! -e "${FAKE_ROOT}/state/payload-drift" ]] ;;
     live) echo 'live=ok' ;;
@@ -462,6 +467,33 @@ for key in timing_worker_s timing_publish_s timing_total_s; do
 done
 assert_contains "$(journal)" "timing: worker+proxy" "the journal records the measured window"
 assert_eq "$(calls_count 'installer validate')" "0" "no stale validate"
+teardown_case
+case_end
+
+case_begin "managed split activation reconciles after hub and worker and exact --continue finishes a held release"
+export FAKE_HUB_PREVIOUS=1.83.0
+setup_split activate-managed
+run_split prebuild "${RVER}"
+run_split validate "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+run_split stage "${RVER}" --from-job "${JOB}" --updater-job "${UPDATER_JOB}"
+: >"${FAKE_ROOT}/state/calls.log"
+: >"${FAKE_ROOT}/state/reconcile-fail"
+run_split activate "${RVER}"
+assert_eq "${RREL_RC}" "1" "partial reconciliation holds split publication"
+assert_eq "$(rres status)/$(rres published)" "installer_unknown/no" "nothing is published before exact reconciliation"
+assert_eq "$(calls_count 'installer window ')$(calls_count 'installer hub ')$(calls_count 'installer worker ')" "111" "split window and both updates ran once"
+assert_eq "$(calls_count 'installer reconcile ')" "1" "split activation attempted reconciliation once"
+assert_eq "$(calls_count 'publish-release')" "0" "no split publication under a partial release"
+rm -f "${FAKE_ROOT}/state/reconcile-fail"
+: >"${FAKE_ROOT}/state/calls.log"
+run_split activate "${RVER}" --continue
+assert_eq "${RREL_RC}" "0" "exact split continuation completes"
+[ "${RREL_RC}" = "0" ] || tail -30 "${FAKE_ROOT}/release.out"
+assert_eq "$(rres status)/$(rres published)" "done/yes" "split release publishes after reconciliation"
+assert_eq "$(calls_count 'installer window ')$(calls_count 'installer hub ')$(calls_count 'installer worker ')" "000" "split continuation repeats no window or update"
+assert_eq "$(calls_count 'installer reconcile ')" "1" "split continuation repeats only reconciliation"
+assert_eq "$(calls_count 'publish-release')" "1" "split publication runs once"
+unset FAKE_HUB_PREVIOUS
 teardown_case
 case_end
 
