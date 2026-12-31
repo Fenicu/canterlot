@@ -12,13 +12,14 @@ use canterlot_hub::{
     executions,
     http::router,
     scheduler::{ClaimedJob, JobKind},
-    session_tools::{self, Caller, ToolContext, settle::SettleConfig},
+    session_tools::{self, Caller, ToolContext, ToolErrorCode, settle::SettleConfig},
     singleton::Singleton,
     testkit::{self, TestClient},
 };
 use canterlot_proto::worker::v1::worker_data_client::WorkerDataClient;
 use chrono::Utc;
 use serde_json::{Value, json};
+use sqlx::PgPool;
 use tokio_util::sync::CancellationToken;
 use tonic::{
     Request,
@@ -1096,10 +1097,998 @@ async fn go_permissions_rejects_bad_scope_roles_and_restore_without_mutation() {
         .await
         .unwrap();
     let response = call_tool(&f, execution, generation, "settings.propose", &restore_args).await;
-    assert_eq!(response.error_code, "invalid_arguments");
-    assert!(response.error_message.contains("refresh_selection"));
+    assert_eq!(response.error_code, "capability_missing");
+    assert!(!response.error_message.contains("usage-main"));
     assert_eq!(permissions_row(&f, "usage-main").await, None);
 
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
+}
+
+const SYNTHETIC_BINDING_PROFILE: u128 = 701;
+const SYNTHETIC_BINDING_REVISION: u128 = 702;
+
+async fn permissions_fixture(pool: PgPool) -> (Fixture, Singleton) {
+    let scheduler = acquire_manual_scheduler(&pool).await;
+    let (f, _data_tx, _data_down) =
+        Fixture::with_start_data_scheduler_session_tools(pool, catalog(), long_scheduler()).await;
+    (f, scheduler)
+}
+
+fn generic_context(f: &Fixture) -> ToolContext {
+    ToolContext {
+        pool: f.pool.clone(),
+        config: Arc::new(SessionToolsConfig::default()),
+        memory: Arc::new(MemoryConfig::default()),
+        limits: Arc::new(LimitsConfig::default()),
+        settle: SettleConfig::default(),
+        alarms_enabled: true,
+        nudge_enabled: true,
+        routing_enabled: true,
+        routing_stale: Duration::from_secs(1800),
+        routing_queue_horizon: Duration::from_secs(6 * 3600),
+        spawn_queue: Default::default(),
+        guards: Default::default(),
+        dispatcher: None,
+        cloud: None,
+        registry: f.hub.registry.clone(),
+        shutdown: CancellationToken::new(),
+    }
+}
+
+fn generic_caller(f: &Fixture, conversation: Uuid, execution: Uuid) -> Caller {
+    Caller {
+        owner_id: f.scope().owner,
+        conversation_id: conversation,
+        execution_id: execution,
+        machine_id: f.machine.machine_id,
+        call_id: Uuid::now_v7(),
+    }
+}
+
+async fn set_permissions_row(
+    f: &Fixture,
+    account: &str,
+    auto_enabled: bool,
+    delegates_allowed: bool,
+    revision: i64,
+    auto_epoch: i64,
+    delegate_epoch: i64,
+) {
+    sqlx::query(
+        "insert into go_account_permissions
+           (owner_id,provider,account,auto_enabled,delegates_allowed,revision,
+            auto_epoch,delegate_epoch)
+         values($1,'opencode',$2,$3,$4,$5,$6,$7)
+         on conflict (owner_id,provider,account) do update set
+           auto_enabled=excluded.auto_enabled,
+           delegates_allowed=excluded.delegates_allowed,
+           revision=excluded.revision,
+           auto_epoch=excluded.auto_epoch,
+           delegate_epoch=excluded.delegate_epoch,
+           updated_at=clock_timestamp()",
+    )
+    .bind(f.scope().owner)
+    .bind(account)
+    .bind(auto_enabled)
+    .bind(delegates_allowed)
+    .bind(revision)
+    .bind(auto_epoch)
+    .bind(delegate_epoch)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+async fn seed_named_chat(f: &Fixture, owner: Uuid, account: &str) -> Uuid {
+    let conversation = testkit::seed_conversation(&f.pool, owner, f.machine.machine_id).await;
+    sqlx::query(
+        "update conversations
+            set harness='opencode', workdir='/tmp/project', memory_domain='work', model=$2
+          where id=$1",
+    )
+    .bind(conversation)
+    .bind(MODEL)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_chat_bindings
+           (conversation_id,owner_id,machine_id,harness,account,profile_id,
+            current_binding_revision,last_account_revision,last_catalog_generation)
+         values($1,$2,$3,'opencode',$4,$5,$6,1,1)",
+    )
+    .bind(conversation)
+    .bind(owner)
+    .bind(f.machine.machine_id)
+    .bind(account)
+    .bind(Uuid::from_u128(SYNTHETIC_BINDING_PROFILE))
+    .bind(Uuid::from_u128(SYNTHETIC_BINDING_REVISION))
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    conversation
+}
+
+async fn seed_unissued_command(
+    f: &Fixture,
+    conversation: Uuid,
+    account: &str,
+    kind: &str,
+    actor: &str,
+    intent: &str,
+) -> (Uuid, Option<Uuid>) {
+    let owner = f.scope().owner;
+    let command = Uuid::now_v7();
+    sqlx::query(
+        "insert into commands(id,machine_id,conversation_id,kind,payload,delivery_state,
+                              dispatch_attempt)
+         values($1,$2,$3,$4,'{}'::jsonb,'pending',0)",
+    )
+    .bind(command)
+    .bind(f.machine.machine_id)
+    .bind(conversation)
+    .bind(kind)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    let input = if kind == "go_input" {
+        let input = Uuid::now_v7();
+        sqlx::query(
+            "insert into inputs(id,conversation_id,owner_id,input_seq,idempotency_key,
+                                content,state,command_id,received_at)
+             values($1,$2,$3,
+                    (select coalesce(max(input_seq),0)+1 from inputs where conversation_id=$2),
+                    $4,'[]'::jsonb,'queued',$5,clock_timestamp())",
+        )
+        .bind(input)
+        .bind(conversation)
+        .bind(owner)
+        .bind(format!("synthetic-input-{input}"))
+        .bind(command)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        Some(input)
+    } else {
+        None
+    };
+    sqlx::query(
+        "insert into go_command_policies
+           (command_id,owner_id,conversation_id,actor,origin,intent,approval_id)
+         values($1,$2,$3,$4,'new_chat',$5,null)",
+    )
+    .bind(command)
+    .bind(owner)
+    .bind(conversation)
+    .bind(actor)
+    .bind(intent)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    sqlx::query(
+        "insert into go_command_bindings
+           (command_id,conversation_id,machine_id,harness,account,profile_id,
+            binding_revision,account_revision,catalog_generation,model,pricing,kind)
+         values($1,$2,$3,'opencode',$4,$5,$6,1,1,$7,'paid',$8)",
+    )
+    .bind(command)
+    .bind(conversation)
+    .bind(f.machine.machine_id)
+    .bind(account)
+    .bind(Uuid::from_u128(SYNTHETIC_BINDING_PROFILE))
+    .bind(Uuid::from_u128(SYNTHETIC_BINDING_REVISION))
+    .bind(MODEL)
+    .bind(kind)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    (command, input)
+}
+
+async fn seed_schedule(f: &Fixture, owner: Uuid, conversation: Uuid, account: &str) -> Uuid {
+    let schedule = Uuid::now_v7();
+    sqlx::query(
+        "insert into schedules
+           (id,owner_id,name,enabled,cron,timezone,target,prompt,next_fire_at,
+            memory_domain,go_intent,go_account)
+         values($1,$2,'synthetic-permissions-schedule',true,'0 11 * * *','UTC',
+                jsonb_build_object('kind','existing_session','conversation_id',$3::text),
+                'synthetic prompt',clock_timestamp()+interval '1 day','work','explicit',$4)",
+    )
+    .bind(schedule)
+    .bind(owner)
+    .bind(conversation)
+    .bind(account)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+    schedule
+}
+
+async fn seed_rule(f: &Fixture, owner: Uuid, account: &str, provider_group: &str) {
+    sqlx::query(
+        "insert into quota_binding_overrides
+           (owner_id,machine_id,harness,group_kind,provider_group,target_kind,
+            target_subscription,target_account,revision)
+         values($1,$2,'opencode','prefix',$3,'pair','opencode',$4,1)",
+    )
+    .bind(owner)
+    .bind(f.machine.machine_id)
+    .bind(provider_group)
+    .bind(account)
+    .execute(&f.pool)
+    .await
+    .unwrap();
+}
+
+async fn approval_state(f: &Fixture, approval: Uuid) -> Option<String> {
+    sqlx::query_scalar("select state from go_explicit_approvals where approval_id=$1")
+        .bind(approval)
+        .fetch_optional(&f.pool)
+        .await
+        .unwrap()
+}
+
+async fn command_state(f: &Fixture, command: Uuid) -> Option<(String, String)> {
+    sqlx::query_as("select delivery_state,last_status from commands where id=$1")
+        .bind(command)
+        .fetch_optional(&f.pool)
+        .await
+        .unwrap()
+        .map(|(state, last): (String, Option<String>)| (state, last.unwrap_or_default()))
+}
+
+async fn input_state(f: &Fixture, input: Uuid) -> Option<String> {
+    sqlx::query_scalar("select state from inputs where id=$1")
+        .bind(input)
+        .fetch_optional(&f.pool)
+        .await
+        .unwrap()
+}
+
+async fn conversation_event_count(f: &Fixture, conversation: Uuid, kind: &str) -> i64 {
+    sqlx::query_scalar("select count(*) from events where conversation_id=$1 and kind=$2")
+        .bind(conversation)
+        .bind(kind)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn go_permissions_stale_same_count_replacements_and_aba_across_stages() {
+    // Allow-stage same-count approval replacement: old proof must not authorize B.
+    {
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        set_permissions_row(&f, "usage-main", true, true, 3, 1, 1).await;
+        let approval_a = add_approval(&f, "usage-main", "pending", conversation).await;
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        assert_eq!(read["value_complete"], true, "{read}");
+        let args = proposal(
+            "usage-main",
+            json!({"delegates_allowed": false}),
+            &read,
+            "synthetic approval replacement consent",
+            "go-perm-replace-allow",
+        );
+        let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+        let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+        sqlx::query("delete from go_explicit_approvals where approval_id=$1")
+            .bind(approval_a)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let approval_b = add_approval(&f, "usage-main", "pending", conversation).await;
+        assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+        let rejection: Option<String> = sqlx::query_scalar(
+            "select reason from settings_consent_rejections where request_id=$1",
+        )
+        .bind(request)
+        .fetch_optional(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(rejection.as_deref(), Some("setting_changed"));
+        run_settings_change_job(&f, conversation, request).await;
+        assert_eq!(request_state(&f, request).await, "setting_changed");
+        assert_eq!(
+            permissions_row(&f, "usage-main").await,
+            Some((true, true, 3, 1, 1))
+        );
+        assert_eq!(
+            approval_state(&f, approval_b).await.as_deref(),
+            Some("pending")
+        );
+        assert_eq!(approval_state(&f, approval_a).await, None);
+        assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+
+    // Delayed-execution replacement and ABA on an existing pending approval.
+    {
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        set_permissions_row(&f, "usage-main", true, true, 3, 1, 1).await;
+        let approval_a = add_approval(&f, "usage-main", "pending", conversation).await;
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        let args = proposal(
+            "usage-main",
+            json!({"delegates_allowed": false}),
+            &read,
+            "synthetic delayed approval replacement",
+            "go-perm-replace-delayed",
+        );
+        let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+        let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+        assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+        assert_eq!(request_state(&f, request).await, "decision_saved");
+        sqlx::query("delete from go_explicit_approvals where approval_id=$1")
+            .bind(approval_a)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let approval_b = add_approval(&f, "usage-main", "pending", conversation).await;
+        run_settings_change_job(&f, conversation, request).await;
+        assert_eq!(request_state(&f, request).await, "setting_changed");
+        assert_eq!(
+            permissions_row(&f, "usage-main").await,
+            Some((true, true, 3, 1, 1))
+        );
+        assert_eq!(
+            approval_state(&f, approval_b).await.as_deref(),
+            Some("pending")
+        );
+        assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        set_permissions_row(&f, "usage-main", true, true, 3, 1, 1).await;
+        let approval = add_approval(&f, "usage-main", "pending", conversation).await;
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        let args = proposal(
+            "usage-main",
+            json!({"delegates_allowed": false}),
+            &read,
+            "synthetic approval ABA",
+            "go-perm-approval-aba",
+        );
+        let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+        let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+        assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+        sqlx::query(
+            "update go_explicit_approvals
+                set state='granted',decided_at=clock_timestamp(),updated_at=clock_timestamp()
+              where approval_id=$1",
+        )
+        .bind(approval)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "update go_explicit_approvals
+                set state='pending',decided_at=null,updated_at=clock_timestamp()
+              where approval_id=$1",
+        )
+        .bind(approval)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        run_settings_change_job(&f, conversation, request).await;
+        assert_eq!(request_state(&f, request).await, "setting_changed");
+        assert_eq!(
+            approval_state(&f, approval).await.as_deref(),
+            Some("pending")
+        );
+        assert_eq!(
+            permissions_row(&f, "usage-main").await,
+            Some((true, true, 3, 1, 1))
+        );
+        assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+
+    // Same-count chat binding replacement.
+    {
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        set_permissions_row(&f, "usage-main", true, true, 3, 1, 1).await;
+        let chat_a = seed_named_chat(&f, owner, "usage-main").await;
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        assert_eq!(
+            read["value"]["affected"]["conversations"]["bound"], 1,
+            "{read}"
+        );
+        let args = proposal(
+            "usage-main",
+            json!({"delegates_allowed": false}),
+            &read,
+            "synthetic binding replacement",
+            "go-perm-binding-replace",
+        );
+        let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+        let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+        assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+        sqlx::query("delete from go_chat_bindings where conversation_id=$1")
+            .bind(chat_a)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let chat_b = seed_named_chat(&f, owner, "usage-main").await;
+        run_settings_change_job(&f, conversation, request).await;
+        assert_eq!(request_state(&f, request).await, "setting_changed");
+        assert_eq!(
+            permissions_row(&f, "usage-main").await,
+            Some((true, true, 3, 1, 1))
+        );
+        let bound: i64 =
+            sqlx::query_scalar("select count(*) from go_chat_bindings where conversation_id=$1")
+                .bind(chat_b)
+                .fetch_one(&f.pool)
+                .await
+                .unwrap();
+        assert_eq!(bound, 1);
+        assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+
+    // Same-count rule replacement.
+    {
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        set_permissions_row(&f, "usage-main", true, true, 3, 1, 1).await;
+        seed_rule(&f, owner, "usage-main", "synthetic-rule-a").await;
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        assert_eq!(read["value"]["affected"]["rules"]["total"], 1, "{read}");
+        let args = proposal(
+            "usage-main",
+            json!({"delegates_allowed": false}),
+            &read,
+            "synthetic rule replacement",
+            "go-perm-rule-replace",
+        );
+        let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+        let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+        assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+        sqlx::query(
+            "delete from quota_binding_overrides
+              where owner_id=$1 and machine_id=$2 and harness='opencode'
+                and group_kind='prefix' and provider_group='synthetic-rule-a'",
+        )
+        .bind(owner)
+        .bind(f.machine.machine_id)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        seed_rule(&f, owner, "usage-main", "synthetic-rule-b").await;
+        run_settings_change_job(&f, conversation, request).await;
+        assert_eq!(request_state(&f, request).await, "setting_changed");
+        assert_eq!(
+            permissions_row(&f, "usage-main").await,
+            Some((true, true, 3, 1, 1))
+        );
+        let rules: i64 = sqlx::query_scalar(
+            "select count(*) from quota_binding_overrides
+              where owner_id=$1 and target_account='usage-main'",
+        )
+        .bind(owner)
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+        assert_eq!(rules, 1);
+        assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+
+    // Schedule ABA: change and restore the original bytes, but monotonic deps hold.
+    {
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        set_permissions_row(&f, "usage-main", true, true, 3, 1, 1).await;
+        let schedule = seed_schedule(&f, owner, conversation, "usage-main").await;
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        assert_eq!(read["value"]["affected"]["schedules"]["total"], 1, "{read}");
+        let args = proposal(
+            "usage-main",
+            json!({"delegates_allowed": false}),
+            &read,
+            "synthetic schedule ABA",
+            "go-perm-schedule-aba",
+        );
+        let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+        let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+        assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+        sqlx::query("update schedules set name='changed-synthetic-schedule' where id=$1")
+            .bind(schedule)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        sqlx::query("update schedules set name='synthetic-permissions-schedule' where id=$1")
+            .bind(schedule)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        run_settings_change_job(&f, conversation, request).await;
+        assert_eq!(request_state(&f, request).await, "setting_changed");
+        assert_eq!(
+            permissions_row(&f, "usage-main").await,
+            Some((true, true, 3, 1, 1))
+        );
+        assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+
+    // Same-count unissued command replacement.
+    {
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        set_permissions_row(&f, "usage-main", true, false, 1, 0, 0).await;
+        let chat = seed_named_chat(&f, owner, "usage-main").await;
+        let (command_a, _) =
+            seed_unissued_command(&f, chat, "usage-main", "go_start", "owner", "auto").await;
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        assert_eq!(
+            read["value"]["affected"]["unissued_operations"]["total"], 1,
+            "{read}"
+        );
+        let args = proposal(
+            "usage-main",
+            json!({"auto_enabled": false}),
+            &read,
+            "synthetic command replacement",
+            "go-perm-command-replace",
+        );
+        let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+        let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+        assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+        sqlx::query("delete from commands where id=$1")
+            .bind(command_a)
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let (command_b, _) =
+            seed_unissued_command(&f, chat, "usage-main", "go_start", "owner", "auto").await;
+        run_settings_change_job(&f, conversation, request).await;
+        assert_eq!(request_state(&f, request).await, "setting_changed");
+        assert_eq!(
+            permissions_row(&f, "usage-main").await,
+            Some((true, false, 1, 0, 0))
+        );
+        assert_eq!(
+            command_state(&f, command_b).await.map(|(state, _)| state),
+            Some("pending".to_owned())
+        );
+        assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+
+    // Lifecycle identity ABA across delayed execution.
+    {
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        activate(&f).await;
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        let args = proposal(
+            "usage-main",
+            json!({"auto_enabled": true}),
+            &read,
+            "synthetic lifecycle ABA",
+            "go-perm-lifecycle-aba",
+        );
+        let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+        assert_eq!(response.error_code, "", "{}", response.error_message);
+        let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+        let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+        assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+        sqlx::query(
+            "update quota_pair_lifecycle set origin='converted'
+              where owner_id=$1 and provider='opencode' and account='usage-main'",
+        )
+        .bind(owner)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        sqlx::query(
+            "update quota_pair_lifecycle set origin='fresh'
+              where owner_id=$1 and provider='opencode' and account='usage-main'",
+        )
+        .bind(owner)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        run_settings_change_job(&f, conversation, request).await;
+        assert_eq!(request_state(&f, request).await, "setting_changed");
+        assert_eq!(permissions_row(&f, "usage-main").await, None);
+        assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+}
+
+#[tokio::test]
+async fn go_permissions_oversized_scope_and_trusted_context_fail_closed() {
+    // Oversized scope: bounded incomplete read, no proof and no proposal.
+    {
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        sqlx::query(
+            "insert into go_explicit_approvals
+               (approval_id,owner_id,operation_key,requested_by_conversation_id,
+                machine_id,harness,account,profile_id,binding_revision,account_revision,
+                catalog_generation,model,pricing,state,requested_at,updated_at)
+             select gen_random_uuid(),$1,'oversized-'||g,$2,$3,'opencode','usage-main',
+                    $4,$5,1,1,$6,'paid','pending',clock_timestamp(),clock_timestamp()
+               from generate_series(1,70) g",
+        )
+        .bind(owner)
+        .bind(conversation)
+        .bind(f.machine.machine_id)
+        .bind(Uuid::from_u128(101))
+        .bind(Uuid::from_u128(102))
+        .bind(MODEL)
+        .execute(&f.pool)
+        .await
+        .unwrap();
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        assert_eq!(read["value_complete"], false);
+        assert_eq!(read["actions"], json!(["read"]));
+        assert!(read["read_proof"].is_null());
+        assert_eq!(read["value"]["affected"]["complete"], false);
+        assert!(
+            read["value"]["incomplete"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|code| code == "response_budget"),
+            "{read}"
+        );
+        assert!(!read.to_string().contains("oversized-"));
+        assert!(serde_json::to_vec(&read).unwrap().len() <= 32 * 1024);
+        let proofs: i64 = sqlx::query_scalar("select count(*) from settings_read_proofs")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(proofs, 0);
+        let args = proposal(
+            "usage-main",
+            json!({"auto_enabled": true}),
+            &read,
+            "synthetic oversized scope",
+            "go-perm-oversized",
+        );
+        let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+        assert_eq!(response.error_code, "invalid_arguments");
+        assert!(response.error_message.contains("incomplete"));
+        let requests: i64 = sqlx::query_scalar("select count(*) from requests")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(requests, 0);
+        assert_eq!(permissions_row(&f, "usage-main").await, None);
+        assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+
+    // Missing trusted caller context: read and proposal fail without side effects.
+    {
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        let args = proposal(
+            "usage-main",
+            json!({"auto_enabled": true}),
+            &read,
+            "synthetic missing trusted context",
+            "go-perm-missing-context",
+        );
+        let context = generic_context(&f);
+        let caller = generic_caller(&f, conversation, execution);
+        let error = session_tools::call(
+            &context,
+            &caller,
+            "settings.read",
+            json!({"setting": "go_permissions", "go_account": "usage-main"}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.code, ToolErrorCode::CapabilityMissing);
+        assert!(!error.message.contains("usage-main"));
+        let error = session_tools::call(&context, &caller, "settings.propose", args)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ToolErrorCode::CapabilityMissing);
+        let requests: i64 = sqlx::query_scalar("select count(*) from requests")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(requests, 0);
+        assert_eq!(permissions_row(&f, "usage-main").await, None);
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+
+    // Restore-generation mismatch between trusted caller context and installation.
+    {
+        let pool = testkit::db().await;
+        let (f, mut scheduler) = permissions_fixture(pool).await;
+        let owner = f.scope().owner;
+        let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+        let read = read_permissions(&f, execution, generation, "usage-main").await;
+        let args = proposal(
+            "usage-main",
+            json!({"auto_enabled": true}),
+            &read,
+            "synthetic mismatched restore",
+            "go-perm-mismatched-context",
+        );
+        sqlx::query("update installation set restore_generation=$1")
+            .bind(Uuid::now_v7())
+            .execute(&f.pool)
+            .await
+            .unwrap();
+        let response = call_tool(
+            &f,
+            execution,
+            generation,
+            "settings.read",
+            &json!({"setting": "go_permissions", "go_account": "usage-main"}),
+        )
+        .await;
+        assert_eq!(response.error_code, "capability_missing");
+        assert!(!response.error_message.contains("usage-main"));
+        let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+        assert_eq!(response.error_code, "capability_missing");
+        assert!(!response.error_message.contains("usage-main"));
+        let requests: i64 = sqlx::query_scalar("select count(*) from requests")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+        assert_eq!(requests, 0);
+        assert_eq!(permissions_row(&f, "usage-main").await, None);
+        let _ = conversation;
+        assert!(scheduler.still_held().await);
+        scheduler.release().await;
+    }
+}
+
+#[tokio::test]
+async fn go_permissions_successful_withdrawal_affects_unissued_operation() {
+    let pool = testkit::db().await;
+    let (f, mut scheduler) = permissions_fixture(pool).await;
+    let owner = f.scope().owner;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    set_permissions_row(&f, "usage-main", true, false, 1, 0, 0).await;
+    let chat = seed_named_chat(&f, owner, "usage-main").await;
+    let (command, input) =
+        seed_unissued_command(&f, chat, "usage-main", "go_input", "owner", "auto").await;
+    let input = input.expect("go_input has an input row");
+    let read = read_permissions(&f, execution, generation, "usage-main").await;
+    assert_eq!(read["value_complete"], true, "{read}");
+    assert_eq!(
+        read["value"]["affected"]["unissued_operations"],
+        json!({"auto": 1, "delegate": 0, "total": 1})
+    );
+    assert_eq!(
+        read["value"]["affected"]["conversations"]["with_unissued_operations"],
+        1
+    );
+    let args = proposal(
+        "usage-main",
+        json!({"auto_enabled": false}),
+        &read,
+        "synthetic successful withdrawal",
+        "go-perm-withdraw-command",
+    );
+    let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    run_settings_change_job(&f, conversation, request).await;
+    assert_eq!(request_state(&f, request).await, "decision_applied");
+    assert_eq!(
+        permissions_row(&f, "usage-main").await,
+        Some((false, false, 2, 1, 0))
+    );
+    assert_eq!(
+        command_state(&f, command).await,
+        Some((
+            "completed".to_owned(),
+            "rejected_before_transmission".to_owned()
+        ))
+    );
+    assert_eq!(input_state(&f, input).await.as_deref(), Some("rejected"));
+    assert_eq!(pair_invalidated_events(&f, "usage-main").await, 1);
+    assert!(conversation_event_count(&f, chat, "input_state_changed").await >= 1);
+    let after = read_permissions(&f, execution, generation, "usage-main").await;
+    assert_eq!(
+        after["value"]["affected"]["unissued_operations"],
+        json!({"auto": 0, "delegate": 0, "total": 0})
+    );
+    assert_eq!(after["value"]["auto_enabled"], false);
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
+}
+
+#[tokio::test]
+async fn go_permissions_deadline_during_write_rolls_back_everything() {
+    let pool = testkit::db().await;
+    let (f, mut scheduler) = permissions_fixture(pool).await;
+    let owner = f.scope().owner;
+    let (conversation, execution, generation) = reader(&f, owner, "ask", None).await;
+    set_permissions_row(&f, "usage-main", true, true, 1, 0, 0).await;
+    let approval = add_approval(&f, "usage-main", "pending", conversation).await;
+    let chat = seed_named_chat(&f, owner, "usage-main").await;
+    let (command, input) =
+        seed_unissued_command(&f, chat, "usage-main", "go_input", "delegate", "explicit").await;
+    let input = input.expect("go_input has an input row");
+    let read = read_permissions(&f, execution, generation, "usage-main").await;
+    assert_eq!(read["value_complete"], true, "{read}");
+    assert_eq!(
+        read["value"]["affected"]["explicit_approvals"],
+        json!({"pending": 1, "granted": 0})
+    );
+    assert_eq!(
+        read["value"]["affected"]["unissued_operations"],
+        json!({"auto": 0, "delegate": 1, "total": 1})
+    );
+    let args = proposal(
+        "usage-main",
+        json!({"delegates_allowed": false}),
+        &read,
+        "synthetic deadline withdrawal",
+        "go-perm-deadline-write",
+    );
+    let response = call_tool(&f, execution, generation, "settings.propose", &args).await;
+    assert_eq!(response.error_code, "", "{}", response.error_message);
+    let pending: Value = serde_json::from_str(&response.result_json).unwrap();
+    let request = Uuid::parse_str(pending["request_id"].as_str().unwrap()).unwrap();
+    assert_eq!(decide(&f, conversation, request, "allow").await, 200);
+    assert_eq!(request_state(&f, request).await, "decision_saved");
+    assert_eq!(
+        permissions_row(&f, "usage-main").await,
+        Some((true, true, 1, 0, 0))
+    );
+    assert_eq!(
+        approval_state(&f, approval).await.as_deref(),
+        Some("pending")
+    );
+    assert_eq!(
+        command_state(&f, command).await.map(|(state, _)| state),
+        Some("pending".to_owned())
+    );
+    assert_eq!(input_state(&f, input).await.as_deref(), Some("queued"));
+
+    sqlx::query("create sequence go_permissions_deadline_hits")
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let before_sequence: (i64, bool) =
+        sqlx::query_as("select last_value, is_called from go_permissions_deadline_hits")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(before_sequence, (1, false));
+    let probe = format!(
+        "create or replace function go_permissions_deadline_probe() returns trigger
+          language plpgsql as $probe$
+         begin
+           perform nextval('go_permissions_deadline_hits');
+           update requests
+              set expires_at = clock_timestamp() - interval '1 second'
+            where id = '{request}'::uuid;
+           return NEW;
+         end
+         $probe$",
+    );
+    sqlx::query(sqlx::AssertSqlSafe(probe))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+    let trigger = format!(
+        "create trigger go_permissions_deadline_trigger
+           before update on go_account_permissions
+           for each row
+           when (OLD.owner_id = '{}'::uuid and OLD.account = 'usage-main'
+                 and NEW.revision > OLD.revision)
+           execute function go_permissions_deadline_probe()",
+        owner
+    );
+    sqlx::query(sqlx::AssertSqlSafe(trigger))
+        .execute(&f.pool)
+        .await
+        .unwrap();
+
+    run_settings_change_job(&f, conversation, request).await;
+    let after_sequence: (i64, bool) =
+        sqlx::query_as("select last_value, is_called from go_permissions_deadline_hits")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(after_sequence, (1, true));
+    assert_eq!(request_state(&f, request).await, "expired");
+    assert_eq!(
+        permissions_row(&f, "usage-main").await,
+        Some((true, true, 1, 0, 0))
+    );
+    assert_eq!(
+        approval_state(&f, approval).await.as_deref(),
+        Some("pending")
+    );
+    assert_eq!(
+        command_state(&f, command).await.map(|(state, _)| state),
+        Some("pending".to_owned())
+    );
+    assert_eq!(input_state(&f, input).await.as_deref(), Some("queued"));
+    assert_eq!(pair_invalidated_events(&f, "usage-main").await, 0);
+    assert_eq!(
+        conversation_event_count(&f, chat, "input_state_changed").await,
+        0
+    );
+
+    let replay = call_tool(&f, execution, generation, "settings.propose", &args).await;
+    assert_eq!(replay.error_code, "", "{}", replay.error_message);
+    let replay: Value = serde_json::from_str(&replay.result_json).unwrap();
+    assert_eq!(replay["state"], "expired");
+    assert_eq!(replay["replayed"], true);
+    let sequence_after_replay: (i64, bool) =
+        sqlx::query_as("select last_value, is_called from go_permissions_deadline_hits")
+            .fetch_one(&f.pool)
+            .await
+            .unwrap();
+    assert_eq!(sequence_after_replay, after_sequence);
+    let requests: i64 = sqlx::query_scalar("select count(*) from requests")
+        .fetch_one(&f.pool)
+        .await
+        .unwrap();
+    assert_eq!(requests, 1);
+    assert_eq!(
+        permissions_row(&f, "usage-main").await,
+        Some((true, true, 1, 0, 0))
+    );
     assert!(scheduler.still_held().await);
     scheduler.release().await;
 }
