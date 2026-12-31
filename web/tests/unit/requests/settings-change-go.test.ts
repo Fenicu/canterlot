@@ -51,7 +51,6 @@ function expectNoPrivate(view: unknown): void {
 function pairBefore(extra: Record<string, unknown> = {}) {
   return {
     linked: false,
-    machine_id: PRIVATE_MACHINE,
     machine_name: 'workstation',
     harness: 'opencode',
     profile: 'go-main',
@@ -146,7 +145,6 @@ function legacyConversionBefore(extra: Record<string, unknown> = {}) {
     action: 'convert',
     kind: 'conversion',
     account: 'go-main',
-    machine_id: PRIVATE_MACHINE,
     machine_name: 'workstation',
     converted: false,
     lifecycle: 'legacy',
@@ -458,7 +456,7 @@ describe('settingsChangeView для go_permissions', () => {
     expect(view.title).toBe('Права аккаунта Go');
     const texts = view.lines.map((line) => line.text);
     expect(texts).toContain('Аккаунт Go: go-main');
-    expect(texts).toContain('Пара Go: именованная пара, свежий замер');
+    expect(texts).toContain('Пара Go: именованная пара, без перевода прежнего входа');
     expect(texts).toContain('Авто: сейчас — выключено; предлагается — включено');
     expect(texts).toContain('Доступ делегатов: без изменений — запрещён');
     expect(texts).toContain('Неисполненные операции: всего 3 (Авто — 2, делегаты — 1)');
@@ -474,6 +472,32 @@ describe('settingsChangeView для go_permissions', () => {
     expect(texts).toContain('Права нативного профиля не меняются');
     expect(texts).toContain('Платная готовность не устанавливается: управляемые права её не подтверждают');
     expectNoPrivate(view);
+  });
+
+  it('происхождение пары не выдаёт себя за свежий замер', () => {
+    const fresh = settingsChangeView({
+      setting: 'go_permissions',
+      reason: 'проверить происхождение',
+      base_revision: 4,
+      before: permissionsBefore({ lifecycle: { mode: 'named', origin: 'fresh' } }),
+      after: permissionsAfter({ lifecycle: { mode: 'named', origin: 'fresh' } })
+    });
+    const freshTexts = fresh.lines.map((line) => line.text);
+    expect(freshTexts).toContain('Пара Go: именованная пара, без перевода прежнего входа');
+    expect(freshTexts.join('\n')).not.toContain('свежий замер');
+
+    const converted = settingsChangeView({
+      setting: 'go_permissions',
+      reason: 'проверить происхождение',
+      base_revision: 4,
+      before: permissionsBefore({ lifecycle: { mode: 'named', origin: 'converted' } }),
+      after: permissionsAfter({ lifecycle: { mode: 'named', origin: 'converted' } })
+    });
+    const convertedTexts = converted.lines.map((line) => line.text);
+    expect(convertedTexts).toContain(
+      'Пара Go: именованная пара, переведена с прежнего входа'
+    );
+    expect(convertedTexts.join('\n')).not.toContain('свежий замер');
   });
 
   it('отзыв делегатов показывает отмену неисполненных операций и отзыв разовых одобрений', () => {
@@ -608,6 +632,73 @@ describe('settingsChangeView для go_permissions', () => {
     );
   });
 
+  it('неполный охват в любом направлении и по верхнему incomplete скрывает точные счётчики', () => {
+    const hiddenWarning =
+      'Охват неполный: часть чатов, правил или расписаний скрыта; точные счётчики не переданы';
+    const genericWarning =
+      'Охват неполный: полный охват не подтверждён; точные счётчики не переданы';
+
+    const afterIncomplete = settingsChangeView({
+      setting: 'go_permissions',
+      reason: 'скрытый охват после',
+      base_revision: 2,
+      before: permissionsBefore(),
+      after: permissionsAfter({
+        affected: {
+          complete: false,
+          reason: 'hidden_or_incomplete_scope',
+          incomplete: ['hidden_chat'],
+          claimed_or_running: 'not_stopped'
+        }
+      })
+    });
+    const afterTexts = afterIncomplete.lines.map((line) => line.text);
+    expect(afterTexts).toContain(hiddenWarning);
+    expect(afterTexts.join('\n')).not.toContain('Неисполненные операции:');
+    expect(afterTexts.join('\n')).not.toContain('Разовые одобрения:');
+
+    const beforeTopIncomplete = settingsChangeView({
+      setting: 'go_permissions',
+      reason: 'верхний incomplete до',
+      base_revision: 2,
+      before: permissionsBefore({ incomplete: ['hidden_chat'] }),
+      after: permissionsAfter()
+    });
+    const beforeTopTexts = beforeTopIncomplete.lines.map((line) => line.text);
+    expect(beforeTopTexts).toContain(hiddenWarning);
+    expect(beforeTopTexts.join('\n')).not.toContain('Неисполненные операции:');
+
+    const budget = settingsChangeView({
+      setting: 'go_permissions',
+      reason: 'только предел ответа',
+      base_revision: 2,
+      before: permissionsBefore(),
+      after: permissionsAfter({ incomplete: ['response_budget'] })
+    });
+    const budgetTexts = budget.lines.map((line) => line.text);
+    expect(budgetTexts).toContain(genericWarning);
+    expect(budgetTexts.join('\n')).not.toContain('часть чатов');
+    expect(budgetTexts.join('\n')).not.toContain('Неисполненные операции:');
+
+    const generic = settingsChangeView({
+      setting: 'go_permissions',
+      reason: 'общая неполнота без кодов',
+      base_revision: 2,
+      before: permissionsBefore({
+        affected: {
+          complete: false,
+          reason: 'hidden_or_incomplete_scope',
+          claimed_or_running: 'not_stopped'
+        }
+      }),
+      after: permissionsAfter()
+    });
+    const genericTexts = generic.lines.map((line) => line.text);
+    expect(genericTexts).toContain(genericWarning);
+    expect(genericTexts.join('\n')).not.toContain('часть чатов');
+    expect(genericTexts.join('\n')).not.toContain('Неисполненные операции:');
+  });
+
   it('битые поля и вложенные секреты не выводятся в карточку', () => {
     const view = settingsChangeView({
       setting: 'go_permissions',
@@ -647,7 +738,6 @@ describe('settingsChangeView для go_registration', () => {
       kind: 'fresh',
       registered: false,
       account: 'go-main',
-      machine_id: PRIVATE_MACHINE,
       machine_name: 'workstation',
       status: 'ready',
       lifecycle: 'none',
@@ -809,6 +899,59 @@ describe('settingsChangeView для go_legacy_conversion', () => {
     );
     expect(texts).toContain('Платная готовность не устанавливается: до платных ходов нужен свежий именованный замер');
     expectNoPrivate(view);
+  });
+
+  it('неполный охват в любом направлении не подменяется полными списками', () => {
+    const incompleteCounts = {
+      complete: false,
+      chats_count: 1,
+      rules_count: 0,
+      schedules_count: 2,
+      enabled_schedules_count: 1
+    };
+    const warning =
+      'Охват неполный: полный состав чатов, правил и расписаний скрыт или не передан; ниже только видимые счётчики';
+    const counts =
+      'Видимая часть охвата: чаты — 1, правила — 0, расписания — 2 (включено 1)';
+
+    const beforeIncomplete = settingsChangeView({
+      setting: 'go_legacy_conversion',
+      reason: 'неполный охват до',
+      base_revision: 2,
+      before: legacyConversionBefore({ affected: incompleteCounts }),
+      after: legacyConversionAfter()
+    });
+    const beforeTexts = beforeIncomplete.lines.map((line) => line.text);
+    expect(beforeTexts).toContain(warning);
+    expect(beforeTexts).toContain(counts);
+    expect(beforeTexts.join('\n')).not.toContain('Затронутые чаты:');
+    expect(beforeTexts.join('\n')).not.toContain('Затронутые правила:');
+    expect(beforeTexts.join('\n')).not.toContain('Затронутые расписания:');
+
+    const afterIncomplete = settingsChangeView({
+      setting: 'go_legacy_conversion',
+      reason: 'неполный охват после',
+      base_revision: 2,
+      before: legacyConversionBefore(),
+      after: legacyConversionAfter({ affected: incompleteCounts })
+    });
+    const afterTexts = afterIncomplete.lines.map((line) => line.text);
+    expect(afterTexts).toContain(warning);
+    expect(afterTexts).toContain(counts);
+    expect(afterTexts.join('\n')).not.toContain('Затронутые чаты:');
+    expect(afterTexts.join('\n')).not.toContain('Затронутые правила:');
+    expect(afterTexts.join('\n')).not.toContain('Затронутые расписания:');
+
+    const topIncomplete = settingsChangeView({
+      setting: 'go_legacy_conversion',
+      reason: 'верхний incomplete',
+      base_revision: 2,
+      before: legacyConversionBefore(),
+      after: legacyConversionAfter({ incomplete: ['response_budget'] })
+    });
+    const topTexts = topIncomplete.lines.map((line) => line.text);
+    expect(topTexts).toContain(warning);
+    expect(topTexts.join('\n')).not.toContain('Затронутые чаты:');
   });
 
   it('неполный и отсутствующий охват честно показывает видимые счётчики и пробелы', () => {
