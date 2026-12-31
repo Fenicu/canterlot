@@ -1302,3 +1302,6 @@ mod go_registration;
 
 #[path = "go_native_pair.rs"]
 mod go_native_pair;
+
+#[path = "go_permissions.rs"]
+mod go_permissions;

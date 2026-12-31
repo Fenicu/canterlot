@@ -114,11 +114,13 @@ fn settings_go_profiles_is_read_only_schema_and_forwards_bounded_reads() {
             .iter()
             .find(|tool| tool["name"] == "settings_propose")
             .expect("settings_propose");
+        let propose_account = &propose["inputSchema"]["properties"]["go_account"];
+        assert_eq!(propose_account["type"], "string", "{provider}");
         assert!(
-            propose["inputSchema"]["properties"]
-                .get("go_account")
-                .is_none(),
-            "{provider}: mutation schema must not gain go_account"
+            propose_account["description"]
+                .as_str()
+                .is_some_and(|text| text.contains("go_permissions")),
+            "{provider}: go_account in propose must be limited to go_permissions"
         );
         let propose_description = propose["description"].as_str().expect("description");
         assert!(
