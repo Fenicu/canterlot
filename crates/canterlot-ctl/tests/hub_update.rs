@@ -2316,3 +2316,282 @@ async fn managed_rollback_refuses_swap_when_admin_seal_fails_or_stays_open() {
         assert!(!rec.details.manual.is_empty(), "{mode}");
     }
 }
+
+fn later_binding(operation: &str, round: i64) -> serde_json::Value {
+    managed_binding(operation, round, NEW, MANAGED_BUILD)
+}
+
+/// Терминальная история и новый текущий раунд сосуществуют: старые
+/// reconciled-строки не считаются активным запретом, а внешняя запись с
+/// последним исходом обновления или отката и текущим handoff_intent принимается.
+#[tokio::test]
+async fn managed_rollback_accepts_later_current_with_terminal_history() {
+    for outcome in ["updated", "rolled_back"] {
+        let fx = Fixture::new();
+        let prior = later_binding("01900000-0000-7000-8000-0000000000f4", 2);
+        let current = later_binding("01900000-0000-7000-8000-0000000000f5", 3);
+        let mut doc = valid_external_document(&current);
+        doc["last_reconciled"] = reconciled_record(&prior, outcome);
+        write_external_document(&fx.layout, &doc);
+        install_reconciled_row(&mut fx.world(), &prior, outcome, "unknown");
+        install_hold_row(&mut fx.world(), &current);
+        fx.world().fail.insert("candidate");
+        let rec = finished(fx.update().await.unwrap());
+        assert!(
+            matches!(rec.result, Some(OpResult::RolledBack { .. })),
+            "{outcome}: {rec:#?}"
+        );
+        let proof = proof_of(&fx.record_json(&rec.id));
+        assert_eq!(
+            proof["maintenance_operation_id"].as_str(),
+            Some("01900000-0000-7000-8000-0000000000f5"),
+            "{outcome}"
+        );
+        assert_eq!(proof["maintenance_round"].as_i64(), Some(3), "{outcome}");
+        assert_eq!(
+            fx.world()
+                .row(
+                    "canterlot",
+                    "maintenance_fences",
+                    &format!("{INSTALLATION}:3")
+                )
+                .and_then(|row| row.get("state"))
+                .map(String::as_str),
+            Some("held"),
+            "{outcome}"
+        );
+        assert_eq!(
+            fx.world()
+                .row(
+                    "canterlot",
+                    "maintenance_fences",
+                    &format!("{INSTALLATION}:2")
+                )
+                .and_then(|row| row.get("state"))
+                .map(String::as_str),
+            Some("reconciled"),
+            "{outcome}"
+        );
+    }
+}
+
+/// Смешанная история: последняя отменённая привязка и последний терминальный
+/// исход сохраняются вместе с текущим раундом, если их раунды строго старше.
+#[tokio::test]
+async fn managed_rollback_accepts_mixed_aborted_and_terminal_history() {
+    let fx = Fixture::new();
+    let aborted = later_binding("01900000-0000-7000-8000-0000000000f6", 1);
+    let reconciled = later_binding("01900000-0000-7000-8000-0000000000f7", 2);
+    let current = later_binding("01900000-0000-7000-8000-0000000000f8", 3);
+    let mut doc = valid_external_document(&current);
+    doc["last_aborted"] = aborted.clone();
+    doc["last_reconciled"] = reconciled_record(&reconciled, "rolled_back");
+    write_external_document(&fx.layout, &doc);
+    install_reconciled_row(&mut fx.world(), &reconciled, "rolled_back", "unknown");
+    install_hold_row(&mut fx.world(), &current);
+    fx.world().fail.insert("candidate");
+    let rec = finished(fx.update().await.unwrap());
+    assert!(
+        matches!(rec.result, Some(OpResult::RolledBack { .. })),
+        "{rec:#?}"
+    );
+    let proof = proof_of(&fx.record_json(&rec.id));
+    assert_eq!(proof["maintenance_round"].as_i64(), Some(3));
+}
+
+/// Терминальная история без активной операции не становится управляемым путём
+/// и не мешает прежнему одиночному обновлению.
+#[tokio::test]
+async fn terminal_history_without_active_hold_stays_legacy() {
+    let fx = Fixture::new();
+    let prior = later_binding("01900000-0000-7000-8000-0000000000f4", 2);
+    let mut doc = valid_external_document(&prior);
+    doc["current"] = serde_json::Value::Null;
+    doc["last_reconciled"] = reconciled_record(&prior, "updated");
+    write_external_document(&fx.layout, &doc);
+    install_reconciled_row(&mut fx.world(), &prior, "updated", "unknown");
+    let rec = finished(fx.update().await.unwrap());
+    assert_eq!(rec.result, Some(OpResult::Done), "{rec:#?}");
+    assert!(rec.details.managed_rollback.is_none());
+}
+
+/// Устаревший терминальный файл при живом удерживаемом запрете без текущей
+/// операции (включая held/none) закрывает путь, а не откатывается к старому.
+#[tokio::test]
+async fn terminal_record_with_held_database_but_no_current_fails_closed() {
+    for (handoff, with_terminal) in [("unknown", true), ("none", true), ("none", false)] {
+        let fx = Fixture::new();
+        let binding = managed_binding(MANAGED_OPERATION, 1, NEW, MANAGED_BUILD);
+        if with_terminal {
+            let mut doc = valid_external_document(&binding);
+            doc["current"] = serde_json::Value::Null;
+            doc["last_reconciled"] = reconciled_record(&binding, "rolled_back");
+            write_external_document(&fx.layout, &doc);
+        }
+        install_hold_row(&mut fx.world(), &binding);
+        if handoff != "unknown" {
+            fx.world().update_row(
+                "canterlot",
+                "maintenance_fences",
+                &format!("{INSTALLATION}:1"),
+                &[("handoff", handoff)],
+            );
+        }
+        let err = fx.update().await.unwrap_err();
+        let CtlError::Ambiguous(rec) = err else {
+            panic!("{handoff}/{with_terminal}: expected ambiguity, got {err}");
+        };
+        assert_eq!(rec.phase, "prepare", "{handoff}/{with_terminal}");
+        assert_eq!(fx.count("stop hub"), 0, "{handoff}/{with_terminal}");
+        assert_eq!(fx.count("pg_dump"), 0, "{handoff}/{with_terminal}");
+        assert_eq!(fx.count("swap"), 0, "{handoff}/{with_terminal}");
+        assert_eq!(
+            fx.world().hub.as_deref(),
+            Some(OLD),
+            "{handoff}/{with_terminal}"
+        );
+        assert_managed_hold_present(&fx);
+        assert!(!rec.details.manual.is_empty(), "{handoff}/{with_terminal}");
+    }
+}
+
+/// Малейшее расхождение в терминальной истории — исход, квитанция, попытка,
+/// свидетельство отката, установка, лишние поля или порядок раундов — отказ.
+#[tokio::test]
+async fn managed_terminal_history_validation_rejects_malformed_or_contradictory() {
+    let cases = [
+        "bad_outcome",
+        "updated_with_rollback",
+        "rolled_back_without_rollback",
+        "bad_receipt",
+        "bad_receipt_notes",
+        "nil_attempt",
+        "issued_too_large",
+        "rollback_phase",
+        "rollback_result",
+        "rollback_target_mismatch",
+        "rollback_oid_zero",
+        "rollback_id_nil",
+        "round_not_newer",
+        "aborted_round_not_newer",
+        "installation_mismatch",
+        "unknown_field",
+    ];
+    for case in cases {
+        let fx = Fixture::new();
+        let prior = later_binding("01900000-0000-7000-8000-0000000000f4", 2);
+        let current = later_binding("01900000-0000-7000-8000-0000000000f5", 3);
+        let mut doc = valid_external_document(&current);
+        doc["last_reconciled"] = reconciled_record(&prior, "rolled_back");
+        {
+            let terminal = doc["last_reconciled"].as_object_mut().unwrap();
+            match case {
+                "bad_outcome" => {
+                    terminal["outcome"] = serde_json::Value::String("cancelled".into());
+                }
+                "updated_with_rollback" => {
+                    terminal["outcome"] = serde_json::Value::String("updated".into());
+                }
+                "rolled_back_without_rollback" => {
+                    terminal["rollback"] = serde_json::Value::Null;
+                }
+                "bad_receipt" => {
+                    terminal["receipt"]["attempt_id"] =
+                        serde_json::Value::String(MANAGED_ATTEMPT.into());
+                }
+                "bad_receipt_notes" => {
+                    terminal["receipt"]["identity"]["notes"] =
+                        serde_json::Value::String(format!("pre-0123456789ab-{MANAGED_ATTEMPT}"));
+                }
+                "nil_attempt" => {
+                    terminal["attempt_id"] =
+                        serde_json::Value::String("00000000-0000-0000-0000-000000000000".into());
+                }
+                "issued_too_large" => {
+                    terminal["issued_unix"] = serde_json::Value::from(10_000_000_000i64);
+                }
+                "rollback_phase" => {
+                    terminal["rollback"]["record_phase"] =
+                        serde_json::Value::String("admit".into());
+                }
+                "rollback_result" => {
+                    terminal["rollback"]["record_result"] =
+                        serde_json::Value::String("Done".into());
+                }
+                "rollback_target_mismatch" => {
+                    terminal["rollback"]["record_target"] = serde_json::Value::String(OLD.into());
+                }
+                "rollback_oid_zero" => {
+                    terminal["rollback"]["database_oid"] = serde_json::Value::from(0);
+                }
+                "rollback_id_nil" => {
+                    terminal["rollback"]["record_id"] =
+                        serde_json::Value::String("00000000-0000-0000-0000-000000000000".into());
+                }
+                "round_not_newer" => {
+                    terminal["binding"]["round"] = serde_json::Value::from(3);
+                }
+                "installation_mismatch" => {
+                    terminal["binding"]["installation_id"] =
+                        serde_json::Value::String("00000000-0000-7000-8000-000000000099".into());
+                }
+                "unknown_field" => {
+                    terminal.insert("extra".into(), serde_json::Value::from(true));
+                }
+                _ => unreachable!(),
+            }
+        }
+        if case == "aborted_round_not_newer" {
+            doc["last_aborted"] = current.clone();
+        }
+        write_external_document(&fx.layout, &doc);
+        install_hold_row(&mut fx.world(), &current);
+        let err = fx.update().await.unwrap_err();
+        let CtlError::Ambiguous(rec) = err else {
+            panic!("{case}: expected ambiguity, got {err}");
+        };
+        assert_eq!(rec.phase, "prepare", "{case}");
+        assert_eq!(fx.count("stop hub"), 0, "{case}");
+        assert_eq!(fx.count("pg_dump"), 0, "{case}");
+        assert_eq!(fx.count("swap"), 0, "{case}");
+        assert_eq!(fx.world().hub.as_deref(), Some(OLD), "{case}");
+        assert_managed_hold_present(&fx);
+        assert!(!rec.details.manual.is_empty(), "{case}");
+    }
+}
+
+/// Оба запроса активного запрета исключают reconciled-строки, но сохраняют
+/// held-строки независимо от handoff.
+#[tokio::test]
+async fn management_hold_queries_exclude_reconciled_rows_in_both_predicates() {
+    let (fx, _binding) = managed_fixture();
+    fx.add_job(
+        "01900000-0000-7000-8000-000000000251",
+        "echo baseline",
+        "queued",
+    );
+    fx.world().fail.insert("candidate");
+    let rec = finished(fx.update().await.unwrap());
+    assert!(
+        matches!(rec.result, Some(OpResult::RolledBack { .. })),
+        "{rec:#?}"
+    );
+    let sql = fx
+        .runner
+        .calls()
+        .into_iter()
+        .map(|call| stdin(&call))
+        .find(|sql| sql.contains("-- canterlot maintenance hold"))
+        .expect("maintenance hold query");
+    assert_eq!(
+        sql.matches("state <> 'reconciled'").count(),
+        2,
+        "both fence and member predicate must exclude reconciled rows: {sql}"
+    );
+    assert_eq!(
+        sql.matches("(state = 'held' or (state <> 'reconciled' and handoff = 'unknown'))")
+            .count(),
+        2,
+        "{sql}"
+    );
+}

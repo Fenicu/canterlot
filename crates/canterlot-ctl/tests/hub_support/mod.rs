@@ -45,6 +45,7 @@ pub const MANAGED_BUILD: &str = "0123456789ab1111111111111111111111111111";
 pub const MANAGED_SCOPE: &str = "f3ee8e525826901376c679a61f03f8ecde36aa8a94faa127858b3baccf94d0a9";
 pub const MANAGED_RUNNER: &str = "00000000-0000-7000-8000-0000000000ac";
 pub const MANAGED_ATTEMPT: &str = "01900000-0000-7000-8000-0000000000a1";
+pub const TERMINAL_ATTEMPT: &str = "01900000-0000-7000-8000-0000000000b1";
 pub const QUEUE_TABLES: &[&str] = &[
     "commands",
     "idempotency_keys",
@@ -259,7 +260,7 @@ fn rows_output(data: &DbData) -> String {
     out
 }
 
-fn maintenance_output(data: &DbData) -> String {
+fn maintenance_output(data: &DbData, sql: &str) -> String {
     let mut out = String::new();
     let fences = data.get("maintenance_fences").cloned().unwrap_or_default();
     let members = data
@@ -267,10 +268,15 @@ fn maintenance_output(data: &DbData) -> String {
         .cloned()
         .unwrap_or_default();
     let get = |row: &RowData, key: &str| row.get(key).cloned().unwrap_or_default();
+    let excludes_reconciled = sql.contains("state <> 'reconciled'");
     for (_, fence) in fences {
         let state = get(&fence, "state");
         let handoff = get(&fence, "handoff");
-        if state != "held" && handoff != "unknown" {
+        if excludes_reconciled {
+            if state != "held" && !(handoff == "unknown" && state != "reconciled") {
+                continue;
+            }
+        } else if state != "held" && handoff != "unknown" {
             continue;
         }
         let installation = get(&fence, "installation_id");
@@ -458,6 +464,103 @@ pub fn write_external_document(layout: &Layout, document: &serde_json::Value) {
 
 pub fn write_external_record(layout: &Layout, binding: &serde_json::Value) {
     write_external_document(layout, &valid_external_document(binding));
+}
+
+pub fn terminal_receipt(binding: &serde_json::Value) -> serde_json::Value {
+    let build = binding["target"]["build_identity"].as_str().unwrap();
+    serde_json::json!({
+        "attempt_id": TERMINAL_ATTEMPT,
+        "snapshot_record_sha256": "ef".repeat(32),
+        "identity": {
+            "volid": "backup_storage:backup/ct/101/2026-12-30T05:00:00Z",
+            "notes": format!("pre-{}-{TERMINAL_ATTEMPT}", &build[..12]),
+            "started_unix": 1_750_000_000i64,
+            "verified_unix": 1_750_000_001i64
+        }
+    })
+}
+
+pub fn rollback_evidence(binding: &serde_json::Value) -> serde_json::Value {
+    serde_json::json!({
+        "record_id": "01900000-0000-7000-8000-0000000000c1",
+        "record_target": binding["target"]["version"],
+        "record_previous": OLD,
+        "record_result": "RolledBack",
+        "record_phase": "done",
+        "database_oid": LIVE_OID
+    })
+}
+
+pub fn reconciled_record(binding: &serde_json::Value, outcome: &str) -> serde_json::Value {
+    let mut record = serde_json::json!({
+        "outcome": outcome,
+        "binding": binding,
+        "attempt_id": TERMINAL_ATTEMPT,
+        "issued_unix": 1_750_000_000i64,
+        "receipt": terminal_receipt(binding)
+    });
+    if outcome == "rolled_back" {
+        record["rollback"] = rollback_evidence(binding);
+    }
+    record
+}
+
+pub fn install_reconciled_row(
+    world: &mut World,
+    binding: &serde_json::Value,
+    outcome: &str,
+    handoff: &str,
+) {
+    world.maintenance_tables = true;
+    let installation = binding["installation_id"].as_str().unwrap();
+    let round = binding["round"].as_i64().unwrap().to_string();
+    let operation = binding["operation_id"].as_str().unwrap();
+    let coordinator = binding["coordinator_id"].as_str().unwrap();
+    let coordinator_generation = binding["coordinator_generation"].as_str().unwrap();
+    let carrier = binding["carrier_id"].as_str().unwrap();
+    let restore = binding["restore_generation"].as_str().unwrap();
+    let scope = binding["scope_digest"].as_str().unwrap();
+    let key = format!("{installation}:{round}");
+    world.put_row(
+        "canterlot",
+        "maintenance_fences",
+        &key,
+        &[
+            ("installation_id", installation),
+            ("round", &round),
+            ("operation_id", operation),
+            ("coordinator_id", coordinator),
+            ("coordinator_generation", coordinator_generation),
+            ("carrier_id", carrier),
+            ("restore_generation", restore),
+            ("state", "reconciled"),
+            ("handoff", handoff),
+            ("scope_digest", scope),
+            ("terminal_outcome", outcome),
+            ("reconciled_at", "2026-12-30T05:00:00Z"),
+            ("reason", "update"),
+        ],
+    );
+    if let Some(members) = binding["members"].as_array() {
+        for member in members {
+            let machine = member["machine_id"].as_str().unwrap();
+            let role = member["role"].as_str().unwrap();
+            let generation = member["admission_generation"].as_i64().unwrap().to_string();
+            let member_key = format!("{installation}:{round}:{machine}:{role}");
+            world.put_row(
+                "canterlot",
+                "maintenance_fence_members",
+                &member_key,
+                &[
+                    ("installation_id", installation),
+                    ("round", &round),
+                    ("machine_id", machine),
+                    ("role", role),
+                    ("admission_generation", &generation),
+                ],
+            );
+        }
+    }
 }
 
 /// Кладёт в фиктивную БД строку удерживаемого запрета и его состав.
@@ -691,7 +794,7 @@ impl World {
                 return failed();
             }
             let data = self.data.get(db).cloned().unwrap_or_default();
-            return ok(maintenance_output(&data));
+            return ok(maintenance_output(&data, &lower));
         }
         if lower.contains("-- canterlot database access") {
             let mut out = String::new();
