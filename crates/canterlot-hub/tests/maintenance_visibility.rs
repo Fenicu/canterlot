@@ -19,6 +19,7 @@ const FOREIGN_SESSION_TOKEN: &str = "foreign-session-token-0123456789abcdefghijk
 
 struct App {
     pool: PgPool,
+    state: AppState,
     router: axum::Router,
     client: TestClient,
     owner: Uuid,
@@ -31,10 +32,12 @@ async fn app() -> App {
     let (deps, dir) = testkit::test_app_deps(pool.clone(), testkit::test_http_config(), None).await;
     let owner = deps.installation.owner_id;
     let installation_id = deps.installation.installation_id;
-    let router = http::router(AppState::new(deps));
+    let state = AppState::new(deps);
+    let router = http::router(state.clone());
     let client = TestClient::in_process(router.clone()).as_owner();
     App {
         pool,
+        state,
         router,
         client,
         owner,
@@ -135,6 +138,20 @@ async fn seed_session(pool: &PgPool, owner: Uuid, token: &str) {
     .execute(pool)
     .await
     .unwrap();
+}
+
+/// В README установка single-owner: `gate_session` берёт владельца из
+/// `state.installation.owner_id`. Для синтетической проверки второго владельца
+/// собираем отдельный AppState-контекст с тем же пулом и подменённым владельцем
+/// установки; это не multi-user сценарий production-аутентификации.
+async fn other_owner_client(app: &App, owner: Uuid, token: &str) -> TestClient {
+    seed_session(&app.pool, owner, token).await;
+    let mut state = app.state.clone();
+    state.installation.owner_id = owner;
+    TestClient::in_process(http::router(state))
+        .with_session(token)
+        .with_header("Origin", TEST_ORIGIN)
+        .with_header("X-Canterlot-Client", "1")
 }
 
 async fn status(app: &App) -> Value {
@@ -322,11 +339,7 @@ async fn owner_sees_active_scope_and_empty_queue_without_private_details() {
         .await;
     assert_eq!(malformed_refused.status, 401);
 
-    seed_session(&app.pool, other_owner, FOREIGN_SESSION_TOKEN).await;
-    let foreign_client = TestClient::in_process(app.router.clone())
-        .with_session(FOREIGN_SESSION_TOKEN)
-        .with_header("Origin", TEST_ORIGIN)
-        .with_header("X-Canterlot-Client", "1");
+    let foreign_client = other_owner_client(&app, other_owner, FOREIGN_SESSION_TOKEN).await;
     let foreign_response = foreign_client
         .send(Method::GET, "/api/v1/maintenance", None, None)
         .await;
@@ -344,6 +357,10 @@ async fn owner_sees_active_scope_and_empty_queue_without_private_details() {
     assert!(!foreign_raw.contains("machine-a"));
     assert!(!foreign_raw.contains("runner-a"));
     assert!(!foreign_raw.contains(&waiting.to_string()));
+    let direct = maintenance::owner_status(&app.pool, other_owner)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(&direct).unwrap(), foreign_body);
 }
 
 #[tokio::test]
@@ -418,11 +435,7 @@ async fn abort_clears_projection_and_foreign_hold_is_invisible_to_installation_o
     assert_eq!(hidden["queued_jobs"], json!([]));
     assert!(!hidden.to_string().contains("foreign-machine"));
 
-    seed_session(&app.pool, other_owner, FOREIGN_SESSION_TOKEN).await;
-    let foreign_client = TestClient::in_process(app.router.clone())
-        .with_session(FOREIGN_SESSION_TOKEN)
-        .with_header("Origin", TEST_ORIGIN)
-        .with_header("X-Canterlot-Client", "1");
+    let foreign_client = other_owner_client(&app, other_owner, FOREIGN_SESSION_TOKEN).await;
     let visible_response = foreign_client
         .send(Method::GET, "/api/v1/maintenance", None, None)
         .await;
@@ -438,4 +451,8 @@ async fn abort_clears_projection_and_foreign_hold_is_invisible_to_installation_o
         machine_names(&visible),
         vec![("foreign-machine".to_owned(), "carrier".to_owned())]
     );
+    let direct = maintenance::owner_status(&app.pool, other_owner)
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(&direct).unwrap(), visible);
 }
