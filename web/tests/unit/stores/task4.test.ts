@@ -1834,14 +1834,15 @@ describe("stores task 4", () => {
   it("machines_store_loads_the_snapshot_and_flags_stale_metrics", async () => {
     const hub = new FakeHub();
     const api = new FakeHubApi(hub);
+    const clock = new FakeClock(1);
+    clock.advance(Date.parse("2026-10-28T12:00:00.000Z"));
     const fresh = seedMachine(api);
-    fresh.metrics = { observed_at: new Date().toISOString() };
+    fresh.metrics = { observed_at: new Date(clock.now()).toISOString() };
     fresh.warnings = [];
     const stale = seedMachine(api, {
       warnings: ["metrics_stale"],
       metrics: { observed_at: "2020-01-01T00:00:00.000Z" },
     });
-    const clock = new FakeClock(1);
     const wire = hub.wire.memory(clock);
     const connection = new ConnectionManager({
       transport: wire,

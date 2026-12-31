@@ -5,21 +5,26 @@ import type { ConnectionManager } from '#lib/sync/connection.js';
 
 function setup() {
 	const api = new FakeHubApi(new FakeHub());
-	const machine = seedMachine(api, { warnings: ['disk_usage_high'] });
+	const clock = new FakeClock(1);
+	clock.advance(Date.parse('2026-10-28T12:00:00.000Z'));
+	const machine = seedMachine(api, {
+		warnings: ['disk_usage_high'],
+		metrics: { observed_at: new Date(clock.now()).toISOString() }
+	});
 	const store = new MachinesStore({
 		connection: {} as ConnectionManager,
-		clock: new FakeClock(1),
+		clock,
 		api: { snapshot: () => api.machinesSnapshot(), events: async () => ({ events: [], head: '0' }) as never }
 	});
 	store.applier.applySnapshot({ items: [machine] }, '1');
 	const apply = (payload: unknown) => store.applier.applyEvents([{ event: { kind: 'machine_watch_changed', payload } }] as never);
-	return { api, machine, store, apply };
+	return { api, machine, store, apply, clock };
 }
 
 describe('machines store: machine_watch_changed', () => {
 	it('replaces_the_watch_report_and_sets_its_warnings', () => {
-		const { api, machine, store, apply } = setup();
-		const seed = machineWatchSeed(api);
+		const { api, machine, store, apply, clock } = setup();
+		const seed = machineWatchSeed(api, clock.now());
 		apply({ machine_id: machine.id, watch: seed.watch, memory_low: true });
 		const record = store.items.get(machine.id)!;
 		expect(record.watch?.hotspots).toHaveLength(4);
@@ -29,8 +34,8 @@ describe('machines store: machine_watch_changed', () => {
 	});
 
 	it('clears_warnings_when_the_next_report_is_clean', () => {
-		const { api, machine, store, apply } = setup();
-		const seed = machineWatchSeed(api);
+		const { api, machine, store, apply, clock } = setup();
+		const seed = machineWatchSeed(api, clock.now());
 		apply({ machine_id: machine.id, watch: seed.watch, memory_low: true });
 		apply({ machine_id: machine.id, watch: { ...seed.watch, leaked: [] }, memory_low: false });
 		expect(store.items.get(machine.id)!.warnings).toEqual(['disk_usage_high']);
