@@ -36,6 +36,10 @@ export type SettingKind =
   | 'cloud_budget'
   | 'cloud_block'
   | 'opencode_catalog'
+  | 'go_native_pair'
+  | 'go_permissions'
+  | 'go_registration'
+  | 'go_legacy_conversion'
   | 'unknown';
 
 export interface SettingsChangeView extends DiffResult {
@@ -52,6 +56,7 @@ export type OutcomeTone = 'done' | 'danger' | 'warning' | 'quiet';
 export interface SettingsOutcome {
   word: string;
   tone: OutcomeTone;
+  detail?: string;
 }
 
 export interface Policy {
@@ -1109,6 +1114,1476 @@ function openCodeDiff(payload: Record<string, unknown>): DiffResult {
   return { lines, unchanged: 0 };
 }
 
+// --- Карточки решений Go --------------------------------------------------
+// Публичные проекции предложений Go читаются только по разрешённым полям:
+// служебные идентификаторы, хеши и доказательства остаются на хабе.
+
+function optionalText(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const compact = value.replace(/\s+/g, ' ').trim();
+  return compact || undefined;
+}
+
+function optionalBool(value: unknown): boolean | undefined {
+  return typeof value === 'boolean' ? value : undefined;
+}
+
+function optionalCount(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined;
+}
+
+function optionalRecord(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function optionalArray(value: unknown): unknown[] | undefined {
+  return Array.isArray(value) ? value : undefined;
+}
+
+function optionalStringList(value: unknown): string[] | undefined {
+  const list = optionalArray(value);
+  return list ? list.filter((item): item is string => typeof item === 'string') : undefined;
+}
+
+function countText(value: number | undefined): string {
+  return value === undefined ? 'неизвестно' : String(value);
+}
+
+function boolText(value: boolean | undefined, yes: string, no: string): string {
+  return value === true ? yes : value === false ? no : 'неизвестно';
+}
+
+function transitionLine(
+  label: string,
+  beforeValue: unknown,
+  afterValue: unknown,
+  yes: string,
+  no: string
+): DiffLine {
+  const before = optionalBool(beforeValue);
+  const after = optionalBool(afterValue);
+  const beforeWord = boolText(before, yes, no);
+  const afterWord = boolText(after, yes, no);
+  if (before !== undefined && after !== undefined) {
+    if (before === after) return { mark: 'context', text: `${label}: без изменений — ${afterWord}` };
+    return {
+      mark: 'changed',
+      text: `${label}: сейчас — ${beforeWord}; предлагается — ${afterWord}`
+    };
+  }
+  return {
+    mark: 'warning',
+    text: `${label}: сейчас — ${beforeWord}; предлагается — ${afterWord}`
+  };
+}
+
+function lookupLabel(table: Record<string, string>, value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  return Object.prototype.hasOwnProperty.call(table, value) ? table[value] : undefined;
+}
+
+function enumTransition(
+  label: string,
+  beforeValue: string | undefined,
+  afterValue: string | undefined,
+  table: Record<string, string>
+): DiffLine {
+  const beforeLabel = lookupLabel(table, beforeValue);
+  const afterLabel = lookupLabel(table, afterValue);
+  if (beforeValue && afterValue && beforeLabel && afterLabel) {
+    if (beforeValue === afterValue) {
+      return { mark: 'context', text: `${label}: без изменений — ${afterLabel}` };
+    }
+    return {
+      mark: 'changed',
+      text: `${label}: сейчас — ${beforeLabel}; предлагается — ${afterLabel}`
+    };
+  }
+  return {
+    mark: 'warning',
+    text: `${label}: сейчас — ${beforeLabel ?? 'неизвестно'}; предлагается — ${afterLabel ?? 'неизвестно'}`
+  };
+}
+
+function harnessLabel(value: string | undefined): string {
+  if (!value) return 'харнесс не указан';
+  if (value === 'opencode') return 'OpenCode';
+  if (value === 'pi') return 'Pi';
+  return value;
+}
+
+interface GoScopeFlags {
+  conversations?: string;
+  routes?: string;
+  pendingWork?: string;
+  schedules?: string;
+}
+
+function parseScopeFlags(value: unknown): GoScopeFlags | undefined {
+  const raw = optionalRecord(value);
+  if (!raw) return undefined;
+  return {
+    conversations: optionalText(raw.conversations),
+    routes: optionalText(raw.routes),
+    pendingWork: optionalText(raw.pending_work),
+    schedules: optionalText(raw.schedules)
+  };
+}
+
+function unaffectedScopeLines(scope: GoScopeFlags | undefined): DiffLine[] {
+  if (!scope) {
+    return [
+      {
+        mark: 'warning',
+        text: 'Охват не указан: в предложении нет данных о чатах, маршрутах, очереди и расписаниях'
+      }
+    ];
+  }
+  const entries: Array<[keyof GoScopeFlags, string]> = [
+    ['conversations', 'чаты'],
+    ['routes', 'маршруты'],
+    ['pendingWork', 'очередь'],
+    ['schedules', 'расписания']
+  ];
+  const parts: string[] = [];
+  const missing: string[] = [];
+  for (const [key, label] of entries) {
+    const value = scope[key];
+    if (value === undefined) {
+      missing.push(label);
+    } else if (value === 'unchanged') {
+      parts.push(`${label} — без изменений`);
+    } else {
+      parts.push(`${label} — состояние не распознано`);
+    }
+  }
+  const lines: DiffLine[] = [];
+  if (parts.length) lines.push({ mark: 'context', text: `Охват: ${parts.join('; ')}` });
+  if (missing.length) {
+    lines.push({ mark: 'warning', text: `В предложении не указан охват: ${missing.join(', ')}` });
+  }
+  return lines;
+}
+
+interface GoPairView {
+  machineName?: string;
+  harness?: string;
+  profile?: string;
+  usageSource?: string;
+  actionPresent: boolean;
+  action?: string;
+  linked?: boolean;
+  ownerChats?: boolean;
+  delegatesAllowed?: boolean;
+  ownerAutoAllowed?: boolean;
+  delegateAutoAllowed?: boolean;
+  delegateAutoWithoutDelegateAccess?: boolean;
+  paidReadiness?: string;
+  affected?: GoScopeFlags;
+}
+
+function parseGoPair(value: unknown): GoPairView {
+  const raw = optionalRecord(value) ?? {};
+  const effect = optionalRecord(raw.effect);
+  return {
+    machineName: optionalText(raw.machine_name),
+    harness: optionalText(raw.harness),
+    profile: optionalText(raw.profile),
+    usageSource: optionalText(raw.usage_source),
+    actionPresent: Object.prototype.hasOwnProperty.call(raw, 'action'),
+    action: optionalText(raw.action),
+    linked: optionalBool(raw.linked),
+    ownerChats: optionalBool(raw.owner_chats),
+    delegatesAllowed: optionalBool(raw.delegates_allowed),
+    ownerAutoAllowed: optionalBool(raw.owner_auto_allowed),
+    delegateAutoAllowed: optionalBool(raw.delegate_auto_allowed),
+    delegateAutoWithoutDelegateAccess: optionalBool(effect?.delegate_auto_without_delegate_access),
+    paidReadiness: optionalText(raw.paid_readiness),
+    affected: parseScopeFlags(raw.affected)
+  };
+}
+
+const GO_PAIR_ACTIONS: Record<string, string> = {
+  grant: 'разрешить доступ делегатам',
+  revoke: 'запретить доступ делегатам',
+  grant_owner_auto: 'включить Авто для чатов владельца',
+  revoke_owner_auto: 'выключить Авто для чатов владельца',
+  grant_delegate_auto: 'включить Авто для делегатов',
+  revoke_delegate_auto: 'выключить Авто для делегатов'
+};
+
+function goNativePairDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = parseGoPair(beforeValue);
+  const after = parseGoPair(afterValue);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+
+  const machine = after.machineName ?? before.machineName;
+  lines.push(
+    machine
+      ? { mark: 'context', text: `Машина: ${machine}` }
+      : { mark: 'warning', text: 'Машина не указана в предложении' }
+  );
+  const profile = after.profile ?? before.profile;
+  const harness = after.harness ?? before.harness;
+  const usage = after.usageSource ?? before.usageSource;
+  if (profile || harness || usage) {
+    const parts: string[] = [];
+    if (profile) parts.push(`профиль ${profile}`);
+    if (harness) parts.push(`харнесс ${harnessLabel(harness)}`);
+    if (usage) parts.push(`источник ${usage}`);
+    lines.push({ mark: 'context', text: `Пара Go: ${parts.join(' · ')}` });
+  } else {
+    lines.push({ mark: 'warning', text: 'Пара Go не указана в предложении' });
+  }
+
+  const actionLabel = lookupLabel(GO_PAIR_ACTIONS, after.action);
+  if (actionLabel) {
+    lines.push({ mark: 'changed', text: `Действие: ${actionLabel}` });
+  } else if (!after.actionPresent && before.linked === false && after.linked === true) {
+    lines.push({ mark: 'changed', text: 'Действие: подтвердить связку пары с чатами владельца' });
+  } else if (after.actionPresent) {
+    lines.push({
+      mark: 'warning',
+      text: 'Предлагаемое действие не распознано; показаны только сохранённые и предлагаемые права'
+    });
+  } else {
+    lines.push({ mark: 'warning', text: 'Предлагаемое действие не указано' });
+  }
+
+  const pushToggle = (
+    label: string,
+    beforeFlag: boolean | undefined,
+    afterFlag: boolean | undefined,
+    yes: string,
+    no: string
+  ) => {
+    const line = transitionLine(label, beforeFlag, afterFlag, yes, no);
+    if (line.mark === 'context') unchanged += 1;
+    lines.push(line);
+  };
+  pushToggle('Связка пары', before.linked, after.linked, 'связана', 'не связана');
+  pushToggle(
+    'Чаты владельца',
+    before.ownerChats,
+    after.ownerChats,
+    'доступ разрешён',
+    'доступа нет'
+  );
+  pushToggle(
+    'Доступ делегатов',
+    before.delegatesAllowed,
+    after.delegatesAllowed,
+    'разрешён',
+    'запрещён'
+  );
+  pushToggle(
+    'Авто владельца',
+    before.ownerAutoAllowed,
+    after.ownerAutoAllowed,
+    'включено',
+    'выключено'
+  );
+  pushToggle(
+    'Авто делегатов',
+    before.delegateAutoAllowed,
+    after.delegateAutoAllowed,
+    'включено',
+    'выключено'
+  );
+
+  const noDelegateAccess =
+    after.delegateAutoWithoutDelegateAccess === true ||
+    (after.delegateAutoAllowed === true && after.delegatesAllowed === false);
+  if (noDelegateAccess) {
+    lines.push({ mark: 'warning', text: 'Авто делегатов не даёт ручного доступа делегатам' });
+  }
+
+  const paid = after.paidReadiness ?? before.paidReadiness;
+  if (paid === 'not_established') {
+    lines.push({
+      mark: 'warning',
+      text: 'Платная готовность не установлена: до платных ходов нужен свежий именованный замер'
+    });
+  } else if (!paid) {
+    lines.push({ mark: 'context', text: 'Платная готовность: неизвестно' });
+  } else {
+    lines.push({ mark: 'context', text: 'Платная готовность: состояние не распознано' });
+  }
+
+  lines.push(...unaffectedScopeLines(after.affected ?? before.affected));
+  return { lines, unchanged };
+}
+
+interface GoPermissionsAffected {
+  complete?: boolean;
+  reason?: string;
+  incomplete?: string[];
+  unissued?: {
+    auto?: number;
+    delegate?: number;
+    total?: number;
+  };
+  conversations?: {
+    bound?: number;
+    withUnissued?: number;
+  };
+  approvals?: {
+    pending?: number;
+    granted?: number;
+  };
+  schedules?: {
+    total?: number;
+    enabled?: number;
+  };
+  rules?: {
+    total?: number;
+  };
+  claimedOrRunning?: string;
+  chatsCount?: number;
+  rulesCount?: number;
+  schedulesCount?: number;
+  enabledSchedulesCount?: number;
+}
+
+function parsePermissionsAffected(value: unknown): GoPermissionsAffected | undefined {
+  const raw = optionalRecord(value);
+  if (!raw) return undefined;
+  const unissued = optionalRecord(raw.unissued_operations);
+  const conversations = optionalRecord(raw.conversations);
+  const approvals = optionalRecord(raw.explicit_approvals);
+  const schedules = optionalRecord(raw.schedules);
+  const rules = optionalRecord(raw.rules);
+  return {
+    complete: optionalBool(raw.complete),
+    reason: optionalText(raw.reason),
+    incomplete: optionalStringList(raw.incomplete),
+    unissued: unissued
+      ? {
+          auto: optionalCount(unissued.auto),
+          delegate: optionalCount(unissued.delegate),
+          total: optionalCount(unissued.total)
+        }
+      : undefined,
+    conversations: conversations
+      ? {
+          bound: optionalCount(conversations.bound),
+          withUnissued: optionalCount(conversations.with_unissued_operations)
+        }
+      : undefined,
+    approvals: approvals
+      ? {
+          pending: optionalCount(approvals.pending),
+          granted: optionalCount(approvals.granted)
+        }
+      : undefined,
+    schedules: schedules
+      ? {
+          total: optionalCount(schedules.total),
+          enabled: optionalCount(schedules.enabled)
+        }
+      : undefined,
+    rules: rules ? { total: optionalCount(rules.total) } : undefined,
+    claimedOrRunning: optionalText(raw.claimed_or_running),
+    chatsCount: optionalCount(raw.chats_count),
+    rulesCount: optionalCount(raw.rules_count),
+    schedulesCount: optionalCount(raw.schedules_count),
+    enabledSchedulesCount: optionalCount(raw.enabled_schedules_count)
+  };
+}
+
+interface GoPermissionsView {
+  account?: string;
+  autoEnabled?: boolean;
+  delegatesAllowed?: boolean;
+  lifecycleMode?: string;
+  lifecycleOrigin?: string;
+  effectiveNativeProfileRights?: string;
+  affected?: GoPermissionsAffected;
+  incomplete: string[];
+  incompleteCount: number;
+  paidReadiness?: string;
+  effectNativeProfileRights?: string;
+  effectPaidReadiness?: string;
+}
+
+function parseGoPermissions(value: unknown): GoPermissionsView {
+  const raw = optionalRecord(value) ?? {};
+  const lifecycle = optionalRecord(raw.lifecycle);
+  const effective = optionalRecord(raw.effective);
+  const effect = optionalRecord(raw.effect);
+  return {
+    account: optionalText(raw.account),
+    autoEnabled: optionalBool(raw.auto_enabled),
+    delegatesAllowed: optionalBool(raw.delegates_allowed),
+    lifecycleMode: optionalText(lifecycle?.mode),
+    lifecycleOrigin: optionalText(lifecycle?.origin),
+    effectiveNativeProfileRights: optionalText(effective?.native_profile_rights),
+    affected: parsePermissionsAffected(raw.affected),
+    incomplete: optionalStringList(raw.incomplete) ?? [],
+    incompleteCount: optionalArray(raw.incomplete)?.length ?? 0,
+    paidReadiness: optionalText(raw.paid_readiness),
+    effectNativeProfileRights: optionalText(effect?.native_profile_rights),
+    effectPaidReadiness: optionalText(effect?.paid_readiness)
+  };
+}
+
+const GO_PAIR_LIFECYCLES: Record<string, string> = {
+  legacy: 'прежний вход Go',
+  named: 'именованная пара',
+  none: 'не зарегистрирована'
+};
+
+function incompleteScopeWarning(codes: string[]): string {
+  if (codes.includes('hidden_chat')) {
+    return 'Охват неполный: часть чатов, правил или расписаний скрыта; точные счётчики не переданы';
+  }
+  if (codes.some((code) => code.startsWith('hidden_'))) {
+    return 'Охват неполный: часть данных охвата скрыта; точные счётчики не переданы';
+  }
+  return 'Охват неполный: полный охват не подтверждён; точные счётчики не переданы';
+}
+
+function goPermissionsDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = parseGoPermissions(beforeValue);
+  const after = parseGoPermissions(afterValue);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+
+  const account = after.account ?? before.account;
+  lines.push(
+    account
+      ? { mark: 'context', text: `Аккаунт Go: ${account}` }
+      : { mark: 'warning', text: 'Аккаунт Go не указан в предложении' }
+  );
+
+  const lifecycleMode = after.lifecycleMode ?? before.lifecycleMode;
+  const lifecycleOrigin = after.lifecycleOrigin ?? before.lifecycleOrigin;
+  const modeLabel = lookupLabel(GO_PAIR_LIFECYCLES, lifecycleMode);
+  if (modeLabel) {
+    const originLabel =
+      lifecycleMode !== 'named'
+        ? ''
+        : lifecycleOrigin === 'fresh'
+          ? ', без перевода прежнего входа'
+          : lifecycleOrigin === 'converted'
+            ? ', переведена с прежнего входа'
+            : '';
+    lines.push({ mark: 'context', text: `Пара Go: ${modeLabel}${originLabel}` });
+  } else {
+    lines.push({ mark: 'warning', text: 'Пара Go: состояние не указано в предложении' });
+  }
+
+  const autoLine = transitionLine(
+    'Авто',
+    before.autoEnabled,
+    after.autoEnabled,
+    'включено',
+    'выключено'
+  );
+  if (autoLine.mark === 'context') unchanged += 1;
+  lines.push(autoLine);
+  const delegatesLine = transitionLine(
+    'Доступ делегатов',
+    before.delegatesAllowed,
+    after.delegatesAllowed,
+    'разрешён',
+    'запрещён'
+  );
+  if (delegatesLine.mark === 'context') unchanged += 1;
+  lines.push(delegatesLine);
+
+  const autoRevoked = before.autoEnabled === true && after.autoEnabled === false;
+  const autoEnabled = before.autoEnabled === false && after.autoEnabled === true;
+  const delegatesRevoked =
+    before.delegatesAllowed === true && after.delegatesAllowed === false;
+  const delegatesEnabled =
+    before.delegatesAllowed === false && after.delegatesAllowed === true;
+
+  const beforeIncomplete =
+    before.affected?.complete === false || before.incompleteCount > 0;
+  const afterIncomplete =
+    after.affected?.complete === false || after.incompleteCount > 0;
+  const incompleteCodes = [
+    ...(before.affected?.incomplete ?? []),
+    ...(after.affected?.incomplete ?? []),
+    ...before.incomplete,
+    ...after.incomplete
+  ];
+  const incomplete =
+    beforeIncomplete || afterIncomplete || incompleteCodes.length > 0;
+  const affected = after.affected ?? before.affected;
+  if (incomplete) {
+    lines.push({ mark: 'warning', text: incompleteScopeWarning(incompleteCodes) });
+  } else if (!affected) {
+    lines.push({
+      mark: 'warning',
+      text: 'Охват не указан: в предложении нет данных о неисполненных операциях, чатах, расписаниях и правилах'
+    });
+  } else if (affected.complete !== true) {
+    lines.push({ mark: 'warning', text: 'Полнота охвата не указана в предложении' });
+  } else {
+    if (!affected.unissued) {
+      lines.push({
+        mark: 'warning',
+        text: 'Неисполненные операции: счётчики не указаны в предложении'
+      });
+    } else {
+      lines.push({
+        mark: 'context',
+        text: `Неисполненные операции: всего ${countText(affected.unissued.total)} (Авто — ${countText(affected.unissued.auto)}, делегаты — ${countText(affected.unissued.delegate)})`
+      });
+      if (autoRevoked) {
+        lines.push(
+          affected.unissued.auto === 0
+            ? { mark: 'context', text: 'Неисполненных операций Авто для отмены нет' }
+            : {
+                mark: 'warning',
+                text: `Неисполненные операции Авто будут отменены: ${countText(affected.unissued.auto)}`
+              }
+        );
+      }
+      if (delegatesRevoked) {
+        lines.push(
+          affected.unissued.delegate === 0
+            ? { mark: 'context', text: 'Неисполненных операций делегатов для отмены нет' }
+            : {
+                mark: 'warning',
+                text: `Неисполненные операции делегатов будут отменены: ${countText(affected.unissued.delegate)}`
+              }
+        );
+      }
+      if (autoEnabled || delegatesEnabled) {
+        lines.push({
+          mark: 'context',
+          text: 'Существующие неисполненные операции не отменяются'
+        });
+      }
+    }
+
+    if (!affected.approvals) {
+      lines.push({
+        mark: 'warning',
+        text: 'Разовые одобрения: счётчики не указаны в предложении'
+      });
+    } else {
+      const pending = affected.approvals.pending;
+      const granted = affected.approvals.granted;
+      lines.push({
+        mark: 'context',
+        text: `Разовые одобрения: ожидают ${countText(pending)}, выдано ${countText(granted)}`
+      });
+      if (delegatesRevoked) {
+        if (pending !== undefined && granted !== undefined) {
+          const total = pending + granted;
+          lines.push(
+            total === 0
+              ? { mark: 'context', text: 'Ожидающих и выданных разовых одобрений нет' }
+              : { mark: 'warning', text: `Разовые одобрения будут отозваны: ${total}` }
+          );
+        } else {
+          lines.push({
+            mark: 'warning',
+            text: 'Разовые одобрения будут отозваны: количество неизвестно'
+          });
+        }
+      } else if (delegatesEnabled) {
+        lines.push({ mark: 'context', text: 'Разовые одобрения не меняются' });
+      }
+    }
+
+    if (!affected.conversations) {
+      lines.push({
+        mark: 'warning',
+        text: 'Чаты и очереди: счётчики не указаны в предложении'
+      });
+    } else {
+      lines.push({
+        mark: 'context',
+        text: `Чаты и очереди: привязано ${countText(affected.conversations.bound)}, с неисполненными операциями ${countText(affected.conversations.withUnissued)}; чаты и привязки не удаляются`
+      });
+    }
+
+    if (!affected.schedules || !affected.rules) {
+      lines.push({
+        mark: 'warning',
+        text: 'Расписания и правила: счётчики не указаны в предложении'
+      });
+    } else {
+      lines.push({
+        mark: 'context',
+        text: `Расписания и правила: расписаний ${countText(affected.schedules.total)} (включено ${countText(affected.schedules.enabled)}), правил ${countText(affected.rules.total)}; они не переписываются`
+      });
+    }
+
+    if (affected.claimedOrRunning === 'not_stopped') {
+      lines.push({
+        mark: 'context',
+        text: 'Уже захваченная или выполняющаяся работа не останавливается'
+      });
+    } else {
+      lines.push({
+        mark: 'warning',
+        text: 'Не указано, останавливается ли уже выполняющаяся работа'
+      });
+    }
+  }
+  const nativeUnchanged =
+    after.effectNativeProfileRights === 'Права нативного профиля не меняются.' ||
+    after.effectiveNativeProfileRights === 'separate' ||
+    before.effectiveNativeProfileRights === 'separate';
+  lines.push(
+    nativeUnchanged
+      ? { mark: 'context', text: 'Права нативного профиля не меняются' }
+      : { mark: 'warning', text: 'Права нативного профиля: не указано, меняются ли они' }
+  );
+  const paidKnown =
+    after.paidReadiness === 'not_established' ||
+    before.paidReadiness === 'not_established' ||
+    after.effectPaidReadiness === 'Платная готовность не устанавливается.';
+  lines.push(
+    paidKnown
+      ? {
+          mark: 'warning',
+          text: 'Платная готовность не устанавливается: управляемые права её не подтверждают'
+        }
+      : { mark: 'context', text: 'Платная готовность: неизвестно' }
+  );
+
+  return { lines, unchanged };
+}
+
+interface GoRegistrationEffect {
+  registration?: string;
+  transitionReading?: string;
+  limitAlarms?: string;
+  auto?: string;
+  delegates?: string;
+  nativeApproval?: string;
+  nativeExecution?: string;
+  routes?: string;
+  queuedWork?: string;
+  paidReadiness?: string;
+}
+
+interface GoRegistrationView {
+  account?: string;
+  machineId?: string;
+  machineName?: string;
+  status?: string;
+  lifecycle?: string;
+  savedPollingMachine?: string | null;
+  blockers?: unknown[];
+  nextSteps?: string[];
+  affected?: GoScopeFlags;
+  effect?: GoRegistrationEffect;
+  paidReadiness?: string;
+}
+
+function parseRegistrationEffect(value: unknown): GoRegistrationEffect | undefined {
+  const raw = optionalRecord(value);
+  if (!raw) return undefined;
+  return {
+    registration: optionalText(raw.registration),
+    transitionReading: optionalText(raw.transition_reading),
+    limitAlarms: optionalText(raw.limit_alarms),
+    auto: optionalText(raw.auto),
+    delegates: optionalText(raw.delegates),
+    nativeApproval: optionalText(raw.native_approval),
+    nativeExecution: optionalText(raw.native_execution),
+    routes: optionalText(raw.routes),
+    queuedWork: optionalText(raw.queued_work),
+    paidReadiness: optionalText(raw.paid_readiness)
+  };
+}
+
+function savedMachineRef(value: unknown): string | null | undefined {
+  if (value === null) return null;
+  return optionalText(value);
+}
+
+function parseGoRegistration(value: unknown): GoRegistrationView {
+  const raw = optionalRecord(value) ?? {};
+  return {
+    account: optionalText(raw.account),
+    machineId: optionalText(raw.machine_id),
+    machineName: optionalText(raw.machine_name),
+    status: optionalText(raw.status),
+    lifecycle: optionalText(raw.lifecycle),
+    savedPollingMachine: savedMachineRef(raw.saved_polling_machine_id),
+    blockers: optionalArray(raw.blockers),
+    nextSteps: optionalArray(raw.next_steps)?.filter(
+      (item): item is string => typeof item === 'string'
+    ),
+    affected: parseScopeFlags(raw.affected),
+    effect: parseRegistrationEffect(raw.effect),
+    paidReadiness: optionalText(raw.paid_readiness)
+  };
+}
+
+function pollingMachineLabel(view: {
+  machineId?: string;
+  machineName?: string;
+  savedPollingMachine?: string | null;
+}): { label: string; known: boolean } {
+  const saved = view.savedPollingMachine;
+  if (saved === null) return { label: 'не задана', known: true };
+  if (typeof saved !== 'string') return { label: 'неизвестно', known: false };
+  if (!view.machineId) return { label: 'неизвестно', known: false };
+  if (saved === view.machineId) {
+    return { label: view.machineName ?? 'эта машина', known: true };
+  }
+  return { label: 'другая машина', known: true };
+}
+
+function pollingTransitionLine(
+  label: string,
+  beforeView: { machineId?: string; machineName?: string; savedPollingMachine?: string | null },
+  afterView: { machineId?: string; machineName?: string; savedPollingMachine?: string | null }
+): DiffLine {
+  const before = pollingMachineLabel(beforeView);
+  const after = pollingMachineLabel(afterView);
+  if (before.known && after.known) {
+    if (before.label === after.label) {
+      return { mark: 'context', text: `${label}: без изменений — ${after.label}` };
+    }
+    return {
+      mark: 'changed',
+      text: `${label}: сейчас — ${before.label}; предлагается — ${after.label}`
+    };
+  }
+  return {
+    mark: 'warning',
+    text: `${label}: сейчас — ${before.label}; предлагается — ${after.label}`
+  };
+}
+
+const GO_LIFECYCLES: Record<string, string> = {
+  none: 'не зарегистрирована',
+  legacy: 'прежний вход Go',
+  named: 'именованная пара'
+};
+
+const GO_REGISTRATION_EFFECTS: Record<string, string> = {
+  not_registered: 'не зарегистрирована',
+  legacy_pair_not_registered: 'прежний вход не зарегистрирован',
+  registered_named_pair: 'зарегистрирована именованная пара',
+  registered_named_fresh_pair: 'зарегистрирована новая именованная пара'
+};
+
+const GO_TRANSITION_READINGS: Record<string, string> = {
+  not_published: 'не опубликован',
+  published: 'опубликован',
+  unknown: 'неизвестно'
+};
+
+const GO_LIMIT_ALARMS: Record<string, string> = {
+  not_evaluated: 'не проверяются',
+  may_evaluate: 'могут проверяться',
+  unknown: 'неизвестно'
+};
+
+const GO_STATUSES: Record<string, string> = {
+  ready: 'готова',
+  conflicted: 'конфликт',
+  missing: 'нет данных',
+  stale: 'устарела'
+};
+
+function goEffectLines(
+  before: GoRegistrationView['effect'],
+  after: GoRegistrationView['effect']
+): DiffLine[] {
+  if (!before && !after) {
+    return [{ mark: 'warning', text: 'Эффект изменения не указан в предложении' }];
+  }
+  return [
+    enumTransition('Переходный снимок', before?.transitionReading, after?.transitionReading, GO_TRANSITION_READINGS),
+    enumTransition('Будильники лимитов', before?.limitAlarms, after?.limitAlarms, GO_LIMIT_ALARMS)
+  ];
+}
+
+function goRegistrationDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = parseGoRegistration(beforeValue);
+  const after = parseGoRegistration(afterValue);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+
+  const account = after.account ?? before.account;
+  lines.push(
+    account
+      ? { mark: 'context', text: `Аккаунт Go: ${account}` }
+      : { mark: 'warning', text: 'Аккаунт Go не указан в предложении' }
+  );
+  if (!(after.machineName ?? before.machineName)) {
+    lines.push({ mark: 'warning', text: 'Имя машины не указано в предложении' });
+  }
+  lines.push(pollingTransitionLine('Машина опроса', before, after));
+
+  const lifecycleLine = enumTransition(
+    'Жизненный цикл пары',
+    before.lifecycle,
+    after.lifecycle,
+    GO_LIFECYCLES
+  );
+  if (before.lifecycle === undefined && after.lifecycle === undefined) {
+    lines.push({ mark: 'warning', text: 'Жизненный цикл пары не указан в предложении' });
+  } else {
+    if (lifecycleLine.mark === 'context') unchanged += 1;
+    lines.push(lifecycleLine);
+  }
+
+  const statusRaw = after.status ?? before.status;
+  if (statusRaw === undefined) {
+    lines.push({ mark: 'warning', text: 'Состояние данных замера не указано в предложении' });
+  } else {
+    const statusLabel = lookupLabel(GO_STATUSES, statusRaw);
+    lines.push(
+      statusLabel
+        ? { mark: 'context', text: `Состояние данных замера: ${statusLabel}` }
+        : { mark: 'warning', text: 'Состояние данных замера: не распознано' }
+    );
+  }
+
+  const blockers = after.blockers ?? before.blockers;
+  if (blockers === undefined) {
+    lines.push({ mark: 'warning', text: 'Блокировки не указаны в предложении' });
+  } else if (blockers.length === 0) {
+    lines.push({ mark: 'context', text: 'Блокировок нет' });
+  } else {
+    lines.push({ mark: 'warning', text: `Блокировки: ${blockers.length}` });
+  }
+
+  if (before.effect || after.effect) {
+    lines.push(
+      enumTransition(
+        'Эффект регистрации',
+        before.effect?.registration,
+        after.effect?.registration,
+        GO_REGISTRATION_EFFECTS
+      )
+    );
+    lines.push(...goEffectLines(before.effect, after.effect));
+    const effect = after.effect ?? before.effect;
+    const keys: Array<[keyof GoRegistrationEffect, string]> = [
+      ['auto', 'Авто'],
+      ['delegates', 'делегаты'],
+      ['nativeApproval', 'нативная привязка'],
+      ['nativeExecution', 'нативный запуск'],
+      ['routes', 'маршруты'],
+      ['queuedWork', 'очередь']
+    ];
+    const kept: string[] = [];
+    let unexpected = false;
+    for (const [key, label] of keys) {
+      const value = effect?.[key];
+      if (value === 'unchanged') kept.push(label);
+      else if (value !== undefined) unexpected = true;
+    }
+    if (kept.length) {
+      lines.push({
+        mark: unexpected ? 'warning' : 'context',
+        text: `Не меняются: ${kept.join(', ')}`
+      });
+    }
+    if (unexpected) {
+      lines.push({
+        mark: 'warning',
+        text: 'В предложении есть иные изменения прав или маршрутов; проверьте чтение заново'
+      });
+    }
+  } else {
+    lines.push({ mark: 'warning', text: 'Эффект регистрации не указан в предложении' });
+  }
+
+  lines.push(...unaffectedScopeLines(after.affected ?? before.affected));
+
+  const paid = after.paidReadiness ?? before.paidReadiness;
+  const needsMeasure =
+    after.nextSteps?.includes('fresh_named_measurement_before_paid_use') === true ||
+    before.nextSteps?.includes('fresh_named_measurement_before_paid_use') === true;
+  if (paid === 'not_established') {
+    lines.push({
+      mark: 'warning',
+      text: needsMeasure
+        ? 'Платная готовность не установлена: до платных ходов нужен свежий именованный замер'
+        : 'Платная готовность не установлена'
+    });
+  } else if (!paid) {
+    lines.push({ mark: 'context', text: 'Платная готовность: неизвестно' });
+  } else {
+    lines.push({ mark: 'context', text: 'Платная готовность: состояние не распознано' });
+  }
+
+  return { lines, unchanged };
+}
+
+interface GoLegacyScope {
+  machineName?: string;
+  harness?: string;
+}
+
+interface GoLegacyChat {
+  machineName?: string;
+  harness?: string;
+}
+
+interface GoLegacyRule {
+  machineName?: string;
+  harness?: string;
+  groupKind?: string;
+  providerGroup?: string;
+  targetKind?: string;
+  targetSubscription?: string;
+  targetAccount?: string;
+}
+
+interface GoLegacySchedule {
+  enabled?: boolean;
+  willSuspend?: boolean;
+}
+
+interface GoLegacyAffected {
+  complete?: boolean;
+  chats?: GoLegacyChat[];
+  rules?: GoLegacyRule[];
+  schedules?: GoLegacySchedule[];
+  chatsCount?: number;
+  rulesCount?: number;
+  schedulesCount?: number;
+  enabledSchedulesCount?: number;
+}
+
+interface GoLegacyUnchanged {
+  conversations?: boolean;
+  routes?: boolean;
+  queuedWork?: boolean;
+  authorizations?: {
+    ownerAuto?: string;
+    delegateAccess?: string;
+    delegateAuto?: string;
+    nativeApproval?: string;
+    nativeExecution?: string;
+  };
+}
+
+interface GoLegacyView {
+  account?: string;
+  machineId?: string;
+  machineName?: string;
+  lifecycle?: string;
+  savedPollingMachine?: string | null;
+  status?: string;
+  blockers?: unknown[];
+  pendingWork?: string;
+  workBlockers?: string[];
+  legacyScopes?: GoLegacyScope[];
+  affected?: GoLegacyAffected;
+  freeBlocksTotal?: number;
+  freeBlocksSpecified: boolean;
+  effect?: GoRegistrationView['effect'];
+  conversionEffect?: string;
+  notPerformed?: unknown[];
+  unchanged?: GoLegacyUnchanged;
+  nextSteps?: string[];
+  paidReadiness?: string;
+  incomplete: string[];
+  incompleteCount: number;
+}
+
+function parseLegacyScopes(value: unknown): GoLegacyScope[] | undefined {
+  const list = optionalArray(value);
+  if (!list) return undefined;
+  return list.map((item) => {
+    const raw = optionalRecord(item);
+    return {
+      machineName: optionalText(raw?.machine_name),
+      harness: optionalText(raw?.harness)
+    };
+  });
+}
+
+function parseLegacyChats(value: unknown): GoLegacyChat[] | undefined {
+  const list = optionalArray(value);
+  if (!list) return undefined;
+  return list.map((item) => {
+    const raw = optionalRecord(item);
+    return {
+      machineName: optionalText(raw?.machine_name),
+      harness: optionalText(raw?.harness)
+    };
+  });
+}
+
+function parseLegacyRules(value: unknown): GoLegacyRule[] | undefined {
+  const list = optionalArray(value);
+  if (!list) return undefined;
+  return list.map((item) => {
+    const raw = optionalRecord(item);
+    return {
+      machineName: optionalText(raw?.machine_name),
+      harness: optionalText(raw?.harness),
+      groupKind: optionalText(raw?.group_kind),
+      providerGroup: optionalText(raw?.provider_group),
+      targetKind: optionalText(raw?.target_kind),
+      targetSubscription: optionalText(raw?.target_subscription),
+      targetAccount: optionalText(raw?.target_account)
+    };
+  });
+}
+
+function parseLegacySchedules(value: unknown): GoLegacySchedule[] | undefined {
+  const list = optionalArray(value);
+  if (!list) return undefined;
+  return list.map((item) => {
+    const raw = optionalRecord(item);
+    return {
+      enabled: optionalBool(raw?.enabled),
+      willSuspend: optionalBool(raw?.will_suspend)
+    };
+  });
+}
+
+function parseLegacyAffected(value: unknown): GoLegacyAffected | undefined {
+  const raw = optionalRecord(value);
+  if (!raw) return undefined;
+  return {
+    complete: optionalBool(raw.complete),
+    chats: parseLegacyChats(raw.chats),
+    rules: parseLegacyRules(raw.rules),
+    schedules: parseLegacySchedules(raw.schedules),
+    chatsCount: optionalCount(raw.chats_count),
+    rulesCount: optionalCount(raw.rules_count),
+    schedulesCount: optionalCount(raw.schedules_count),
+    enabledSchedulesCount: optionalCount(raw.enabled_schedules_count)
+  };
+}
+
+function parseLegacyUnchanged(value: unknown): GoLegacyUnchanged | undefined {
+  const raw = optionalRecord(value);
+  if (!raw) return undefined;
+  const auth = optionalRecord(raw.authorizations);
+  return {
+    conversations: optionalBool(raw.conversations),
+    routes: optionalBool(raw.routes),
+    queuedWork: optionalBool(raw.queued_work),
+    authorizations: auth
+      ? {
+          ownerAuto: optionalText(auth.owner_auto),
+          delegateAccess: optionalText(auth.delegate_access),
+          delegateAuto: optionalText(auth.delegate_auto),
+          nativeApproval: optionalText(auth.native_approval),
+          nativeExecution: optionalText(auth.native_execution)
+        }
+      : undefined
+  };
+}
+
+function parseGoLegacyConversion(value: unknown): GoLegacyView {
+  const raw = optionalRecord(value) ?? {};
+  const carry = optionalRecord(raw.carry_over);
+  const freeBlocks = optionalRecord(carry?.free_blocks);
+  const effect = parseRegistrationEffect(raw.effect);
+  return {
+    account: optionalText(raw.account),
+    machineId: optionalText(raw.machine_id),
+    machineName: optionalText(raw.machine_name),
+    lifecycle: optionalText(raw.lifecycle),
+    savedPollingMachine: savedMachineRef(raw.saved_polling_machine_id),
+    status: optionalText(raw.status),
+    blockers: optionalArray(raw.blockers),
+    pendingWork: optionalText(raw.pending_work),
+    workBlockers: optionalArray(raw.work_blockers)?.filter(
+      (item): item is string => typeof item === 'string'
+    ),
+    legacyScopes: parseLegacyScopes(raw.legacy_scopes),
+    affected: parseLegacyAffected(raw.affected),
+    freeBlocksTotal: optionalCount(freeBlocks?.total),
+    freeBlocksSpecified: Boolean(
+      freeBlocks && Object.prototype.hasOwnProperty.call(freeBlocks, 'total')
+    ),
+    effect,
+    conversionEffect: optionalText(optionalRecord(raw.effect)?.conversion),
+    notPerformed: optionalArray(raw.not_performed),
+    unchanged: parseLegacyUnchanged(raw.unchanged),
+    nextSteps: optionalArray(raw.next_steps)?.filter(
+      (item): item is string => typeof item === 'string'
+    ),
+    paidReadiness: optionalText(raw.paid_readiness),
+    incomplete: optionalStringList(raw.incomplete) ?? [],
+    incompleteCount: optionalArray(raw.incomplete)?.length ?? 0
+  };
+}
+
+const GO_LEGACY_CONVERSIONS: Record<string, string> = {
+  not_converted: 'не переведена',
+  converted_named_pair: 'переведена в именованную пару',
+  already_named: 'уже именованная пара'
+};
+
+const GO_PENDING_WORK: Record<string, string> = {
+  not_detected: 'не обнаружена',
+  present: 'обнаружена',
+  unknown: 'неизвестно'
+};
+
+const GO_WORK_BLOCKERS: Record<string, string> = {
+  poll_in_flight: 'идёт опрос',
+  turn_in_flight: 'идёт ход',
+  command_in_flight: 'идёт команда',
+  input_in_flight: 'идёт ввод',
+  schedule_in_flight: 'идёт запуск расписания'
+};
+
+const GO_NOT_PERFORMED: Record<string, string> = {
+  recovery: 'восстановление',
+  legacy_poller_shutdown: 'прекращение старого опроса',
+  measurement_start: 'запуск замеров',
+  native_pair_grant: 'нативная привязка',
+  auto_or_delegate_grant: 'Авто и доступ делегатов',
+  subscription_continuity_confirmation: 'подтверждение непрерывности подписки'
+};
+
+function legacyRuleText(rule: GoLegacyRule): string {
+  const group =
+    rule.groupKind === 'prefix'
+      ? 'группа по префиксу'
+      : rule.groupKind === 'native'
+        ? 'родная группа'
+        : 'группа';
+  const provider = rule.providerGroup ? ` ${rule.providerGroup}` : '';
+  const target =
+    rule.targetKind === 'pair' ? 'пара' : rule.targetKind === 'outside' ? 'вне пары' : 'цель';
+  const extras: string[] = [];
+  if (rule.targetSubscription) extras.push(`подписка ${rule.targetSubscription}`);
+  if (rule.targetAccount) extras.push(`аккаунт ${rule.targetAccount}`);
+  return `${rule.machineName ?? 'машина не указана'} · ${harnessLabel(rule.harness)} · ${group}${provider} → ${target}${
+    extras.length ? ` (${extras.join(', ')})` : ''
+  }`;
+}
+
+function legacyAffectedLines(affected: GoLegacyAffected | undefined): DiffLine[] {
+  if (!affected) {
+    return [
+      {
+        mark: 'warning',
+        text: 'Охват не указан: в предложении нет данных о чатах, правилах и расписаниях'
+      }
+    ];
+  }
+  const lines: DiffLine[] = [];
+  if (affected.complete === false) {
+    lines.push({
+      mark: 'warning',
+      text: 'Охват неполный: полный состав чатов, правил и расписаний скрыт или не передан; ниже только видимые счётчики'
+    });
+    const hasCounts = [
+      affected.chatsCount,
+      affected.rulesCount,
+      affected.schedulesCount,
+      affected.enabledSchedulesCount
+    ].some((value) => value !== undefined);
+    lines.push(
+      hasCounts
+        ? {
+            mark: 'context',
+            text: `Видимая часть охвата: чаты — ${countText(affected.chatsCount)}, правила — ${countText(affected.rulesCount)}, расписания — ${countText(affected.schedulesCount)} (включено ${countText(affected.enabledSchedulesCount)})`
+          }
+        : { mark: 'warning', text: 'Видимые счётчики охвата не переданы' }
+    );
+    return lines;
+  }
+  if (affected.complete !== true) {
+    lines.push({ mark: 'warning', text: 'Полнота охвата не указана в предложении' });
+  }
+
+  if (!affected.chats) {
+    lines.push({ mark: 'warning', text: 'Список затронутых чатов не передан в предложении' });
+  } else if (affected.chats.length === 0) {
+    lines.push({ mark: 'context', text: 'Затронутые чаты: нет' });
+  } else {
+    lines.push({ mark: 'context', text: `Затронутые чаты: ${affected.chats.length}` });
+    for (const chat of affected.chats) {
+      if (chat.machineName || chat.harness) {
+        lines.push({
+          mark: 'context',
+          text: `Чат: ${chat.machineName ?? 'машина не указана'} · ${harnessLabel(chat.harness)}`
+        });
+      } else {
+        lines.push({ mark: 'warning', text: 'Один из затронутых чатов не распознан' });
+      }
+    }
+  }
+
+  if (!affected.rules) {
+    lines.push({ mark: 'warning', text: 'Список затронутых правил не передан в предложении' });
+  } else if (affected.rules.length === 0) {
+    lines.push({ mark: 'context', text: 'Затронутые правила: нет' });
+  } else {
+    lines.push({ mark: 'context', text: `Затронутые правила: ${affected.rules.length}` });
+    for (const rule of affected.rules) {
+      if (
+        !rule.machineName &&
+        !rule.harness &&
+        !rule.groupKind &&
+        !rule.targetKind &&
+        !rule.providerGroup
+      ) {
+        lines.push({ mark: 'warning', text: 'Одно из затронутых правил не распознано' });
+      } else {
+        lines.push({ mark: 'context', text: `Правило: ${legacyRuleText(rule)}` });
+      }
+    }
+  }
+
+  if (!affected.schedules) {
+    lines.push({ mark: 'warning', text: 'Список затронутых расписаний не передан в предложении' });
+  } else if (affected.schedules.length === 0) {
+    lines.push({ mark: 'context', text: 'Затронутые расписания: нет' });
+  } else {
+    let enabled = 0;
+    let enabledKnown = true;
+    let suspended = 0;
+    let suspendedKnown = true;
+    for (const schedule of affected.schedules) {
+      if (schedule.enabled === undefined) enabledKnown = false;
+      else if (schedule.enabled) enabled += 1;
+      if (schedule.willSuspend === undefined) suspendedKnown = false;
+      else if (schedule.willSuspend) suspended += 1;
+    }
+    const enabledText = enabledKnown ? String(enabled) : 'неизвестно';
+    const suspendedText = suspendedKnown ? String(suspended) : 'неизвестно';
+    lines.push({
+      mark: suspended > 0 ? 'warning' : 'context',
+      text: `Затронутые расписания: всего ${affected.schedules.length}; включённых — ${enabledText}; будут приостановлены — ${suspendedText}`
+    });
+  }
+  return lines;
+}
+
+function goLegacyConversionDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
+  const before = parseGoLegacyConversion(beforeValue);
+  const after = parseGoLegacyConversion(afterValue);
+  const lines: DiffLine[] = [];
+  let unchanged = 0;
+
+  const account = after.account ?? before.account;
+  lines.push(
+    account
+      ? { mark: 'context', text: `Аккаунт Go: ${account}` }
+      : { mark: 'warning', text: 'Аккаунт Go не указан в предложении' }
+  );
+  if (!(after.machineName ?? before.machineName)) {
+    lines.push({ mark: 'warning', text: 'Имя машины не указано в предложении' });
+  }
+  lines.push(pollingTransitionLine('Машина опроса', before, after));
+  const lifecycleLine = enumTransition(
+    'Жизненный цикл пары',
+    before.lifecycle,
+    after.lifecycle,
+    GO_LIFECYCLES
+  );
+  if (before.lifecycle === undefined && after.lifecycle === undefined) {
+    lines.push({ mark: 'warning', text: 'Жизненный цикл пары не указан в предложении' });
+  } else {
+    if (lifecycleLine.mark === 'context') unchanged += 1;
+    lines.push(lifecycleLine);
+  }
+
+  const scopes = before.legacyScopes ?? after.legacyScopes;
+  if (scopes === undefined) {
+    lines.push({ mark: 'warning', text: 'Прежние области учёта не указаны в предложении' });
+  } else if (scopes.length === 0) {
+    lines.push({ mark: 'context', text: 'Прежние области учёта: нет' });
+  } else {
+    lines.push({ mark: 'context', text: `Прежние области учёта: ${scopes.length}` });
+    for (const scope of scopes) {
+      if (scope.machineName || scope.harness) {
+        lines.push({
+          mark: 'context',
+          text: `Прежняя область: ${scope.machineName ?? 'машина не указана'} · ${harnessLabel(scope.harness)}`
+        });
+      } else {
+        lines.push({ mark: 'warning', text: 'Одна из прежних областей учёта не распознана' });
+      }
+    }
+  }
+
+  const beforeIncomplete =
+    before.affected?.complete === false || before.incompleteCount > 0;
+  const afterIncomplete =
+    after.affected?.complete === false || after.incompleteCount > 0;
+  let affectedForDisplay: GoLegacyAffected | undefined;
+  if (beforeIncomplete || afterIncomplete) {
+    const incompleteCandidate =
+      after.affected?.complete === false
+        ? after.affected
+        : before.affected?.complete === false
+          ? before.affected
+          : afterIncomplete
+            ? after.affected
+            : before.affected;
+    affectedForDisplay = incompleteCandidate
+      ? { ...incompleteCandidate, complete: false }
+      : { complete: false };
+  } else {
+    affectedForDisplay = after.affected ?? before.affected;
+  }
+  lines.push(...legacyAffectedLines(affectedForDisplay));
+
+  const pendingRaw = after.pendingWork ?? before.pendingWork;
+  const pendingLabel = lookupLabel(GO_PENDING_WORK, pendingRaw);
+  if (!pendingRaw) {
+    lines.push({ mark: 'warning', text: 'Незавершённая работа: не указана в предложении' });
+  } else if (!pendingLabel) {
+    lines.push({ mark: 'warning', text: 'Незавершённая работа: состояние не распознано' });
+  } else if (pendingRaw === 'present') {
+    const blockers = after.workBlockers ?? before.workBlockers;
+    const labels = (blockers ?? [])
+      .map((code) => lookupLabel(GO_WORK_BLOCKERS, code))
+      .filter((label): label is string => Boolean(label));
+    lines.push({
+      mark: 'warning',
+      text: `Незавершённая работа: обнаружена${labels.length ? ` (${labels.join(', ')})` : ''}`
+    });
+    if (blockers !== undefined && labels.length < blockers.length) {
+      lines.push({ mark: 'warning', text: 'Часть причин незавершённой работы не распознана' });
+    }
+  } else {
+    lines.push({ mark: 'context', text: `Незавершённая работа: ${pendingLabel}` });
+  }
+
+  const freeTotal = after.freeBlocksSpecified
+    ? after.freeBlocksTotal
+    : before.freeBlocksTotal;
+  lines.push(
+    freeTotal === undefined
+      ? { mark: 'warning', text: 'Перенос бесплатных запретов не указан в предложении' }
+      : { mark: 'context', text: `Перенос бесплатных запретов: ${countText(freeTotal)}` }
+  );
+
+  if (before.effect || after.effect) {
+    lines.push(
+      enumTransition(
+        'Перевод пары',
+        before.conversionEffect,
+        after.conversionEffect,
+        GO_LEGACY_CONVERSIONS
+      )
+    );
+    lines.push(...goEffectLines(before.effect, after.effect));
+  } else {
+    lines.push({ mark: 'warning', text: 'Эффект перевода не указан в предложении' });
+  }
+
+  let paidListed = false;
+  const notPerformed = after.notPerformed ?? before.notPerformed;
+  if (!notPerformed) {
+    lines.push({ mark: 'warning', text: 'Список невыполняемых действий не указан в предложении' });
+  } else {
+    const labels: string[] = [];
+    let unknown = 0;
+    for (const raw of notPerformed) {
+      if (raw === 'paid_readiness') {
+        paidListed = true;
+        continue;
+      }
+      const label = typeof raw === 'string' ? lookupLabel(GO_NOT_PERFORMED, raw) : undefined;
+      if (label) labels.push(label);
+      else unknown += 1;
+    }
+    if (labels.length) {
+      lines.push({ mark: 'context', text: `Не выполняется: ${labels.join(', ')}` });
+    }
+    if (unknown > 0) {
+      lines.push({ mark: 'warning', text: 'В списке невыполняемых действий есть нераспознанные пункты' });
+    }
+    if (!labels.length && unknown === 0 && !paidListed) {
+      lines.push({ mark: 'context', text: 'Невыполняемые действия: список пуст' });
+    }
+  }
+
+  const unchangedValue = after.unchanged ?? before.unchanged;
+  if (!unchangedValue) {
+    lines.push({
+      mark: 'warning',
+      text: 'Неизменность чатов, маршрутов, очереди и прав доступа не указана в предложении'
+    });
+  } else {
+    const flagEntries: Array<[keyof GoLegacyUnchanged, string]> = [
+      ['conversations', 'чаты'],
+      ['routes', 'маршруты'],
+      ['queuedWork', 'очередь']
+    ];
+    const parts: string[] = [];
+    let allSame = true;
+    for (const [key, label] of flagEntries) {
+      const value = unchangedValue[key];
+      if (value === undefined) {
+        allSame = false;
+        parts.push(`${label} — не указано`);
+      } else {
+        if (!value) allSame = false;
+        parts.push(`${label} — ${value ? 'без изменений' : 'меняются'}`);
+      }
+    }
+    lines.push({
+      mark: allSame ? 'context' : 'warning',
+      text: `Сохранение: ${parts.join('; ')}`
+    });
+
+    const auth = unchangedValue.authorizations;
+    if (!auth) {
+      lines.push({ mark: 'warning', text: 'Изменение прав доступа не указано в предложении' });
+    } else {
+      const authEntries: Array<[keyof NonNullable<GoLegacyUnchanged['authorizations']>, string]> = [
+        ['ownerAuto', 'Авто владельца'],
+        ['delegateAccess', 'доступ делегатов'],
+        ['delegateAuto', 'Авто делегатов'],
+        ['nativeApproval', 'нативная привязка'],
+        ['nativeExecution', 'нативный запуск']
+      ];
+      const authParts: string[] = [];
+      let authSame = true;
+      for (const [key, label] of authEntries) {
+        const value = auth[key];
+        if (value === undefined) {
+          authSame = false;
+          authParts.push(`${label} — не указано`);
+        } else if (value === 'unchanged') {
+          authParts.push(`${label} — без изменений`);
+        } else {
+          authSame = false;
+          authParts.push(`${label} — состояние не распознано`);
+        }
+      }
+      lines.push({
+        mark: authSame ? 'context' : 'warning',
+        text: `Права доступа: ${authParts.join('; ')}`
+      });
+    }
+  }
+
+  const paid = after.paidReadiness ?? before.paidReadiness;
+  const needsMeasure = after.nextSteps?.includes('fresh_named_measurement_before_paid_use') === true;
+  if (paid === 'not_established' || paidListed) {
+    lines.push({
+      mark: 'warning',
+      text: needsMeasure
+        ? 'Платная готовность не устанавливается: до платных ходов нужен свежий именованный замер'
+        : 'Платная готовность не устанавливается'
+    });
+  } else if (!paid) {
+    lines.push({ mark: 'context', text: 'Платная готовность: неизвестно' });
+  } else {
+    lines.push({ mark: 'context', text: 'Платная готовность: состояние не распознано' });
+  }
+
+  return { lines, unchanged };
+}
+
 const TITLES: Record<SettingKind, string> = {
   routing: 'Политика маршрутизации',
   whitelist: 'Белый список делегирования',
@@ -1127,6 +2602,10 @@ const TITLES: Record<SettingKind, string> = {
   cloud_budget: 'Облачный бюджет',
   cloud_block: 'Блок облака',
   opencode_catalog: 'Модели OpenCode',
+  go_native_pair: 'Связка профиля Go',
+  go_permissions: 'Права аккаунта Go',
+  go_registration: 'Регистрация именованной пары Go',
+  go_legacy_conversion: 'Перевод прежнего входа Go',
   unknown: 'Изменение настройки'
 };
 
@@ -1147,7 +2626,11 @@ const KINDS: SettingKind[] = [
   'schedule',
   'cloud_budget',
   'cloud_block',
-  'opencode_catalog'
+  'opencode_catalog',
+  'go_native_pair',
+  'go_permissions',
+  'go_registration',
+  'go_legacy_conversion'
 ];
 
 export function settingsChangeView(payload: unknown): SettingsChangeView {
@@ -1207,6 +2690,18 @@ export function settingsChangeView(payload: unknown): SettingsChangeView {
     case 'opencode_catalog':
       diff = openCodeDiff(top);
       break;
+    case 'go_native_pair':
+      diff = goNativePairDiff(top.before, top.after);
+      break;
+    case 'go_permissions':
+      diff = goPermissionsDiff(top.before, top.after);
+      break;
+    case 'go_registration':
+      diff = goRegistrationDiff(top.before, top.after);
+      break;
+    case 'go_legacy_conversion':
+      diff = goLegacyConversionDiff(top.before, top.after);
+      break;
     case 'unknown':
       diff = genericDiff(top.before, top.after);
       break;
@@ -1230,11 +2725,19 @@ export function settingsOutcome(reason?: string): SettingsOutcome {
     case 'applied':
       return { word: 'применено', tone: 'done' };
     case 'declined':
-      return { word: 'отклонено', tone: 'danger' };
+      return { word: 'отклонено', tone: 'danger', detail: 'Решение отклонено; ничего не изменено.' };
     case 'setting_changed':
-      return { word: 'настройка изменилась', tone: 'warning' };
+      return {
+        word: 'настройка изменилась',
+        tone: 'warning',
+        detail: 'Нужны свежие данные: прочитайте настройку заново и предложите изменение снова.'
+      };
     case 'expired':
-      return { word: 'истекло', tone: 'quiet' };
+      return {
+        word: 'истекло',
+        tone: 'quiet',
+        detail: 'Срок истёк, ничего не изменено; для новой попытки нужны свежие данные.'
+      };
     case 'invalid_value':
       return { word: 'не применено: некорректное значение', tone: 'danger' };
     case 'invalid_payload':

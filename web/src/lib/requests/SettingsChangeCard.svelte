@@ -73,6 +73,9 @@
 
   {#if isTerminal}
     <p class="outcome" data-outcome={outcome.word} data-tone={outcome.tone}>{outcome.word}</p>
+    {#if outcome.detail}
+      <p class="outcome-detail" data-outcome-detail data-tone={outcome.tone}>{outcome.detail}</p>
+    {/if}
   {/if}
 
   <div class="actions">
@@ -191,6 +194,22 @@
 
   .outcome[data-tone='quiet'] {
     color: var(--muted);
+  }
+
+  .outcome-detail {
+    margin: var(--s0);
+    font-size: var(--fs-meta);
+    line-height: var(--lh-body);
+    color: var(--muted);
+    overflow-wrap: anywhere;
+  }
+
+  .outcome-detail[data-tone='warning'] {
+    color: var(--warning);
+  }
+
+  .outcome-detail[data-tone='danger'] {
+    color: var(--danger);
   }
 
   .actions {
