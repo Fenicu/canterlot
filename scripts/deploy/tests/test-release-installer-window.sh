@@ -125,7 +125,7 @@ PY
 make_repo() {
     WORKDIR="${FAKE_ROOT}/repo"
     mkdir -p "${WORKDIR}/scripts/deploy" "${WORKDIR}/crates/canterlot-worker/tests/it"
-    cp "${REPO_ROOT}/scripts/deploy/installer.sh" "${REPO_ROOT}/scripts/deploy/installer-evidence.py" \
+    cp "${REPO_ROOT}/scripts/deploy/installer.sh" "${REPO_ROOT}/scripts/deploy/installer-maintenance.py" "${REPO_ROOT}/scripts/deploy/installer-evidence.py" \
         "${REPO_ROOT}/scripts/deploy/installer-payload.py" "${REPO_ROOT}/scripts/deploy/expectations.py" \
         "${REPO_ROOT}/scripts/deploy/deploy.conf" "${REPO_ROOT}/scripts/deploy/lib.sh" \
         "${REPO_ROOT}/scripts/deploy/traps.sh" "${WORKDIR}/scripts/deploy/"

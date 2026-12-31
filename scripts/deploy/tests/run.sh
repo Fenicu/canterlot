@@ -109,7 +109,7 @@ fi
 rm -rf "${pgroot}"
 log "fake pg_restore contract OK"
 
-ALL_SUITES="changed lint token fastpath fastcutover fastguards guardrails invariants site-env preflight stage retain verify dryrun rehearse rollback-db cutover cutover-signals cutover-guarantees geoip speech check-proxy maintenance-prepare release release-fast release-signals release-installer release-installer-window release-split"
+ALL_SUITES="changed lint token fastpath fastcutover fastguards guardrails invariants site-env preflight stage retain verify dryrun rehearse rollback-db cutover cutover-signals cutover-guarantees geoip speech check-proxy maintenance-prepare maintenance-handoff release release-fast release-signals release-installer release-installer-window release-split"
 SUITES="${RUN_SUITES:-${ALL_SUITES}}"
 JOBS="${RUN_JOBS:-0}"
 log "suites: ${SUITES} (logs in ${RUN_LOG_DIR}, jobs ${JOBS:-all})"
