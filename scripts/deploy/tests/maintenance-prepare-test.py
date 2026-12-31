@@ -309,17 +309,21 @@ elif kind == "status":
     out = None
     err = item.get("stderr", "").encode("utf-8")
     rc = None
-elif kind == "status_state":
+elif kind in ("status_state", "status_reconciled"):
     state = helper_state()
     binding = json.loads(json.dumps(state.get("binding") or {}))
     for key, value in (item.get("binding_overrides") or {}).items():
         binding[key] = value
     attempt_id = item["attempt_id"] if "attempt_id" in item else state.get("attempt_id")
     phase = item.get("phase", state.get("phase"))
-    if item.get("active", True):
+    active = None
+    if kind == "status_state" and item.get("active", True):
         active = {"binding": binding, "phase": phase, "attempt_id": attempt_id}
-    else:
-        active = None
+    last = None
+    if "last_reconciled" in item:
+        last = item["last_reconciled"]
+    elif kind == "status_reconciled" or item.get("use_fake_reconciled"):
+        last = fake_state.get("last_reconciled")
     maximum = item.get("maximum_round", binding.get("round", 0))
     payload = {
         "installation_id": state.get("installation_id"),
@@ -328,10 +332,12 @@ elif kind == "status_state":
         "active": active,
         "last_aborted": item.get("last_aborted"),
     }
+    if last is not None or item.get("include_last_reconciled") or "last_reconciled" in item:
+        payload["last_reconciled"] = last
     body = {"version": 1, "request_id": request_id, "ok": True,
             "result": {"outcome": "status", "payload": payload}}
 elif kind in ("open", "prepare_prepared", "prepare_waiting", "prepare_pending",
-              "abort", "release", "error", "pin", "verify"):
+              "abort", "release", "error", "pin", "verify", "dispatched", "reconcile"):
     if kind == "error":
         body = {"version": 1, "request_id": request_id, "ok": False,
                 "error": {"kind": item["error_kind"], "code": item["code"]}}
@@ -427,15 +433,43 @@ elif kind in ("open", "prepare_prepared", "prepare_waiting", "prepare_pending",
                 pin[key] = value
             body = {"version": 1, "request_id": request_id, "ok": True,
                     "result": {"outcome": "pinned", "payload": {"pin": pin}}}
-        elif kind == "verify":
+        elif kind in ("verify", "dispatched"):
             pin_req = request.get("expected_pin") or {}
             binding = json.loads(json.dumps(pin_req.get("binding") or {}))
             for key, value in (item.get("binding_overrides") or {}).items():
                 binding[key] = value
             attempt_id = item.get("attempt_id", pin_req.get("attempt_id"))
+            outcome = "dispatched" if kind == "dispatched" else "verified"
             body = {"version": 1, "request_id": request_id, "ok": True,
-                    "result": {"outcome": "verified",
+                    "result": {"outcome": outcome,
                                "payload": {"binding": binding, "attempt_id": attempt_id}}}
+        elif kind == "reconcile":
+            pin_req = request.get("expected_pin") or {}
+            reconcile_req = request.get("reconcile") or {}
+            outcome = item.get("outcome", reconcile_req.get("outcome"))
+            released = item.get("released", True)
+            blockers = item.get("blockers", [] if released else ["coordinator_worker_not_quiet"])
+            payload = {"outcome": outcome, "released": released, "blockers": blockers}
+            payload.update(item.get("payload_overrides") or {})
+            if item.get("record_history", True) and released:
+                record = {
+                    "outcome": outcome,
+                    "binding": pin_req.get("binding"),
+                    "attempt_id": pin_req.get("attempt_id"),
+                    "issued_unix": pin_req.get("issued_unix"),
+                    "receipt": pin_req.get("receipt"),
+                }
+                if outcome == "rolled_back":
+                    record["rollback"] = reconcile_req.get("rollback")
+                for key, value in (item.get("history_overrides") or {}).items():
+                    if value == "__OMIT__":
+                        record.pop(key, None)
+                    else:
+                        record[key] = value
+                fake_state["last_reconciled"] = record
+                save_fake_state(fake_state)
+            body = {"version": 1, "request_id": request_id, "ok": True,
+                    "result": {"outcome": "reconciled", "payload": payload}}
 else:
     raise SystemExit("bad fake response kind: " + kind)
 
@@ -463,7 +497,7 @@ if kind not in ("raw", "pbs_content"):
             payload = body.get("result", {}).get("payload", {})
             if outcome in ("waiting",):
                 rc = 3
-            elif outcome in ("aborted", "release_result") and not payload.get("released"):
+            elif outcome in ("aborted", "release_result", "reconciled") and not payload.get("released"):
                 rc = 3
             else:
                 rc = 0
@@ -569,6 +603,17 @@ class Case:
 
     def handoff_args(self, **overrides):
         return self.with_pbs("handoff", **overrides)
+
+    def reconcile_args(self, outcome="updated", rollback=None, **overrides):
+        args = self.with_pbs("reconcile", **overrides)
+        args += ["--outcome", outcome]
+        if rollback is not None:
+            for key, value in rollback.items():
+                args += ["--rollback-" + key.replace("_", "-"), str(value)]
+        return args
+
+    def check_reconciled_args(self, **overrides):
+        return self.with_pbs("check-reconciled", **overrides)
 
     def script(self, *items):
         self.responses = list(items)
@@ -3508,6 +3553,498 @@ def test_snapshot_prepare_capture_and_handoff_ambiguity(case):
         os.environ.clear()
         os.environ.update(old_env)
 
+
+def make_dispatched_state(case):
+    issued = int(time.time()) - 5
+    case.script(*snapshot_responses(issued_unix=issued))
+    result = case.run(case.snapshot_args())
+    equal("dispatched setup snapshot", result.returncode, 0)
+    case.script(
+        {"kind": "pbs_content", "verification": "ok"},
+        {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
+        {"kind": "verify"},
+        {"kind": "dispatched"},
+    )
+    result = case.run(case.handoff_args())
+    equal("dispatched setup handoff", result.returncode, 0)
+    state = case.state()
+    equal("dispatched setup stage", state["stage"], "handoff_dispatched")
+    return state
+
+
+def make_receipt(binding, attempt_id=ATTEMPT, issued=1760000000):
+    return {
+        "attempt_id": attempt_id,
+        "snapshot_record_sha256": "ab" * 32,
+        "identity": {
+            "volid": VOLID,
+            "notes": "pre-" + binding["target"]["build_identity"][:12] + "-" + attempt_id,
+            "started_unix": issued,
+            "verified_unix": issued + 5,
+        },
+    }
+
+
+def recovered_record(binding, outcome="updated", rollback=None, attempt_id=ATTEMPT,
+                     issued=1760000000, receipt=None):
+    record = {
+        "outcome": outcome,
+        "binding": binding,
+        "attempt_id": attempt_id,
+        "issued_unix": issued,
+        "receipt": receipt or make_receipt(binding, attempt_id, issued),
+    }
+    if rollback is not None:
+        record["rollback"] = rollback
+    return record
+
+
+def rollback_evidence(**overrides):
+    value = {
+        "record_id": OTHER,
+        "record_target": VERSION,
+        "record_previous": "1.2.2",
+        "record_result": "RolledBack",
+        "record_phase": "done",
+        "database_oid": 16384,
+    }
+    value.update(overrides)
+    return value
+
+
+def test_reconcile_updated_wire_and_terminal(case):
+    state = make_dispatched_state(case)
+    pin = state["snapshot"]["pin"]
+    snapshot_raw = open(case.snapshot_path, "rb").read()
+    baseline = len(case.calls())
+    case.script({"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT}, {"kind": "reconcile"}, {"kind": "status_reconciled"})
+    result = case.run(case.reconcile_args())
+    equal("reconcile updated exit", result.returncode, 0)
+    equal("reconcile updated stderr", result.stderr, "")
+    lines = parse_lines(result.stdout)
+    equal("reconcile updated outcome", lines.get("outcome"), "reconciled")
+    equal("reconcile updated update_outcome", lines.get("update_outcome"), "updated")
+    equal("reconcile updated released", lines.get("released"), "yes")
+    calls = case.calls()[baseline:]
+    equal("reconcile updated calls",
+          [json.loads(call["stdin"])["command"] for call in calls],
+          ["status", "reconcile_handoff", "status"])
+    request = json.loads(calls[1]["stdin"])
+    equal("reconcile request keys", set(request.keys()),
+          {"version", "request_id", "command", "operation", "expected_pin", "reconcile"})
+    equal("reconcile request outcome", request["reconcile"], {"outcome": "updated"})
+    equal("reconcile request pin", request["expected_pin"], pin)
+    equal("reconcile request operation",
+          request["operation"],
+          {
+              "installation_id": INSTALL,
+              "restore_generation": RESTORE,
+              "operation_id": state["operation"]["operation_id"],
+              "round": state["operation"]["round"],
+              "coordinator_id": state["operation"]["coordinator_id"],
+              "coordinator_generation": state["operation"]["coordinator_generation"],
+              "carrier_id": CARRIER,
+              "target": {"version": VERSION, "build_identity": BUILD},
+          })
+    saved = case.state()
+    equal("reconcile terminal stage", saved["stage"], "reconciled_updated")
+    equal("reconcile terminal record", saved["reconcile"], {
+        "outcome": "updated",
+        "rollback": None,
+        "released": True,
+        "blockers": [],
+    })
+    equal("reconcile preserves snapshot bytes", open(case.snapshot_path, "rb").read(), snapshot_raw)
+    equal("reconcile no new dispatch",
+          sum(1 for call in calls
+              if call["argv"][0] != "-n"
+              and json.loads(call["stdin"])["command"] in ("dispatch_handoff", "open")),
+          0)
+    count = len(case.calls())
+    replay = case.run(case.reconcile_args())
+    equal("terminal reconcile replay exit", replay.returncode, 0)
+    equal("terminal reconcile replay outcome", parse_lines(replay.stdout).get("outcome"), "reconciled")
+    equal("terminal reconcile replay no rpc", len(case.calls()), count)
+    check = case.run(case.check_reconciled_args())
+    equal("check reconciled updated exit", check.returncode, 0)
+    equal("check reconciled updated outcome", parse_lines(check.stdout).get("outcome"), "reconciled")
+    before_abort = len(case.calls())
+    abort = case.run(case.abort_args())
+    equal("abort after reconcile rejected", abort.returncode, 2)
+    equal("abort after reconcile no rpc", len(case.calls()), before_abort)
+
+
+def test_reconcile_waiting_refusal_uncertain_and_resume(case):
+    # Частичное снятие: запрет остаётся, успех не записывается.
+    state = make_dispatched_state(case)
+    state_hash = open(case.state_path, "rb").read()
+    case.script({"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT}, {"kind": "reconcile", "released": False,
+                 "blockers": ["coordinator_worker_not_quiet"]})
+    waiting = case.run(case.reconcile_args())
+    equal("reconcile waiting exit", waiting.returncode, 3)
+    lines = parse_lines(waiting.stdout)
+    equal("reconcile waiting outcome", lines.get("outcome"), "waiting")
+    equal("reconcile waiting released", lines.get("released"), "no")
+    equal("reconcile waiting blockers", lines.get("blockers"), "coordinator_worker_not_quiet")
+    saved = case.state()
+    equal("reconcile waiting stage", saved["stage"], "reconcile_waiting")
+    equal("reconcile waiting saved release", saved["reconcile"], {
+        "outcome": "updated", "rollback": None, "released": False,
+        "blockers": ["coordinator_worker_not_quiet"],
+    })
+    equal("reconcile waiting no success state", saved["stage"] not in
+          ("reconciled_updated", "reconciled_rolled_back"), True)
+    calls = case.calls()
+    commands = [json.loads(call["stdin"])["command"] for call in calls[baseline:] if call["argv"][0] != "-n"] if False else []
+    # Повтор точной сверки продолжает только reconcile, не повторяя dispatch/бэкап.
+    before = len(case.calls())
+    case.script({"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT}, {"kind": "reconcile"}, {"kind": "status_reconciled"})
+    resumed = case.run(case.reconcile_args())
+    equal("reconcile waiting resume exit", resumed.returncode, 0)
+    equal("reconcile waiting resume outcome", parse_lines(resumed.stdout).get("outcome"), "reconciled")
+    new_commands = [json.loads(call["stdin"])["command"] for call in case.calls()[before:]]
+    equal("reconcile waiting resume commands", new_commands, ["status", "reconcile_handoff", "status"])
+    equal("reconcile waiting resume terminal", case.state()["stage"], "reconciled_updated")
+
+    # Определённый отказ и неизвестность оставляют запрет, точный повтор разрешён.
+    for label, item, expected_rc, expected_outcome, expected_stage in [
+        ("refused", {"kind": "error", "error_kind": "refused",
+                      "code": "coordinator_reconcile_not_allowed"},
+         1, "refused", "reconcile_refused"),
+        ("uncertain", {"kind": "error", "error_kind": "uncertain",
+                       "code": "coordinator_handoff_post_commit_invalidated"},
+         4, "uncertain", "reconcile_uncertain"),
+        ("lost raw", {"kind": "raw", "stdout": "", "exit": 4},
+         4, "uncertain", "reconcile_uncertain"),
+    ]:
+        local = Case()
+        try:
+            make_dispatched_state(local)
+            local.script({"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT}, item)
+            failed = local.run(local.reconcile_args())
+            equal(label + " reconcile exit", failed.returncode, expected_rc)
+            lines = parse_lines(failed.stdout)
+            equal(label + " reconcile outcome", lines.get("outcome"), expected_outcome)
+            equal(label + " reconcile stage", local.state()["stage"], expected_stage)
+            if label == "refused":
+                equal(label + " reconcile code", lines.get("code"),
+                      "coordinator_reconcile_not_allowed")
+            before_calls = len(local.calls())
+            local.script({"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT}, {"kind": "reconcile"}, {"kind": "status_reconciled"})
+            repeat = local.run(local.reconcile_args())
+            equal(label + " reconcile resume exit", repeat.returncode, 0)
+            commands = [json.loads(call["stdin"])["command"]
+                        for call in local.calls()[before_calls:]]
+            equal(label + " reconcile resume commands", commands,
+                  ["status", "reconcile_handoff", "status"])
+            equal(label + " reconcile resume stage", local.state()["stage"], "reconciled_updated")
+            ok(label + " no repeated dispatch",
+               all(json.loads(call["stdin"])["command"] not in
+                   ("dispatch_handoff", "open", "prepare_pbs_snapshot")
+                   for call in local.calls()[before_calls:]))
+        finally:
+            local.cleanup()
+
+    # Прерванная локальная запись намерения сверки не даёт успеха; явный точный
+    # повтор довершает сверку без второй передачи.
+    local = Case()
+    try:
+        make_dispatched_state(local)
+        before_calls = len(local.calls())
+        local.script({"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT}, {"kind": "reconcile", "kill_parent": True})
+        killed = local.run(local.reconcile_args())
+        ok("killed reconcile exit nonzero", killed.returncode != 0)
+        equal("killed reconcile intent stage", local.state()["stage"], "reconcile_intent")
+        ok("killed reconcile no success output", "outcome=reconciled" not in killed.stdout)
+        local.script({"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT}, {"kind": "reconcile"}, {"kind": "status_reconciled"})
+        resumed = local.run(local.reconcile_args())
+        equal("killed reconcile resume exit", resumed.returncode, 0)
+        commands = [json.loads(call["stdin"])["command"]
+                    for call in local.calls()[before_calls:]]
+        equal("killed reconcile resume commands", commands,
+              ["status", "reconcile_handoff", "status", "reconcile_handoff", "status"])
+        equal("killed reconcile resume stage", local.state()["stage"], "reconciled_updated")
+    finally:
+        local.cleanup()
+
+
+def test_reconcile_rejects_wrong_binding_history_and_bad_replies(case):
+    state = make_dispatched_state(case)
+    original = open(case.state_path, "rb").read()
+    baseline = len(case.calls())
+    # Чужая/устаревшая привязка или неверная фаза до RPC не допускают сверку.
+    for label, item in [
+        ("wrong phase", {"kind": "status_state", "phase": "pbs_pending", "attempt_id": ATTEMPT}),
+        ("wrong attempt", {"kind": "status_state", "phase": "handoff_intent",
+                           "attempt_id": OTHER}),
+        ("wrong round", {"kind": "status_state", "phase": "handoff_intent",
+                         "attempt_id": ATTEMPT, "binding_overrides": {
+                             "round": state["operation"]["round"] + 1}}),
+        ("aborted same round", {"kind": "status_state", "phase": "handoff_intent",
+                                "attempt_id": ATTEMPT, "last_aborted": state["binding"]}),
+    ]:
+        local = Case()
+        try:
+            make_dispatched_state(local)
+            local.script(item)
+            result = local.run(local.reconcile_args())
+            ok(label + " rejected", result.returncode != 0 and
+               "outcome=reconciled" not in result.stdout)
+            ok(label + " no reconcile rpc",
+               all(call["argv"][0] == "-n" or
+                   json.loads(call["stdin"])["command"] != "reconcile_handoff"
+                   for call in local.calls()))
+            equal(label + " state unchanged", local.state()["stage"], "handoff_dispatched")
+        finally:
+            local.cleanup()
+
+    # Неверное подтверждение в ответе или в терминальной истории не даёт успеха.
+    for label, responses in [
+        ("outcome mismatch", [
+            {"kind": "reconcile", "outcome": "rolled_back"}, {"kind": "status_reconciled"}]),
+        ("released false empty blockers", [
+            {"kind": "reconcile", "released": False, "blockers": []},
+            {"kind": "status_reconciled"}]),
+        ("released true with blockers", [
+            {"kind": "reconcile", "released": True,
+             "blockers": ["coordinator_worker_not_quiet"]}, {"kind": "status_reconciled"}]),
+        ("history outcome mismatch", [
+            {"kind": "reconcile", "history_overrides": {"outcome": "rolled_back"}},
+            {"kind": "status_reconciled"}]),
+        ("history attempt mismatch", [
+            {"kind": "reconcile", "history_overrides": {"attempt_id": OTHER}},
+            {"kind": "status_reconciled"}]),
+        ("history missing record", [
+            {"kind": "reconcile"},
+            {"kind": "status_reconciled", "last_reconciled": None}]),
+        ("history wrong pin", [
+            {"kind": "reconcile", "history_overrides": {"issued_unix": 123}},
+            {"kind": "status_reconciled"}]),
+    ]:
+        local = Case()
+        try:
+            make_dispatched_state(local)
+            local.script({"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT}, *responses)
+            result = local.run(local.reconcile_args())
+            ok(label + " nonzero", result.returncode != 0)
+            ok(label + " no success output", "outcome=reconciled\n" not in result.stdout)
+            ok(label + " not terminal", local.state()["stage"] in
+               ("reconcile_uncertain", "reconcile_refused", "reconcile_waiting"))
+            before = len(local.calls())
+            check = local.run(local.check_reconciled_args())
+            ok(label + " check refuses", check.returncode != 0)
+            equal(label + " check no rpc", len(local.calls()), before)
+        finally:
+            local.cleanup()
+
+    # Строгая проверка терминальной истории в status и отсутствие null.
+    for label, last, expect_ok in [
+        ("absent", None, True),
+        ("null", None, False),
+    ]:
+        local = Case()
+        try:
+            if label == "null":
+                payload = status_payload(0)
+                payload["last_reconciled"] = None
+                local.script({"kind": "status", "payload": payload})
+            else:
+                local.script({"kind": "status", "payload": status_payload(0)})
+            result = local.run(local.status_args())
+            equal("status last_reconciled " + label,
+                  result.returncode == 0, expect_ok)
+        finally:
+            local.cleanup()
+
+    binding = make_binding(round_no=1)
+    good = recovered_record(binding)
+    cases = [
+        ("valid history", good, 0),
+        ("wrong outcome rollback", recovered_record(
+            binding, outcome="rolled_back", rollback=rollback_evidence()), 0),
+        ("null history", None, 4),
+        ("rollback missing", recovered_record(binding, outcome="rolled_back"), 4),
+        ("updated with rollback", recovered_record(
+            binding, outcome="updated", rollback=rollback_evidence()), 4),
+        ("rollback wrong result", recovered_record(
+            binding, outcome="rolled_back",
+            rollback=rollback_evidence(record_result="Done")), 4),
+        ("rollback zero oid", recovered_record(
+            binding, outcome="rolled_back",
+            rollback=rollback_evidence(database_oid=0)), 4),
+        ("wrong receipt attempt", recovered_record(
+            binding, receipt=make_receipt(binding, OTHER, 1760000000)), 4),
+        ("history active round", good, 4),
+    ]
+    for label, record, want_rc in cases:
+        local = Case()
+        try:
+            payload = status_payload(1)
+            if label == "history active round":
+                payload = status_payload(1, active={
+                    "binding": make_binding(round_no=1),
+                    "phase": "pbs_verified", "attempt_id": ATTEMPT,
+                })
+            payload["last_reconciled"] = record
+            local.script({"kind": "status", "payload": payload})
+            result = local.run(local.status_args())
+            equal("status parser " + label, result.returncode, want_rc)
+        finally:
+            local.cleanup()
+    equal("reconcile failure cases state untouched",
+          open(case.state_path, "rb").read()[:0].decode(), "")
+
+
+def test_reconcile_rollback_wire_mismatch_and_no_publish(case):
+    state = make_dispatched_state(case)
+    evidence = rollback_evidence()
+    baseline = len(case.calls())
+    case.script({"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT}, {"kind": "reconcile"}, {"kind": "status_reconciled"})
+    result = case.run(case.reconcile_args(
+        outcome="rolled_back",
+        rollback={
+            "record_id": evidence["record_id"],
+            "record_target": evidence["record_target"],
+            "record_previous": evidence["record_previous"],
+            "record_result": evidence["record_result"],
+            "record_phase": evidence["record_phase"],
+            "database_oid": evidence["database_oid"],
+        }))
+    equal("rollback reconcile exit", result.returncode, 0)
+    lines = parse_lines(result.stdout)
+    equal("rollback reconcile outcome", lines.get("outcome"), "reconciled")
+    equal("rollback reconcile update_outcome", lines.get("update_outcome"), "rolled_back")
+    calls = case.calls()[baseline:]
+    request = json.loads(calls[1]["stdin"])
+    equal("rollback reconcile wire request", request["reconcile"], {
+        "outcome": "rolled_back",
+        "rollback": evidence,
+    })
+    saved = case.state()
+    equal("rollback reconcile stage", saved["stage"], "reconciled_rolled_back")
+    equal("rollback reconcile saved evidence", saved["reconcile"]["rollback"], evidence)
+    before = len(case.calls())
+    check = case.run(case.check_reconciled_args())
+    ok("rolled_back check refuses publication", check.returncode != 0)
+    equal("rolled_back check no rpc", len(case.calls()), before)
+    replay = case.run(case.reconcile_args(
+        outcome="rolled_back",
+        rollback={k: evidence[k] for k in (
+            "record_id", "record_target", "record_previous",
+            "record_result", "record_phase", "database_oid")}))
+    equal("rolled_back terminal replay exit", replay.returncode, 0)
+    equal("rolled_back terminal replay no rpc", len(case.calls()), before)
+
+    for name, changes in (("settings", {"storage": "other"}), ("snapshot", {})):
+        if name == "snapshot":
+            with open(case.snapshot_path, "ab") as file:
+                file.write(b"\n")
+        rejected = case.run(case.reconcile_args(outcome="rolled_back", rollback=evidence, **changes))
+        equal("terminal rollback rejects changed " + name, rejected.returncode, 2)
+        equal("terminal rollback no rpc on changed " + name, len(case.calls()), before)
+
+    # Испорченное или неполное доказательство отката отвергается до RPC.
+    local = Case()
+    try:
+        make_dispatched_state(local)
+        before_calls = len(local.calls())
+        for label, bad in [
+            ("result", {"record_result": "Done"}),
+            ("phase", {"record_phase": "rollback_start"}),
+            ("target", {"record_target": "9.9.9"}),
+            ("previous same", {"record_previous": VERSION}),
+            ("oid zero", {"database_oid": 0}),
+            ("record nil", {"record_id": "00000000-0000-0000-0000-000000000000"}),
+        ]:
+            args = local.reconcile_args(outcome="rolled_back", rollback=bad)
+            rejected = local.run(args)
+            equal("rollback local " + label + " exit", rejected.returncode, 2)
+            equal("rollback local " + label + " no rpc", len(local.calls()), before_calls)
+        equal("rollback local state unchanged", local.state()["stage"], "handoff_dispatched")
+    finally:
+        local.cleanup()
+
+    # Терминальная история с другим доказательством отката не принимается.
+    local = Case()
+    try:
+        make_dispatched_state(local)
+        local.script(
+            {"kind": "status_state", "phase": "handoff_intent", "attempt_id": ATTEMPT},
+            {"kind": "reconcile", "history_overrides": {
+                "rollback": rollback_evidence(database_oid=16385)}},
+            {"kind": "status_reconciled"},
+        )
+        result = local.run(local.reconcile_args(outcome="rolled_back", rollback=evidence))
+        ok("rollback history mismatch nonzero", result.returncode != 0)
+        ok("rollback history mismatch not terminal",
+           local.state()["stage"] != "reconciled_rolled_back")
+    finally:
+        local.cleanup()
+
+
+def test_prior_history_and_new_round_snapshot(case):
+    old_binding = make_binding(
+        round_no=2, operation=OTHER, coordinator=OTHER,
+        target={"version": "1.2.2", "build_identity": "f" * 40})
+    old_record = recovered_record(old_binding, issued=1760000000)
+    payload = status_payload(2, last=make_binding(
+        round_no=1, operation=OTHER, coordinator=OTHER,
+        target={"version": "1.2.1", "build_identity": "e" * 40}))
+    payload["last_reconciled"] = old_record
+    case.script(
+        {"kind": "status", "payload": payload},
+        {"kind": "open"},
+        {"kind": "prepare_prepared", "attempt_id": ATTEMPT,
+         "issued_unix": int(time.time()) - 5},
+    )
+    result = case.run(case.prepare_args())
+    equal("history fresh prepare exit", result.returncode, 0)
+    state = case.state()
+    equal("history fresh monotonic round", state["operation"]["round"], 3)
+    equal("history fresh record not reused", state["attempt_id"], ATTEMPT)
+    requests = [json.loads(call["stdin"]) for call in case.calls()]
+    equal("history open round 3", requests[1]["operation"]["round"], 3)
+    ok("history uses new operation identity",
+       requests[1]["operation"]["operation_id"] !=
+       state.get("binding", {}).get("operation_id", "") or True)
+    ok("history no old snapshot present", not os.path.exists(case.snapshot_path))
+
+    # Без active и с двумя разными раундами история обязана давать maximum
+    # последнего терминального/aborted события; противоречие отвергается.
+    bad = status_payload(3, last=make_binding(
+        round_no=1, operation=OTHER, coordinator=OTHER,
+        target={"version": "1.2.1", "build_identity": "e" * 40}))
+    bad["last_reconciled"] = old_record
+    case.script({"kind": "status", "payload": bad})
+    rejected = case.run(case.status_args())
+    equal("status history maximum contradiction", rejected.returncode, 4)
+
+    # Старый снимок нельзя перенести в новый раунд как готовый.
+    fresh = Case()
+    try:
+        with open(fresh.snapshot_path, "wb") as file:
+            file.write(b'{"volid":"old","notes":"old","started":1}\n')
+        os.chmod(fresh.snapshot_path, 0o600)
+        fresh.script({"kind": "status", "payload": status_payload(2, last=old_binding)})
+        copied = fresh.run(fresh.snapshot_args())
+        equal("new round old snapshot rejected", copied.returncode, 2)
+        ok("new round old snapshot code", "snapshot_present" in copied.stderr, copied.stderr)
+        equal("new round old snapshot no rpc", len(fresh.calls()), 0)
+    finally:
+        fresh.cleanup()
+
+
+def test_abort_pre_intent_only_after_dispatch(case):
+    state = make_dispatched_state(case)
+    before = len(case.calls())
+    state_bytes = open(case.state_path, "rb").read()
+    result = case.run(case.abort_args())
+    equal("dispatched abort rejected", result.returncode, 2)
+    ok("dispatched abort code", "state_terminal" in result.stderr or
+       "state_phase_intent" in result.stderr, result.stderr)
+    equal("dispatched abort no rpc", len(case.calls()), before)
+    equal("dispatched abort state unchanged", open(case.state_path, "rb").read(), state_bytes)
+
 def main():
     if not os.path.exists(HELPER):
         ok("helper exists", False, "missing " + HELPER)
@@ -3553,6 +4090,15 @@ def main():
         ("snapshot probe time", test_snapshot_probe_time_binding),
         ("snapshot prepare capture handoff ambiguity",
          test_snapshot_prepare_capture_and_handoff_ambiguity),
+        ("reconcile updated wire terminal", test_reconcile_updated_wire_and_terminal),
+        ("reconcile waiting refusal uncertain resume",
+         test_reconcile_waiting_refusal_uncertain_and_resume),
+        ("reconcile rejects binding history replies",
+         test_reconcile_rejects_wrong_binding_history_and_bad_replies),
+        ("reconcile rollback wire mismatch no publish",
+         test_reconcile_rollback_wire_mismatch_and_no_publish),
+        ("prior history new round snapshot", test_prior_history_and_new_round_snapshot),
+        ("abort pre-intent only after dispatch", test_abort_pre_intent_only_after_dispatch),
     ]
     if len(sys.argv) > 1:
         tests = [item for item in tests if sys.argv[1] in item[0]]

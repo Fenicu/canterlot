@@ -512,7 +512,7 @@ append_journal() {
         fi
         printf '\n### Logs\n'
         printf -- '- release: `%s`; state `%s`; result `%s`\n' "$LOG" "$STATE" "$RESULT"
-        for p in build images scan compose-check push-images stage-assets payload stage-installer hub-update worker-update stage proxy publish promote; do
+        for p in build images scan compose-check push-images stage-assets payload stage-installer hub-update worker-update maintenance stage proxy publish promote; do
             st=$(state_get "log_$p")
             [[ -z $st ]] || printf -- '- %s: `%s`\n' "$p" "$st"
         done
@@ -1689,6 +1689,50 @@ installer_operation() {
     INSTALLER_DISPATCHED=$(state_get "${prefix}_dispatched")
 }
 
+installer_maintenance_dir() {
+    local session
+    session=$(installer_session)
+    if [[ ${SPLIT:-0} == 1 ]]; then
+        printf '%s' "$STATE_DIR/installer-$VER/maintenance"
+    else
+        printf '%s' "$session"
+    fi
+}
+
+installer_managed_maintenance() {
+    local session stable prev state
+    session=$(installer_session)
+    state="$(installer_maintenance_dir)/maintenance-prepare.json"
+    if [[ -f $state && ! -L $state ]]; then
+        return 0
+    fi
+    stable="$session/stable.facts"
+    [[ -f $stable && ! -L $stable ]] || return 1
+    prev=$(sed -n 's/^hub_previous=//p' "$stable" | head -1)
+    [[ $prev =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || return 1
+    (( $(release_version_key "$prev") >= $(release_version_key 1.83.0) ))
+}
+
+installer_reconcile() {
+    local session vlog rc=0
+    local -a maint_args=()
+    session=$(installer_session)
+    vlog="$STATE_DIR/maintenance-reconcile-$VER.log"
+    state_set log_maintenance "$vlog" || return 1
+    if [[ ${SPLIT:-0} == 1 ]]; then
+        maint_args=(--maintenance-dir "$STATE_DIR/installer-$VER/maintenance")
+    fi
+    scripts/deploy/installer.sh reconcile --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
+        --session "$session" --origin "$SITE_ORIGIN_EFF" \
+        --hub-record "$(state_get hub_record)" --worker-record "$(state_get worker_record)" \
+        ${maint_args[@]+"${maint_args[@]}"} >"$vlog" 2>&1 || rc=$?
+    if ((rc == 0)) && grep -qx 'reconciled=yes' "$vlog"; then
+        return 0
+    fi
+    log "the maintenance reconciliation is incomplete (exit $rc); the hold remains and publication is withheld; see $vlog"
+    return 1
+}
+
 phase_hub_update() {
     local st slog session rc dispatched status installer=scripts/deploy/installer.sh
     st=$(phase_status hub-update)
@@ -1815,6 +1859,10 @@ phase_worker_update() {
                 if ( scripts/deploy/installer.sh worker-verify --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
                     --session "$session" >"$vlog" 2>&1 ); then
                     installer_facts "$vlog"
+                    if installer_managed_maintenance && ! installer_reconcile; then
+                        WORKER_RECORD=$(state_get worker_record)
+                        finish installer_unknown 1 "the worker update is verified but maintenance reconciliation is incomplete; nothing is published; resolve the exact reconciliation and run --continue, it repeats no update, backup, handoff or dispatch"
+                    fi
                     phase_set worker-update "done"
                     WORKER_RECORD=$(state_get worker_record)
                     stop_if_signaled
@@ -1844,6 +1892,9 @@ phase_worker_update() {
             [[ $(state_get worker_update_exit) == 0 ]] \
                 || finish installer_unknown 1 "the worker wrapper exited 0 but the utility exited $(state_get worker_update_exit); see $slog"
             [[ -n $WORKER_RECORD ]] || finish installer_unknown 1 "the worker update reported success without a record id; see $slog"
+            if installer_managed_maintenance && ! installer_reconcile; then
+                finish installer_unknown 1 "the worker update is verified but maintenance reconciliation is incomplete; nothing is published; resolve the exact reconciliation and run --continue, it repeats no update, backup, handoff or dispatch"
+            fi
             phase_set worker-update "done"
             stop_if_signaled ;;
         2)
@@ -1878,13 +1929,17 @@ run_negative_proxy() {
 
 installer_verify_live() {
     local session vlog
+    local -a maint_args=()
     session=$(installer_session)
     vlog="$STATE_DIR/installer-live-$VER.log"
+    if [[ ${SPLIT:-0} == 1 ]]; then
+        maint_args=(--maintenance-dir "$STATE_DIR/installer-$VER/maintenance")
+    fi
     scripts/deploy/installer.sh verify --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" \
-        --session "$session" >"$vlog" 2>&1 || return 1
+        --session "$session" ${maint_args[@]+"${maint_args[@]}"} >"$vlog" 2>&1 || return 1
     scripts/deploy/installer.sh live --dist "$DIST_ROOT/$SHA12" --version "$VER" --sha12 "$SHA12" --session "$session" \
         --origin "$SITE_ORIGIN_EFF" --hub-record "$(state_get hub_record)" \
-        --worker-record "$(state_get worker_record)" >>"$vlog" 2>&1
+        --worker-record "$(state_get worker_record)" ${maint_args[@]+"${maint_args[@]}"} >>"$vlog" 2>&1
 }
 
 # Отказ репетиции только из переходных кодов (и без сигнала) — повторяемый.

@@ -80,9 +80,9 @@ def emit(code, reply):
     sys.exit(code)
 
 
-def ok(req, outcome, payload):
-    emit(0, {"version": 1, "request_id": req["request_id"], "ok": True,
-             "result": {"outcome": outcome, "payload": payload}})
+def ok(req, outcome, payload, code=0):
+    emit(code, {"version": 1, "request_id": req["request_id"], "ok": True,
+                "result": {"outcome": outcome, "payload": payload}})
 
 
 def error(req, kind, code):
@@ -106,18 +106,21 @@ def main():
     command = req.get("command")
     log(command)
     if command == "status":
+        payload = {
+            "installation_id": state["installation_id"],
+            "restore_generation": state["restore_generation"],
+            "maximum_round": state.get("maximum_round", 0),
+            "active": (None if not state.get("active") else {
+                "binding": state["active"]["binding"],
+                "phase": state["active"]["phase"],
+                "attempt_id": state["active"].get("attempt_id"),
+            }),
+            "last_aborted": state.get("last_aborted"),
+        }
+        if state.get("last_reconciled") is not None:
+            payload["last_reconciled"] = state["last_reconciled"]
         emit(0, {"version": 1, "request_id": req["request_id"], "ok": True,
-                 "result": {"outcome": "status", "payload": {
-                     "installation_id": state["installation_id"],
-                     "restore_generation": state["restore_generation"],
-                     "maximum_round": state.get("maximum_round", 0),
-                     "active": (None if not state.get("active") else {
-                         "binding": state["active"]["binding"],
-                         "phase": state["active"]["phase"],
-                         "attempt_id": state["active"].get("attempt_id"),
-                     }),
-                     "last_aborted": state.get("last_aborted"),
-                 }}})
+                 "result": {"outcome": "status", "payload": payload}})
     operation = req.get("operation") or {}
     active = state.get("active")
     if command == "open":
@@ -134,6 +137,60 @@ def main():
         save(state)
         ok(req, "opened", {"binding": binding, "phase": "bound",
                            "attempt_id": None, "replayed": False})
+    if command == "reconcile_handoff":
+        pin = req.get("expected_pin") or {}
+        reconcile = req.get("reconcile") or {}
+        outcome = reconcile.get("outcome")
+        if outcome not in ("updated", "rolled_back"):
+            error(req, "refused", "protocol_invalid_request")
+        if outcome == "rolled_back":
+            rollback = reconcile.get("rollback")
+            if not isinstance(rollback, dict) or rollback.get("record_result") != "RolledBack" \
+                    or rollback.get("record_phase") != "done" or not rollback.get("database_oid"):
+                error(req, "refused", "protocol_invalid_request")
+        if not matches_binding(pin.get("binding") or {}, operation):
+            error(req, "refused", "coordinator_binding_mismatch")
+        record = {
+            "outcome": outcome,
+            "binding": pin["binding"],
+            "attempt_id": pin["attempt_id"],
+            "issued_unix": pin["issued_unix"],
+            "receipt": pin["receipt"],
+        }
+        if outcome == "rolled_back":
+            record["rollback"] = reconcile["rollback"]
+        existing = state.get("last_reconciled")
+        if existing is not None and existing == record and active is None:
+            ok(req, "reconciled", {"outcome": outcome, "released": True, "blockers": []})
+        state["reconcile_count"] = state.get("reconcile_count", 0) + 1
+        if state.get("reconcile_refused_times", 0) > 0:
+            state["reconcile_refused_times"] -= 1
+            save(state)
+            error(req, "refused", state.get("reconcile_refused_code", "coordinator_reconcile_not_allowed"))
+        if state.get("reconcile_uncertain_times", 0) > 0:
+            state["reconcile_uncertain_times"] -= 1
+            save(state)
+            error(req, "uncertain", state.get("reconcile_uncertain_code", "coordinator_handoff_post_commit_invalidated"))
+        if state.get("reconcile_partial_times", 0) > 0:
+            state["reconcile_partial_times"] -= 1
+            save(state)
+            ok(req, "reconciled", {"outcome": outcome, "released": False,
+                                   "blockers": ["coordinator_worker_not_quiet"]}, code=3)
+        if active is None or active.get("phase") != "handoff_intent" \
+                or active.get("pin") != pin:
+            save(state)
+            error(req, "refused", "coordinator_handoff_stale_proof")
+        if state.get("reconcile_mismatch") is not None:
+            record["outcome"] = state["reconcile_mismatch"]
+            if record["outcome"] == "updated":
+                record.pop("rollback", None)
+        state["last_reconciled"] = record
+        state["active"] = None
+        state["reconcile_done"] = state.get("reconcile_done", 0) + 1
+        save(state)
+        if state.get("reconcile_lost_after_commit"):
+            sys.exit(4)
+        ok(req, "reconciled", {"outcome": outcome, "released": True, "blockers": []})
     if active is None:
         error(req, "refused", "coordinator_no_active_operation")
     if not matches_binding(active["binding"], operation):

@@ -230,6 +230,9 @@ run_installer() {
     return 0
 }
 installer_fact() { sed -n "s/^$1=//p" "${FAKE_ROOT}/state/installer.out" | head -1; }
+maintenance_state_stage() {
+    python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1],encoding="utf-8")).get("stage",""))' "$1"
+}
 maint_calls() { grep '^maintenance ' "${FAKE_ROOT}/state/calls.log" || true; }
 installer_calls() { grep '^canterlot ' "${FAKE_ROOT}/state/calls.log" || true; }
 set_maint() {
@@ -446,6 +449,28 @@ run_installer hub --session "${win2}" --maintenance-dir "${maint}" --window-sha2
 assert_eq "${IRC}" "0" "second window hands off once"
 assert_eq "$(maint_get dispatch_count)" "1" "split-style handoff dispatched once"
 assert_eq "$(installer_calls | grep -c '^canterlot hub update ' || true)" "1" "split-style hub update once"
+teardown_case
+case_end
+
+case_begin "interruption between hub and carrier worker keeps the hold without a reconcile or second dispatch"
+PREV_VERSION=1.83.0 RVER=1.83.1
+prepare_managed hub-before-worker
+run_window --with-backup
+assert_eq "${IRC}" "0" "window ready"
+WINDOW_SHA="$(installer_fact window_sha256)"
+run_hub --window-sha256 "${WINDOW_SHA}"
+assert_eq "${IRC}" "0" "managed hub update exits 0"
+assert_eq "$(maint_get dispatch_count)" "1" "one dispatch after the hub update"
+HUB_RECORD="$(installer_fact hub_record)"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${FAKE_ROOT}/state/calls.log")" "0" "hub update alone never reconciles the hold"
+state_hash="$(sha256sum "${SESSION}/maintenance-prepare.json" | cut -d' ' -f1)"
+run_installer reconcile --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
+    --origin "${ORIGIN}" --hub-record "${HUB_RECORD}"
+[ "${IRC}" != "0" ] && case_ok "reconcile refuses while the carrier worker is not verified" || case_fail "reconcile succeeded before the worker update"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${FAKE_ROOT}/state/calls.log")" "0" "no reconcile RPC before the worker is verified"
+assert_eq "$(maint_get dispatch_count)" "1" "no second dispatch"
+assert_eq "$(maintenance_state_stage "${SESSION}/maintenance-prepare.json")" "handoff_dispatched" "the hold stays at handoff dispatch"
+assert_eq "$(sha256sum "${SESSION}/maintenance-prepare.json" | cut -d' ' -f1)" "${state_hash}" "the local hold evidence is unchanged"
 teardown_case
 case_end
 

@@ -173,6 +173,12 @@ if [ "${1:-}" = "compose" ]; then
                     ;;
                 postgres:psql)
                     case "$*" in
+                        *"canterlot rollback fence"*)
+                            [[ -f "${FAKE_ROOT}/state/rollback-fence" ]] || exit 1
+                            cat "${FAKE_ROOT}/state/rollback-fence"
+                            ;;
+                        *"canterlot queue boundary"*)
+                            cat "${FAKE_ROOT}/state/queue-boundary.txt" 2>/dev/null || exit 1 ;;
                         *"from machine_harnesses"*) cat "${FAKE_ROOT}/state/installer-machine-harnesses.txt" 2>/dev/null || echo "" ;;
                         *"array_to_string(capabilities"*) cat "${FAKE_ROOT}/state/installer-machine-caps.txt" 2>/dev/null || echo "" ;;
                         *"from machines where id"*) cat "${FAKE_ROOT}/state/installer-machine.txt" 2>/dev/null || exit 1 ;;

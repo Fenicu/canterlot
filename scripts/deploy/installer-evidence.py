@@ -815,6 +815,241 @@ def cmd_old_chunks(args):
     return {"merged_chunks": len(previous)}
 
 
+QUEUE_TABLES = (
+    ("commands", "t.id::text"),
+    ("idempotency_keys",
+     "t.owner_id::text || ':' || encode(sha256(convert_to(t.key, 'UTF8')), 'hex')"),
+    ("inputs", "t.id::text"),
+    ("job_wait_reservations", "t.conversation_id::text"),
+    ("jobs", "t.id::text"),
+    ("maintenance_fence_attempts",
+     "t.installation_id::text || ':' || t.round::text || ':' || t.job_id::text || ':' || t.attempt::text"),
+    ("maintenance_fence_members",
+     "t.installation_id::text || ':' || t.round::text || ':' || t.machine_id::text || ':' || t.role::text"),
+    ("maintenance_fence_withdrawals", "t.command_id::text"),
+    ("maintenance_fences", "t.installation_id::text || ':' || t.round::text"),
+    ("scheduled_jobs", "t.id::text"),
+)
+
+
+def queue_sql_text():
+    lines = ["-- canterlot queue boundary"]
+    for index, (table, key) in enumerate(QUEUE_TABLES):
+        if index:
+            lines.append("union all")
+        lines.append(
+            "select '%s', count(*)::text, encode(sha256(convert_to(coalesce(string_agg(k || ':' || h, ',' order by k), ''), 'UTF8')), 'hex') "
+            "from (select %s as k, encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex') as h from public.%s t) s"
+            % (table, key, table)
+        )
+    return "\n".join(lines) + ";\n"
+
+
+def cmd_queue_sql(_args):
+    return queue_sql_text()
+
+
+def hex64(value):
+    return isinstance(value, str) and len(value) == 64 and all(
+        ch in "0123456789abcdef" for ch in value)
+
+
+def cmd_rollback_evidence(args):
+    import uuid
+    with open(args.baseline, encoding="utf-8") as file:
+        base = json.load(file)
+    with open(args.state, encoding="utf-8") as file:
+        state = json.load(file)
+    if not isinstance(state, dict):
+        raise ValueError("maintenance state is not an object")
+    target = args.target
+    previous = args.previous
+    if target == previous:
+        raise ValueError("rollback target and previous are identical")
+    binding = state.get("binding")
+    operation = state.get("operation")
+    pinned = state.get("target")
+    if not all(isinstance(item, dict) for item in (binding, operation, pinned)):
+        raise ValueError("maintenance state is missing binding evidence")
+    if pinned.get("version") != target:
+        raise ValueError("maintenance state target does not match the release target")
+    build = pinned.get("build_identity")
+    if not (isinstance(build, str) and len(build) == 40 and all(ch in "0123456789abcdef" for ch in build)):
+        raise ValueError("maintenance state target build identity is invalid")
+    found, _ = baseline_before_after(args.dir, allow_needs_owner=True)
+    ids = [rec["id"] for rec in found]
+    unknown = set(base["ids"]) - set(ids)
+    if unknown:
+        raise ValueError(f"operation records disappeared: {sorted(unknown)}")
+    for rec in found:
+        before = (base.get("hashes") or {}).get(rec["id"])
+        if before is not None and before != record_hash(rec):
+            raise ValueError(f"operation record {rec['id']} changed since the preflight")
+    fresh = [rec for rec in found if rec["id"] not in set(base["ids"])]
+    if len(fresh) != 1:
+        raise ValueError(f"expected exactly one new operation, found {len(fresh)}")
+    rec = fresh[0]
+    if rec.get("kind") != "Update":
+        raise ValueError(f"the new operation is {rec.get('kind')}, not Update")
+    if rec.get("phase") != "done" or result_name(rec) != "RolledBack":
+        raise ValueError("the new operation is not a RolledBack/done record")
+    rec_target = rec.get("target")
+    if isinstance(rec_target, dict):
+        rec_target = rec_target.get("Version")
+    if rec_target != target or rec.get("previous") != previous:
+        raise ValueError("the rollback record target/previous does not match the pinned update")
+    record_id = rec.get("id")
+    try:
+        parsed_id = uuid.UUID(str(record_id))
+    except (ValueError, TypeError, AttributeError):
+        raise ValueError("the rollback record id is not a UUID")
+    if parsed_id.int == 0:
+        raise ValueError("the rollback record id is nil")
+    identity = rec.get("db_identity")
+    if not isinstance(identity, dict):
+        raise ValueError("the rollback record has no database identity")
+    for key in ("system_identifier", "database_oid", "installation_id", "restore_generation", "owner_id"):
+        if identity.get(key) in (None, ""):
+            raise ValueError(f"the rollback record database identity has no {key}")
+    oid = identity.get("database_oid")
+    if type(oid) is not int or oid <= 0 or oid > 4294967295:
+        raise ValueError("the rollback record database oid is invalid")
+    if (identity.get("installation_id") != state.get("installation_id")
+            or identity.get("restore_generation") != state.get("restore_generation")):
+        raise ValueError("the rollback record names another installation")
+    dump = rec.get("dump")
+    if not isinstance(dump, str) or not dump.startswith("/"):
+        raise ValueError("the rollback record names no absolute pre-update dump")
+    details = rec.get("details") if isinstance(rec.get("details"), dict) else {}
+    proof = details.get("managed_rollback")
+    if not isinstance(proof, dict):
+        raise ValueError("the rollback record has no managed rollback proof")
+    expected_proof = {
+        "maintenance_operation_id", "maintenance_round", "maintenance_coordinator_id",
+        "maintenance_coordinator_generation", "maintenance_carrier_id",
+        "installation_id", "restore_generation", "scope_digest",
+        "external_record_sha256", "target_version", "target_build_identity",
+        "original_database_oid", "dump_sha256", "queue_boundary",
+    }
+    if not expected_proof <= set(proof.keys()):
+        raise ValueError("the managed rollback proof is incomplete")
+    if (proof["maintenance_operation_id"] != operation.get("operation_id")
+            or proof["maintenance_round"] != operation.get("round")
+            or proof["maintenance_coordinator_id"] != operation.get("coordinator_id")
+            or proof["maintenance_coordinator_generation"] != operation.get("coordinator_generation")
+            or proof["maintenance_carrier_id"] != state.get("carrier_id")
+            or proof["installation_id"] != state.get("installation_id")
+            or proof["restore_generation"] != state.get("restore_generation")
+            or proof["scope_digest"] != binding.get("scope_digest")
+            or proof["target_version"] != target
+            or proof["target_build_identity"] != build):
+        raise ValueError("the managed rollback proof does not match the pinned maintenance binding")
+    if not hex64(proof["external_record_sha256"]) or not hex64(proof["dump_sha256"]):
+        raise ValueError("the managed rollback proof has an invalid digest")
+    original_oid = proof["original_database_oid"]
+    if type(original_oid) is not int or original_oid <= 0 or original_oid > 4294967295:
+        raise ValueError("the managed rollback proof original oid is invalid")
+    boundary = proof["queue_boundary"]
+    if not isinstance(boundary, dict) or set(boundary.keys()) != {"sha256", "tables"}:
+        raise ValueError("the managed rollback queue proof is invalid")
+    if not hex64(boundary["sha256"]) or not isinstance(boundary["tables"], list) or not boundary["tables"]:
+        raise ValueError("the managed rollback queue proof is incomplete")
+    allowed_tables = {name for name, _ in QUEUE_TABLES}
+    seen = set()
+    cleaned = []
+    for row in boundary["tables"]:
+        if not isinstance(row, dict) or set(row.keys()) != {"table", "rows", "sha256"}:
+            raise ValueError("the managed rollback queue table proof is invalid")
+        name = row["table"]
+        if name not in allowed_tables or name in seen:
+            raise ValueError("the managed rollback queue table name is invalid")
+        if type(row["rows"]) is not int or row["rows"] < 0 or not hex64(row["sha256"]):
+            raise ValueError("the managed rollback queue table proof is invalid")
+        seen.add(name)
+        cleaned.append({"table": name, "rows": row["rows"], "sha256": row["sha256"]})
+    if seen != allowed_tables:
+        raise ValueError("the managed rollback proof must cover every queue table")
+    cleaned.sort(key=lambda item: item["table"])
+    canonical = "".join("%s|%d|%s\n" % (item["table"], item["rows"], item["sha256"]) for item in cleaned)
+    if __import__("hashlib").sha256(canonical.encode("utf-8")).hexdigest() != boundary["sha256"]:
+        raise ValueError("the managed rollback queue proof digest does not match its tables")
+    if args.out:
+        parent = args.out.rsplit("/", 1)[0] or "."
+        os.makedirs(parent, exist_ok=True)
+        with open(args.out, "w", encoding="utf-8") as file:
+            json.dump({"queue_boundary": {"sha256": boundary["sha256"], "tables": cleaned}},
+                      file, separators=(",", ":"))
+            file.write("\n")
+    return {
+        "rollback_record_sha256": record_hash(rec),
+        "rollback_record_id": record_id,
+        "rollback_record_target": target,
+        "rollback_record_previous": previous,
+        "rollback_record_result": "RolledBack",
+        "rollback_record_phase": "done",
+        "rollback_record_database_oid": oid,
+        "rollback_record_system_identifier": identity["system_identifier"],
+        "rollback_record_installation_id": identity["installation_id"],
+        "rollback_record_restore_generation": identity["restore_generation"],
+        "rollback_record_owner_id": identity["owner_id"],
+        "rollback_record_dump": dump,
+        "rollback_record_dump_sha256": proof["dump_sha256"],
+        "rollback_record_queue_sha256": boundary["sha256"],
+        "rollback_record_original_oid": original_oid,
+        "rollback_record_external_sha256": proof["external_record_sha256"],
+    }
+
+
+def cmd_queue_boundary(args):
+    import hashlib
+    with open(args.proof, encoding="utf-8") as file:
+        proof = json.load(file)
+    expected = proof.get("queue_boundary") if isinstance(proof, dict) else None
+    if not isinstance(expected, dict) or not hex64(expected.get("sha256")) or not isinstance(expected.get("tables"), list):
+        raise ValueError("the stored queue proof is invalid")
+    try:
+        with open(args.file, encoding="utf-8") as file:
+            lines = file.read().splitlines()
+    except OSError as err:
+        raise ValueError(f"cannot read the live queue boundary: {err}")
+    allowed = {name for name, _ in QUEUE_TABLES}
+    rows = {}
+    for line in lines:
+        text = line.strip()
+        if not text:
+            continue
+        parts = text.split("|")
+        if len(parts) != 3:
+            raise ValueError("the live queue boundary line is malformed")
+        table, count, digest = parts
+        if table not in allowed or table in rows:
+            raise ValueError("the live queue boundary names an unexpected or duplicate table")
+        if not count.isdigit():
+            raise ValueError("the live queue boundary row count is invalid")
+        if not hex64(digest):
+            raise ValueError("the live queue boundary digest is invalid")
+        rows[table] = {"table": table, "rows": int(count), "sha256": digest}
+    if not rows:
+        raise ValueError("the live queue boundary is empty")
+    want = {item["table"]: item for item in expected["tables"]}
+    if set(rows) != allowed or set(rows) != set(want) or len(expected["tables"]) != len(allowed):
+        raise ValueError("the live queue boundary tables differ from the recorded proof: %s" %
+                         sorted(set(rows) ^ set(want)))
+    for table in sorted(want):
+        if rows[table] != want[table]:
+            raise ValueError(
+                "the live queue differs from the recorded proof in table %s (%d -> %d rows)" %
+                (table, want[table]["rows"], rows[table]["rows"]))
+    canonical = "".join(
+        "%s|%d|%s\n" % (item["table"], item["rows"], item["sha256"])
+        for item in sorted((rows[name] for name in rows), key=lambda item: item["table"])
+    )
+    digest = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    if digest != expected["sha256"]:
+        raise ValueError("the live queue boundary digest differs from the recorded proof")
+    return {"queue_sha256": digest, "queue_matches": "yes"}
+
+
 def main(argv):
     parser = argparse.ArgumentParser()
     sub = parser.add_subparsers(dest="command", required=True)
@@ -929,7 +1164,27 @@ def main(argv):
     one.add_argument("--previous", required=True)
     one.set_defaults(func=cmd_old_chunks)
 
+    one = sub.add_parser("queue-sql")
+    one.set_defaults(func=cmd_queue_sql)
+
+    one = sub.add_parser("rollback-evidence")
+    one.add_argument("--dir", required=True)
+    one.add_argument("--baseline", required=True)
+    one.add_argument("--state", required=True)
+    one.add_argument("--target", required=True)
+    one.add_argument("--previous", required=True)
+    one.add_argument("--out", default="")
+    one.set_defaults(func=cmd_rollback_evidence)
+
+    one = sub.add_parser("queue-boundary")
+    one.add_argument("--file", required=True)
+    one.add_argument("--proof", required=True)
+    one.set_defaults(func=cmd_queue_boundary)
+
     args = parser.parse_args(argv)
+    if args.func is cmd_queue_sql:
+        sys.stdout.write(queue_sql_text())
+        return 0
     try:
         facts = args.func(args)
         for key, value in facts.items():
