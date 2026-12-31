@@ -10,6 +10,10 @@
 #   installer.sh worker --dist DIR --version X.Y.Z --sha12 SHA --session DIR --origin URL
 #   installer.sh live   --version X.Y.Z --sha12 SHA --session DIR --origin URL \
 #                       --hub-record ID --worker-record ID
+#   installer.sh reconcile --dist DIR --version X.Y.Z --sha12 SHA --session DIR \
+#                       --hub-record ID --worker-record ID [--maintenance-dir DIR]
+#   installer.sh reconcile-rollback --dist DIR --version X.Y.Z --sha12 SHA --session DIR \
+#                       --origin URL [--maintenance-dir DIR]
 #   installer.sh compat-build --session DIR --version X.Y.Z --sha12 SHA --origin URL
 #   installer.sh stable --session DIR --version X.Y.Z --sha12 SHA --origin URL \
 #                       --compat-sha256 HASH
@@ -708,6 +712,8 @@ maintenance_session_dir_safe() {
 
 maintenance_run() {
     local out="$1" cmd="$2" session_dir="$3" stable install restore carrier build rc=0
+    shift 3
+    local -a extra=("$@")
     maintenance_session_dir_safe "${session_dir}"
     stable="$(session_stable_facts)"
     [[ -f ${stable} && ! -L ${stable} ]] || die "no pinned stable snapshot for the maintenance operation"
@@ -720,6 +726,7 @@ maintenance_run() {
     [[ ${carrier} =~ ${uuid_re} ]] || die "cannot read the carrier machine_id for maintenance"
     build="$(maintenance_build_identity)"
     python3 -I "${SCRIPT_DIR}/installer-maintenance.py" "${cmd}" \
+        ${extra[@]+"${extra[@]}"} \
         --hub-ssh "${HUB_SSH}" \
         --compose "$(host_path "${HUB_COMPOSE}")" \
         --config "${HUB_CONFIG}" \
@@ -2256,6 +2263,258 @@ cmd_worker() {
     return 3
 }
 
+maintenance_state_file() {
+    printf '%s/maintenance-prepare.json' "$(maintenance_session_dir)"
+}
+
+maintenance_verifies_reconciled_live() {
+    local stable state_file out rc=0 stage
+    stable="$(session_stable_facts)"
+    state_file="$(maintenance_state_file)"
+    if [[ -f ${stable} && ! -L ${stable} ]] \
+        && maintenance_version_managed "$(file_fact "${stable}" hub_previous)"; then
+        [[ -f ${state_file} && ! -L ${state_file} ]] \
+            || die "the managed maintenance state is missing; publication is withheld"
+    elif [[ ! -e ${state_file} && ! -L ${state_file} ]]; then
+        return 0
+    fi
+    [[ -f ${state_file} && ! -L ${state_file} ]] \
+        || die "the maintenance state is not a safe regular file; publication is withheld"
+    stage="$(maintenance_state_stage "${state_file}" || true)"
+    out="${TMP}/maintenance-check-reconciled.out"
+    maintenance_run "${out}" check-reconciled "$(maintenance_session_dir)" || rc=$?
+    if ((rc != 0)); then
+        die "the maintenance reconciliation is not confirmed at stage ${stage:-unknown}; publication is withheld until an exact reconciled update is proven"
+    fi
+    grep -qx 'outcome=reconciled' "${out}" \
+        || die "the maintenance reconciliation check returned no reconciled outcome; publication is withheld"
+    grep -qx 'update_outcome=updated' "${out}" \
+        || die "the maintenance reconciliation is not the updated outcome; publication is withheld"
+}
+
+cmd_reconcile() {
+    require_version
+    need_value DIST "--dist"
+    need_value SESSION "--session"
+    session_load
+    payload_verify_pinned || exit 2
+    maintenance_managed_mode || die "maintenance reconciliation is only available on the managed path"
+    local maint state_file logf out rc=0 code stage
+    maint="$(maintenance_session_dir)"
+    state_file="$(maintenance_state_file)"
+    [[ -f ${state_file} && ! -L ${state_file} ]] \
+        || die "the managed maintenance state is missing; the update is not reconciled"
+    stage="$(maintenance_state_stage "${state_file}" || true)"
+    case "${stage}" in
+        dispatch_intent|reconcile_intent|reconcile_waiting|reconcile_refused|reconcile_uncertain|handoff_dispatched|reconciled_updated|reconciled_rolled_back)
+            ;;
+        *) die "the managed maintenance state is not at a reconcilable stage (${stage:-unknown})" ;;
+    esac
+    logf="${TMP}/reconcile-carrier.log"
+    ( verify_hub_live "${HUB_RECORD}" && verify_worker_live "${WORKER_RECORD}" ) >"${logf}" 2>&1 \
+        || { tail -20 "${logf}" >&2; die "the target hub and carrier worker do not verify before maintenance reconciliation"; }
+    out="${TMP}/maintenance-reconcile.out"
+    maintenance_run "${out}" reconcile "${maint}" --outcome updated || rc=$?
+    if ((rc == 0)); then
+        grep -qx 'outcome=reconciled' "${out}" \
+            || die "the maintenance reconciliation returned no confirmed reconciled outcome"
+        grep -qx 'update_outcome=updated' "${out}" \
+            || die "the maintenance reconciliation returned a non-updated outcome"
+        grep -qx 'released=yes' "${out}" \
+            || die "the maintenance reconciliation returned without a confirmed release"
+        printf 'reconciled=yes\nmaintenance_update=updated\n'
+        return 0
+    fi
+    code="$(sed -n 's/^code=//p' "${out}" | head -1)"
+    stage="$(maintenance_state_stage "${state_file}" || true)"
+    log "the maintenance reconciliation is not confirmed${code:+ (${code})}${stage:+ at stage ${stage}}; the hold remains closed and publication is withheld"
+    printf 'reconciled=no\n'
+    if ((rc == 1)); then
+        return 1
+    fi
+    return 3
+}
+
+cmd_reconcile_rollback() {
+    require_version
+    need_value DIST "--dist"
+    need_value SESSION "--session"
+    need_value ORIGIN "--origin"
+    session_load
+    payload_verify_pinned || exit 2
+    maintenance_managed_mode || die "rollback reconciliation is only available on the managed path"
+    local maint state_file stable stable_sha prev state_stage
+    local install restore carrier build
+    maint="$(maintenance_session_dir)"
+    state_file="$(maintenance_state_file)"
+    [[ -f ${state_file} && ! -L ${state_file} ]] \
+        || die "the managed maintenance state is missing; the hold remains closed"
+    state_stage="$(maintenance_state_stage "${state_file}" || true)"
+    case "${state_stage}" in
+        handoff_dispatched|reconcile_intent|reconcile_waiting|reconcile_refused|reconcile_uncertain)
+            ;;
+        reconciled_rolled_back)
+            printf 'reconciled=rolled_back\nreleased=yes\n'
+            return 0 ;;
+        *) die "rollback reconciliation refused at stage ${state_stage:-unknown}; the hold remains closed" ;;
+    esac
+    stable="$(session_stable_facts)"
+    [[ -f ${stable} && ! -L ${stable} ]] || die "no pinned stable snapshot for rollback reconciliation"
+    stable_sha="$(session_fact stable_sha256)"
+    stable_verify_pinned "${stable_sha}"
+    compat_verify_pinned "$(file_fact "$(session_compat_facts)" compat_sha256)"
+    prev="$(file_fact "${stable}" hub_previous)"
+    [[ ${prev} =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && ${prev} != "${VER}" ]] \
+        || die "the pinned previous version ${prev:-none} is not a valid rollback target"
+    install="$(file_fact "${stable}" ops_installation_id)"
+    restore="$(file_fact "${stable}" ops_restore_generation)"
+    carrier="$(worker_machine_id)"
+    build="$(maintenance_build_identity)"
+    check_hub_root
+    verify_window_manifest_if_present
+    fetch_install_toml
+    install_facts >"${TMP}/install.facts" || exit 2
+    [[ "$(file_sha "${TMP}/install.toml")" == "$(file_fact "${stable}" install_toml_sha256)" ]] \
+        || die "install.toml changed since the pinned stable snapshot; rollback reconciliation is held"
+    check_manifest_mount
+    fetch_manifest
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" manifest --file "${TMP}/installation.toml" \
+        >"${TMP}/manifest.facts" || exit 2
+    [[ "$(file_sha "${TMP}/installation.toml")" == "$(file_fact "${stable}" manifest_sha256)" ]] \
+        || die "the installation manifest changed since the pinned stable snapshot; rollback reconciliation is held"
+    local ctl_path ctl_target ctl_sha
+    ctl_path="$(host_path "${INSTALLER_CTL_PATH}")"
+    [[ ${ctl_path} == "$(file_fact "${stable}" ctl_path)" ]] \
+        || die "the installed CLI path changed since the pinned stable snapshot"
+    ctl_target="$(remote_readlink "${ctl_path}")" || die "cannot resolve the installed CLI"
+    [[ ${ctl_target} == "$(file_fact "${stable}" ctl_target)" ]] \
+        || die "the installed CLI target changed since the pinned stable snapshot"
+    ctl_sha="$(remote_sha "${ctl_target}")" || die "cannot read the installed CLI"
+    [[ ${ctl_sha} == "$(file_fact "${stable}" ctl_sha256)" ]] \
+        || die "the installed CLI digest changed since the pinned stable snapshot"
+    local hub_current hub_sha worker_current worker_sha hub_id hub_pid probe_out
+    hub_current="$(remote "readlink $(shq "$(host_path /opt/canterlot/hub/current)")")" \
+        || die "cannot read the live hub link; rollback reconciliation is held"
+    [[ ${hub_current} == "releases/${prev}" ]] \
+        || die "the live hub is ${hub_current:-unknown}, not the rolled-back releases/${prev}; rollback reconciliation is held"
+    hub_sha="$(remote_sha "$(host_path "/opt/canterlot/hub/releases/${prev}/bin/canterlot-hub")")" \
+        || die "cannot read the rolled-back hub executable"
+    [[ ${hub_sha} == "$(file_fact "${stable}" hub_previous_sha256)" ]] \
+        || die "the live hub executable differs from the pinned previous release; rollback reconciliation is held"
+    hub_id="$(docker_ps_id hub)" || die "the hub container is not running"
+    hub_pid="$(docker_inspect "${hub_id}" '{{.State.Pid}}')" || die "cannot inspect the hub container"
+    if ! [[ ${hub_pid} =~ ^[0-9]+$ ]] || ((hub_pid <= 0)); then
+        die "the hub container has no live pid"
+    fi
+    probe_out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T hub /opt/canterlot/hub/current/bin/canterlot-hub probe --config ${HUB_CONFIG}")" \
+        || die "the rolled-back hub probe failed"
+    printf '%s' "${probe_out}" | python3 -I -c '
+import json, sys
+version = sys.argv[1]
+try:
+    probe = json.load(sys.stdin)
+except Exception as err:
+    sys.exit(f"probe printed no JSON: {err}")
+if probe.get("ready") is not True or probe.get("version") != version:
+    sys.exit("the rolled-back hub probe does not report the previous version")
+' "${prev}" || die "the live hub is not ready on the previous version; rollback reconciliation is held"
+    worker_current="$(readlink "$(worker_path /.local/opt/canterlot/current)")" \
+        || die "cannot read the worker current link"
+    [[ ${worker_current} == "$(file_fact "${stable}" worker_previous_link)" ]] \
+        || die "the worker is ${worker_current:-unknown}, not the pinned previous release; rollback reconciliation is held"
+    worker_sha="$(sha256sum "$(worker_path /.local/opt/canterlot/current)/bin/canterlot-worker" | cut -d' ' -f1)" \
+        || die "cannot read the worker executable"
+    [[ ${worker_sha} == "$(file_fact "${stable}" worker_previous_sha256)" ]] \
+        || die "the worker executable differs from the pinned previous release; rollback reconciliation is held"
+    check_worker_pid current "$(file_fact "${stable}" worker_previous_sha256)"
+    local worker_status="${TMP}/rollback-worker-status.json"
+    "$(worker_path /.local/opt/canterlot/current)/bin/canterlot-worker" status --json \
+        --config "$(worker_path /.config/canterlot/worker.toml)" >"${worker_status}" \
+        || die "cannot read the rolled-back worker status"
+    python3 -I -c '
+import json, sys
+status = json.load(open(sys.argv[1], encoding="utf-8"))
+version = sys.argv[2]
+if status.get("connected") is not True or status.get("version") != version or status.get("hub_version") != version:
+    sys.exit("the worker is not connected to the previous hub version")
+' "${worker_status}" "${prev}" || die "the rolled-back worker pair is not proven; rollback reconciliation is held"
+    local ops_dir="${TMP}/rollback-hub-ops"
+    fetch_ops "$(host_path "${HUB_OPS}")" "${ops_dir}"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" identity --dir "${ops_dir}" \
+        --manifest "${TMP}/installation.toml" >/dev/null \
+        || die "the operation records and installation manifest name different installations"
+    local facts="${TMP}/rollback-facts.facts" proof="${TMP}/rollback-proof.json"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" rollback-evidence --dir "${ops_dir}" \
+        --baseline "${SESSION}/hub-baseline.json" --state "${state_file}" \
+        --target "${VER}" --previous "${prev}" --out "${proof}" >"${facts}" \
+        || die "no complete RolledBack/done ctl record with exact target/previous, DB OID, dump and queue proof was found; the maintenance hold remains closed. Keep the record and dump, fix the proof, and rerun the documented reconcile-rollback command"
+    local dump want_sha dump_actual
+    dump="$(file_fact "${facts}" rollback_record_dump)"
+    want_sha="$(file_fact "${facts}" rollback_record_dump_sha256)"
+    [[ ${dump} == /* ]] || die "the rollback record names no absolute dump path; the hold remains closed"
+    remote_test "${dump}" || die "the pre-update dump ${dump} is missing on the hub; the hold remains closed. Restore the exact dump and rerun reconcile-rollback"
+    dump_actual="$(remote_sha "${dump}")" || die "cannot read the pre-update dump ${dump}; the hold remains closed"
+    [[ ${dump_actual} == "${want_sha}" ]] \
+        || die "the pre-update dump differs from the rollback proof; the hold remains closed. Preserve the dump and reconcile the evidence before rerunning reconcile-rollback"
+    local sql out
+    sql="select (select system_identifier::text from pg_control_system()) || '|' || (select oid::text from pg_database where datname = current_database()) || '|' || installation_id || '|' || restore_generation || '|' || owner_id from installation"
+    out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "${sql}")")" \
+        || die "cannot read the live database identity for rollback reconciliation"
+    out="${out//[[:space:]]/}"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" db-identity --row "${out}" \
+        >"${TMP}/rollback-db.facts" || die "the live database identity is incomplete; the hold remains closed"
+    local key want got
+    for key in system_identifier database_oid installation_id restore_generation owner_id; do
+        want="$(file_fact "${facts}" "rollback_record_${key}")"
+        got="$(file_fact "${TMP}/rollback-db.facts" "db_${key}")"
+        [[ -n ${want} && ${want} == "${got}" ]] \
+            || die "the live database identity (${key}) differs from the rollback record; the hold remains closed"
+    done
+    [[ "$(file_fact "${facts}" rollback_record_system_identifier)" == "$(file_fact "${stable}" ops_system_identifier)" \
+        && "$(file_fact "${facts}" rollback_record_installation_id)" == "${install}" \
+        && "$(file_fact "${facts}" rollback_record_restore_generation)" == "${restore}" \
+        && "$(file_fact "${facts}" rollback_record_owner_id)" == "$(file_fact "${stable}" ops_owner_id)" ]] \
+        || die "the rollback record database identity differs from the pinned installation; the hold remains closed"
+    local queue_sql queue_out
+    queue_sql="$(python3 -I "${SCRIPT_DIR}/installer-evidence.py" queue-sql)" \
+        || die "cannot build the queue boundary query"
+    queue_out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "${queue_sql}")")" \
+        || die "cannot read the restored live queue boundary; the hold remains closed"
+    printf '%s\n' "${queue_out}" >"${TMP}/queue-boundary.txt"
+    python3 -I "${SCRIPT_DIR}/installer-evidence.py" queue-boundary \
+        --file "${TMP}/queue-boundary.txt" --proof "${proof}" >"${TMP}/queue-boundary.facts" \
+        || die "the restored live queue differs from the recorded proof; the hold remains closed. Reconcile by keys without copying payloads, do not rerun the update or copy the dump"
+    local record_id record_target record_previous record_result record_phase database_oid out_file rc=0 code
+    record_id="$(file_fact "${facts}" rollback_record_id)"
+    record_target="$(file_fact "${facts}" rollback_record_target)"
+    record_previous="$(file_fact "${facts}" rollback_record_previous)"
+    record_result="$(file_fact "${facts}" rollback_record_result)"
+    record_phase="$(file_fact "${facts}" rollback_record_phase)"
+    database_oid="$(file_fact "${facts}" rollback_record_database_oid)"
+    out_file="${TMP}/maintenance-reconcile-rollback.out"
+    maintenance_run "${out_file}" reconcile "${maint}" --outcome rolled_back \
+        --rollback-record-id "${record_id}" --rollback-record-target "${record_target}" \
+        --rollback-record-previous "${record_previous}" --rollback-record-result "${record_result}" \
+        --rollback-record-phase "${record_phase}" --rollback-database-oid "${database_oid}" || rc=$?
+    if ((rc == 0)); then
+        grep -qx 'outcome=reconciled' "${out_file}" \
+            || die "the rollback reconciliation returned no confirmed reconciled outcome"
+        grep -qx 'update_outcome=rolled_back' "${out_file}" \
+            || die "the rollback reconciliation returned another outcome"
+        grep -qx 'released=yes' "${out_file}" \
+            || die "the rollback reconciliation returned without a confirmed release"
+        printf 'reconciled=rolled_back\nreleased=yes\n'
+        return 0
+    fi
+    code="$(sed -n 's/^code=//p' "${out_file}" | head -1)"
+    log "the rollback reconciliation is not confirmed${code:+ (${code})}; the hold remains closed. Check the ctl record, dump, live database OID, queue proof and installed pair, then rerun scripts/deploy/installer.sh reconcile-rollback with the same session"
+    printf 'reconciled=no\nreleased=no\n'
+    if ((rc == 1)); then
+        return 1
+    fi
+    return 3
+}
+
 cmd_hub_verify() {
     require_version
     need_value DIST "--dist"
@@ -2286,6 +2545,7 @@ cmd_live() {
     # порты, публичная и контейнерная PWA, старые чанки, сокет, worker и его PID.
     ( verify_hub_live "${HUB_RECORD}" ) || exit 2
     ( verify_worker_live "${WORKER_RECORD}" ) || exit 2
+    maintenance_verifies_reconciled_live
     printf 'live=ok\n'
 }
 
@@ -2308,7 +2568,7 @@ while (($#)); do
         --window-sha256) [[ $command_name == hub ]] || usage; WINDOW_SHA256="${2:?}"; require_sha256 WINDOW_SHA256 "$1"; shift 2 ;;
         --with-backup) [[ $command_name == window ]] || usage; WITH_BACKUP=yes; shift ;;
         --previous-window) [[ $command_name == window ]] || usage; PREVIOUS_WINDOW="${2:?}"; shift 2 ;;
-        --maintenance-dir) [[ $command_name == window || $command_name == hub ]] || usage; MAINTENANCE_DIR="${2:?}"; shift 2 ;;
+        --maintenance-dir) [[ $command_name == window || $command_name == hub || $command_name == reconcile || $command_name == reconcile-rollback || $command_name == live || $command_name == verify ]] || usage; MAINTENANCE_DIR="${2:?}"; shift 2 ;;
         --hub-record) HUB_RECORD="${2:-}"; shift 2 ;;
         --worker-record) WORKER_RECORD="${2:-}"; shift 2 ;;
         *) usage ;;
@@ -2337,6 +2597,8 @@ case "${command_name}" in
     hub-verify) cmd_hub_verify ;;
     worker) cmd_worker ;;
     worker-verify) cmd_worker_verify ;;
+    reconcile) cmd_reconcile ;;
+    reconcile-rollback) cmd_reconcile_rollback ;;
     live) cmd_live ;;
     *) usage ;;
 esac
