@@ -3935,6 +3935,14 @@ def test_reconcile_rollback_wire_mismatch_and_no_publish(case):
     equal("rolled_back terminal replay exit", replay.returncode, 0)
     equal("rolled_back terminal replay no rpc", len(case.calls()), before)
 
+    for name, changes in (("settings", {"storage": "other"}), ("snapshot", {})):
+        if name == "snapshot":
+            with open(case.snapshot_path, "ab") as file:
+                file.write(b"\n")
+        rejected = case.run(case.reconcile_args(outcome="rolled_back", rollback=evidence, **changes))
+        equal("terminal rollback rejects changed " + name, rejected.returncode, 2)
+        equal("terminal rollback no rpc on changed " + name, len(case.calls()), before)
+
     # Испорченное или неполное доказательство отката отвергается до RPC.
     local = Case()
     try:

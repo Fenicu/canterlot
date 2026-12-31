@@ -967,6 +967,8 @@ def cmd_rollback_evidence(args):
             raise ValueError("the managed rollback queue table proof is invalid")
         seen.add(name)
         cleaned.append({"table": name, "rows": row["rows"], "sha256": row["sha256"]})
+    if seen != allowed_tables:
+        raise ValueError("the managed rollback proof must cover every queue table")
     cleaned.sort(key=lambda item: item["table"])
     canonical = "".join("%s|%d|%s\n" % (item["table"], item["rows"], item["sha256"]) for item in cleaned)
     if __import__("hashlib").sha256(canonical.encode("utf-8")).hexdigest() != boundary["sha256"]:
@@ -979,6 +981,7 @@ def cmd_rollback_evidence(args):
                       file, separators=(",", ":"))
             file.write("\n")
     return {
+        "rollback_record_sha256": record_hash(rec),
         "rollback_record_id": record_id,
         "rollback_record_target": target,
         "rollback_record_previous": previous,
@@ -1029,7 +1032,7 @@ def cmd_queue_boundary(args):
     if not rows:
         raise ValueError("the live queue boundary is empty")
     want = {item["table"]: item for item in expected["tables"]}
-    if set(rows) != set(want):
+    if set(rows) != allowed or set(rows) != set(want) or len(expected["tables"]) != len(allowed):
         raise ValueError("the live queue boundary tables differ from the recorded proof: %s" %
                          sorted(set(rows) ^ set(want)))
     for table in sorted(want):

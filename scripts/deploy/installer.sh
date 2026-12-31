@@ -2351,11 +2351,8 @@ cmd_reconcile_rollback() {
         || die "the managed maintenance state is missing; the hold remains closed"
     state_stage="$(maintenance_state_stage "${state_file}" || true)"
     case "${state_stage}" in
-        handoff_dispatched|reconcile_intent|reconcile_waiting|reconcile_refused|reconcile_uncertain)
+        handoff_dispatched|reconcile_intent|reconcile_waiting|reconcile_refused|reconcile_uncertain|reconciled_rolled_back)
             ;;
-        reconciled_rolled_back)
-            printf 'reconciled=rolled_back\nreleased=yes\n'
-            return 0 ;;
         *) die "rollback reconciliation refused at stage ${state_stage:-unknown}; the hold remains closed" ;;
     esac
     stable="$(session_stable_facts)"
@@ -2371,7 +2368,17 @@ cmd_reconcile_rollback() {
     carrier="$(worker_machine_id)"
     build="$(maintenance_build_identity)"
     check_hub_root
+    local window="${SESSION}/window.facts"
+    [[ -f ${window} && ! -L ${window} && -f ${SESSION}/window.manifest && ! -L ${SESSION}/window.manifest ]] \
+        || die "the managed rollback window evidence is missing"
     verify_window_manifest_if_present
+    [[ "$(file_fact "${window}" stable_sha256)" == "${stable_sha}" \
+        && "$(file_fact "${window}" preflight_sha256)" == "$(file_sha "${SESSION}/preflight.facts")" \
+        && -f ${SESSION}/snapshot.json && ! -L ${SESSION}/snapshot.json \
+        && "$(file_fact "${window}" pbs_sha256)" == "$(file_sha "${SESSION}/snapshot.json")" ]] \
+        || die "the managed rollback window does not match the pinned evidence"
+    cmp -s "${SESSION}/snapshot.json" "${maint}/snapshot.json" \
+        || die "the managed rollback window does not match the pinned evidence"
     fetch_install_toml
     install_facts >"${TMP}/install.facts" || exit 2
     [[ "$(file_sha "${TMP}/install.toml")" == "$(file_fact "${stable}" install_toml_sha256)" ]] \
@@ -2470,20 +2477,37 @@ if status.get("connected") is not True or status.get("version") != version or st
         [[ -n ${want} && ${want} == "${got}" ]] \
             || die "the live database identity (${key}) differs from the rollback record; the hold remains closed"
     done
+    [[ "$(file_fact "${facts}" rollback_record_original_oid)" == "$(file_fact "${stable}" ops_database_oid)" ]] \
+        || die "the original database OID differs from the pinned pre-update database"
     [[ "$(file_fact "${facts}" rollback_record_system_identifier)" == "$(file_fact "${stable}" ops_system_identifier)" \
         && "$(file_fact "${facts}" rollback_record_installation_id)" == "${install}" \
         && "$(file_fact "${facts}" rollback_record_restore_generation)" == "${restore}" \
         && "$(file_fact "${facts}" rollback_record_owner_id)" == "$(file_fact "${stable}" ops_owner_id)" ]] \
         || die "the rollback record database identity differs from the pinned installation; the hold remains closed"
-    local queue_sql queue_out
-    queue_sql="$(python3 -I "${SCRIPT_DIR}/installer-evidence.py" queue-sql)" \
-        || die "cannot build the queue boundary query"
-    queue_out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "${queue_sql}")")" \
-        || die "cannot read the restored live queue boundary; the hold remains closed"
-    printf '%s\n' "${queue_out}" >"${TMP}/queue-boundary.txt"
-    python3 -I "${SCRIPT_DIR}/installer-evidence.py" queue-boundary \
-        --file "${TMP}/queue-boundary.txt" --proof "${proof}" >"${TMP}/queue-boundary.facts" \
-        || die "the restored live queue differs from the recorded proof; the hold remains closed. Reconcile by keys without copying payloads, do not rerun the update or copy the dump"
+    # История хаба появляется до освобождения. Только завершённая строка
+    # той же операции допускает повтор после изменения очереди.
+    local fence="" evidence_sha
+    evidence_sha="$(printf '%s\n' "$(file_fact "${facts}" rollback_record_sha256)" "$(file_sha "${window}")" | sha256sum | cut -d' ' -f1)"
+    if [[ ${state_stage} != handoff_dispatched ]]; then
+        sql="/* canterlot rollback fence */
+select installation_id, round, operation_id, coordinator_id, coordinator_generation,
+       carrier_id, restore_generation, encode(scope_digest, 'hex')
+from (select * from public.maintenance_fences order by round desc limit 1) latest
+where state='reconciled' and terminal_outcome='rolled_back' and handoff='unknown' and reconciled_at is not null"
+        fence="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "${sql}")")" \
+            || die "cannot verify the rollback fence"
+    fi
+    if [[ -z ${fence} ]]; then
+        local queue_sql queue_out
+        queue_sql="$(python3 -I "${SCRIPT_DIR}/installer-evidence.py" queue-sql)" \
+            || die "cannot build the queue boundary query"
+        queue_out="$(remote "docker compose -f $(shq "$(host_path "${HUB_COMPOSE}")") exec -T postgres psql -U postgres -d canterlot -tAc $(shq "${queue_sql}")")" \
+            || die "cannot read the restored live queue boundary; the hold remains closed"
+        printf '%s\n' "${queue_out}" >"${TMP}/queue-boundary.txt"
+        python3 -I "${SCRIPT_DIR}/installer-evidence.py" queue-boundary \
+            --file "${TMP}/queue-boundary.txt" --proof "${proof}" >"${TMP}/queue-boundary.facts" \
+            || die "the restored live queue differs from the recorded proof; the hold remains closed. Reconcile by keys without copying payloads, do not rerun the update or copy the dump"
+    fi
     local record_id record_target record_previous record_result record_phase database_oid out_file rc=0 code
     record_id="$(file_fact "${facts}" rollback_record_id)"
     record_target="$(file_fact "${facts}" rollback_record_target)"
@@ -2493,6 +2517,7 @@ if status.get("connected") is not True or status.get("version") != version or st
     database_oid="$(file_fact "${facts}" rollback_record_database_oid)"
     out_file="${TMP}/maintenance-reconcile-rollback.out"
     maintenance_run "${out_file}" reconcile "${maint}" --outcome rolled_back \
+        --rollback-evidence-sha256 "${evidence_sha}" --rollback-terminal-fence "${fence}" \
         --rollback-record-id "${record_id}" --rollback-record-target "${record_target}" \
         --rollback-record-previous "${record_previous}" --rollback-record-result "${record_result}" \
         --rollback-record-phase "${record_phase}" --rollback-database-oid "${database_oid}" || rc=$?

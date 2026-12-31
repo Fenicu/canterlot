@@ -420,6 +420,126 @@ INSTALLER_PREV="${OLD_PREV}"
 teardown_case
 case_end
 
+case_begin "rollback requires a complete window and queue, and resumes only a proven release"
+OLD_RVER="$RVER"
+OLD_PREV="${INSTALLER_PREV:-1.0.0}"
+RVER=1.83.1
+INSTALLER_PREV=1.83.0
+setup_installer managed-rollback-resume
+write_managed_cargo
+: >"${FAKE_ROOT}/state/installer-hub-rolled-back"
+run_release ship "${RVER}"
+session="${RDIR}/installer-${RVER}"
+sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+local_state="${session}/maintenance-prepare.json"
+fixture="${FAKE_ROOT}/state"
+rpc="${fixture}/maintenance-rpc.json"
+record="$(grep -l '"managed_rollback"' "${INSTALLER_HUB_ROOT}"/var/lib/canterlot/ops/*.json)"
+rollback_attempt() {
+    local rc=0
+    (cd "${RREPO}" && bash scripts/deploy/installer.sh reconcile-rollback \
+        --dist "${RDIR}/dist/${sha12}" --version "${RVER}" --sha12 "${sha12}" \
+        --session "${session}" --origin https://hub.canterlot.test) >"${fixture}/rollback.out" 2>&1 || rc=$?
+    if [[ $1 == success && $rc == 0 ]] || [[ $1 == refused && $rc != 0 ]]; then
+        case_ok "$2"
+    else
+        cat "${fixture}/rollback.out"
+        case_fail "$2 (rc=$rc)"
+    fi
+}
+cp "${record}" "${fixture}/original-record"
+cp "${rpc}" "${fixture}/original-rpc"
+cp "${local_state}" "${fixture}/dispatched"
+cp "${fixture}/queue-boundary.txt" "${fixture}/original-queue"
+for variant in stage window oid subset; do
+    case "${variant}" in
+        stage) printf '{"stage":"reconciled_rolled_back"}\n' >"${local_state}" ;;
+        window) mv "${session}"/window.{facts,manifest} "${fixture}/" ;;
+        oid) sed -i 's/"original_database_oid": 16384/"original_database_oid": 16385/' "${record}" ;;
+        subset)
+            python3 - "${record}" "${fixture}/queue-boundary.txt" <<'PY'
+import hashlib, json, sys
+path, queue = sys.argv[1:]
+value = json.load(open(path))
+boundary = value["details"]["managed_rollback"]["queue_boundary"]
+boundary["tables"] = boundary["tables"][:1]
+line = open(queue).readline()
+open(queue, "w").write(line)
+boundary["sha256"] = hashlib.sha256(line.encode()).hexdigest()
+json.dump(value, open(path, "w"))
+PY
+            ;;
+    esac
+    rollback_attempt refused "${variant}: incomplete evidence refused"
+    if [[ $variant == window ]]; then mv "${fixture}"/window.{facts,manifest} "${session}/"; fi
+    cp "${fixture}/original-record" "${record}"
+    cp "${fixture}/original-rpc" "${rpc}"
+    cp "${fixture}/dispatched" "${local_state}"
+    cp "${fixture}/original-queue" "${fixture}/queue-boundary.txt"
+done
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${fixture}/calls.log")" 0 "bad proof never calls reconcile"
+python3 - "${rpc}" <<'PY'
+import json, sys
+value = json.load(open(sys.argv[1]))
+value["reconcile_lost_after_commit"] = True
+json.dump(value, open(sys.argv[1], "w"))
+PY
+rollback_attempt refused "lost rollback reply leaves release unconfirmed"
+cp "${local_state}" "${fixture}/uncertain"
+cp "${rpc}" "${fixture}/committed-rpc"
+# Строка базы берётся из исходной привязки независимо от истории хаба.
+python3 - "${fixture}/dispatched" >"${fixture}/terminal-row" <<'PY'
+import json, sys
+binding = json.load(open(sys.argv[1]))["binding"]
+fields = ("installation_id", "round", "operation_id", "coordinator_id",
+          "coordinator_generation", "carrier_id", "restore_generation", "scope_digest")
+print("|".join(str(binding[k]) for k in fields))
+PY
+fence="${fixture}/rollback-fence"
+cp "${fixture}/terminal-row" "${fence}"
+sed -i 's/^maintenance_fences|0|/maintenance_fences|1|/' "${fixture}/queue-boundary.txt"
+for variant in held conflict history record first; do
+    case "${variant}" in
+        held) : >"${fence}" ;;
+        conflict) sed -i 's/|1|/|2|/' "${fence}" ;;
+        history) sed -i 's/"database_oid": *16401/"database_oid": 16402/' "${rpc}" ;;
+        record) sed -i 's/fixture candidate failed/changed/' "${record}" ;;
+        first) cp "${fixture}/dispatched" "${local_state}" ;;
+    esac
+    rollback_attempt refused "${variant}: changed queue cannot authorize release"
+    cp "${fixture}/terminal-row" "${fence}"
+    cp "${fixture}/original-record" "${record}"
+    cp "${fixture}/uncertain" "${local_state}"
+    cp "${fixture}/committed-rpc" "${rpc}"
+done
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${fixture}/calls.log")" 1 "no retry on unproven release"
+rollback_attempt success "lost reply resumes after terminal fence changed the queue"
+# Воспроизводим обрыв до записи ответа, когда на диске осталось намерение.
+python3 - "${fixture}/uncertain" >"${local_state}" <<'PY'
+import json, sys
+state = json.load(open(sys.argv[1]))
+assert state["history"].pop() == "reconcile_uncertain"
+state["stage"] = state["history"][-1]
+assert state["stage"] == "reconcile_intent"
+json.dump(state, sys.stdout)
+PY
+rollback_attempt success "interrupted response persistence resumes exact intent"
+rollback_attempt success "terminal replay is idempotent"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${fixture}/calls.log")" 3 "only interrupted replies need RPC confirmation"
+assert_eq "$(grep -c '^maintenance dispatch_handoff$' "${fixture}/calls.log")" 1 "no redispatch"
+assert_eq "$(grep -c '^vzdump ' "${fixture}/calls.log")" 1 "no second backup"
+sed -i 's/fixture candidate failed/changed/' "${record}"
+rollback_attempt refused "terminal replay rejects another record with the same id"
+cp "${fixture}/original-record" "${record}"
+printf '\n' >>"${session}/snapshot.json"
+rollback_attempt refused "terminal replay verifies snapshot"
+assert_eq "$(hub_calls | wc -l)/$(worker_calls | wc -l)" "1/0" "replay repeats no update"
+assert_eq "$(grep -c '^publish-release ' "${fixture}/calls.log")" 0 "rollback is never published"
+RVER="${OLD_RVER}"
+INSTALLER_PREV="${OLD_PREV}"
+teardown_case
+case_end
+
 case_begin "managed local rollback is never published and standalone exact reconciliation verifies the ctl record"
 OLD_RVER="$RVER"
 OLD_PREV="${INSTALLER_PREV:-1.0.0}"

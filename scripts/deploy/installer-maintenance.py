@@ -712,7 +712,7 @@ def check_rollback_for_binding(rollback, binding):
 
 
 def p_reconcile_state(value):
-    if type(value) is not dict or set(value.keys()) != RECONCILE_KEYS:
+    if type(value) is not dict or set(value) - {"evidence_sha256"} != RECONCILE_KEYS:
         raise ValueError("reconcile")
     outcome = value["outcome"]
     if type(outcome) is not str or outcome not in ("updated", "rolled_back"):
@@ -735,7 +735,13 @@ def p_reconcile_state(value):
         raise ValueError("reconcile release")
     if released is None and blockers:
         raise ValueError("reconcile release")
+    extra = {}
+    if "evidence_sha256" in value:
+        if rollback is None or not valid_hex(value["evidence_sha256"], 64):
+            raise ValueError("rollback evidence digest")
+        extra["evidence_sha256"] = value["evidence_sha256"]
     return {
+        **extra,
         "outcome": outcome,
         "rollback": rollback,
         "released": released,
@@ -3626,15 +3632,20 @@ def cmd_reconcile(conn, args):
             raise LocalFailure("state_missing")
         check_state_inputs(state, inputs)
         stage = state["stage"]
-        if stage in {"reconciled_updated", "reconciled_rolled_back"}:
-            if not reconcile_matches_state(state["reconcile"], outcome, rollback):
-                raise LocalFailure("state_reconcile_mismatch")
-            return emit_reconciled(outcome)
+        terminal = stage in {"reconciled_updated", "reconciled_rolled_back"}
+        fence = args.rollback_terminal_fence
+        digest = args.rollback_evidence_sha256
+        if digest and (rollback is None or not valid_hex(digest, 64)):
+            raise LocalFailure("invalid_rollback_evidence")
+        if fence and (not digest or stage not in {
+            "reconcile_intent", "reconcile_uncertain", "reconciled_rolled_back",
+        }):
+            raise LocalFailure("state_reconcile_mismatch")
         if stage == "dispatch_intent":
             return emit_uncertain("state_uncertain")
         if stage == "handoff_dispatched":
             pass
-        elif stage in {
+        elif terminal or stage in {
             "reconcile_intent", "reconcile_waiting", "reconcile_refused",
             "reconcile_uncertain",
         }:
@@ -3648,13 +3659,33 @@ def cmd_reconcile(conn, args):
             return emit_uncertain("state_uncertain")
         else:
             raise LocalFailure("state_terminal")
-        try:
-            pin = validate_reconcile_pin(session, state, settings)
-        except LocalFailure:
-            raise
+        pin = validate_reconcile_pin(session, state, settings)
+        # В запрос хабу входят только поля протокола. Локально связываем
+        # намерение также со всей записью отката, окном и точной квитанцией.
+        extra = {}
+        if digest:
+            body = json.dumps([digest, pin], sort_keys=True, separators=(",", ":"))
+            extra["evidence_sha256"] = hashlib.sha256(body.encode()).hexdigest()
+        if state["reconcile"] is not None and (
+            state["reconcile"].get("evidence_sha256") != extra.get("evidence_sha256")
+        ):
+            raise LocalFailure("state_reconcile_mismatch")
+        if fence:
+            fields = ("installation_id", "round", "operation_id", "coordinator_id",
+                      "coordinator_generation", "carrier_id", "restore_generation", "scope_digest")
+            if fence != "|".join(str(pin["binding"][key]) for key in fields):
+                raise LocalFailure("rollback_fence_mismatch")
+        elif terminal:
+            if digest:
+                raise LocalFailure("rollback_fence_missing")
+            return emit_reconciled(outcome)
         try:
             status = call_status(conn, state["installation_id"], state["restore_generation"])
-            check_reconcile_pre_status(status, state, outcome, rollback)
+            history_match = check_reconcile_pre_status(status, state, outcome, rollback)
+            if fence and not history_match:
+                raise LocalFailure("reconcile_history_conflict")
+            if terminal:
+                return emit_reconciled(outcome)
         except (HubRefused, HubUncertain, ResponseFailure) as err:
             return emit_hub_failure(err)
         except LocalFailure as err:
@@ -3662,6 +3693,7 @@ def cmd_reconcile(conn, args):
                 raise
             raise
         initial = {
+            **extra,
             "outcome": outcome,
             "rollback": rollback,
             "released": None,
@@ -3669,7 +3701,7 @@ def cmd_reconcile(conn, args):
         }
         if stage != "reconcile_intent":
             try:
-                state = transition(state, "reconcile_intent", reconcile=initial)
+                state = transition(state, "reconcile_intent", reconcile=initial, refusal_code=None)
                 session.save_state(state)
             except LocalFailure:
                 return emit_uncertain("state_write_failed")
@@ -3696,7 +3728,7 @@ def cmd_reconcile(conn, args):
         except (HubUncertain, ResponseFailure) as err:
             new_state = transition(
                 state, "reconcile_uncertain", refusal_code=None,
-                reconcile={"outcome": outcome, "rollback": rollback,
+                reconcile={**extra, "outcome": outcome, "rollback": rollback,
                            "released": None, "blockers": []},
             )
             if not save_after_rpc(session, new_state):
@@ -3704,6 +3736,7 @@ def cmd_reconcile(conn, args):
             return emit_uncertain(err.code)
         if not result["released"]:
             saved = {
+                **extra,
                 "outcome": outcome,
                 "rollback": rollback,
                 "released": False,
@@ -3723,6 +3756,7 @@ def cmd_reconcile(conn, args):
             verify_reconciled_status(after, state, outcome, rollback)
         except (HubRefused, HubUncertain, ResponseFailure) as err:
             saved = {
+                **extra,
                 "outcome": outcome,
                 "rollback": rollback,
                 "released": None,
@@ -3736,6 +3770,7 @@ def cmd_reconcile(conn, args):
             return emit_uncertain(err.code)
         final_state = "reconciled_updated" if outcome == "updated" else "reconciled_rolled_back"
         saved = {
+            **extra,
             "outcome": outcome,
             "rollback": rollback,
             "released": True,
@@ -3986,6 +4021,7 @@ def build_parser():
             for flag in (
                 "rollback-record-id", "rollback-record-target", "rollback-record-previous",
                 "rollback-record-result", "rollback-record-phase", "rollback-database-oid",
+                "rollback-evidence-sha256", "rollback-terminal-fence",
             ):
                 command.add_argument("--" + flag, default="")
         command.set_defaults(handler=handler)
