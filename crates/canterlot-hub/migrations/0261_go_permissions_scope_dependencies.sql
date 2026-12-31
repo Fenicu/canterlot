@@ -197,30 +197,38 @@ create trigger go_permissions_chat_bindings_upd
         or new.last_catalog_generation is distinct from old.last_catalog_generation)
   execute function settings_go_permissions_chat_binding_dep();
 
+-- Отслеживаются только именованные команды Go: обычный трафик воркера не создаёт строк.
 create function settings_go_permissions_command_dep()
 returns trigger language plpgsql as $$
+declare
+    v_old_tracked boolean := false;
+    v_new_tracked boolean := false;
 begin
     if settings_go_permissions_writer_active() then
         if tg_op = 'DELETE' then return old; end if;
         return new;
     end if;
-    if tg_op = 'DELETE' then
+    if tg_op in ('UPDATE', 'DELETE') then
+        v_old_tracked := old.kind in ('go_start', 'go_input', 'go_steer');
+    end if;
+    if tg_op in ('INSERT', 'UPDATE') then
+        v_new_tracked := new.kind in ('go_start', 'go_input', 'go_steer');
+    end if;
+    if v_old_tracked then
         perform settings_bump_go_permissions_row('command', old.id);
         perform settings_bump_go_permissions_command_scope(old.id);
-        return old;
-    elsif tg_op = 'INSERT' then
-        perform settings_bump_go_permissions_row('command', new.id);
-        perform settings_bump_go_permissions_command_scope(new.id);
-        return new;
-    else
-        perform settings_bump_go_permissions_row('command', old.id);
-        perform settings_bump_go_permissions_command_scope(old.id);
-        if new.id is distinct from old.id then
+    end if;
+    if v_new_tracked then
+        if not v_old_tracked then
+            perform settings_bump_go_permissions_row('command', new.id);
+            perform settings_bump_go_permissions_command_scope(new.id);
+        elsif tg_op = 'UPDATE' and new.id is distinct from old.id then
             perform settings_bump_go_permissions_row('command', new.id);
             perform settings_bump_go_permissions_command_scope(new.id);
         end if;
-        return new;
     end if;
+    if tg_op = 'DELETE' then return old; end if;
+    return new;
 end;
 $$;
 
@@ -230,12 +238,14 @@ create trigger go_permissions_commands_insdel
 create trigger go_permissions_commands_upd
   after update on commands
   for each row
-  when (new.id is distinct from old.id
-        or new.machine_id is distinct from old.machine_id
-        or new.conversation_id is distinct from old.conversation_id
-        or new.kind is distinct from old.kind
-        or new.delivery_state is distinct from old.delivery_state
-        or new.dispatch_claimed_at is distinct from old.dispatch_claimed_at)
+  when ((new.id is distinct from old.id
+         or new.machine_id is distinct from old.machine_id
+         or new.conversation_id is distinct from old.conversation_id
+         or new.kind is distinct from old.kind
+         or new.delivery_state is distinct from old.delivery_state
+         or new.dispatch_claimed_at is distinct from old.dispatch_claimed_at)
+        and (old.kind in ('go_start', 'go_input', 'go_steer')
+             or new.kind in ('go_start', 'go_input', 'go_steer')))
   execute function settings_go_permissions_command_dep();
 
 create function settings_go_permissions_command_policy_dep()
