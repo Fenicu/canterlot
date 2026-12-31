@@ -1121,6 +1121,17 @@ async fn reader_rejects_future_at_receipt_even_after_clock_catches_up() {
         .await
         .unwrap();
     assert!(snapshot.data.items[0].metrics.as_ref().unwrap()["observed_at"].is_null());
+    let mut conn = pool.acquire().await.unwrap();
+    let headroom = session_tools::routing::machine_headroom(
+        &mut conn,
+        seed.machine_id,
+        Duration::from_secs(90),
+    )
+    .await
+    .unwrap();
+    assert!(headroom.stale);
+    assert!(headroom.observed_at.is_none());
+    drop(conn);
     assert_eq!(
         sample(&pool, &seed, u64::try_from(tick - 1000).unwrap()).await,
         machine_info::MetricsOutcome::Stored

@@ -1591,6 +1591,7 @@ pub(crate) async fn evaluate_machine_in_tx(
             continue;
         };
         if row.deadline_at.is_some_and(|deadline| now >= deadline)
+            || observed_at > now + crate::machine_info::SAMPLE_TIME_MAX_AHEAD
             || observed_at < condition.armed_at
             || observed_at < now - MACHINE_METRICS_MAX_AGE
         {

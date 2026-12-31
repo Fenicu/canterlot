@@ -616,9 +616,12 @@ async fn sweep_once(
                         mm.executions,mm.observed_at
                  from machines m join machine_metrics mm on mm.machine_id=m.id
                  where not mm.invalidated and mm.observed_at >= $1
+                   and mm.observed_at <= least(mm.received_at,$3) + $2::bigint * interval '1 second'
                  order by m.id for no key update of m",
             )
             .bind(cutoff)
+            .bind(crate::machine_info::SAMPLE_TIME_MAX_AHEAD.num_seconds())
+            .bind(now)
             .fetch_all(&mut *conn)
             .await?;
             let mut report = SweepReport::default();

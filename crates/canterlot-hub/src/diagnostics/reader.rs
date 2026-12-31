@@ -1031,6 +1031,7 @@ async fn metrics(
     let observed_at: Option<DateTime<Utc>> = row.try_get("observed_at")?;
     let received_at: Option<DateTime<Utc>> = row.try_get("received_at")?;
     let invalidated: bool = row.try_get("invalidated")?;
+    let observed_at = crate::machine_info::trusted_observation(observed_at, received_at, now);
     let observed_age_ms = observed_at.map(|at| age_ms(now, at));
     let received_age_ms = received_at.map(|at| age_ms(now, at));
     let threshold = u64::try_from(stale_after.as_millis()).unwrap_or(u64::MAX);

@@ -207,9 +207,12 @@ pub async fn check_in_tx(
 ) -> Result<GuardVerdict, sqlx::Error> {
     let row: Option<(i32, i32, i64, Value, DateTime<Utc>)> = sqlx::query_as(
         "select cpu_cores,load1_centi,mem_available_bytes,disks,observed_at
-          from machine_metrics where machine_id=$1 and observed_at is not null and not invalidated",
+          from machine_metrics where machine_id=$1 and observed_at is not null and not invalidated
+            and observed_at <= least(received_at,$3) + $2::bigint * interval '1 second'",
     )
     .bind(machine)
+    .bind(crate::machine_info::SAMPLE_TIME_MAX_AHEAD.num_seconds())
+    .bind(now)
     .fetch_optional(&mut *conn)
     .await?;
     let Some(row) = row else {
