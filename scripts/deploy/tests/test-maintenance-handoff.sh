@@ -174,7 +174,7 @@ json.dump({"version": prev, "connected": True, "connected_since": "2026-01-01T00
            ]}, open(path, "w", encoding="utf-8"))
 PY
     cat >"${FAKE_ROOT}/state/maintenance-rpc.json" <<EOF
-{"installation_id":"${INSTALLATION_ID}","restore_generation":"${RESTORE_ID}","maximum_round":0,"active":null,"last_aborted":null}
+{"installation_id":"${INSTALLATION_ID}","restore_generation":"${RESTORE_ID}","maximum_round":0,"active":null,"last_aborted":null,"verify_count":0,"dispatch_count":0}
 EOF
     : >"${FAKE_ROOT}/state/pbs-content.json"
     printf '{"version":"000000000000"}\n' >"${FAKE_ROOT}/state/container-web-version.json"
@@ -218,6 +218,7 @@ EOF
         for name in $(find publish -mindepth 1 -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort); do
             printf '%s  publish/%s\n' "$(sha256sum "publish/${name}" | cut -d' ' -f1)" "${name}" >>SHA256SUMS
         done
+        printf '%s  assets.inventory\n' "$(sha256sum assets.inventory | cut -d' ' -f1)" >>SHA256SUMS
     )
     DIST="${dist}"
 }
@@ -257,12 +258,16 @@ prepare_managed() {
     make_site
     make_dist
     run_installer compat-build --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}"
+    assert_eq "${IRC}" "0" "prepare compat-build"
     COMPAT="$(installer_fact compat_sha256)"
     run_installer stable --session "${SESSION}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" --origin "${ORIGIN}" --compat-sha256 "${COMPAT}"
+    assert_eq "${IRC}" "0" "prepare stable"
     STABLE="$(installer_fact stable_sha256)"
     run_installer stable-payload --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
         --origin "${ORIGIN}" --compat-sha256 "${COMPAT}" --stable-sha256 "${STABLE}"
+    assert_eq "${IRC}" "0" "prepare stable-payload: $(tail -2 "${FAKE_ROOT}/state/installer.out")"
     run_installer stage --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}"
+    assert_eq "${IRC}" "0" "prepare stage: $(tail -2 "${FAKE_ROOT}/state/installer.out")"
 }
 run_window() {
     run_installer window --session "${SESSION}" --dist "${DIST}" --version "${RVER}" --sha12 "${SOURCE_SHA12}" \
@@ -290,14 +295,15 @@ prepare_managed managed
 set_maint prepare_waits=2
 run_window --with-backup
 assert_eq "${IRC}" "0" "managed window exits 0"
-assert_contains "$(maint_calls)" "maintenance prepare_pbs_snapshot" "window used maintenance preparation"
+assert_contains "${FAKE_ROOT}/state/calls.log" "maintenance prepare_pbs_snapshot" "window used maintenance preparation"
 assert_eq "$(grep -c '^maintenance open$' "${FAKE_ROOT}/state/calls.log")" "1" "one managed open across waits"
 assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "one managed vzdump"
 assert_eq "$(grep -c '^maintenance dispatch_handoff$' "${FAKE_ROOT}/state/calls.log")" "0" "window never consumes handoff"
 assert_eq "$(maint_get dispatch_count)" "0" "no dispatch during window"
 [ -f "${SESSION}/snapshot.json" ] && case_ok "window has snapshot record" || case_fail "no snapshot record"
 [ -f "${SESSION}/maintenance-prepare.json" ] && case_ok "managed state persisted" || case_fail "no managed state"
-run_hub --window-sha256 "$(installer_fact window_sha256)"
+WINDOW_SHA="$(installer_fact window_sha256)"
+run_hub --window-sha256 "${WINDOW_SHA}"
 assert_eq "${IRC}" "0" "managed hub exits 0"
 assert_eq "$(grep -c '^maintenance dispatch_handoff$' "${FAKE_ROOT}/state/calls.log")" "1" "one dispatch"
 assert_eq "$(maint_get dispatch_count)" "1" "fake hub dispatched once"
@@ -311,15 +317,16 @@ PREV_VERSION=1.83.0 RVER=1.83.1
 prepare_managed refusal
 run_window --with-backup
 assert_eq "${IRC}" "0" "window ready"
+WINDOW_SHA="$(installer_fact window_sha256)"
 set_maint verify_refused=coordinator_handoff_stale_proof
-run_hub --window-sha256 "$(installer_fact window_sha256)"
+run_hub --window-sha256 "${WINDOW_SHA}"
 assert_eq "${IRC}" "2" "stale pin before handoff is refusal rc2"
 assert_not_contains "${FAKE_ROOT}/state/installer.out" "dispatched=yes" "no dispatch marker on refusal"
 assert_eq "$(maint_get dispatch_count)" "0" "no dispatch rpc on refusal"
 assert_eq "$(installer_calls | wc -l)" "0" "no hub update on refusal"
 set_maint verify_refused=null
 set_maint verify_lost=true
-run_hub --window-sha256 "$(installer_fact window_sha256)"
+run_hub --window-sha256 "${WINDOW_SHA}"
 assert_eq "${IRC}" "3" "lost verify reply is nonretryable rc3"
 assert_not_contains "${FAKE_ROOT}/state/installer.out" "dispatched=yes" "no marker on lost verify"
 assert_eq "$(maint_get dispatch_count)" "0" "no dispatch on lost verify"
@@ -332,13 +339,14 @@ PREV_VERSION=1.83.0 RVER=1.83.1
 prepare_managed lost
 run_window --with-backup
 assert_eq "${IRC}" "0" "window ready"
+WINDOW_SHA="$(installer_fact window_sha256)"
 set_maint dispatch_lost_after_commit=true
-run_hub --window-sha256 "$(installer_fact window_sha256)"
+run_hub --window-sha256 "${WINDOW_SHA}"
 assert_eq "${IRC}" "3" "lost dispatch reply is rc3"
 assert_not_contains "${FAKE_ROOT}/state/installer.out" "dispatched=yes" "no marker on lost dispatch"
 assert_eq "$(installer_calls | wc -l)" "0" "no update on lost dispatch"
 assert_eq "$(maint_get dispatch_count)" "1" "one dispatch attempted"
-run_hub --window-sha256 "$(installer_fact window_sha256)"
+run_hub --window-sha256 "${WINDOW_SHA}"
 assert_eq "${IRC}" "3" "replay after intent is nonretryable rc3"
 assert_eq "$(maint_get dispatch_count)" "1" "replay sent no second dispatch"
 assert_eq "$(installer_calls | wc -l)" "0" "replay sent no update"
@@ -353,8 +361,9 @@ PREV_VERSION=1.83.0 RVER=1.83.1
 prepare_managed mismatch
 run_window --with-backup
 assert_eq "${IRC}" "0" "window ready"
+WINDOW_SHA="$(installer_fact window_sha256)"
 set_maint dispatch_mismatch=01900000-0000-7000-8000-0000000000ff
-run_hub --window-sha256 "$(installer_fact window_sha256)"
+run_hub --window-sha256 "${WINDOW_SHA}"
 assert_eq "${IRC}" "3" "mismatched dispatched reply is rc3"
 assert_not_contains "${FAKE_ROOT}/state/installer.out" "dispatched=yes" "no marker on mismatch"
 assert_eq "$(installer_calls | wc -l)" "0" "no update on mismatch"
@@ -362,31 +371,25 @@ assert_eq "$(maint_get dispatch_count)" "1" "one dispatch attempted on mismatch"
 teardown_case
 case_end
 
-case_begin "foreign job during backup prevents window pin and next window reuses same pin without capture"
+case_begin "job arrival during backup prevents window pin and next window reuses same pin without capture"
 PREV_VERSION=1.83.0 RVER=1.83.1
 prepare_managed churn
 hook="${FAKE_ROOT}/state/churn.sh"
 cat >"${hook}" <<'EOF'
-python3 - "${FAKE_ROOT}/state/worker-status.json" <<'PY'
-import json, sys
-p = sys.argv[1]
-v = json.load(open(p, encoding="utf-8"))
-v["executions"][0]["id"] = "01900000-0000-7000-8000-0000000000dd"
-json.dump(v, open(p, "w", encoding="utf-8"))
-PY
+set -eu
+cp /usr/bin/yes "${INSTALLER_WORKER_HOME}/churn-job"
+chmod 700 "${INSTALLER_WORKER_HOME}/churn-job"
+setsid "${INSTALLER_WORKER_HOME}/churn-job" job-shim >/dev/null 2>&1 &
+printf '%s\n' "$!" >"${FAKE_ROOT}/state/churn.pid"
 EOF
 chmod 755 "${hook}"
 FAKE_SSH_AFTER_CMD=vzdump FAKE_SSH_AFTER_HOOK="${hook}" run_window --with-backup
 assert_eq "${IRC}" "2" "job arrival during backup refuses window"
-[ -f "${SESSION}/window.facts" ] && case_fail "window facts pinned despite churn" || case_ok "no window facts after churn"
+[ -f "${SESSION}/window.facts" ] && case_fail "window facts pinned despite job arrival" || case_ok "no window facts after job arrival"
 assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "one backup before refusal"
-python3 - "${FAKE_ROOT}/state/worker-status.json" <<'PY'
-import json, sys
-p = sys.argv[1]
-v = json.load(open(p, encoding="utf-8"))
-v["executions"][0]["id"] = "01900000-0000-7000-8000-0000000000aa"
-json.dump(v, open(p, "w", encoding="utf-8"))
-PY
+pid="$(cat "${FAKE_ROOT}/state/churn.pid")"
+[[ -n ${pid} ]] && kill "${pid}" 2>/dev/null || true
+rm -f -- "${INSTALLER_WORKER_HOME}/churn-job"
 run_window --with-backup
 assert_eq "${IRC}" "0" "retry window reuses verified pin"
 assert_eq "$(grep -c '^vzdump ' "${FAKE_ROOT}/state/calls.log")" "1" "retry did not take second backup"

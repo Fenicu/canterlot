@@ -142,7 +142,9 @@ def main():
         if state.get("prepare_waits", 0) > 0:
             state["prepare_waits"] -= 1
             save(state)
-            ok(req, "waiting", {"blockers": ["coordinator_pending_starts"]})
+            emit(3, {"version": 1, "request_id": req["request_id"], "ok": True,
+                     "result": {"outcome": "waiting",
+                                "payload": {"blockers": ["coordinator_pending_starts"]}}})
         if active["phase"] == "pbs_pending":
             ok(req, "pending", {"attempt_id": active["attempt_id"]})
         if active["phase"] != "bound":
