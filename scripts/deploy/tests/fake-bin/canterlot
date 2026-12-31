@@ -93,6 +93,15 @@ print(record["id"])
 PY
 }
 
+switch_hub_cli() {
+    local hub="${INSTALLER_HUB_ROOT%/}"
+    mkdir -p "${hub}/opt/canterlot/ctl/${version}"
+    tar -xzf "${ctl_archive}" -C "${hub}/opt/canterlot/ctl/${version}" canterlot
+    chmod 0755 "${hub}/opt/canterlot/ctl/${version}/canterlot"
+    ln -sfn "${hub}/opt/canterlot/ctl/${version}/canterlot" "${hub}/usr/local/bin/canterlot.new"
+    mv -Tf "${hub}/usr/local/bin/canterlot.new" "${hub}/usr/local/bin/canterlot"
+}
+
 finish_hub_tree() {
     local hub="${INSTALLER_HUB_ROOT%/}" previous
     mkdir -p "${hub}/opt/canterlot/hub/releases/${version}/bin" "${hub}/opt/canterlot/web/releases/${version}"
@@ -104,11 +113,6 @@ finish_hub_tree() {
         cp -an "${hub}/opt/canterlot/web/${previous}/_app/immutable/." \
             "${hub}/opt/canterlot/web/releases/${version}/_app/immutable/" 2>/dev/null || true
     fi
-    mkdir -p "${hub}/opt/canterlot/ctl/${version}"
-    tar -xzf "${ctl_archive}" -C "${hub}/opt/canterlot/ctl/${version}" canterlot
-    chmod 0755 "${hub}/opt/canterlot/ctl/${version}/canterlot"
-    ln -sfn "${hub}/opt/canterlot/ctl/${version}/canterlot" "${hub}/usr/local/bin/canterlot.new"
-    mv -Tf "${hub}/usr/local/bin/canterlot.new" "${hub}/usr/local/bin/canterlot"
     ln -sfn "releases/${version}" "${hub}/opt/canterlot/hub/current.new"
     mv -Tf "${hub}/opt/canterlot/hub/current.new" "${hub}/opt/canterlot/hub/current"
     ln -sfn "releases/${version}" "${hub}/opt/canterlot/web/build.new"
@@ -212,6 +216,10 @@ case "${role}" in
             write_record "${ops}" hub "${version}" "${previous_version}" FailedBeforeChange "" "" "" "" >/dev/null
             echo "the hub update failed before any change" >&2
             exit 1
+        fi
+        # После self_update откат хаба и базы оставляет новую утилиту на месте.
+        if [ ! -e "${FAKE_ROOT}/state/installer-keep-cli" ]; then
+            switch_hub_cli
         fi
         if [ -e "${FAKE_ROOT}/state/installer-hub-rolled-back" ]; then
             python3 - "${FAKE_ROOT}" "${ops}" "${version}" "${previous_version}" "${hub}" <<'PY'

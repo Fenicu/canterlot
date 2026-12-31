@@ -420,6 +420,48 @@ INSTALLER_PREV="${OLD_PREV}"
 teardown_case
 case_end
 
+rollback_attempt() {
+    local rc=0
+    (cd "${RREPO}" && bash scripts/deploy/installer.sh reconcile-rollback \
+        --dist "${RDIR}/dist/${sha12}" --version "${RVER}" --sha12 "${sha12}" \
+        --session "${session}" --origin https://hub.canterlot.test) >"${fixture}/rollback.out" 2>&1 || rc=$?
+    if [[ $1 == success && $rc == 0 ]] || [[ $1 == refused && $rc != 0 ]]; then
+        case_ok "$2"
+    else
+        cat "${fixture}/rollback.out"
+        case_fail "$2 (rc=$rc)"
+    fi
+}
+
+case_begin "rollback accepts the unchanged pinned CLI only with its original digest"
+OLD_RVER="$RVER"
+OLD_PREV="${INSTALLER_PREV:-1.0.0}"
+RVER=1.83.1
+INSTALLER_PREV=1.83.0
+setup_installer managed-rollback-previous
+write_managed_cargo
+fixture="${FAKE_ROOT}/state"
+: >"${fixture}/installer-keep-cli"
+: >"${fixture}/installer-hub-rolled-back"
+run_release ship "${RVER}"
+session="${RDIR}/installer-${RVER}"
+sha12="$(git -C "${RREPO}" rev-parse --short=12 HEAD)"
+previous_cli="${INSTALLER_HUB_ROOT}/opt/canterlot/ctl/${INSTALLER_PREV}/canterlot"
+assert_eq "$(readlink -f "${INSTALLER_HUB_ROOT}/usr/local/bin/canterlot")" "${previous_cli}" "previous CLI remains installed"
+cp "${previous_cli}" "${fixture}/previous-cli"
+printf 'changed\n' >>"${previous_cli}"
+rollback_attempt refused "changed bytes at the previous path"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${fixture}/calls.log")" 0 "previous CLI mismatch blocks reconciliation"
+cp "${fixture}/previous-cli" "${previous_cli}"
+rollback_attempt success "unchanged pinned CLI allows reconciliation"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${fixture}/calls.log")" 1 "one reconciliation with the previous CLI"
+assert_eq "$(grep -c '^maintenance dispatch_handoff$' "${fixture}/calls.log")" 1 "no redispatch with the previous CLI"
+assert_eq "$(grep -c '^publish-release ' "${fixture}/calls.log")" 0 "no publication with the previous CLI"
+RVER="${OLD_RVER}"
+INSTALLER_PREV="${OLD_PREV}"
+teardown_case
+case_end
+
 case_begin "rollback requires a complete window and queue, and resumes only a proven release"
 OLD_RVER="$RVER"
 OLD_PREV="${INSTALLER_PREV:-1.0.0}"
@@ -435,18 +477,23 @@ local_state="${session}/maintenance-prepare.json"
 fixture="${FAKE_ROOT}/state"
 rpc="${fixture}/maintenance-rpc.json"
 record="$(grep -l '"managed_rollback"' "${INSTALLER_HUB_ROOT}"/var/lib/canterlot/ops/*.json)"
-rollback_attempt() {
-    local rc=0
-    (cd "${RREPO}" && bash scripts/deploy/installer.sh reconcile-rollback \
-        --dist "${RDIR}/dist/${sha12}" --version "${RVER}" --sha12 "${sha12}" \
-        --session "${session}" --origin https://hub.canterlot.test) >"${fixture}/rollback.out" 2>&1 || rc=$?
-    if [[ $1 == success && $rc == 0 ]] || [[ $1 == refused && $rc != 0 ]]; then
-        case_ok "$2"
-    else
-        cat "${fixture}/rollback.out"
-        case_fail "$2 (rc=$rc)"
-    fi
-}
+ctl_link="${INSTALLER_HUB_ROOT}/usr/local/bin/canterlot"
+ctl_dir="${INSTALLER_HUB_ROOT}/opt/canterlot/ctl"
+target_cli="${ctl_dir}/${RVER}/canterlot"
+assert_eq "$(readlink -f "${ctl_link}")" "${target_cli}" "rollback leaves the target CLI installed"
+mkdir -p "${ctl_dir}/1.83.2"
+cp "${target_cli}" "${ctl_dir}/1.83.2/canterlot"
+mv "${target_cli}" "${fixture}/target-cli"
+ln -s "${ctl_dir}/1.83.2/canterlot" "${target_cli}"
+rollback_attempt refused "identical bytes resolved through the target to a different version"
+mv -Tf "${fixture}/target-cli" "${target_cli}"
+cp "${ctl_dir}/${INSTALLER_PREV}/canterlot" "${target_cli}"
+rollback_attempt refused "previous bytes at the target path"
+cp "${ctl_dir}/1.83.2/canterlot" "${target_cli}"
+mv "${session}/payload.manifest" "${fixture}/saved-manifest"
+rollback_attempt refused "missing pinned payload evidence"
+mv "${fixture}/saved-manifest" "${session}/payload.manifest"
+assert_eq "$(grep -c '^maintenance reconcile_handoff$' "${fixture}/calls.log")" 0 "invalid CLI proof never calls reconcile"
 cp "${record}" "${fixture}/original-record"
 cp "${rpc}" "${fixture}/original-rpc"
 cp "${local_state}" "${fixture}/dispatched"
