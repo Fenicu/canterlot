@@ -2104,8 +2104,7 @@ impl Job<'_> {
                 } else {
                     managed::boundary_diff_summary(expected_boundary, &restore_boundary)
                 };
-                let details = self.restore_proven_managed_access(&proven).await;
-                let mut details = details;
+                let mut details = self.restore_proven_managed_access(&proven).await;
                 details.extend(
                     self.managed_key_diff(expected_boundary, restore.as_str())
                         .await,
