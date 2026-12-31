@@ -140,6 +140,26 @@ it.each(['2026-01-01T00:00:00Z', null, undefined])('preserves old or unknown sam
   expect(store.items.get(id)?.metrics?.observed_at).toBe(observed_at ?? null);
   expect(store.items.get(id)).toMatchObject({ heartbeat_age_ms: 123, heartbeat_received_at: received });
 });
+it('rejects a future observation even on delayed replay and recovers with a lower timestamp', () => {
+  const id = 'machine';
+  const received_at = '2026-01-01T01:00:00Z';
+  const observed_at = '2026-01-01T01:02:00Z';
+  let now = Date.parse(observed_at);
+  const store = new MachinesStore({ api: { snapshot: vi.fn(), events: vi.fn() }, connection: {} as never, clock: { now: () => now } });
+  const metrics = { observed_at, received_at };
+  store.applier.applySnapshot({ items: [{ id, name: 'Машина', os: null, availability: 'available', warnings: [], metrics, harnesses: [] }] }, '0');
+  expect(store.metricsStale(id)).toBe(true);
+  const apply = (time: string) => store.applier.applyEvents([{ event: { kind: 'machine_metrics', committed_at: observed_at, payload: { machine_id: id, observed_at: time, received_at, disks: [], executions: [] } } }] as never);
+  now = Date.parse(received_at) - 30_000;
+  apply(received_at);
+  expect(store.metricsStale(id)).toBe(false);
+  now = Date.parse(observed_at);
+  apply(observed_at);
+  expect(store.metricsStale(id)).toBe(true);
+  now = Date.parse(received_at);
+  apply(received_at);
+  expect(store.metricsStale(id)).toBe(false);
+});
 it('an immediate reconnect invalidates pre-disconnect metrics even at unchanged availability', () => {
   const id = 'machine';
   const committed_at = '2026-01-01T01:00:00Z';

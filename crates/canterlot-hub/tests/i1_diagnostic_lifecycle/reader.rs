@@ -1079,6 +1079,59 @@ async fn reader_keeps_observed_and_received_and_delayed_excerpts_unambiguous() {
 }
 
 #[tokio::test]
+async fn reader_rejects_future_at_receipt_even_after_clock_catches_up() {
+    let pool = canterlot_hub::testkit::db().await;
+    let hub = testkit::spawn_test_hub_http(
+        pool.clone(),
+        Default::default(),
+        testkit::test_http_config(),
+    )
+    .await;
+    let seed = wire::installed_wire_seed(&pool, &hub).await;
+    let client = TestClient::in_process(http::router(hub.app().clone())).as_owner();
+    let context = tool_context(&pool, &hub.registry);
+    assert_eq!(
+        sample(&pool, &seed, 0).await,
+        machine_info::MetricsOutcome::Stored
+    );
+    // Старая запись после задержки чтения. Часы уже догнали ошибочную отметку.
+    let tick: i64 = sqlx::query_scalar(
+        "update machine_metrics set observed_at=statement_timestamp(),
+         received_at=statement_timestamp()-interval '2 minutes',
+         machine_time_ms=floor(extract(epoch from statement_timestamp())*1000)::bigint
+         where machine_id=$1 returning machine_time_ms",
+    )
+    .bind(seed.machine_id)
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    let http = diagnostics(&client, seed.machine_id, "").await;
+    let mcp = mcp_call(&context, &seed, "machines.diagnostics", json!({}))
+        .await
+        .unwrap();
+    for view in [http, mcp] {
+        let metrics = &view["metrics"];
+        assert_eq!(metrics["state"], "unknown_time");
+        assert_eq!(metrics["stale"], true);
+        assert!(metrics["observed_at"].is_null());
+        assert!(metrics["observed_age_ms"].is_null());
+        assert!(metrics["received_age_ms"].is_number());
+    }
+    let snapshot = canterlot_hub::snapshot::machines(&pool, seed.owner_id)
+        .await
+        .unwrap();
+    assert!(snapshot.data.items[0].metrics.as_ref().unwrap()["observed_at"].is_null());
+    assert_eq!(
+        sample(&pool, &seed, u64::try_from(tick - 1000).unwrap()).await,
+        machine_info::MetricsOutcome::Stored
+    );
+    let recovered = diagnostics(&client, seed.machine_id, "").await;
+    assert_eq!(recovered["metrics"]["state"], "fresh");
+    hub.shutdown.send(()).unwrap();
+    hub.join.await.unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn reader_uses_configured_threshold_consistently_and_exposes_it() {
     let pool = canterlot_hub::testkit::db().await;
     let machines = canterlot_hub::config::MachinesConfig {
