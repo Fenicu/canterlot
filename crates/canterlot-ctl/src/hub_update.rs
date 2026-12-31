@@ -1078,62 +1078,60 @@ impl Job<'_> {
                 Vec::new(),
             ));
         }
-        if let Some(proof) = proof.as_ref() {
-            if matches!(rec.phase.as_str(), "rollback_swap" | "rollback_start") {
-                let allowed_restored = rec.details.restore_oid;
-                let state = match db::database_access(self.runner, self.layout, &[db::LIVE_DB])
+        if let Some(proof) = proof.as_ref()
+            && matches!(rec.phase.as_str(), "rollback_swap" | "rollback_start")
+        {
+            let allowed_restored = rec.details.restore_oid;
+            let state = match db::database_access(self.runner, self.layout, &[db::LIVE_DB]).await {
+                Ok(state) => state,
+                Err(_) => {
+                    let _ = self.stop_hub().await;
+                    return Err(self.managed_refusal(
+                        rec,
+                        "could not read the live database identity for the managed rollback check"
+                            .into(),
+                        Vec::new(),
+                    ));
+                }
+            };
+            let Some((live_oid, allowed)) = state.get(db::LIVE_DB).copied() else {
+                let _ = self.stop_hub().await;
+                return Err(self.managed_refusal(
+                    rec,
+                    "the live database is missing at the managed rollback check".into(),
+                    Vec::new(),
+                ));
+            };
+            let proven =
+                live_oid == proof.original_database_oid || Some(live_oid) == allowed_restored;
+            if !proven {
+                let _ = self.stop_hub().await;
+                let details = vec![format!(
+                    "The live database canterlot has oid {live_oid}, expected {} or the recorded restored oid {:?}; its access was not changed.",
+                    proof.original_database_oid, allowed_restored
+                )];
+                return Err(self.managed_refusal(
+                    rec,
+                    "the live database identity does not match a proven managed rollback side"
+                        .into(),
+                    details,
+                ));
+            }
+            // Завершение для прерванной фазы отката может застать проверенную
+            // сторону закрытой: открываем только доказанный OID, затем все
+            // сверки и обмен заново берут запрет подключений.
+            if !allowed
+                && db::set_allow_connections(self.runner, self.layout, db::LIVE_DB, true)
                     .await
-                {
-                    Ok(state) => state,
-                    Err(_) => {
-                        let _ = self.stop_hub().await;
-                        return Err(self.managed_refusal(
-                                rec,
-                                "could not read the live database identity for the managed rollback check"
-                                    .into(),
-                                Vec::new(),
-                            ));
-                    }
-                };
-                let Some((live_oid, allowed)) = state.get(db::LIVE_DB).copied() else {
-                    let _ = self.stop_hub().await;
-                    return Err(self.managed_refusal(
-                        rec,
-                        "the live database is missing at the managed rollback check".into(),
-                        Vec::new(),
-                    ));
-                };
-                let proven =
-                    live_oid == proof.original_database_oid || Some(live_oid) == allowed_restored;
-                if !proven {
-                    let _ = self.stop_hub().await;
-                    let details = vec![format!(
-                        "The live database canterlot has oid {live_oid}, expected {} or the recorded restored oid {:?}; its access was not changed.",
-                        proof.original_database_oid, allowed_restored
-                    )];
-                    return Err(self.managed_refusal(
-                        rec,
-                        "the live database identity does not match a proven managed rollback side"
-                            .into(),
-                        details,
-                    ));
-                }
-                // Завершение для прерванной фазы отката может застать проверенную
-                // сторону закрытой: открываем только доказанный OID, затем все
-                // сверки и обмен заново берут запрет подключений.
-                if !allowed
-                    && db::set_allow_connections(self.runner, self.layout, db::LIVE_DB, true)
-                        .await
-                        .is_err()
-                {
-                    let _ = self.stop_hub().await;
-                    return Err(self.managed_refusal(
-                        rec,
-                        "could not reopen the proven live database for the managed rollback check"
-                            .into(),
-                        Vec::new(),
-                    ));
-                }
+                    .is_err()
+            {
+                let _ = self.stop_hub().await;
+                return Err(self.managed_refusal(
+                    rec,
+                    "could not reopen the proven live database for the managed rollback check"
+                        .into(),
+                    Vec::new(),
+                ));
             }
         }
         let (installation, restore) = match &proof {
@@ -2115,7 +2113,7 @@ impl Job<'_> {
                     details,
                 ));
             }
-            let swap_error = match db::swap_guarded(
+            let swap_error = db::swap_guarded(
                 self.runner,
                 self.layout,
                 &restore,
@@ -2124,10 +2122,7 @@ impl Job<'_> {
                 restore_oid,
             )
             .await
-            {
-                Ok(()) => None,
-                Err(err) => Some(err),
-            };
+            .err();
             if let Some(err) = swap_error {
                 let now = match db::oids(self.runner, self.layout, &names).await {
                     Ok(now) => now,
