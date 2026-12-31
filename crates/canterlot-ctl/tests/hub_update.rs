@@ -2220,3 +2220,99 @@ async fn managed_admission_before_publish_stays_fail_closed() {
     assert_managed_hold_present(&fx);
     assert!(!rec.details.manual.is_empty());
 }
+
+fn lock_boundary_scripts(fx: &Fixture) -> Vec<String> {
+    fx.runner
+        .calls()
+        .into_iter()
+        .map(|call| stdin(&call))
+        .filter(|sql| sql.contains("-- canterlot lock boundary"))
+        .collect()
+}
+
+/// Запрет подключений к целевой базе выдаётся отдельным административным
+/// подключением к postgres с проверкой OID, `\if :SHELL_ERROR` и последующей
+/// сверкой фактического `datallowconn=false` из исходного сеанса.
+#[tokio::test]
+async fn managed_lock_seals_connections_through_admin_psql_not_current_database() {
+    let (fx, _binding) = managed_fixture();
+    fx.add_job(
+        "01900000-0000-7000-8000-000000000231",
+        "echo baseline",
+        "queued",
+    );
+    fx.world().fail.insert("candidate");
+    let rec = finished(fx.update().await.unwrap());
+    assert!(
+        matches!(rec.result, Some(OpResult::RolledBack { .. })),
+        "{rec:#?}"
+    );
+    let scripts = lock_boundary_scripts(&fx);
+    assert!(!scripts.is_empty(), "managed rollback must lock both sides");
+    for script in scripts {
+        for line in script.lines() {
+            let trimmed = line.trim_start();
+            let lower = trimmed.to_ascii_lowercase();
+            assert!(
+                !lower.starts_with("alter database"),
+                "current-database ALTER must not be emitted: {line}"
+            );
+            if lower.contains("alter database") {
+                assert!(
+                    trimmed.starts_with("\\!"),
+                    "database access changes only in an administrative psql command: {line}"
+                );
+            }
+        }
+        assert!(
+            script.contains("\\! psql -X -U postgres -d postgres -v ON_ERROR_STOP=1"),
+            "{script}"
+        );
+        assert!(script.contains("</dev/null"), "{script}");
+        assert!(script.contains("\\if :SHELL_ERROR"), "{script}");
+        assert!(script.contains("datallowconn"), "{script}");
+        assert!(script.contains("allow_connections false"), "{script}");
+        if std::env::var_os("CANTERLOT_DUMP_LOCK_SQL").is_some() {
+            eprintln!("CANTERLOT_LOCK_SQL_BEGIN\n{script}\nCANTERLOT_LOCK_SQL_END");
+        }
+    }
+}
+
+/// Неудачная административная команда или фактически оставшаяся открытой база
+/// не дают считать границу запечатанной: обмен не выполняется, доступ
+/// проверенным сторонам возвращается, удержание остаётся.
+#[tokio::test]
+async fn managed_rollback_refuses_swap_when_admin_seal_fails_or_stays_open() {
+    for mode in ["admin", "admin_still_open"] {
+        let (fx, _binding) = managed_fixture();
+        fx.add_job(
+            "01900000-0000-7000-8000-000000000241",
+            "echo baseline",
+            "queued",
+        );
+        fx.world().fail.insert("candidate");
+        fx.world().fail.insert(mode);
+        let err = fx.update().await.unwrap_err();
+        let CtlError::Ambiguous(rec) = err else {
+            panic!("{mode}: expected an ambiguous refusal, got {err}");
+        };
+        assert_eq!(rec.phase, "rollback_swap", "{mode}");
+        assert_eq!(fx.count("swap"), 0, "{mode}");
+        assert_eq!(fx.world().dbs["canterlot"], LIVE_OID, "{mode}");
+        let restore = rec.details.restore_db.clone().unwrap();
+        assert!(fx.world().dbs.contains_key(&restore), "{mode}");
+        assert_eq!(
+            fx.world().allow_connections.get("canterlot"),
+            Some(&true),
+            "{mode}"
+        );
+        assert_eq!(
+            fx.world().allow_connections.get(&restore),
+            Some(&true),
+            "{mode}"
+        );
+        assert_eq!(fx.world().hub, None, "{mode}");
+        assert_managed_hold_present(&fx);
+        assert!(!rec.details.manual.is_empty(), "{mode}");
+    }
+}

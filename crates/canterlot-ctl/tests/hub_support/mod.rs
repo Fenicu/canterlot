@@ -740,6 +740,31 @@ impl World {
             if self.active_sessions > 0 || self.fail.contains("lock") || per_db_fail {
                 return failed();
             }
+            let direct_alter = sql.lines().any(|line| {
+                line.trim_start()
+                    .to_ascii_lowercase()
+                    .starts_with("alter database")
+            });
+            if direct_alter {
+                self.events.push(format!("lock direct alter rejected {db}"));
+                return failed();
+            }
+            let admin_commands: Vec<&str> = sql
+                .lines()
+                .filter(|line| line.trim_start().starts_with("\\!"))
+                .collect();
+            if admin_commands.is_empty() {
+                self.events.push(format!("lock admin missing {db}"));
+                return failed();
+            }
+            if self.fail.contains("admin") {
+                self.events.push(format!("lock admin failed {db}"));
+                return failed();
+            }
+            if self.fail.contains("admin_still_open") {
+                self.events.push(format!("lock admin still open {db}"));
+                return failed();
+            }
             let Some(data) = self.data.get(db).cloned() else {
                 return failed();
             };
