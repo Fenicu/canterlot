@@ -248,7 +248,7 @@ fn read_fd_bounded(
                 }
                 out.extend_from_slice(&chunk[..n]);
             }
-            Err(Errno::INTR) | Err(Errno::AGAIN) | Err(Errno::WOULDBLOCK) => continue,
+            Err(Errno::INTR) | Err(Errno::AGAIN) => continue,
             Err(_) => return Err(FdReadError::Io),
         }
     }
@@ -264,7 +264,7 @@ fn write_fd_bounded(fd: BorrowedFd<'_>, parts: &[&[u8]], deadline: Instant) -> R
             match fd_write(fd, &part[..len]) {
                 Ok(0) => return Err(()),
                 Ok(n) => part = &part[n..],
-                Err(Errno::INTR) | Err(Errno::AGAIN) | Err(Errno::WOULDBLOCK) => continue,
+                Err(Errno::INTR) | Err(Errno::AGAIN) => continue,
                 Err(_) => return Err(()),
             }
         }
@@ -545,7 +545,6 @@ fn probe_socket(socket_path: &Path) -> Result<SocketProbe, TransportError> {
         Ok(()) => Ok(SocketProbe::Active),
         Err(Errno::CONNREFUSED) => Ok(SocketProbe::Stale),
         Err(Errno::NOENT) => Ok(SocketProbe::Missing),
-        Err(Errno::AGAIN | Errno::WOULDBLOCK | Errno::INPROGRESS) => Ok(SocketProbe::Busy),
         Err(_) => Ok(SocketProbe::Busy),
     }
 }
@@ -1166,10 +1165,10 @@ fn validate_request_shape(value: &Value) -> bool {
             return false;
         }
     }
-    if let Some(receipt) = object.get("receipt") {
-        if !receipt_shape(receipt) {
-            return false;
-        }
+    if let Some(receipt) = object.get("receipt")
+        && !receipt_shape(receipt)
+    {
+        return false;
     }
     if let Some(pin) = object.get("expected_pin") {
         let Some(pin) = pin.as_object() else {
@@ -1188,10 +1187,10 @@ fn validate_response_shape(value: &Value) -> bool {
     let Some(object) = value.as_object() else {
         return false;
     };
-    if let Some(error) = object.get("error") {
-        if !error.is_object() {
-            return false;
-        }
+    if let Some(error) = object.get("error")
+        && !error.is_object()
+    {
+        return false;
     }
     let Some(result) = object.get("result") else {
         return true;
@@ -1204,24 +1203,32 @@ fn validate_response_shape(value: &Value) -> bool {
     };
     match result.get("outcome").and_then(Value::as_str) {
         Some("status") => {
-            if let Some(active) = payload.get("active") {
-                if !active.is_null() {
-                    let Some(active) = active.as_object() else {
-                        return false;
-                    };
-                    if !active.get("binding").is_some_and(binding_shape) {
-                        return false;
-                    }
-                }
+            if !payload.contains_key("active") || !payload.contains_key("last_aborted") {
+                return false;
             }
-            if let Some(last) = payload.get("last_aborted") {
-                if !last.is_null() && !binding_shape(last) {
+            if let Some(active) = payload.get("active")
+                && !active.is_null()
+            {
+                let Some(active) = active.as_object() else {
+                    return false;
+                };
+                if !active.contains_key("attempt_id")
+                    || !active.get("binding").is_some_and(binding_shape)
+                {
                     return false;
                 }
             }
+            if let Some(last) = payload.get("last_aborted")
+                && !last.is_null()
+                && !binding_shape(last)
+            {
+                return false;
+            }
         }
         Some("opened") => {
-            if !payload.get("binding").is_some_and(binding_shape) {
+            if !payload.contains_key("attempt_id")
+                || !payload.get("binding").is_some_and(binding_shape)
+            {
                 return false;
             }
         }
@@ -1791,15 +1798,15 @@ fn validate_request(wire: &WireRequest) -> Result<ValidatedRequest, ProtocolErro
         Some(pin) => Some(pin_from_wire(pin)?),
         None => None,
     };
-    if let (Some(operation), Some(attempt)) = (&operation, &expected_attempt) {
-        if !binding_matches_request(&attempt.binding, operation) {
-            return Err(invalid_shape());
-        }
+    if let (Some(operation), Some(attempt)) = (&operation, &expected_attempt)
+        && !binding_matches_request(&attempt.binding, operation)
+    {
+        return Err(invalid_shape());
     }
-    if let (Some(operation), Some(pin)) = (&operation, &expected_pin) {
-        if !binding_matches_request(&pin.binding, operation) {
-            return Err(invalid_shape());
-        }
+    if let (Some(operation), Some(pin)) = (&operation, &expected_pin)
+        && !binding_matches_request(&pin.binding, operation)
+    {
+        return Err(invalid_shape());
     }
     Ok(ValidatedRequest {
         request_id: wire.request_id,
@@ -1944,7 +1951,7 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
                         }
                     }
                     WirePhase::PbsPending | WirePhase::PbsVerified | WirePhase::HandoffIntent => {
-                        if !active.attempt_id.is_some_and(|id| !id.is_nil()) {
+                        if active.attempt_id.is_none_or(|id| id.is_nil()) {
                             return Err(());
                         }
                     }
@@ -1954,10 +1961,25 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
                 validate_binding(last).map_err(|_| ())?;
                 if last.installation_id != status.installation_id
                     || last.restore_generation != status.restore_generation
-                    || last.round > status.maximum_round
                 {
                     return Err(());
                 }
+                match &status.active {
+                    Some(active) => {
+                        if last.round >= active.binding.round {
+                            return Err(());
+                        }
+                    }
+                    None => {
+                        if last.round != status.maximum_round {
+                            return Err(());
+                        }
+                    }
+                }
+            }
+            if status.active.is_none() && status.last_aborted.is_none() && status.maximum_round != 0
+            {
+                return Err(());
             }
         }
         WireResult::Opened(opened) => {
@@ -1977,7 +1999,7 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
                     }
                 }
                 WirePhase::PbsPending | WirePhase::PbsVerified | WirePhase::HandoffIntent => {
-                    if !opened.attempt_id.is_some_and(|id| !id.is_nil()) {
+                    if opened.attempt_id.is_none_or(|id| id.is_nil()) {
                         return Err(());
                     }
                 }
