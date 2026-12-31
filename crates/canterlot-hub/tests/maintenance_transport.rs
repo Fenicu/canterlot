@@ -234,6 +234,21 @@ async fn assert_rejected_reply(request: &Value, reply: &Value) {
     let _ = task.await;
 }
 
+async fn assert_accepted_reply(request: &Value, reply: &Value) {
+    let root = tempfile::tempdir().unwrap();
+    let (config, _store) = installer_config(root.path());
+    let socket = create_socket(root.path());
+    let (task, count) = bind_fake(&socket, serde_json::to_vec(reply).unwrap()).await;
+    let (code, stdout, stderr) = client(&config, request.to_string().as_bytes()).await;
+    assert_eq!(code, 0, "stderr: {stderr}");
+    assert!(stderr.is_empty(), "{stderr}");
+    let printed: Value = serde_json::from_slice(&stdout).unwrap();
+    assert_eq!(&printed, reply);
+    assert_eq!(count.load(Ordering::SeqCst), 1);
+    task.abort();
+    let _ = task.await;
+}
+
 #[tokio::test]
 async fn peer_uid_policy_matches_kernel_credentials() {
     let euid = rustix::process::geteuid().as_raw();
@@ -271,7 +286,7 @@ async fn client_reads_early_config_and_prints_only_valid_matching_replies() {
             "payload": {
                 "installation_id": installation_id.to_string(),
                 "restore_generation": restore_generation.to_string(),
-                "maximum_round": 3,
+                "maximum_round": 0,
                 "active": null,
                 "last_aborted": null
             }
@@ -695,7 +710,7 @@ async fn client_rejects_internally_inconsistent_replies_without_echo() {
     let mut wrong_installation = json!({
         "installation_id": Uuid::from_u128(0x9001).to_string(),
         "restore_generation": operation["restore_generation"],
-        "maximum_round": 5,
+        "maximum_round": 1,
         "active": {"binding": binding, "phase": "bound", "attempt_id": null},
         "last_aborted": null
     });
@@ -900,4 +915,193 @@ async fn client_rejects_internally_inconsistent_replies_without_echo() {
         "error": {"kind": "refused", "code": "coordinator_not_a_real_code"}
     });
     assert_rejected_reply(&unrecognized_request, &reply).await;
+}
+
+#[tokio::test]
+async fn client_validates_status_history_and_explicit_nullable_keys() {
+    let operation = sample_operation();
+    let binding = binding_for(&operation);
+    let installation = operation["installation_id"].clone();
+    let restore = operation["restore_generation"].clone();
+    let mut active_operation = operation.clone();
+    active_operation["round"] = json!(3);
+    let active_binding = binding_for(&active_operation);
+    let attempt_id = Uuid::from_u128(0x8888);
+    let id = Uuid::now_v7();
+    let status_request = json!({"version": 1, "request_id": id.to_string(), "command": "status"});
+
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "status",
+            "payload": {
+                "installation_id": installation,
+                "restore_generation": restore,
+                "maximum_round": 3,
+                "active": null,
+                "last_aborted": null
+            }
+        }
+    });
+    assert_rejected_reply(&status_request, &reply).await;
+
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "status",
+            "payload": {
+                "installation_id": installation,
+                "restore_generation": restore,
+                "maximum_round": 0,
+                "last_aborted": null
+            }
+        }
+    });
+    assert_rejected_reply(&status_request, &reply).await;
+
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "status",
+            "payload": {
+                "installation_id": installation,
+                "restore_generation": restore,
+                "maximum_round": 0,
+                "active": null
+            }
+        }
+    });
+    assert_rejected_reply(&status_request, &reply).await;
+
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "status",
+            "payload": {
+                "installation_id": installation,
+                "restore_generation": restore,
+                "maximum_round": 2,
+                "active": null,
+                "last_aborted": binding
+            }
+        }
+    });
+    assert_rejected_reply(&status_request, &reply).await;
+
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "status",
+            "payload": {
+                "installation_id": installation,
+                "restore_generation": restore,
+                "maximum_round": 3,
+                "active": {
+                    "binding": active_binding,
+                    "phase": "bound",
+                    "attempt_id": null
+                },
+                "last_aborted": active_binding
+            }
+        }
+    });
+    assert_rejected_reply(&status_request, &reply).await;
+
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "status",
+            "payload": {
+                "installation_id": installation,
+                "restore_generation": restore,
+                "maximum_round": 1,
+                "active": {"binding": binding, "phase": "bound"},
+                "last_aborted": null
+            }
+        }
+    });
+    assert_rejected_reply(&status_request, &reply).await;
+
+    let open_id = Uuid::now_v7();
+    let open_request = request_json("open", open_id, Some(&operation), None);
+    let reply = json!({
+        "version": 1,
+        "request_id": open_id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "opened",
+            "payload": {
+                "binding": binding,
+                "phase": "bound",
+                "replayed": false
+            }
+        }
+    });
+    assert_rejected_reply(&open_request, &reply).await;
+
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "status",
+            "payload": {
+                "installation_id": installation,
+                "restore_generation": restore,
+                "maximum_round": 1,
+                "active": null,
+                "last_aborted": binding
+            }
+        }
+    });
+    assert_accepted_reply(&status_request, &reply).await;
+
+    let reply = json!({
+        "version": 1,
+        "request_id": id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "status",
+            "payload": {
+                "installation_id": installation,
+                "restore_generation": restore,
+                "maximum_round": 3,
+                "active": {
+                    "binding": active_binding,
+                    "phase": "pbs_verified",
+                    "attempt_id": attempt_id.to_string()
+                },
+                "last_aborted": binding
+            }
+        }
+    });
+    assert_accepted_reply(&status_request, &reply).await;
+
+    let reply = json!({
+        "version": 1,
+        "request_id": open_id.to_string(),
+        "ok": true,
+        "result": {
+            "outcome": "opened",
+            "payload": {
+                "binding": binding,
+                "phase": "bound",
+                "attempt_id": null,
+                "replayed": false
+            }
+        }
+    });
+    assert_accepted_reply(&open_request, &reply).await;
 }

@@ -161,6 +161,9 @@ async fn transport_status_rejects_bad_requests_before_coordinator() {
         json!(hub.installation.restore_generation.to_string())
     );
     assert_eq!(payload["maximum_round"], json!(0));
+    let payload_object = payload.as_object().unwrap();
+    assert!(payload_object.contains_key("active"));
+    assert!(payload_object.contains_key("last_aborted"));
     assert!(payload["active"].is_null());
     assert!(payload["last_aborted"].is_null());
 
@@ -242,16 +245,27 @@ async fn transport_status_rejects_bad_requests_before_coordinator() {
     finish_hub(hub).await;
 }
 
-#[tokio::test]
-async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_once() {
-    let pool = testkit::db().await;
-    let (hub, machine, journal) = setup(&pool).await;
-    let dir = tempfile::tempdir().unwrap();
-    let mut running = start_transport(&pool, &hub, &dir).await;
+struct DispatchReady {
+    operation: Value,
+    binding: Value,
+    attempt_id: String,
+    pin: Value,
+    peer: QuietPeer,
+    running: RunningTransport,
+}
+
+async fn prepare_dispatch_flow(
+    pool: &PgPool,
+    hub: &TestHub,
+    machine: &NewMachine,
+    journal: Uuid,
+    dir: &tempfile::TempDir,
+) -> DispatchReady {
+    let running = start_transport(pool, hub, dir).await;
     let socket = running.layout.socket();
-    let owner = owner_for(&hub, machine.machine_id, 1).await;
+    let owner = owner_for(hub, machine.machine_id, 1).await;
     let target = external_target(EXTERNAL_BUILD_A);
-    let request = request_for(&hub, &owner, &target);
+    let request = request_for(hub, &owner, &target);
     let operation = operation_json(&request);
 
     let opened = rpc_call(
@@ -262,6 +276,12 @@ async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_on
     assert_eq!(opened["ok"], json!(true), "{opened}");
     assert_eq!(opened["result"]["outcome"], json!("opened"));
     let opened_payload = &opened["result"]["payload"];
+    assert!(
+        opened_payload
+            .as_object()
+            .unwrap()
+            .contains_key("attempt_id")
+    );
     assert_eq!(opened_payload["replayed"], json!(false));
     assert_eq!(opened_payload["phase"], json!("bound"));
     assert!(opened_payload["attempt_id"].is_null());
@@ -282,7 +302,7 @@ async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_on
     assert_eq!(replayed["result"]["payload"]["binding"], binding);
 
     let (pending_job, pending_command) =
-        insert_unresolved_job(&pool, hub.installation.owner_id, machine.machine_id, false).await;
+        insert_unresolved_job(pool, hub.installation.owner_id, machine.machine_id, false).await;
     sqlx::query(
         "update commands
             set payload = payload || jsonb_build_object(
@@ -291,7 +311,7 @@ async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_on
           where id=$1",
     )
     .bind(pending_command)
-    .execute(&pool)
+    .execute(pool)
     .await
     .unwrap();
 
@@ -311,16 +331,16 @@ async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_on
     );
     let pending_state: String = sqlx::query_scalar("select state from jobs where id=$1")
         .bind(pending_job)
-        .fetch_one(&pool)
+        .fetch_one(pool)
         .await
         .unwrap();
     assert_eq!(pending_state, "queued");
-    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    let fence = maintenance::inspect(pool).await.unwrap().unwrap();
     assert_eq!(fence.pending_undelivered_starts, 0, "{fence:?}");
 
     let process = Uuid::now_v7();
     let lease = Uuid::now_v7();
-    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    let peer = QuietPeer::connect(hub, machine, peer_spec(journal, process, lease, 4)).await;
     sync_heartbeat_without_start(&peer, 1).await;
 
     let prepared = rpc_call(
@@ -400,8 +420,32 @@ async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_on
         verified["result"]["payload"]["attempt_id"],
         json!(attempt_id)
     );
-    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    let fence = maintenance::inspect(pool).await.unwrap().unwrap();
     assert_eq!(fence.handoff, maintenance::HandoffState::None);
+
+    DispatchReady {
+        operation,
+        binding,
+        attempt_id,
+        pin,
+        peer,
+        running,
+    }
+}
+
+#[tokio::test]
+async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_once() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let DispatchReady {
+        operation,
+        pin,
+        peer,
+        mut running,
+        ..
+    } = prepare_dispatch_flow(&pool, &hub, &machine, journal, &dir).await;
+    let socket = running.layout.socket();
 
     let dispatch = json!({
         "version": 1,
@@ -450,6 +494,84 @@ async fn transport_db_control_flow_waits_prepares_receives_and_loses_dispatch_on
     );
     let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
     assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    peer.close(&hub, machine.machine_id).await;
+    running.stop().await;
+    finish_hub(hub).await;
+}
+
+#[tokio::test]
+async fn transport_db_control_flow_dispatches_once_and_refuses_replay_after_success() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let DispatchReady {
+        operation,
+        binding,
+        attempt_id,
+        pin,
+        peer,
+        mut running,
+    } = prepare_dispatch_flow(&pool, &hub, &machine, journal, &dir).await;
+    let socket = running.layout.socket();
+    let request_id = Uuid::now_v7();
+    let dispatch = json!({
+        "version": 1,
+        "request_id": request_id.to_string(),
+        "command": "dispatch_handoff",
+        "operation": operation,
+        "expected_pin": pin,
+    });
+    let reply = rpc_call(&socket, &dispatch).await;
+    assert_eq!(reply["ok"], json!(true), "{reply}");
+    assert_eq!(reply["request_id"], json!(request_id.to_string()));
+    assert_eq!(reply["result"]["outcome"], json!("dispatched"));
+    let payload = &reply["result"]["payload"];
+    assert_eq!(payload["binding"], binding);
+    assert_eq!(payload["attempt_id"], json!(attempt_id));
+    for _ in 0..8 {
+        within("connection finished", running.finished.recv())
+            .await
+            .expect("server connection report");
+    }
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.state, maintenance::MaintenanceState::Held);
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    let store = ExternalStore::open(dir.path()).await.unwrap();
+    let record = store.inspect().await.unwrap().unwrap();
+    assert_eq!(record.phase, Some(ExternalPhase::HandoffIntent));
+    assert_eq!(
+        serde_json::to_value(record.binding.as_ref().expect("intent binding")).unwrap(),
+        binding
+    );
+
+    let mut replay = dispatch.clone();
+    replay["request_id"] = json!(Uuid::now_v7().to_string());
+    let refused = rpc_call(&socket, &replay).await;
+    assert_eq!(
+        error_code(&refused),
+        "coordinator_handoff_intent_recorded",
+        "{refused}"
+    );
+    let abort = rpc_call(
+        &socket,
+        &request_with("abort", Uuid::now_v7(), Some(&operation)),
+    )
+    .await;
+    assert_eq!(
+        error_code(&abort),
+        "coordinator_handoff_intent_recorded",
+        "{abort}"
+    );
+    let fence = maintenance::inspect(&pool).await.unwrap().unwrap();
+    assert_eq!(fence.handoff, maintenance::HandoffState::Unknown);
+    let record = ExternalStore::open(dir.path())
+        .await
+        .unwrap()
+        .inspect()
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(record.phase, Some(ExternalPhase::HandoffIntent));
     peer.close(&hub, machine.machine_id).await;
     running.stop().await;
     finish_hub(hub).await;
