@@ -1142,6 +1142,11 @@ function optionalArray(value: unknown): unknown[] | undefined {
   return Array.isArray(value) ? value : undefined;
 }
 
+function optionalStringList(value: unknown): string[] | undefined {
+  const list = optionalArray(value);
+  return list ? list.filter((item): item is string => typeof item === 'string') : undefined;
+}
+
 function countText(value: number | undefined): string {
   return value === undefined ? 'неизвестно' : String(value);
 }
@@ -1414,6 +1419,8 @@ function goNativePairDiff(beforeValue: unknown, afterValue: unknown): DiffResult
 
 interface GoPermissionsAffected {
   complete?: boolean;
+  reason?: string;
+  incomplete?: string[];
   unissued?: {
     auto?: number;
     delegate?: number;
@@ -1451,6 +1458,8 @@ function parsePermissionsAffected(value: unknown): GoPermissionsAffected | undef
   const rules = optionalRecord(raw.rules);
   return {
     complete: optionalBool(raw.complete),
+    reason: optionalText(raw.reason),
+    incomplete: optionalStringList(raw.incomplete),
     unissued: unissued
       ? {
           auto: optionalCount(unissued.auto),
@@ -1493,6 +1502,7 @@ interface GoPermissionsView {
   lifecycleOrigin?: string;
   effectiveNativeProfileRights?: string;
   affected?: GoPermissionsAffected;
+  incomplete: string[];
   incompleteCount: number;
   paidReadiness?: string;
   effectNativeProfileRights?: string;
@@ -1512,6 +1522,7 @@ function parseGoPermissions(value: unknown): GoPermissionsView {
     lifecycleOrigin: optionalText(lifecycle?.origin),
     effectiveNativeProfileRights: optionalText(effective?.native_profile_rights),
     affected: parsePermissionsAffected(raw.affected),
+    incomplete: optionalStringList(raw.incomplete) ?? [],
     incompleteCount: optionalArray(raw.incomplete)?.length ?? 0,
     paidReadiness: optionalText(raw.paid_readiness),
     effectNativeProfileRights: optionalText(effect?.native_profile_rights),
@@ -1524,6 +1535,16 @@ const GO_PAIR_LIFECYCLES: Record<string, string> = {
   named: 'именованная пара',
   none: 'не зарегистрирована'
 };
+
+function incompleteScopeWarning(codes: string[]): string {
+  if (codes.includes('hidden_chat')) {
+    return 'Охват неполный: часть чатов, правил или расписаний скрыта; точные счётчики не переданы';
+  }
+  if (codes.some((code) => code.startsWith('hidden_'))) {
+    return 'Охват неполный: часть данных охвата скрыта; точные счётчики не переданы';
+  }
+  return 'Охват неполный: полный охват не подтверждён; точные счётчики не переданы';
+}
 
 function goPermissionsDiff(beforeValue: unknown, afterValue: unknown): DiffResult {
   const before = parseGoPermissions(beforeValue);
@@ -1543,11 +1564,13 @@ function goPermissionsDiff(beforeValue: unknown, afterValue: unknown): DiffResul
   const modeLabel = lookupLabel(GO_PAIR_LIFECYCLES, lifecycleMode);
   if (modeLabel) {
     const originLabel =
-      lifecycleOrigin === 'fresh'
-        ? ', свежий замер'
-        : lifecycleOrigin === 'converted'
-          ? ', перевод'
-          : '';
+      lifecycleMode !== 'named'
+        ? ''
+        : lifecycleOrigin === 'fresh'
+          ? ', без перевода прежнего входа'
+          : lifecycleOrigin === 'converted'
+            ? ', переведена с прежнего входа'
+            : '';
     lines.push({ mark: 'context', text: `Пара Go: ${modeLabel}${originLabel}` });
   } else {
     lines.push({ mark: 'warning', text: 'Пара Go: состояние не указано в предложении' });
@@ -1579,16 +1602,25 @@ function goPermissionsDiff(beforeValue: unknown, afterValue: unknown): DiffResul
   const delegatesEnabled =
     before.delegatesAllowed === false && after.delegatesAllowed === true;
 
+  const beforeIncomplete =
+    before.affected?.complete === false || before.incompleteCount > 0;
+  const afterIncomplete =
+    after.affected?.complete === false || after.incompleteCount > 0;
+  const incompleteCodes = [
+    ...(before.affected?.incomplete ?? []),
+    ...(after.affected?.incomplete ?? []),
+    ...before.incomplete,
+    ...after.incomplete
+  ];
+  const incomplete =
+    beforeIncomplete || afterIncomplete || incompleteCodes.length > 0;
   const affected = after.affected ?? before.affected;
-  if (!affected) {
+  if (incomplete) {
+    lines.push({ mark: 'warning', text: incompleteScopeWarning(incompleteCodes) });
+  } else if (!affected) {
     lines.push({
       mark: 'warning',
       text: 'Охват не указан: в предложении нет данных о неисполненных операциях, чатах, расписаниях и правилах'
-    });
-  } else if (affected.complete === false) {
-    lines.push({
-      mark: 'warning',
-      text: 'Охват неполный: часть чатов, правил или расписаний скрыта; точные счётчики не переданы'
     });
   } else if (affected.complete !== true) {
     lines.push({ mark: 'warning', text: 'Полнота охвата не указана в предложении' });
@@ -1698,10 +1730,6 @@ function goPermissionsDiff(beforeValue: unknown, afterValue: unknown): DiffResul
       });
     }
   }
-  if (after.incompleteCount > 0 && affected?.complete !== false) {
-    lines.push({ mark: 'warning', text: 'В предложении отмечены скрытые или неполные данные охвата' });
-  }
-
   const nativeUnchanged =
     after.effectNativeProfileRights === 'Права нативного профиля не меняются.' ||
     after.effectiveNativeProfileRights === 'separate' ||
@@ -2061,6 +2089,8 @@ interface GoLegacyView {
   unchanged?: GoLegacyUnchanged;
   nextSteps?: string[];
   paidReadiness?: string;
+  incomplete: string[];
+  incompleteCount: number;
 }
 
 function parseLegacyScopes(value: unknown): GoLegacyScope[] | undefined {
@@ -2181,7 +2211,9 @@ function parseGoLegacyConversion(value: unknown): GoLegacyView {
     nextSteps: optionalArray(raw.next_steps)?.filter(
       (item): item is string => typeof item === 'string'
     ),
-    paidReadiness: optionalText(raw.paid_readiness)
+    paidReadiness: optionalText(raw.paid_readiness),
+    incomplete: optionalStringList(raw.incomplete) ?? [],
+    incompleteCount: optionalArray(raw.incomplete)?.length ?? 0
   };
 }
 
@@ -2379,7 +2411,27 @@ function goLegacyConversionDiff(beforeValue: unknown, afterValue: unknown): Diff
     }
   }
 
-  lines.push(...legacyAffectedLines(after.affected ?? before.affected));
+  const beforeIncomplete =
+    before.affected?.complete === false || before.incompleteCount > 0;
+  const afterIncomplete =
+    after.affected?.complete === false || after.incompleteCount > 0;
+  let affectedForDisplay: GoLegacyAffected | undefined;
+  if (beforeIncomplete || afterIncomplete) {
+    const incompleteCandidate =
+      after.affected?.complete === false
+        ? after.affected
+        : before.affected?.complete === false
+          ? before.affected
+          : afterIncomplete
+            ? after.affected
+            : before.affected;
+    affectedForDisplay = incompleteCandidate
+      ? { ...incompleteCandidate, complete: false }
+      : { complete: false };
+  } else {
+    affectedForDisplay = after.affected ?? before.affected;
+  }
+  lines.push(...legacyAffectedLines(affectedForDisplay));
 
   const pendingRaw = after.pendingWork ?? before.pendingWork;
   const pendingLabel = lookupLabel(GO_PENDING_WORK, pendingRaw);
