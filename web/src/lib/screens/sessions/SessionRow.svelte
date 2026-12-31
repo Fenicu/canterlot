@@ -47,9 +47,11 @@
   // Движение только у видимой строки с подтверждённой работой.
   let visible = $state(false);
   const seen = (value: boolean) => { visible = value; };
-  const machines = $derived(runtime()?.machines.items ?? null);
+  const store = $derived(runtime());
+  const machines = $derived(store?.machines.items ?? null);
   const machine = $derived(machines?.get(item.machine.id) ?? null);
-  const line = $derived(rowLine(item, now, { title: catalogTitle(item, machine), machines: machines ? onlineMachines(machines.values()) : 1 }));
+  const waitingUpdate = $derived(store?.maintenance?.affectedConversationCount(item.id) ?? 0);
+  const line = $derived(rowLine(item, now, { title: catalogTitle(item, machine), machines: machines ? onlineMachines(machines.values()) : 1, waitingUpdate }));
   // Метка плана у оркестратора: сколько задач готово из всех неотменённых.
   const plan = $derived(planBadge(runtime()?.list.plan.of(item.id) ?? []));
   const vendor = $derived(vendorOf(item.harness.provider, item.model_resolved || item.model));

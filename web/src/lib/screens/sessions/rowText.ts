@@ -39,7 +39,7 @@ export function onlineMachines(machines: Iterable<MachineRecord>): number {
 export function rowLine(
   item: ListRow,
   now: number,
-  context: { title?: string | null; machines?: number } = {}
+  context: { title?: string | null; machines?: number; waitingUpdate?: number } = {}
 ): RowLine {
   const line = activityLine(item.activity as Activity, { now, pending: waitFactsFromActivity(item.activity) });
   const model = modelShortName(item.model, item.model_resolved, context.title);
@@ -52,7 +52,7 @@ export function rowLine(
   if (held) return { who, text: held, tone: 'warning', live: false, preview: false };
   // Своя фоновая задача живёт после конца хода: она не делает сессию работающей,
   // но и «процесс не запущен» о ней молчит. Счёт харнесса остаётся рядом.
-  const jobs = sessionJobsText(item.jobs);
+  const jobs = sessionJobsText(item.jobs, context.waitingUpdate ?? 0);
   const background = (item.activity as Activity).evidence?.background_work ?? 0;
   const jobLine = jobs
     ? background > 0

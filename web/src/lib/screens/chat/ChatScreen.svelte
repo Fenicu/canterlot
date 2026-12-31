@@ -22,6 +22,7 @@
 	import ChatHeader from './ChatHeader.svelte';
 	import { projectSkillsEligible } from './projectSkills.js';
 	import PauseCards from './PauseCards.svelte';
+	import MaintenanceBanner from '#lib/maintenance/MaintenanceBanner.svelte';
 	import MobileChatDock from './MobileChatDock.svelte';
 	import SpawnQueueStrip from './SpawnQueueStrip.svelte';
 	import PlanStrip from '#lib/screens/plan/PlanStrip.svelte';
@@ -516,12 +517,16 @@
 		{parentTitle}
 		childRunning={childRunning}
 		hasChildren={childSessions.length > 0 || hasPlan}
+		maintenance={runtime?.maintenance ?? null}
 	/>
 	{#if loginLost}
 		<OpenCodeLoginBanner machineName={machineName} sso={authMark.sso} onclick={() => (loginOpen = true)} />
 	{/if}
 	{#if continuedFromAt}
 		<p class="continuation" data-role="continuation">Продолжение истории Claude Code от {fmt.stamp(Date.parse(continuedFromAt), now)}</p>
+	{/if}
+	{#if runtime?.maintenance}
+		<MaintenanceBanner store={runtime.maintenance} context="chat" />
 	{/if}
 
 	<Timeline

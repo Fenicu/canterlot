@@ -3,6 +3,7 @@ import {
   eventsRange,
   getLimits,
   listUpdates,
+  maintenanceStatus,
   snapshotConversations,
   snapshotMachines,
 } from "#lib/api/client.js";
@@ -17,6 +18,7 @@ import { bindOwner, onOwnerRetired } from "#lib/storage/owner.js";
 import { staleness } from "#lib/pwa/sync-state.js";
 import { sweepShares } from "#lib/pwa/share.js";
 import { ListStore, type ListSnapshot } from "#lib/stores/list.svelte.js";
+import { MaintenanceStore } from "#lib/stores/maintenance.svelte.js";
 import { applyBookmarkChange, dropConversationBookmarks } from "#lib/bookmarks/store.svelte.js";
 import {
   MachinesStore,
@@ -52,6 +54,7 @@ export interface Runtime {
   connection: ConnectionManager;
   list: ListStore;
   machines: MachinesStore;
+  maintenance: MaintenanceStore;
   updates: UpdatesStore;
   snippets: SnippetsStore;
 }
@@ -222,6 +225,14 @@ export async function createRuntime(deps: RuntimeDeps): Promise<Runtime> {
       },
     });
     machines.open();
+    const maintenance = new MaintenanceStore({
+      connection,
+      api: async () => ({ data: (await maintenanceStatus()).data }),
+      now: deps.clock.now,
+      schedule: deps.schedule,
+      visible: () =>
+        typeof document === "undefined" ? true : document.visibilityState !== "hidden",
+    });
     setBenchmarkService({
       ...defaultBenchmarkService,
       reload: () => machines.resync(),
@@ -243,6 +254,7 @@ export async function createRuntime(deps: RuntimeDeps): Promise<Runtime> {
       connection,
       list,
       machines,
+      maintenance,
       updates,
       snippets,
       dispose() {
@@ -262,6 +274,7 @@ export async function createRuntime(deps: RuntimeDeps): Promise<Runtime> {
         list.counts = { all: 0, pinned: 0, archived: 0, trashed: 0, groups: [] };
         machines.close();
         machines.items.clear();
+        maintenance.close();
         setBenchmarkService(null);
         updates.reset();
         snippets.items = [];

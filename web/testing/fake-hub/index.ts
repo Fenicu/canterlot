@@ -4,6 +4,7 @@ export { FakeLimitSourceError, FAKE_LIMIT_SOURCE_MACHINES, limitSourceKeyId } fr
 export { FakeGoAccounts, FakeGoAccountsError, FAKE_GO_MACHINES } from './go-accounts';
 export { leaseEntry, limitForecast, machineWatchSeed, rememberDelegation, seedConversation, seedHistory, seedLease, seedMachine, seedMachineDiagnostics, seedMachineWatch, seedOpenRouterMachine, seedPresets, streamAnswer, type MachineWatchSeed } from './seed';
 export { changeJob, seedJob, type FakeJob } from './jobs';
+export { changeMaintenance, emptyMaintenanceStatus, seedMaintenance, type FakeMaintenanceMachine, type FakeMaintenanceQueuedJob, type FakeMaintenanceStatus } from './maintenance';
 export { installCloudRoutes, seedCloud, seedCloudCard, seedCloudWindow, seedEndedWindow, seedPreemptedPair, type CloudCardSeed, type CloudSeed, type FakeCloudBudget, type FakeCloudCard, type FakeCloudWindow } from './cloud';
 export { FakeClock } from './state';
 export { mergeEvents } from './merger';

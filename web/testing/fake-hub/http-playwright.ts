@@ -28,6 +28,26 @@ export async function installChatRoutes(page: Page, hub: FakeHub, api: FakeHubAp
       headers: { 'X-Server-Time-Ms': String(Date.now()) }
     });
   });
+  await page.route('**/api/v1/maintenance', async (route) => {
+    const headers = { 'Cache-Control': 'no-store', 'X-Server-Time-Ms': String(Date.now()) };
+    if (api.maintenanceFailure === 'network') return route.abort('failed');
+    if (api.maintenanceFailure === 'missing') {
+      return route.fulfill({
+        status: 404,
+        headers,
+        json: {
+          error: {
+            code: 'not_found',
+            message: 'Маршрут не задан',
+            scope: 'browser',
+            retry: 'never',
+            correlation_id: '00000000-0000-4000-8000-0000000000e4'
+          }
+        }
+      });
+    }
+    await route.fulfill({ headers, json: api.maintenance });
+  });
   await page.route('**/api/v1/conversations/**', async (route) => {
     const url = new URL(route.request().url());
     const parts = url.pathname.split('/');

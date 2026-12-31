@@ -2578,6 +2578,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/maintenance": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["get__api_v1_maintenance"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/me": {
         parameters: {
             query?: never;
@@ -6554,6 +6570,32 @@ export interface components {
             disk_warn_pct: number;
             /** Format: int64 */
             metrics_stale_after_secs: number;
+        };
+        /** @description Машина в безопасной владельческой проекции обслуживания: только своё имя и роль. */
+        MaintenanceMachineView: {
+            /** Format: uuid */
+            id: string;
+            name: string;
+            /** @description `carrier` или `runner`. */
+            role: string;
+        };
+        /** @description Задача владельца в очереди на затронутой машине: без команды, путей и вывода. */
+        MaintenanceQueuedJobView: {
+            /** Format: uuid */
+            conversation_id: string | null;
+            /** Format: uuid */
+            id: string;
+        };
+        /**
+         * @description Владельческая проекция активного обслуживания: только свои машины и свои задачи.
+         *     Здесь нет причин, операций, координаторов, путей, команд, отпечатков и свидетельств.
+         */
+        MaintenanceStatusView: {
+            active: boolean;
+            handoff_unknown: boolean;
+            machines: components["schemas"]["MaintenanceMachineView"][];
+            queued_jobs: components["schemas"]["MaintenanceQueuedJobView"][];
+            scope_changed: boolean;
         };
         /** @enum {string} */
         ManualPiPauseScope: "conversation" | "reason";
@@ -18884,6 +18926,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["Workdirs"];
+                };
+            };
+            /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */
+            default: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    get__api_v1_maintenance: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Владельческая проекция обслуживания: затронутые машины и свои задачи в очереди */
+            200: {
+                headers: {
+                    /** @description Часы хаба: целые миллисекунды Unix */
+                    "X-Server-Time-Ms"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MaintenanceStatusView"];
                 };
             };
             /** @description Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry */

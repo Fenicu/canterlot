@@ -28,7 +28,7 @@
     if (runtime && data.jobId && data.refusal === null && !isTerminal(data.state)) void fetchJobOnce(runtime, data.jobId);
   });
 
-  const state = $derived(facts && call.state === 'done' && data.refusal === null ? jobWord(facts) : word);
+  const state = $derived(facts && call.state === 'done' && data.refusal === null ? jobWord(facts, data.jobId ? (runtime?.maintenance?.isAffectedJob(data.jobId) ?? false) : false) : word);
   const exit = $derived(facts ? facts.exitCode : data.exitCode);
   const took = $derived(durationWord(facts ? facts.durationMs : data.durationMs));
   const finished = $derived(isTerminal(facts?.state ?? data.state));

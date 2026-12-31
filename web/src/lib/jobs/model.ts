@@ -103,8 +103,14 @@ export function isTerminal(state: string): boolean {
   return TERMINAL.has(state);
 }
 
-/** Состояние задачи одним словом. */
-export function jobWord(job: Pick<JobFacts, 'state' | 'exitCode' | 'cancelRequested'>): JobWord {
+/** Состояние задачи одним словом. `waitingForUpdate` — задача ждёт обслуживания на затронутой машине. */
+export function jobWord(job: Pick<JobFacts, 'state' | 'exitCode' | 'cancelRequested'>, waitingForUpdate = false): JobWord {
+  if (job.cancelRequested && !isTerminal(job.state)) {
+    return { word: 'отменяется', tone: 'warning', live: true };
+  }
+  if (waitingForUpdate && ['waiting_runner', 'queued', 'retry_pending'].includes(job.state)) {
+    return { word: 'Ожидает завершения обновления', tone: 'warning' };
+  }
   switch (job.state) {
     case 'waiting_runner':
       return { word: 'ждёт раннер', tone: 'warning' };
@@ -121,7 +127,7 @@ export function jobWord(job: Pick<JobFacts, 'state' | 'exitCode' | 'cancelReques
     case 'waiting_lease':
       return { word: 'ждёт очереди сборок', tone: 'warning' };
     case 'running':
-      return job.cancelRequested ? { word: 'отменяется', tone: 'warning', live: true } : { word: 'идёт', tone: 'accent', live: true };
+      return { word: 'идёт', tone: 'accent', live: true };
     case 'succeeded':
       return { word: 'готово', tone: 'success' };
     case 'failed':
