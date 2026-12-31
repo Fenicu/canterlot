@@ -1542,13 +1542,14 @@ pub async fn reconcile_terminal(
 ) -> Result<MaintenanceView, MaintenanceError> {
     validate_owner(owner)?;
     let owner = owner.clone();
+    let expected_scope_digest = expected_scope_digest.to_vec();
     let mut expected = expected_members.to_vec();
     expected.sort_by_key(|member| (member.machine_id, member.role.clone()));
     if expected.is_empty()
         || !expected
             .iter()
             .any(|member| member.role == "carrier" && member.machine_id == owner.carrier_id)
-        || scope_digest(&expected).as_slice() != expected_scope_digest
+        || scope_digest(&expected).as_slice() != expected_scope_digest.as_slice()
     {
         return Err(MaintenanceError::ScopeMismatch);
     }
@@ -1569,7 +1570,7 @@ pub async fn reconcile_terminal(
             let mut stored = member_rows_in_tx(conn, installation_id, owner.round).await?;
             stored.sort_by_key(|member| (member.machine_id, member.role.clone()));
             if stored != expected
-                || pre_fence.scope_digest.as_slice() != expected_scope_digest
+                || pre_fence.scope_digest.as_slice() != expected_scope_digest.as_slice()
                 || pre_fence.restore_generation.is_nil()
             {
                 return Err(MaintenanceError::ScopeMismatch);
@@ -1634,7 +1635,7 @@ pub async fn reconcile_terminal(
             }
             if fence.state == "reconciled" {
                 return if fence.terminal_outcome.as_deref() == Some(outcome.as_str())
-                    && fence.scope_digest.as_slice() == expected_scope_digest
+                    && fence.scope_digest.as_slice() == expected_scope_digest.as_slice()
                 {
                     Ok(build_view(conn, &fence).await?)
                 } else {
@@ -1648,7 +1649,7 @@ pub async fn reconcile_terminal(
             current.sort_by_key(|member| (member.machine_id, member.role.clone()));
             if current != stored
                 || fence.scope_digest.as_slice() != scope_digest(&current).as_slice()
-                || fence.scope_digest.as_slice() != expected_scope_digest
+                || fence.scope_digest.as_slice() != expected_scope_digest.as_slice()
             {
                 return Err(MaintenanceError::MembershipChanged);
             }
