@@ -2394,11 +2394,17 @@ cmd_reconcile_rollback() {
     [[ ${ctl_path} == "$(file_fact "${stable}" ctl_path)" ]] \
         || die "the installed CLI path changed since the pinned stable snapshot"
     ctl_target="$(remote_readlink "${ctl_path}")" || die "cannot resolve the installed CLI"
-    [[ ${ctl_target} == "$(file_fact "${stable}" ctl_target)" ]] \
-        || die "the installed CLI target changed since the pinned stable snapshot"
+    # self_update меняет ссылку до обновления хаба. Откат хаба и базы её не возвращает.
+    local pinned_ctl release_ctl
+    pinned_ctl="$(file_fact "${stable}" ctl_target)"
+    release_ctl="$(host_path "/opt/canterlot/ctl/${VER}/canterlot")"
+    [[ ${ctl_target} == "${pinned_ctl}" || ${ctl_target} == "${release_ctl}" ]] \
+        || die "the installed CLI target matches neither the pinned snapshot nor the release"
     ctl_sha="$(remote_sha "${ctl_target}")" || die "cannot read the installed CLI"
-    [[ ${ctl_sha} == "$(file_fact "${stable}" ctl_sha256)" ]] \
-        || die "the installed CLI digest changed since the pinned stable snapshot"
+    [[ ${ctl_sha} =~ ^[0-9a-f]{64}$ ]] || die "invalid installed CLI digest"
+    [[ ( ${ctl_target} == "${pinned_ctl}" && ${ctl_sha} == "$(file_fact "${stable}" ctl_sha256)" ) \
+        || ( ${ctl_target} == "${release_ctl}" && ${ctl_sha} == "$(file_fact "${TMP}/payload.facts" ctl_bin_sha256)" ) ]] \
+        || die "the installed CLI digest does not match the verified digest for its path"
     local hub_current hub_sha worker_current worker_sha hub_id hub_pid probe_out
     hub_current="$(remote "readlink $(shq "$(host_path /opt/canterlot/hub/current)")")" \
         || die "cannot read the live hub link; rollback reconciliation is held"
