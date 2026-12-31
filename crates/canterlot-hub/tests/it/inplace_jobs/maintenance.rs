@@ -3724,6 +3724,7 @@ async fn reconcile_terminal_blocks_while_captured_work_is_unknown() {
     let held = maintenance::inspect(&fx.pool).await.unwrap().unwrap();
     assert_eq!(held.state, MaintenanceState::Held);
     assert_eq!(held.handoff, HandoffState::Unknown);
+    fx.started(fx.b, job).await;
     fx.finished(fx.b, job, JobOutcome::Succeeded, Some(0)).await;
     let terminal = maintenance::reconcile_terminal(
         &fx.pool,
