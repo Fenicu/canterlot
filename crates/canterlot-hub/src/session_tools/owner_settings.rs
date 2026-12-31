@@ -21,6 +21,7 @@ use super::{
 };
 
 pub(crate) mod go_conversion;
+pub(crate) mod go_legacy_conversion;
 pub(crate) mod go_native_pair;
 mod go_profiles;
 pub(crate) mod go_registration;
@@ -144,6 +145,9 @@ pub fn title_of(setting: &str) -> Option<&'static str> {
     }
     if setting == go_registration::SETTING_ID {
         return Some(go_registration::TITLE);
+    }
+    if setting == go_legacy_conversion::SETTING_ID {
+        return Some(go_legacy_conversion::TITLE);
     }
     SettingId::parse(setting).map(SettingId::title)
 }
@@ -1666,7 +1670,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "read_tool": "canterlot_settings",
             "read_rpc": "settings.read",
             "actions": ["read"],
-            "note": "Только чтение в живой корневой сессии с правом предложения настроек; без записи, запуска и предложений.",
+            "note": "Профили, лимиты и права. Только чтение.",
         }));
         references.push(json!({
             "id": "go_native_pair",
@@ -1676,7 +1680,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_rpc": "settings.propose",
             "propose_tool": "settings_propose",
             "actions": ["read", "propose"],
-            "note": "Явное подтверждение или одно из шести действий разрешений нативной пары через необязательный go_action; без обходных прав, платной готовности и изменений вне пары.",
+            "note": "Владелец подтверждает go_pair и смену прав через go_action.",
         }));
         references.push(json!({
             "id": "go_conversion",
@@ -1684,7 +1688,7 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "read_tool": "canterlot_settings",
             "read_rpc": "settings.read",
             "actions": ["read"],
-            "note": "Только безопасный предпросмотр fresh, conversion или recovery по селектору kind, account, polling_machine_id; без подтверждения, доказательства, записи и без legacy_scopes/expected.",
+            "note": "Только просмотр fresh, conversion и recovery.",
         }));
         references.push(json!({
             "id": "go_registration",
@@ -1694,7 +1698,17 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_tool": "settings_propose",
             "propose_rpc": "settings.propose",
             "actions": ["read", "propose"],
-            "note": "Явная регистрация новой именованной пары Go по селектору fresh и after action register через карточку владельца; без Авто, делегатов, нативной привязки и платной готовности.",
+            "note": "fresh → register с согласия владельца. Без выдачи прав.",
+        }));
+        references.push(json!({
+            "id": "go_legacy_conversion",
+            "title": go_legacy_conversion::TITLE,
+            "read_tool": "canterlot_settings",
+            "read_rpc": "settings.read",
+            "propose_tool": "settings_propose",
+            "propose_rpc": "settings.propose",
+            "actions": ["read", "propose"],
+            "note": "conversion → convert. Владелец одобряет перевод и приостановку расписаний.",
         }));
     }
     json!(references)
@@ -4354,6 +4368,7 @@ struct SettingReadArgs {
     go_action: Option<go_native_pair::GoPairAction>,
     go_conversion: Option<go_conversion::GoConversionSelectorArgs>,
     go_registration: Option<go_registration::GoRegistrationSelectorArgs>,
+    go_legacy_conversion: Option<go_legacy_conversion::GoLegacyConversionSelectorArgs>,
     limit: Option<i64>,
     cursor: Option<String>,
 }
@@ -4407,11 +4422,21 @@ async fn read_setting_in_tx(
         if args.go_registration.is_some() {
             return Err(invalid("go_registration needs setting 'go_registration'"));
         }
+        if args.go_legacy_conversion.is_some() {
+            return Err(invalid(
+                "go_legacy_conversion needs setting 'go_legacy_conversion'",
+            ));
+        }
         if args.limit.is_some() || args.cursor.is_some() {
             return Err(invalid("limit and cursor need a setting"));
         }
         return read_catalog(caller, conn).await;
     };
+    if raw != go_legacy_conversion::SETTING_ID && args.go_legacy_conversion.is_some() {
+        return Err(invalid(
+            "go_legacy_conversion is only for the go_legacy_conversion setting",
+        ));
+    }
     if raw == go_native_pair::SETTING_ID {
         if args.go_conversion.is_some() {
             return Err(invalid(
@@ -4435,6 +4460,12 @@ async fn read_setting_in_tx(
     }
     if raw == go_registration::SETTING_ID {
         return go_registration::read_go_registration(context, caller, args, conn, go_live).await;
+    }
+    if raw == go_legacy_conversion::SETTING_ID {
+        return go_legacy_conversion::read_go_legacy_conversion(
+            context, caller, args, conn, go_live,
+        )
+        .await;
     }
     if args.go_pair.is_some() {
         return Err(invalid("go_pair is only for the go_native_pair setting"));

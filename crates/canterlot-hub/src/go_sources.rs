@@ -1248,6 +1248,73 @@ fn preview_material(
     })
 }
 
+pub(crate) async fn affected_rules_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    effective_scopes: &[LegacyFreeScope],
+) -> Result<Vec<GoConversionAffectedRuleView>, sqlx::Error> {
+    let rules_raw: Vec<RuleRow> = sqlx::query_as(
+        "select machine_id, harness, group_kind, provider_group, target_kind,
+                    target_subscription, target_account, revision
+               from quota_binding_overrides where owner_id=$1
+              order by machine_id, harness, group_kind, provider_group",
+    )
+    .bind(owner_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let scope_pairs: BTreeSet<(Uuid, String)> = effective_scopes
+        .iter()
+        .map(|scope| (scope.machine_id, scope.harness.clone()))
+        .collect();
+    Ok(rules_raw
+        .into_iter()
+        .filter(
+            |(
+                machine,
+                harness,
+                group_kind,
+                group,
+                target_kind,
+                subscription,
+                target_account,
+                _,
+            )| {
+                let target_hit = target_kind == "pair"
+                    && subscription.as_deref() == Some(GO_SUBSCRIPTION)
+                    && target_account.as_deref() == Some(account);
+                let scope_hit = scope_pairs.contains(&(*machine, harness.clone()))
+                    && ((group_kind == "prefix" && group == "opencode-go")
+                        || (group_kind == "native" && harness == "opencode"));
+                target_hit || scope_hit
+            },
+        )
+        .map(
+            |(
+                machine_id,
+                harness,
+                group_kind,
+                provider_group,
+                target_kind,
+                target_subscription,
+                target_account,
+                revision,
+            )| {
+                GoConversionAffectedRuleView {
+                    machine_id,
+                    harness,
+                    group_kind,
+                    provider_group,
+                    target_kind,
+                    target_subscription,
+                    target_account,
+                    revision,
+                }
+            },
+        )
+        .collect())
+}
+
 fn preview_hash(material: &serde_json::Value) -> String {
     let encoded = serde_json::to_vec(material).expect("preview material serialises");
     let mut hasher = Sha256::new();
@@ -1600,66 +1667,9 @@ async fn build_preview_in_tx(
                 &chat_ids,
             )
             .await?;
-            let rules_raw: Vec<RuleRow> = sqlx::query_as(
-                "select machine_id, harness, group_kind, provider_group, target_kind,
-                            target_subscription, target_account, revision
-                       from quota_binding_overrides where owner_id=$1
-                      order by machine_id, harness, group_kind, provider_group",
-            )
-            .bind(owner_id)
-            .fetch_all(&mut *conn)
-            .await?;
-            let scope_pairs: BTreeSet<(Uuid, String)> = effective_scopes
-                .iter()
-                .map(|scope| (scope.machine_id, scope.harness.clone()))
-                .collect();
-            let rules: Vec<GoConversionAffectedRuleView> = rules_raw
-                .into_iter()
-                .filter(
-                    |(
-                        machine,
-                        harness,
-                        group_kind,
-                        group,
-                        target_kind,
-                        subscription,
-                        target_account,
-                        _,
-                    )| {
-                        let target_hit = target_kind == "pair"
-                            && subscription.as_deref() == Some(GO_SUBSCRIPTION)
-                            && target_account.as_deref() == Some(body.account.as_str());
-                        let scope_hit = scope_pairs.contains(&(*machine, harness.clone()))
-                            && ((group_kind == "prefix" && group == "opencode-go")
-                                || (group_kind == "native" && harness == "opencode"));
-                        let _ = target_kind;
-                        target_hit || scope_hit
-                    },
-                )
-                .map(
-                    |(
-                        machine_id,
-                        harness,
-                        group_kind,
-                        provider_group,
-                        target_kind,
-                        target_subscription,
-                        target_account,
-                        revision,
-                    )| {
-                        GoConversionAffectedRuleView {
-                            machine_id,
-                            harness,
-                            group_kind,
-                            provider_group,
-                            target_kind,
-                            target_subscription,
-                            target_account,
-                            revision,
-                        }
-                    },
-                )
-                .collect();
+            let rules =
+                affected_rules_in_tx(&mut *conn, owner_id, &body.account, &effective_scopes)
+                    .await?;
             let chats = chats_raw
                 .into_iter()
                 .map(|(conversation_id, title, machine_id, harness, model)| {
@@ -1836,6 +1846,23 @@ pub(crate) async fn fresh_preview_with_confirmation_in_tx(
 ) -> Result<GoConversionPreviewView, GoSourcesError> {
     if body.kind != GoConversionKind::Fresh || !body.legacy_scopes.is_empty() {
         return Err(GoSourcesError::Invalid("fresh_preview"));
+    }
+    let build =
+        build_preview_in_tx(conn, owner_id, body, confirmation_id, now, limits, native).await?;
+    Ok(build.view)
+}
+
+pub(crate) async fn conversion_preview_with_confirmation_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    body: &GoConversionPreviewBody,
+    confirmation_id: Option<Uuid>,
+    now: DateTime<Utc>,
+    limits: &LimitsConfig,
+    native: NativeCatalog<'_>,
+) -> Result<GoConversionPreviewView, GoSourcesError> {
+    if body.kind != GoConversionKind::Conversion || !body.legacy_scopes.is_empty() {
+        return Err(GoSourcesError::Invalid("conversion_preview"));
     }
     let build =
         build_preview_in_tx(conn, owner_id, body, confirmation_id, now, limits, native).await?;

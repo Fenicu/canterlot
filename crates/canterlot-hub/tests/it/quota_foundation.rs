@@ -5655,6 +5655,151 @@ async fn machine_report_skips_extant_assignment_scan_without_catalog_transitions
     Ok(())
 }
 
+async fn machine_report_state(pool: &PgPool, owner: Uuid, machine: Uuid) -> Value {
+    sqlx::query_scalar(
+        "select jsonb_build_object(
+           'machine', (select jsonb_build_object(
+              'worker_version', m.worker_version,
+              'allowed_roots', m.allowed_roots,
+              'capabilities', m.capabilities,
+              'containment', m.containment,
+              'os', m.os,
+              'reported_at', m.reported_at,
+              'limits_ok', m.limits_ok,
+              'home_dir', m.home_dir,
+              'worktree_root', m.worktree_root,
+              'memory_work_roots', m.memory_work_roots,
+              'jobs_max_running', m.jobs_max_running
+            ) from machines m where m.id=$1 and m.owner_id=$2),
+           'harnesses', (select coalesce(jsonb_agg(to_jsonb(h) order by h.harness), '[]'::jsonb)
+              from machine_harnesses h where h.machine_id=$1),
+           'catalog_state', (select coalesce(jsonb_agg(to_jsonb(c) order by c.machine_id), '[]'::jsonb)
+              from machine_catalog_state c where c.machine_id=$1),
+           'opencode_catalog', (select coalesce(jsonb_agg(to_jsonb(o) order by o.machine_id), '[]'::jsonb)
+              from machine_opencode_catalog o where o.machine_id=$1),
+           'go_catalog_generations', (select coalesce(jsonb_agg(to_jsonb(g) order by g.harness,g.account), '[]'::jsonb)
+              from go_catalog_generations g where g.machine_id=$1),
+           'go_account_revisions', (select coalesce(jsonb_agg(to_jsonb(r) order by r.account), '[]'::jsonb)
+              from go_account_revisions r where r.machine_id=$1),
+           'quota_generations', (select coalesce(jsonb_agg(to_jsonb(q) order by q.harness,q.group_kind,q.provider_group), '[]'::jsonb)
+              from quota_binding_generations q where q.owner_id=$2 and q.machine_id=$1),
+           'updates', (select count(*) from machine_updates u where u.machine_id=$1),
+           'events', (select count(*) from events e
+              where e.kind='machine_report_updated'
+                and e.payload->>'machine_id'=$1::text)
+         )",
+    )
+    .bind(machine)
+    .bind(owner)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn machine_report_rejects_duplicate_harnesses_without_changes() {
+    let pool = testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let machine = seed.machine_id;
+    let build = |version: &str, harnesses: Vec<HarnessInfo>| MachineReport {
+        worker_version: version.into(),
+        allowed_roots: vec!["/tmp".into()],
+        containment: "process_group".into(),
+        os: "linux".into(),
+        max_attachment_bytes: canterlot_proto::limits::MAX_ATTACHMENT_BYTES,
+        max_attachments_per_input: canterlot_proto::limits::MAX_ATTACHMENTS_PER_INPUT as u32,
+        harnesses,
+        ..Default::default()
+    };
+    let opencode = harness(
+        "opencode",
+        "opencode",
+        "usage-main",
+        &["opencode-go/deepseek-v4.1-flash"],
+    );
+    let codex = harness("codex", "codex", "work", &["gpt-6.1-sol"]);
+    let good = build("good-1", vec![opencode.clone(), codex.clone()]);
+    machine_info::apply_report(&pool, owner, machine, &good, Uuid::now_v7())
+        .await
+        .expect("first good report");
+    machine_info::apply_report(&pool, owner, machine, &good, Uuid::now_v7())
+        .await
+        .expect("second identical good report");
+    let before = machine_report_state(&pool, owner, machine).await;
+
+    for (label, duplicate) in [
+        (
+            "identical",
+            build("bad-identical", vec![opencode.clone(), opencode.clone()]),
+        ),
+        (
+            "conflicting",
+            build(
+                "bad-conflicting",
+                vec![
+                    harness(
+                        "opencode",
+                        "opencode",
+                        "usage-main",
+                        &["opencode-go/deepseek-v4.1-flash"],
+                    ),
+                    harness(
+                        "opencode",
+                        "opencode",
+                        "other-account",
+                        &["opencode-go/other-model"],
+                    ),
+                ],
+            ),
+        ),
+        (
+            "normalized",
+            build(
+                "bad-normalized",
+                vec![
+                    harness(
+                        "opencode\u{fffd}",
+                        "opencode",
+                        "usage-main",
+                        &["opencode-go/deepseek-v4.1-flash"],
+                    ),
+                    harness(
+                        "opencode\0",
+                        "opencode",
+                        "usage-main",
+                        &["opencode-go/deepseek-v4.1-flash"],
+                    ),
+                ],
+            ),
+        ),
+    ] {
+        let error = machine_info::apply_report(&pool, owner, machine, &duplicate, Uuid::now_v7())
+            .await
+            .expect_err(label);
+        let _ = error;
+        assert_eq!(
+            machine_report_state(&pool, owner, machine).await,
+            before,
+            "{label}: duplicate report partially changed the machine"
+        );
+    }
+
+    let final_report = build("good-2", vec![opencode]);
+    machine_info::apply_report(&pool, owner, machine, &final_report, Uuid::now_v7())
+        .await
+        .expect("valid report after duplicate rejection");
+    let after = machine_report_state(&pool, owner, machine).await;
+    assert_eq!(after["machine"]["worker_version"], json!("good-2"));
+    let harness_names: Vec<&str> = after["harnesses"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| row["harness"].as_str())
+        .collect();
+    assert_eq!(harness_names, vec!["opencode"]);
+}
+
 /// Настоящие случаи на шаблоне базы хаба с откатом снимка перед каждым.
 #[tokio::test]
 async fn quota_foundation_cases() {

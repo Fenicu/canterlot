@@ -438,11 +438,12 @@ type LegacyAffectedChat = (Uuid, String, Uuid, String, String, String, Option<St
 /// Затронутые старые чаты выбранной пары: без именованных привязок
 /// `go_chat_bindings`, включая ожидающую смену модели, исторические чаты и
 /// ручные правила на эту пару.
-pub(crate) async fn legacy_go_affected_chats_in_tx(
+pub(crate) async fn legacy_go_affected_chats_with_snapshot_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     pair: &QuotaPair,
     scopes: &[LegacyFreeScope],
+    snapshot: &crate::quota_identity::QuotaSnapshot,
 ) -> Result<Vec<(Uuid, String, Uuid, String, String)>, sqlx::Error> {
     let manual_scopes: Vec<(Uuid, String)> = sqlx::query_as(
         "select machine_id, harness from quota_binding_overrides
@@ -465,7 +466,6 @@ pub(crate) async fn legacy_go_affected_chats_in_tx(
     if all_scopes.is_empty() {
         return Ok(Vec::new());
     }
-    let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner_id).await?;
     let manual_machines: Vec<Uuid> = manual_scopes.iter().map(|s| s.0).collect();
     let manual_harnesses: Vec<String> = manual_scopes.iter().map(|s| s.1.clone()).collect();
     let mut conversations: Vec<LegacyAffectedChat> = sqlx::query_as(
@@ -510,7 +510,7 @@ pub(crate) async fn legacy_go_affected_chats_in_tx(
         // Текущий ход и ожидающая смена могут относиться к разным парам:
         // проверяем обе модели, иначе живой старый ход теряется при смене на не-Go.
         let current = crate::limits_exemption::resolve_command_from_snapshot(
-            &snapshot,
+            snapshot,
             owner_id,
             machine_id,
             &harness,
@@ -518,7 +518,7 @@ pub(crate) async fn legacy_go_affected_chats_in_tx(
             false,
         );
         let next = crate::limits_exemption::resolve_command_from_snapshot(
-            &snapshot, owner_id, machine_id, &harness, &model, pending,
+            snapshot, owner_id, machine_id, &harness, &model, pending,
         );
         if current.pair() == Some(pair) || (pending && next.pair() == Some(pair)) {
             affected.push((id, title, machine_id, harness, model));
@@ -527,15 +527,26 @@ pub(crate) async fn legacy_go_affected_chats_in_tx(
     Ok(affected)
 }
 
+pub(crate) async fn legacy_go_affected_chats_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pair: &QuotaPair,
+    scopes: &[LegacyFreeScope],
+) -> Result<Vec<(Uuid, String, Uuid, String, String)>, sqlx::Error> {
+    let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner_id).await?;
+    legacy_go_affected_chats_with_snapshot_in_tx(conn, owner_id, pair, scopes, &snapshot).await
+}
+
 /// Затронутые старые расписания: цель на затронутый чат либо новая сессия,
 /// чей исполнитель/маршрут разрешается в ту же старую пару. Именованные
 /// расписания (с явным go_intent) этим путём не переписываются.
-pub(crate) async fn legacy_go_affected_schedules_in_tx(
+pub(crate) async fn legacy_go_affected_schedules_with_snapshot_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     pair: &QuotaPair,
     scopes: &[LegacyFreeScope],
     affected_chats: &[Uuid],
+    snapshot: &crate::quota_identity::QuotaSnapshot,
 ) -> Result<Vec<crate::schedules::Schedule>, sqlx::Error> {
     if scopes.is_empty() {
         return Ok(Vec::new());
@@ -555,7 +566,6 @@ pub(crate) async fn legacy_go_affected_schedules_in_tx(
         .map(|scope| scope.machine_id)
         .chain(manual_scopes.iter().map(|scope| scope.0))
         .collect();
-    let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner_id).await?;
     let (policy, _) = crate::session_tools::routing::load_policy(&mut *conn, owner_id).await?;
     let schedule_ids: Vec<Uuid> =
         sqlx::query_scalar("select id from schedules where owner_id=$1 order by created_at, id")
@@ -586,7 +596,7 @@ pub(crate) async fn legacy_go_affected_schedules_in_tx(
                     false
                 } else if let Some(executor) = executor {
                     let delivery = crate::limits_exemption::resolve_command_from_snapshot(
-                        &snapshot,
+                        snapshot,
                         owner_id,
                         *machine_id,
                         &executor.harness,
@@ -598,7 +608,7 @@ pub(crate) async fn legacy_go_affected_schedules_in_tx(
                     policy.task_types.get(&route.task_type).is_some_and(|task| {
                         task.candidates.iter().any(|candidate| {
                             let delivery = crate::limits_exemption::resolve_command_from_snapshot(
-                                &snapshot,
+                                snapshot,
                                 owner_id,
                                 *machine_id,
                                 &candidate.harness,
@@ -618,6 +628,28 @@ pub(crate) async fn legacy_go_affected_schedules_in_tx(
         }
     }
     Ok(affected)
+}
+
+pub(crate) async fn legacy_go_affected_schedules_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    pair: &QuotaPair,
+    scopes: &[LegacyFreeScope],
+    affected_chats: &[Uuid],
+) -> Result<Vec<crate::schedules::Schedule>, sqlx::Error> {
+    if scopes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let snapshot = crate::quota_snapshot::load_snapshot_in_tx(&mut *conn, owner_id).await?;
+    legacy_go_affected_schedules_with_snapshot_in_tx(
+        conn,
+        owner_id,
+        pair,
+        scopes,
+        affected_chats,
+        &snapshot,
+    )
+    .await
 }
 
 pub(crate) async fn legacy_go_idle_blocker_in_tx(

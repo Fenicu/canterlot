@@ -22,6 +22,7 @@ use crate::{
     scheduler::ClaimedJob,
 };
 
+use super::owner_settings::go_legacy_conversion;
 use super::owner_settings::go_native_pair as go_pair;
 use super::owner_settings::go_registration;
 use super::{
@@ -76,6 +77,7 @@ pub enum SettingsProposal {
     CloudBlock(owner_settings::SettingChange),
     GoNativePair(owner_settings::SettingChange),
     GoRegistration(owner_settings::SettingChange),
+    GoLegacyConversion(owner_settings::SettingChange),
     OpencodeCatalog {
         machine_id: Uuid,
         machine_name: String,
@@ -165,7 +167,8 @@ impl SettingsProposal {
             | Self::CloudBudget(change)
             | Self::CloudBlock(change)
             | Self::GoNativePair(change)
-            | Self::GoRegistration(change) => change.base_revision,
+            | Self::GoRegistration(change)
+            | Self::GoLegacyConversion(change) => change.base_revision,
         }
     }
 }
@@ -357,6 +360,7 @@ async fn live_access_fingerprint(
         }
         "go_native_pair" => Ok(go_pair::access_fingerprint(caller.owner_id)),
         "go_registration" => Ok(go_registration::access_fingerprint(caller.owner_id)),
+        "go_legacy_conversion" => Ok(go_legacy_conversion::access_fingerprint(caller.owner_id)),
         "routing" => Ok(settings_evidence::access_hash(
             json!({"owner": caller.owner_id, "setting": "routing"}),
         )),
@@ -475,6 +479,14 @@ async fn revalidate_live_binding_live(
         }
         "go_registration" => {
             if go_registration::revalidate(conn, caller, role, expected, native_pair, limits)
+                .await?
+            {
+                return Ok(Revalidation::Fresh);
+            }
+            return stale();
+        }
+        "go_legacy_conversion" => {
+            if go_legacy_conversion::revalidate(conn, caller, role, expected, native_pair, limits)
                 .await?
             {
                 return Ok(Revalidation::Fresh);
@@ -2391,6 +2403,7 @@ struct SettingProposeArgs {
     schedule_id: Option<String>,
     go_pair: Option<go_pair::GoPairSelectorArgs>,
     go_registration: Option<go_registration::GoRegistrationSelectorArgs>,
+    go_legacy_conversion: Option<go_legacy_conversion::GoLegacyConversionSelectorArgs>,
     #[serde(
         default,
         deserialize_with = "settings_evidence::deserialize_read_proof"
@@ -2529,6 +2542,14 @@ async fn propose_setting_with_go_live(
     go_live: Option<owner_settings::GoLiveReadContext>,
 ) -> Result<Value, ToolError> {
     let args: SettingProposeArgs = super::parse_arguments("settings.propose", arguments)?;
+    if args.setting != go_legacy_conversion::SETTING_ID && args.go_legacy_conversion.is_some() {
+        return Err(invalid(
+            "go_legacy_conversion is only for the go_legacy_conversion setting",
+        ));
+    }
+    if args.setting == go_legacy_conversion::SETTING_ID {
+        return propose_go_legacy_conversion(context, caller, args, go_live).await;
+    }
     if args.setting == owner_settings::go_conversion::SETTING_ID {
         if args.go_registration.is_some() {
             return Err(invalid(
@@ -2977,6 +2998,200 @@ async fn propose_go_registration(
         context,
         caller,
         SettingsProposal::GoRegistration(owner_settings::SettingChange {
+            before,
+            after,
+            reason: args.reason,
+            base_revision: args.base_revision,
+            snippet_id: None,
+            schedule_id: None,
+        }),
+        ProposalBasis {
+            binding: evidence.binding,
+            role_fingerprint,
+            proof_token,
+            operation_key: op_key,
+            intent_hash: intent,
+        },
+        runtime,
+    )
+    .await
+}
+
+async fn propose_go_legacy_conversion(
+    context: &ToolContext,
+    caller: &Caller,
+    args: SettingProposeArgs,
+    go_live: Option<owner_settings::GoLiveReadContext>,
+) -> Result<Value, ToolError> {
+    if args.snippet_id.is_some() {
+        return Err(invalid("snippet_id is only for the snippet setting"));
+    }
+    if args.schedule_id.is_some() {
+        return Err(invalid("schedule_id is only for the schedule setting"));
+    }
+    if args.go_pair.is_some() {
+        return Err(invalid("go_pair is only for the go_native_pair setting"));
+    }
+    if args.go_registration.is_some() {
+        return Err(invalid(
+            "go_registration is only for the go_registration setting",
+        ));
+    }
+    if args.after != json!({"action": "convert"}) {
+        return Err(invalid(
+            "go_legacy_conversion: after must be {\"action\":\"convert\"}",
+        ));
+    }
+    let Some(target) = args.go_legacy_conversion.as_ref() else {
+        return Err(invalid(
+            "go_legacy_conversion is required for the go_legacy_conversion setting",
+        ));
+    };
+    let selector = go_legacy_conversion::parse_selector(target)?;
+    if crate::memory::secrets::scan(&args.reason).is_some() {
+        return Err(invalid(
+            "reason looks_like_secret; ask the owner for secrets with secret_request instead of putting them in a proposal",
+        ));
+    }
+    let Some(live) = go_live else {
+        return Err(go_legacy_conversion::capability_missing());
+    };
+    if !live.direct_poll || !context.registry.go_direct_poll() {
+        return Err(go_legacy_conversion::capability_missing());
+    }
+    let mut conn = context.pool.acquire().await?;
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    ensure_can_propose(&role)?;
+    let Some(restore) = go_pair::current_restore_generation(&mut conn).await? else {
+        return Err(go_legacy_conversion::capability_missing());
+    };
+    if live.restore_generation != restore {
+        return Err(go_legacy_conversion::capability_missing());
+    }
+    let known_machine: bool =
+        sqlx::query_scalar("select exists(select 1 from machines where id=$1 and owner_id=$2)")
+            .bind(selector.polling_machine_id)
+            .bind(caller.owner_id)
+            .fetch_one(&mut *conn)
+            .await?;
+    if !known_machine {
+        return Err(invalid(
+            "go_legacy_conversion polling_machine_id is not a known owner machine",
+        ));
+    }
+    let op_key = operation_key(args.operation_key.as_deref(), caller)?;
+    let intent = intent_hash(
+        "go_legacy_conversion",
+        json!({
+            "kind": "conversion",
+            "account": selector.account,
+            "polling_machine_id": selector.polling_machine_id.to_string(),
+        }),
+        &json!({"action": "convert"}),
+        &args.reason,
+    );
+    let access = go_legacy_conversion::access_fingerprint(caller.owner_id);
+    if let Some(answer) =
+        replay_operation(&mut conn, caller, &role, &op_key, &intent, &access).await?
+    {
+        return Ok(answer);
+    }
+    let native_gate = live.enabled && context.registry.schedule_release.go_native_execution();
+    let Some((current_view, _, current_impact)) = go_legacy_conversion::build_preview(
+        &mut conn,
+        caller,
+        &role,
+        &selector,
+        None,
+        context.limits.as_ref(),
+        go_legacy_conversion::PreviewRuntime {
+            registry: Some(&context.registry),
+            native_gate,
+            restore,
+        },
+    )
+    .await?
+    else {
+        return Err(settings_evidence::refresh_error());
+    };
+    if !go_legacy_conversion::ready(&current_view, &current_impact) {
+        return Err(go_legacy_conversion::not_ready(&current_view));
+    }
+    let ProofArg::Token(token) = &args.read_proof else {
+        return Err(settings_evidence::refresh_error());
+    };
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let proof_basis = settings_evidence::load_authorized_read_proof_basis(
+        &mut conn,
+        caller,
+        &role_fingerprint,
+        token,
+        go_legacy_conversion::KIND,
+        Some(selector.polling_machine_id),
+        &access,
+    )
+    .await?;
+    let Some(pin) = go_legacy_conversion::pin_from_basis(&proof_basis) else {
+        return Err(settings_evidence::refresh_error());
+    };
+    if pin.selector != selector || pin.restore_generation != restore {
+        return Err(settings_evidence::refresh_error());
+    }
+    let Some((view, saved, impact)) = go_legacy_conversion::build_preview(
+        &mut conn,
+        caller,
+        &role,
+        &selector,
+        Some(pin.confirmation_id),
+        context.limits.as_ref(),
+        go_legacy_conversion::PreviewRuntime {
+            registry: Some(&context.registry),
+            native_gate,
+            restore,
+        },
+    )
+    .await?
+    else {
+        return Err(settings_evidence::refresh_error());
+    };
+    if !go_legacy_conversion::ready(&view, &impact) {
+        return Err(go_legacy_conversion::not_ready(&view));
+    }
+    let Some(evidence) = go_legacy_conversion::evidence_from_view(
+        &mut conn, caller, &selector, saved, restore, &view, &impact,
+    )
+    .await?
+    else {
+        return Err(go_legacy_conversion::not_ready(&view));
+    };
+    let proof_token = settings_evidence::authorize_replacement(
+        &mut conn,
+        caller,
+        &role_fingerprint,
+        &args.read_proof,
+        &evidence.binding,
+        false,
+    )
+    .await?;
+    if args.base_revision != evidence.revision {
+        return Err(invalid(format!(
+            "the setting changed (base revision {}, current {}); read canterlot_settings again",
+            args.base_revision, evidence.revision
+        )));
+    }
+    let before = evidence.projection;
+    let after = go_legacy_conversion::conversion_after(&before);
+    drop(conn);
+    let runtime = go_pair::NativePairRuntime {
+        registry: Some(&context.registry),
+        gate_enabled: native_gate,
+        direct_poll: live.direct_poll && context.registry.go_direct_poll(),
+        restore_generation: Some(live.restore_generation),
+    };
+    open_proposal(
+        context,
+        caller,
+        SettingsProposal::GoLegacyConversion(owner_settings::SettingChange {
             before,
             after,
             reason: args.reason,
@@ -3977,6 +4192,18 @@ async fn apply(
             )
             .await;
         }
+        SettingsProposal::GoLegacyConversion(change) => {
+            return apply_go_legacy_conversion(
+                conn,
+                owner,
+                parent,
+                request,
+                change,
+                native_pair,
+                limits,
+            )
+            .await;
+        }
     };
     Ok(Resolution {
         state: RequestState::DecisionApplied,
@@ -4284,6 +4511,189 @@ async fn apply_go_native_pair(
             stale()
         }
     }
+}
+
+async fn apply_go_legacy_conversion(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    parent: Uuid,
+    request: Uuid,
+    change: owner_settings::SettingChange,
+    runtime: go_pair::NativePairRuntime<'_>,
+    limits: &crate::config::LimitsConfig,
+) -> Result<Resolution, SubmitError> {
+    let stale = || {
+        Ok(Resolution {
+            state: RequestState::SettingChanged,
+            reason: "setting_changed",
+            text: outcome_text(
+                request,
+                "not applied",
+                "The Go legacy conversion evidence, scope or access changed while the card was open. Read it again and propose the change again.",
+            ),
+        })
+    };
+    let invalid = |message: &str| {
+        Ok(Resolution {
+            state: RequestState::DecisionNotApplied,
+            reason: "invalid_value",
+            text: outcome_text(request, "not applied", message),
+        })
+    };
+    let Some(stored_basis) = settings_evidence::load_proposal_basis(&mut *conn, request).await?
+    else {
+        return invalid("the proposal basis is unavailable; read the setting again");
+    };
+    if stored_basis.basis_hash != settings_evidence::hash_json(&stored_basis.basis.0)
+        || stored_basis.setting_kind != go_legacy_conversion::KIND
+    {
+        return invalid("the proposal basis is invalid; read the setting again");
+    }
+    let expected = EvidenceBinding {
+        kind: stored_basis.setting_kind.clone(),
+        resource_id: stored_basis.resource_id,
+        projection_hash: stored_basis.projection_hash.clone(),
+        visible_revision: stored_basis.visible_revision,
+        basis: stored_basis.basis.0.clone(),
+        access_fingerprint: stored_basis.access_fingerprint.clone(),
+    };
+    if !go_legacy_conversion::change_matches(&change, &expected) {
+        return invalid("the proposal does not match the pinned legacy conversion");
+    }
+    let Some(pin) = go_legacy_conversion::pin_from_basis(&expected.basis) else {
+        return invalid("the proposal basis is invalid; read the setting again");
+    };
+    let Some(registry) = runtime.registry else {
+        return stale();
+    };
+    if !runtime.direct_poll || !registry.go_direct_poll() {
+        return stale();
+    }
+    let Some(restore) = go_pair::current_restore_generation(&mut *conn).await? else {
+        return stale();
+    };
+    if restore != pin.restore_generation
+        || runtime
+            .restore_generation
+            .is_some_and(|current| current != restore)
+    {
+        return stale();
+    }
+    let caller = Caller {
+        owner_id: owner,
+        conversation_id: parent,
+        execution_id: Uuid::nil(),
+        machine_id: Uuid::nil(),
+        call_id: Uuid::now_v7(),
+    };
+    let role = match owner_settings::current_role(&mut *conn, &caller).await {
+        Ok(role) => role,
+        Err(error) if error.code == ToolErrorCode::Internal => {
+            return Err(sqlx::Error::Protocol(error.message).into());
+        }
+        Err(_) => return stale(),
+    };
+    if !role.can_propose
+        || role.rights_fingerprint(owner, parent) != stored_basis.role_fingerprint
+        || !settings_evidence::dependencies_live_match(&mut *conn, &expected.basis).await?
+        || !go_legacy_conversion::revalidate(&mut *conn, &caller, &role, &expected, runtime, limits)
+            .await?
+    {
+        return stale();
+    }
+    if request_expired_in_tx(conn, request).await? {
+        return Ok(expired_after_wait(request));
+    }
+    let native_gate = runtime.gate_enabled && registry.schedule_release.go_native_execution();
+    let native = native_gate.then_some((registry, restore));
+    let body = go_legacy_conversion::confirmation_body(&pin);
+    let mut savepoint = conn.begin().await?; // db::begin: savepoint
+    let writer =
+        crate::go_sources::register_in_tx(&mut savepoint, owner, &body, limits, native).await;
+    match writer {
+        Ok(()) => {}
+        Err(crate::go_sources::GoSourcesError::Db(error)) => {
+            savepoint.rollback().await?;
+            return Err(error.into());
+        }
+        Err(
+            crate::go_sources::GoSourcesError::Stale(_)
+            | crate::go_sources::GoSourcesError::Conflict(_),
+        ) => {
+            savepoint.rollback().await?;
+            return stale();
+        }
+        Err(crate::go_sources::GoSourcesError::Invalid(reason)) => {
+            savepoint.rollback().await?;
+            return invalid(&format!("go_legacy_conversion_invalid: {reason}"));
+        }
+        Err(_) => {
+            savepoint.rollback().await?;
+            return invalid("go_legacy_conversion_failed");
+        }
+    }
+    let role_after = match owner_settings::current_role(&mut savepoint, &caller).await {
+        Ok(role) => role,
+        Err(error) if error.code == ToolErrorCode::Internal => {
+            savepoint.rollback().await?;
+            return Err(sqlx::Error::Protocol(error.message).into());
+        }
+        Err(_) => {
+            savepoint.rollback().await?;
+            return stale();
+        }
+    };
+    let applied_ok =
+        match go_legacy_conversion::verify_applied_in_tx(&mut savepoint, owner, &expected, &pin)
+            .await
+        {
+            Ok(value) => value,
+            Err(error) => {
+                savepoint.rollback().await?;
+                return Err(error.into());
+            }
+        };
+    let restore_after = match go_pair::current_restore_generation(&mut savepoint).await {
+        Ok(value) => value,
+        Err(error) => {
+            savepoint.rollback().await?;
+            return Err(error.into());
+        }
+    };
+    if !role_after.can_propose
+        || role_after.rights_fingerprint(owner, parent) != stored_basis.role_fingerprint
+        || !applied_ok
+        || restore_after != Some(restore)
+        || !runtime.direct_poll
+        || !registry.go_direct_poll()
+        || runtime
+            .restore_generation
+            .is_some_and(|current| current != restore)
+    {
+        savepoint.rollback().await?;
+        return stale();
+    }
+    let expired_after_write = match request_expired_in_tx(&mut savepoint, request).await {
+        Ok(expired) => expired,
+        Err(error) => {
+            savepoint.rollback().await?;
+            return Err(error.into());
+        }
+    };
+    if expired_after_write {
+        savepoint.rollback().await?;
+        return Ok(expired_after_wait(request));
+    }
+    savepoint.commit().await?;
+    Ok(Resolution {
+        state: RequestState::DecisionApplied,
+        reason: "allowed",
+        text: outcome_text(
+            request,
+            "allowed",
+            "the legacy Go pair was converted to a named pair; enabled schedules targeting it were suspended, applicable free blocks were carried over, and a transition reading was published. No Auto, delegates, native approval, legacy poller shutdown, measurement start or paid readiness were granted.",
+        ),
+    })
 }
 
 async fn apply_go_registration(
