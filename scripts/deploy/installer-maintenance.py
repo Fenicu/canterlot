@@ -332,6 +332,8 @@ STAGES = {
     "pin_refused",
     "pin_uncertain",
     "snapshot_pinned",
+    "dispatch_intent",
+    "handoff_dispatched",
 }
 TRANSITIONS = {
     "opening": {"opened", "open_refused", "open_uncertain"},
@@ -351,7 +353,9 @@ TRANSITIONS = {
     "pinning": {"snapshot_pinned", "pin_refused", "pin_uncertain"},
     "pin_refused": {"aborting"},
     "pin_uncertain": {"aborting"},
-    "snapshot_pinned": {"aborting"},
+    "snapshot_pinned": {"aborting", "dispatch_intent"},
+    "dispatch_intent": {"handoff_dispatched"},
+    "handoff_dispatched": set(),
 }
 REFUSAL_STAGES = {"open_refused", "prepare_refused", "abort_refused", "release_refused", "pin_refused"}
 
@@ -1645,6 +1649,7 @@ def rpc_call(conn, command, operation, validator, expected_attempt=None,
         "prepare_pbs_snapshot": {"prepared", "pending", "waiting"},
         "record_pbs_receipt": {"pinned"},
         "verify_pbs_continuity": {"verified"},
+        "dispatch_handoff": {"dispatched"},
         "abort": {"aborted"},
         "release_after_abort": {"release_result"},
     }[command]
@@ -2286,6 +2291,10 @@ def parse_state(value):
     elif stage == "snapshot_pinned":
         need(phase == "pbs_verified" and attempt is not None and attempt_id is not None)
         need(refusal is None and abort is None and release is None)
+    elif stage in {"dispatch_intent", "handoff_dispatched"}:
+        need(phase == "pbs_verified" and attempt is not None and attempt_id is not None)
+        need(refusal is None and abort is None and release is None)
+        need(snapshot is not None and snapshot["pin"] is not None)
 
     if attempt is not None:
         need(stage in {
@@ -2294,6 +2303,7 @@ def parse_state(value):
             "release_refused", "release_uncertain", "capture_intent",
             "capture_uncertain", "snapshot_captured", "snapshot_failed",
             "pinning", "pin_refused", "pin_uncertain", "snapshot_pinned",
+            "dispatch_intent", "handoff_dispatched",
         })
         if binding is None or attempt["binding"] != binding:
             raise LocalFailure("state_corrupt")
@@ -2970,6 +2980,50 @@ def cmd_snapshot(conn, args):
         raise LocalFailure("state_terminal")
 
 
+def managed_verify_checks(session, conn, state, settings):
+    snapshot_value = state["snapshot"]
+    archive = snapshot_value["archive"]
+    receipt = snapshot_value["receipt"]
+    pin = snapshot_value["pin"]
+    if archive is None or receipt is None or pin is None:
+        raise LocalFailure("state_corrupt")
+    raw, digest, _record = validate_snapshot_file(session, state)
+    if (
+        receipt["snapshot_record_sha256"] != digest
+        or receipt["identity"]["volid"] != archive["volid"]
+        or receipt["identity"]["notes"] != archive["notes"]
+        or receipt["identity"]["started_unix"] != archive["started_unix"]
+    ):
+        raise LocalFailure("snapshot_record_mismatch")
+    now = now_unix()
+    check_snapshot_time(archive, settings, now)
+    if receipt["identity"]["verified_unix"] > now:
+        raise SnapshotRefusal("snapshot_time_invalid")
+    rows = query_pbs_content(settings)
+    observed = now_unix()
+    check_snapshot_time(archive, settings, observed)
+    if receipt["identity"]["verified_unix"] > observed:
+        raise SnapshotRefusal("snapshot_time_invalid")
+    pbs_state = evaluate_pbs_evidence(rows, settings, archive, observed)
+    if pbs_state == "failed":
+        raise SnapshotRefusal("snapshot_verification_failed")
+    if pbs_state in {"pending", "missing"}:
+        raise SnapshotRefusal("snapshot_not_verified")
+    verify_status_for_state(conn, state)
+
+    def verify_validator(payload, _outcome):
+        return p_verified_payload(payload, pin)
+
+    rpc_call(
+        conn,
+        "verify_pbs_continuity",
+        operation_request_from_state(state),
+        verify_validator,
+        expected_pin=pin,
+    )
+    return pin
+
+
 def cmd_verify(conn, args):
     inputs = parse_prepare_inputs(args)
     settings = parse_pbs_settings(args)
@@ -2985,6 +3039,45 @@ def cmd_verify(conn, args):
             "release_uncertain", "opening", "open_refused", "opened",
             "preparing", "prepare_waiting", "prepared", "pending",
             "prepare_refused", "prepare_uncertain", "snapshot_failed",
+            "pin_refused", "dispatch_intent", "handoff_dispatched",
+        }:
+            raise LocalFailure("state_terminal")
+        if stage in {"open_uncertain", "capture_intent", "capture_uncertain",
+                     "pinning", "pin_uncertain"}:
+            raise LocalFailure("state_uncertain")
+        if stage != "snapshot_pinned":
+            raise LocalFailure("state_not_pinned")
+        check_pbs_binding(state, settings)
+        try:
+            managed_verify_checks(session, conn, state, settings)
+        except ProbeFailure as err:
+            return emit_uncertain(err.code)
+        except SnapshotRefusal as err:
+            return emit_refused(err.code)
+        except HubRefused as err:
+            return emit_refused(err.code)
+        except (HubUncertain, ResponseFailure) as err:
+            return emit_uncertain(err.code)
+        return emit_snapshot_state("verified", state)
+
+
+def cmd_handoff(conn, args):
+    inputs = parse_prepare_inputs(args)
+    settings = parse_pbs_settings(args)
+    with Session(args.session_dir) as session:
+        state = session.load_state()
+        if state is None:
+            raise LocalFailure("state_missing")
+        check_state_inputs(state, inputs)
+        stage = state["stage"]
+        if stage in {"dispatch_intent", "handoff_dispatched"}:
+            return emit_uncertain("state_handoff_intent")
+        if stage in {
+            "aborting", "abort_refused", "abort_uncertain", "aborted_released",
+            "aborted_blocked", "releasing", "released", "release_refused",
+            "release_uncertain", "opening", "open_refused", "opened",
+            "preparing", "prepare_waiting", "prepared", "pending",
+            "prepare_refused", "prepare_uncertain", "snapshot_failed",
             "pin_refused",
         }:
             raise LocalFailure("state_terminal")
@@ -2994,60 +3087,47 @@ def cmd_verify(conn, args):
         if stage != "snapshot_pinned":
             raise LocalFailure("state_not_pinned")
         check_pbs_binding(state, settings)
-        snapshot_value = state["snapshot"]
-        archive = snapshot_value["archive"]
-        receipt = snapshot_value["receipt"]
-        pin = snapshot_value["pin"]
-        if archive is None or receipt is None or pin is None:
-            raise LocalFailure("state_corrupt")
-        raw, digest, _record = validate_snapshot_file(session, state)
-        if (
-            receipt["snapshot_record_sha256"] != digest
-            or receipt["identity"]["volid"] != archive["volid"]
-            or receipt["identity"]["notes"] != archive["notes"]
-            or receipt["identity"]["started_unix"] != archive["started_unix"]
-        ):
-            raise LocalFailure("snapshot_record_mismatch")
-        now = now_unix()
         try:
-            check_snapshot_time(archive, settings, now)
-            if receipt["identity"]["verified_unix"] > now:
-                raise SnapshotRefusal("snapshot_time_invalid")
-            rows = query_pbs_content(settings)
-            observed = now_unix()
-            check_snapshot_time(archive, settings, observed)
-            if receipt["identity"]["verified_unix"] > observed:
-                raise SnapshotRefusal("snapshot_time_invalid")
-            pbs_state = evaluate_pbs_evidence(rows, settings, archive, observed)
+            pin = managed_verify_checks(session, conn, state, settings)
         except ProbeFailure as err:
             return emit_uncertain(err.code)
         except SnapshotRefusal as err:
             return emit_refused(err.code)
-        if pbs_state == "failed":
-            return emit_refused("snapshot_verification_failed")
-        if pbs_state in {"pending", "missing"}:
-            return emit_refused("snapshot_not_verified")
+        except HubRefused as err:
+            return emit_refused(err.code)
+        except (HubUncertain, ResponseFailure) as err:
+            return emit_uncertain(err.code)
         try:
-            verify_status_for_state(conn, state)
-        except (HubRefused, HubUncertain, ResponseFailure) as err:
-            return emit_hub_failure(err)
+            intent_state = transition(state, "dispatch_intent")
+            session.save_state(intent_state)
+        except LocalFailure:
+            return emit_uncertain("state_write_failed")
 
-        def verify_validator(payload, _outcome):
+        def dispatch_validator(payload, _outcome):
             return p_verified_payload(payload, pin)
 
         try:
             rpc_call(
                 conn,
-                "verify_pbs_continuity",
-                operation_request_from_state(state),
-                verify_validator,
+                "dispatch_handoff",
+                operation_request_from_state(intent_state),
+                dispatch_validator,
                 expected_pin=pin,
             )
         except HubRefused as err:
-            return emit_refused(err.code)
+            return emit_uncertain(err.code)
         except (HubUncertain, ResponseFailure) as err:
             return emit_uncertain(err.code)
-        return emit_snapshot_state("verified", state)
+        try:
+            final_state = transition(intent_state, "handoff_dispatched")
+            session.save_state(final_state)
+        except LocalFailure:
+            return emit_uncertain("state_write_failed")
+        emit_lines("dispatched", [
+            ("attempt_id", state["attempt_id"]),
+            ("snapshot", state["snapshot"]["archive"]["volid"]),
+        ])
+        return 0
 
 
 def cmd_abort(conn, args):
@@ -3190,6 +3270,8 @@ def cmd_release(conn, args):
         return 3
 
 
+
+
 class SafeArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         raise LocalFailure("usage_error")
@@ -3217,7 +3299,7 @@ def build_parser():
         command.add_argument("--version", required=True)
         command.add_argument("--build-identity", required=True)
         command.set_defaults(handler=handler)
-    for name, handler in (("snapshot", cmd_snapshot), ("verify", cmd_verify)):
+    for name, handler in (("snapshot", cmd_snapshot), ("verify", cmd_verify), ("handoff", cmd_handoff)):
         command = sub.add_parser(name, parents=[common])
         command.add_argument("--session-dir", required=True)
         command.add_argument("--carrier-id", required=True)
