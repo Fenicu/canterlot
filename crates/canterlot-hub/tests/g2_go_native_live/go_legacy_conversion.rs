@@ -1324,6 +1324,285 @@ async fn go_legacy_conversion_already_fresh_named_pair_is_not_a_legacy_conversio
 }
 
 #[tokio::test]
+async fn go_legacy_conversion_schedule_dependency_handles_missing_ids_and_generations() {
+    let pool = testkit::db().await;
+    let seed = testkit::seed(&pool).await;
+    let owner = seed.owner_id;
+    let chat_a = seed.conversation_id;
+    let chat_b = Uuid::now_v7();
+    let machine_a = seed.machine_id;
+    let machine_b = Uuid::now_v7();
+    let expect = |entries: &[(&str, Uuid, i64)]| schedule_dependency_expected(owner, entries);
+
+    assert_eq!(schedule_dependency_rows(&pool, owner).await, Vec::new());
+    for target in [
+        json!({"kind": "existing_session"}),
+        json!({"kind": "existing_session", "conversation_id": null}),
+        json!({"kind": "existing_session", "conversation_id": ""}),
+        json!({"kind": "existing_session", "conversation_id": "not-a-uuid"}),
+        json!({"kind": "existing_session", "conversation_id": 42}),
+        json!({"kind": "session_report"}),
+        json!({"kind": "session_report", "conversation_id": null}),
+        json!({"kind": "session_report", "conversation_id": ""}),
+        json!({"kind": "session_report", "conversation_id": "not-a-uuid"}),
+        json!({"kind": "new_session"}),
+        json!({"kind": "new_session", "machine_id": null}),
+        json!({"kind": "new_session", "machine_id": ""}),
+        json!({"kind": "new_session", "machine_id": "not-a-uuid"}),
+        json!({"kind": "new_session", "machine_id": 42}),
+        json!({"kind": "other", "conversation_id": chat_a}),
+    ] {
+        let schedule = insert_synthetic_schedule(&pool, owner, target).await;
+        assert_eq!(schedule_dependency_rows(&pool, owner).await, Vec::new());
+        delete_synthetic_schedule(&pool, schedule).await;
+        assert_eq!(schedule_dependency_rows(&pool, owner).await, Vec::new());
+    }
+
+    let schedule = insert_synthetic_schedule(
+        &pool,
+        owner,
+        json!({"kind": "existing_session", "conversation_id": chat_a.to_string().to_uppercase()}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[("chat", chat_a, 1)])
+    );
+    update_synthetic_schedule_target(
+        &pool,
+        schedule,
+        json!({"kind": "session_report", "conversation_id": chat_a.to_string()}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[("chat", chat_a, 2)])
+    );
+    update_synthetic_schedule_target(
+        &pool,
+        schedule,
+        json!({"kind": "new_session", "machine_id": machine_a.to_string()}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[("chat", chat_a, 3), ("machine", machine_a, 1)])
+    );
+    update_synthetic_schedule_target(
+        &pool,
+        schedule,
+        json!({"kind": "existing_session", "conversation_id": chat_b}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 3),
+            ("chat", chat_b, 1),
+            ("machine", machine_a, 2),
+        ])
+    );
+    update_synthetic_schedule_target(
+        &pool,
+        schedule,
+        json!({"kind": "new_session", "machine_id": machine_b}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 3),
+            ("chat", chat_b, 2),
+            ("machine", machine_a, 2),
+            ("machine", machine_b, 1),
+        ])
+    );
+    update_synthetic_schedule_target(
+        &pool,
+        schedule,
+        json!({"kind": "existing_session", "conversation_id": chat_a}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 4),
+            ("chat", chat_b, 2),
+            ("machine", machine_a, 2),
+            ("machine", machine_b, 2),
+        ])
+    );
+    sqlx::query("update schedules set target=target where id=$1")
+        .bind(schedule)
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("update schedules set name='renamed' where id=$1")
+        .bind(schedule)
+        .execute(&pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 4),
+            ("chat", chat_b, 2),
+            ("machine", machine_a, 2),
+            ("machine", machine_b, 2),
+        ])
+    );
+    delete_synthetic_schedule(&pool, schedule).await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 5),
+            ("chat", chat_b, 2),
+            ("machine", machine_a, 2),
+            ("machine", machine_b, 2),
+        ])
+    );
+
+    let schedule = insert_synthetic_schedule(
+        &pool,
+        owner,
+        json!({"kind": "session_report", "conversation_id": null}),
+    )
+    .await;
+    update_synthetic_schedule_target(
+        &pool,
+        schedule,
+        json!({"kind": "session_report", "conversation_id": chat_b}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 5),
+            ("chat", chat_b, 3),
+            ("machine", machine_a, 2),
+            ("machine", machine_b, 2),
+        ])
+    );
+    update_synthetic_schedule_target(&pool, schedule, json!({"kind": "session_report"})).await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 5),
+            ("chat", chat_b, 4),
+            ("machine", machine_a, 2),
+            ("machine", machine_b, 2),
+        ])
+    );
+    update_synthetic_schedule_target(
+        &pool,
+        schedule,
+        json!({"kind": "new_session", "machine_id": machine_a}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 5),
+            ("chat", chat_b, 4),
+            ("machine", machine_a, 3),
+            ("machine", machine_b, 2),
+        ])
+    );
+    update_synthetic_schedule_target(
+        &pool,
+        schedule,
+        json!({"kind": "new_session", "machine_id": ""}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 5),
+            ("chat", chat_b, 4),
+            ("machine", machine_a, 4),
+            ("machine", machine_b, 2),
+        ])
+    );
+    update_synthetic_schedule_target(
+        &pool,
+        schedule,
+        json!({"kind": "new_session", "machine_id": machine_a}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 5),
+            ("chat", chat_b, 4),
+            ("machine", machine_a, 5),
+            ("machine", machine_b, 2),
+        ])
+    );
+    delete_synthetic_schedule(&pool, schedule).await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 5),
+            ("chat", chat_b, 4),
+            ("machine", machine_a, 6),
+            ("machine", machine_b, 2),
+        ])
+    );
+
+    let schedule = insert_synthetic_schedule(
+        &pool,
+        owner,
+        json!({"kind": "session_report", "conversation_id": chat_a}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 6),
+            ("chat", chat_b, 4),
+            ("machine", machine_a, 6),
+            ("machine", machine_b, 2),
+        ])
+    );
+    delete_synthetic_schedule(&pool, schedule).await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 7),
+            ("chat", chat_b, 4),
+            ("machine", machine_a, 6),
+            ("machine", machine_b, 2),
+        ])
+    );
+
+    let schedule = insert_synthetic_schedule(
+        &pool,
+        owner,
+        json!({"kind": "new_session", "machine_id": machine_b}),
+    )
+    .await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 7),
+            ("chat", chat_b, 4),
+            ("machine", machine_a, 6),
+            ("machine", machine_b, 3),
+        ])
+    );
+    delete_synthetic_schedule(&pool, schedule).await;
+    assert_eq!(
+        schedule_dependency_rows(&pool, owner).await,
+        expect(&[
+            ("chat", chat_a, 7),
+            ("chat", chat_b, 4),
+            ("machine", machine_a, 6),
+            ("machine", machine_b, 4),
+        ])
+    );
+}
+
+#[tokio::test]
 async fn go_legacy_conversion_denial_is_idempotent_and_distinct_key_opens_new_card() {
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
@@ -2520,6 +2799,74 @@ async fn go_legacy_conversion_deadline_during_write_rolls_back_everything_and_re
     assert_eq!(request_count(&f).await, 1);
     assert!(scheduler.still_held().await);
     scheduler.release().await;
+}
+
+async fn schedule_dependency_rows(pool: &PgPool, owner: Uuid) -> Vec<(String, i64)> {
+    sqlx::query_as(
+        "select scope_key, generation
+           from settings_dependency_generations
+          where scope_key like 'value:go_legacy_schedules_chat:' || $1::text || ':%'
+             or scope_key like 'value:go_legacy_schedules_machine:' || $1::text || ':%'
+          order by scope_key",
+    )
+    .bind(owner)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn schedule_dependency_expected(owner: Uuid, entries: &[(&str, Uuid, i64)]) -> Vec<(String, i64)> {
+    let mut rows: Vec<(String, i64)> = entries
+        .iter()
+        .map(|(kind, id, generation)| {
+            (
+                format!("value:go_legacy_schedules_{kind}:{owner}:{id}"),
+                *generation,
+            )
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+async fn insert_synthetic_schedule(pool: &PgPool, owner: Uuid, target: Value) -> Uuid {
+    let id = Uuid::now_v7();
+    sqlx::query(
+        "insert into schedules(id,owner_id,name,cron,timezone,target,prompt,next_fire_at)
+         values($1,$2,'s','0 9 * * *','UTC',$3,'p',now())",
+    )
+    .bind(id)
+    .bind(owner)
+    .bind(target)
+    .execute(pool)
+    .await
+    .unwrap();
+    id
+}
+
+async fn update_synthetic_schedule_target(pool: &PgPool, id: Uuid, target: Value) {
+    assert_eq!(
+        sqlx::query("update schedules set target=$2 where id=$1")
+            .bind(id)
+            .bind(target)
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+}
+
+async fn delete_synthetic_schedule(pool: &PgPool, id: Uuid) {
+    assert_eq!(
+        sqlx::query("delete from schedules where id=$1")
+            .bind(id)
+            .execute(pool)
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
 }
 
 async fn add_hidden_rows(
