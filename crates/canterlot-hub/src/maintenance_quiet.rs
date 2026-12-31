@@ -696,7 +696,13 @@ async fn validate_expectations_in_tx(
             {
                 blockers.push(blocker);
             }
-        } else if reply.code != CODE_OK || reply.state != JobQuietFenceState::Open as i32 {
+        } else if reply.code != CODE_OK
+            || reply.state != JobQuietFenceState::Open as i32
+            || reply.drain != JobQuietDrainState::Open as i32
+            || (purpose == BoundaryPurpose::Release
+                && (reply.fence_process_generation != reply.process_generation
+                    || reply.fence_lease_generation != reply.lease_generation))
+        {
             blockers.push(QuietBlocker::WorkerNotQuiet {
                 machine_id: expectation.machine_id,
                 reason: "not_released",
@@ -903,6 +909,23 @@ async fn probe(
                 continue;
             }
         };
+        // Команда могла остаться в пути или в очереди воркера без каталога
+        // попытки. До факта допуска BEGIN на этой машине обогнал бы старт.
+        // Остальные участники закрываются сразу, блокер работы уже учтён.
+        if action == JobQuietAction::Begin
+            && view.attempts.iter().any(|attempt| {
+                attempt.machine_id == member.machine_id
+                    && !attempt.resolved
+                    && attempt.job_state_snapshot == "dispatched"
+                    && attempt.issue != maintenance::AttemptKind::PendingUndeliveredStart
+                    && !matches!(
+                        attempt.current_job_state.as_deref(),
+                        Some("waiting_lease" | "running" | "collecting")
+                    )
+            })
+        {
+            continue;
+        }
         let request = JobQuietRequest {
             request_id: Uuid::now_v7().to_string(),
             challenge: Uuid::now_v7().to_string(),

@@ -34,7 +34,7 @@ type StagingCommandRow = (
     Option<String>,
     Option<String>,
 );
-type CapturedCommandRow = (Uuid, String, i32, String, Option<DateTime<Utc>>);
+type CapturedCommandRow = (Uuid, String, i32, String, Option<DateTime<Utc>>, i32);
 type MachinePauseInterval = (Uuid, DateTime<Utc>, Option<DateTime<Utc>>);
 
 /// Владелец раунда запрета: установка, операция, монотонный раунд, координатор и несущая.
@@ -499,7 +499,7 @@ async fn fetch_active_in_tx(
                 state, handoff, reason, abort_reason, created_at, updated_at,
                 aborted_at, handoff_unknown_at, terminal_outcome, reconciled_at
            from maintenance_fences
-          where installation_id=$1 and state='held'
+          where installation_id=$1 and dispatch_blocked
           order by round desc limit 1",
     )
     .bind(installation_id)
@@ -1187,7 +1187,7 @@ async fn begin_inner(
                 return Err(MaintenanceError::InstallationMismatch);
             }
             if let Some(active) = fetch_active_in_tx(conn, installation_id).await? {
-                if strict_installation.is_some() {
+                if strict_installation.is_some() || active.state != "held" {
                     return Err(if owner.round < active.round {
                         MaintenanceError::StaleRound
                     } else {
@@ -1314,8 +1314,8 @@ async fn begin_inner(
                 "insert into maintenance_fences
                    (installation_id, round, operation_id, coordinator_id,
                     coordinator_generation, restore_generation, carrier_id, scope_digest,
-                    state, handoff, reason)
-                 values ($1,$2,$3,$4,$5,$6,$7,$8,'held','none',$9)",
+                    state, handoff, reason, managed)
+                 values ($1,$2,$3,$4,$5,$6,$7,$8,'held','none',$9,$10)",
             )
             .bind(installation_id)
             .bind(owner.round)
@@ -1326,6 +1326,7 @@ async fn begin_inner(
             .bind(owner.carrier_id)
             .bind(&digest)
             .bind(&reason)
+            .bind(strict_installation.is_some())
             .execute(&mut *conn)
             .await?;
             for member in &members {
@@ -1375,7 +1376,7 @@ async fn capture_attempts(
             match carrier_id {
                 Some(carrier) => {
                     sqlx::query_as(
-                        "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
+                        "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at, proven_unsent_through
                                from commands
                               where machine_id=$1 and kind='stage_source'
                                 and payload->>'job_id'=$2
@@ -1395,7 +1396,7 @@ async fn capture_attempts(
         } else {
             let retired = retired_start_sql();
             let sql = format!(
-                "select c.id, c.kind, c.dispatch_attempt, c.delivery_state, c.dispatch_claimed_at
+                "select c.id, c.kind, c.dispatch_attempt, c.delivery_state, c.dispatch_claimed_at, c.proven_unsent_through
                        from commands c
                       where c.machine_id=$1 and c.kind='start_inplace_job'
                         and c.payload->>'job_id'=$2
@@ -1454,11 +1455,13 @@ fn classify_issue(job_state: &str, command: Option<&CapturedCommandRow>) -> Atte
             }
         }
         "dispatched" => match command {
-            Some((_, _, _, state, claimed)) if state == "pending" && claimed.is_none() => {
+            Some((_, _, attempt, state, None, unsent))
+                if state == "pending" && attempt == unsent =>
+            {
                 AttemptKind::PendingUndeliveredStart
             }
-            Some((_, _, _, state, _)) if state == "pending" => AttemptKind::ClaimedStart,
-            Some((_, _, _, state, _))
+            Some((_, _, _, state, _, _)) if state == "pending" => AttemptKind::ClaimedStart,
+            Some((_, _, _, state, _, _))
                 if matches!(state.as_str(), "stored_on_machine" | "completed") =>
             {
                 AttemptKind::DeliveredStart
@@ -1773,7 +1776,7 @@ pub(crate) fn verify_owner(
     Ok(())
 }
 
-/// Доказанно отменить и возобновить нормальную выдачу только свой раунд до передачи.
+/// Отменить свой раунд до передачи. Для установщика выдача ждёт снятия запретов воркеров.
 /// Идемпотентно для того же владельца; после `mark_handoff_unknown` недоступно.
 pub async fn abort_pre_handoff(
     pool: &PgPool,
@@ -1820,32 +1823,90 @@ pub async fn abort_pre_handoff(
             if let Some(reason) = scope_changed_reason_in_tx(conn, &fence).await? {
                 return Err(scope_error(&reason));
             }
-            sqlx::query(
+            let blocked: bool = sqlx::query_scalar(
                 "update maintenance_fences
                     set state='aborted', aborted_at=clock_timestamp(),
                         abort_reason=$3, updated_at=clock_timestamp()
-                  where installation_id=$1 and round=$2 and state='held' and handoff='none'",
+                  where installation_id=$1 and round=$2 and state='held' and handoff='none' returning dispatch_blocked",
             )
             .bind(installation_id)
             .bind(owner.round)
             .bind(&reason)
-            .execute(&mut *conn)
+            .fetch_one(&mut *conn)
             .await?;
-            let members = member_rows_in_tx(conn, installation_id, owner.round).await?;
-            for member in &members {
-                sqlx::query("select pg_notify('canterlot_outbox', $1)")
-                    .bind(member.machine_id.to_string())
-                    .execute(&mut *conn)
-                    .await?;
+            if !blocked {
+                notify_resume(conn, &fence).await?;
             }
-            sqlx::query("select pg_notify('canterlot_place', $1)")
-                .bind(fence.carrier_id.to_string())
-                .execute(&mut *conn)
-                .await?;
             let updated = fetch_fence_in_tx(conn, installation_id, owner.round)
                 .await?
                 .ok_or(MaintenanceError::NotFound)?;
             Ok(build_view(conn, &updated).await?)
+        })
+    })
+    .await
+}
+
+async fn notify_resume(conn: &mut PgConnection, fence: &FenceRow) -> Result<(), sqlx::Error> {
+    let members = member_rows_in_tx(conn, fence.installation_id, fence.round).await?;
+    for member in &members {
+        sqlx::query("select pg_notify('canterlot_outbox', $1)")
+            .bind(member.machine_id.to_string())
+            .execute(&mut *conn)
+            .await?;
+    }
+    sqlx::query("select pg_notify('canterlot_place', $1)")
+        .bind(fence.carrier_id.to_string())
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+/// После ответов всего состава ещё раз сверяем отмену под замками выдачи.
+/// Потеря ответа после фиксации не сдвигает конец паузы при повторе.
+pub(crate) async fn finish_abort_release(
+    pool: &PgPool,
+    binding: &crate::maintenance_external::OperationBinding,
+) -> Result<(), crate::maintenance_external::ExternalError> {
+    let binding = binding.clone();
+    crate::db::in_tx(pool, move |conn| {
+        Box::pin(async move {
+            lock_maintenance(conn).await?;
+            for member in &binding.members {
+                lock_machine(conn, member.machine_id).await?;
+            }
+            for member in &binding.members {
+                let row = if member.machine_id == binding.carrier_id {
+                    "select id from machines where id=$1 for update"
+                } else {
+                    "select id from machines where id=$1 for share"
+                };
+                sqlx::query(row)
+                    .bind(member.machine_id)
+                    .fetch_one(&mut *conn)
+                    .await?;
+            }
+            sqlx::query("select installation_id from installation where singleton for share")
+                .fetch_one(&mut *conn)
+                .await?;
+            let fence = lock_fence_in_tx(conn, binding.installation_id, binding.round)
+                .await?
+                .ok_or(MaintenanceError::NotFound)?;
+            let view = build_view(conn, &fence).await?;
+            crate::maintenance_external::check_aborted_view(&view, &binding)?;
+            let changed = sqlx::query(
+                "update maintenance_fences
+                    set abort_released_at=clock_timestamp(), updated_at=clock_timestamp()
+                  where installation_id=$1 and round=$2 and state='aborted'
+                    and handoff='none' and managed and abort_released_at is null",
+            )
+            .bind(binding.installation_id)
+            .bind(binding.round)
+            .execute(&mut *conn)
+            .await?;
+            if changed.rows_affected() == 1 {
+                notify_resume(conn, &fence).await?;
+            }
+            Ok(())
         })
     })
     .await
@@ -2127,7 +2188,7 @@ pub(crate) async fn active_block_in_tx(
                 f.state, f.handoff, f.reason, f.abort_reason, f.created_at, f.updated_at,
                 f.aborted_at, f.handoff_unknown_at, f.terminal_outcome, f.reconciled_at
            from maintenance_fences f
-          where f.state='held'
+          where f.dispatch_blocked
             and (f.carrier_id = $2::uuid
                  or exists(select 1 from maintenance_fence_members m
                             where m.installation_id=f.installation_id
@@ -2163,15 +2224,15 @@ pub(crate) async fn pause_overlap_in_tx(
 ) -> Result<chrono::Duration, sqlx::Error> {
     let intervals: Vec<(DateTime<Utc>, Option<DateTime<Utc>>)> = sqlx::query_as(
         "select f.created_at,
-                case when f.state='held' then null
-                     else coalesce(f.aborted_at, f.reconciled_at) end
+                case when f.dispatch_blocked then null
+                     else coalesce(f.abort_released_at, f.aborted_at, f.reconciled_at) end
            from maintenance_fences f
            join maintenance_fence_members m
              on m.installation_id=f.installation_id and m.round=f.round
           where m.machine_id=$1
             and f.created_at < $3
-            and (f.state='held'
-                 or coalesce(f.aborted_at, f.reconciled_at) > $2)
+            and (f.dispatch_blocked
+                 or coalesce(f.abort_released_at, f.aborted_at, f.reconciled_at) > $2)
           order by f.created_at, f.round",
     )
     .bind(carrier_id)
@@ -2228,8 +2289,8 @@ pub(crate) async fn pause_intervals_in_tx(
 ) -> Result<Vec<MachinePauseInterval>, sqlx::Error> {
     sqlx::query_as(
         "select m.machine_id, f.created_at,
-                case when f.state='held' then null
-                     else coalesce(f.aborted_at, f.reconciled_at) end
+                case when f.dispatch_blocked then null
+                     else coalesce(f.abort_released_at, f.aborted_at, f.reconciled_at) end
            from maintenance_fences f
            join maintenance_fence_members m
              on m.installation_id=f.installation_id and m.round=f.round
@@ -2317,7 +2378,7 @@ async fn owner_status_in_tx(
                 f.aborted_at, f.handoff_unknown_at, f.terminal_outcome, f.reconciled_at
            from maintenance_fences f
            join machines carrier on carrier.id = f.carrier_id and carrier.owner_id = $1
-          where f.state = 'held'
+          where f.dispatch_blocked
           order by f.created_at desc, f.round desc
           limit 1",
     )

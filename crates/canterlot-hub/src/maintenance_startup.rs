@@ -125,7 +125,7 @@ pub(crate) struct StartupSnapshot {
     latest: Option<StartupFence>,
     latest_aborted: Option<StartupFence>,
     latest_reconciled: Option<StartupFence>,
-    local_held_rounds: Vec<i64>,
+    local_blocked_rounds: Vec<i64>,
     foreign_held: bool,
     current_members: Option<Vec<BoundMember>>,
 }
@@ -319,16 +319,16 @@ async fn load_snapshot_in_tx(
     let foreign_held: bool = sqlx::query_scalar(
         "select exists(
            select 1 from maintenance_fences
-            where state='held' and installation_id<>$1
+            where dispatch_blocked and installation_id<>$1
          )",
     )
     .bind(installation_id)
     .fetch_one(&mut **tx)
     .await
     .map_err(|_| StartupReconcileError::DbError)?;
-    let local_held_rounds: Vec<i64> = sqlx::query_scalar(
+    let local_blocked_rounds: Vec<i64> = sqlx::query_scalar(
         "select round from maintenance_fences
-          where installation_id=$1 and state='held'
+          where installation_id=$1 and dispatch_blocked
           order by round",
     )
     .bind(installation_id)
@@ -396,7 +396,7 @@ async fn load_snapshot_in_tx(
         latest,
         latest_aborted,
         latest_reconciled,
-        local_held_rounds,
+        local_blocked_rounds,
         foreign_held,
         current_members,
     })
@@ -468,7 +468,9 @@ fn reconcile_view(
                 StartupReconcileError::RecordOrphan
             });
         }
-        if snapshot.local_held_rounds.len() != 1 || snapshot.local_held_rounds[0] != binding.round {
+        if snapshot.local_blocked_rounds.len() != 1
+            || snapshot.local_blocked_rounds[0] != binding.round
+        {
             return Err(StartupReconcileError::HeldFenceConflict);
         }
         validate_fence_binding(latest, binding, snapshot, true)?;
@@ -498,6 +500,24 @@ fn reconcile_view(
         validate_history(view, snapshot, false)?;
         return Ok(());
     }
+    // Отмена новее возможной прошлой сверки. До снятия запретов нужен
+    // прежний состав, а после него достаточно исторической привязки.
+    if let Some(latest) = snapshot.latest.as_ref()
+        && latest.state == "aborted"
+        && !snapshot.local_blocked_rounds.is_empty()
+    {
+        if snapshot.local_blocked_rounds.as_slice() != [latest.round] {
+            return Err(StartupReconcileError::HeldFenceConflict);
+        }
+        let last = view
+            .last_aborted
+            .as_ref()
+            .ok_or(StartupReconcileError::HistoryMismatch)?;
+        validate_fence_binding(latest, last, snapshot, true)?;
+        if snapshot.current_members.as_ref() != Some(&last.members) {
+            return Err(StartupReconcileError::MembershipMismatch);
+        }
+    }
     if let Some(last) = view.last_reconciled.as_ref() {
         if last.binding.installation_id != snapshot.installation_id {
             return Err(StartupReconcileError::InstallationMismatch);
@@ -512,8 +532,8 @@ fn reconcile_view(
             && latest.state == "held"
             && latest.handoff == "unknown";
         if pending {
-            if snapshot.local_held_rounds.len() != 1
-                || snapshot.local_held_rounds[0] != latest.round
+            if snapshot.local_blocked_rounds.len() != 1
+                || snapshot.local_blocked_rounds[0] != latest.round
             {
                 return Err(StartupReconcileError::HeldFenceConflict);
             }
@@ -546,7 +566,7 @@ fn reconcile_view(
             return Err(StartupReconcileError::RecordSuperseded);
         }
         if latest.round == reconciled.round {
-            if !snapshot.local_held_rounds.is_empty() {
+            if !snapshot.local_blocked_rounds.is_empty() {
                 return Err(StartupReconcileError::HeldFenceConflict);
             }
             validate_fence_binding(reconciled, &last.binding, snapshot, true)?;
@@ -575,7 +595,7 @@ fn reconcile_view(
             StartupReconcileError::RoundMismatch
         });
     }
-    if !snapshot.local_held_rounds.is_empty() {
+    if !snapshot.local_blocked_rounds.is_empty() && latest.state != "aborted" {
         return Err(StartupReconcileError::HeldFenceConflict);
     }
     if latest.state != "aborted" || latest.handoff != "none" {

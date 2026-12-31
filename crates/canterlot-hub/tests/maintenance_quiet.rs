@@ -1147,6 +1147,8 @@ async fn begin_with_unfinished_work_contacts_all_members_and_waits_for_drain() {
     assert_eq!(claimed_attempt.command_dispatch_attempt, Some(1));
     assert!(!claimed_attempt.resolved);
 
+    record_lease_wait(&pool, runner.machine_id, claimed_job).await;
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
     let process_a = Uuid::now_v7();
     let lease_a = Uuid::now_v7();
     let process_b = Uuid::now_v7();
@@ -1341,6 +1343,7 @@ async fn begin_with_claimed_start_contacts_peer_then_fresh_status_after_fact() {
     assert_eq!(attempt.command_id, Some(claimed_command));
     assert_eq!(attempt.command_dispatch_attempt, Some(1));
     assert!(!attempt.resolved);
+    record_lease_wait(&pool, machine.machine_id, claimed_job).await;
     let process = Uuid::now_v7();
     let lease = Uuid::now_v7();
     let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
@@ -1926,6 +1929,7 @@ async fn mixed_pending_and_claimed_work_withdraws_exact_pending_then_finishes_cl
             .expect("pending dispatch generation"),
     };
 
+    record_lease_wait(&pool, runner.machine_id, claimed_job).await;
     let process_a = Uuid::now_v7();
     let lease_a = Uuid::now_v7();
     let process_b = Uuid::now_v7();
@@ -3174,6 +3178,7 @@ async fn consume_handoff_succeeds_on_two_members_after_withdrawal_and_runner_fin
             .command_dispatch_attempt
             .expect("pending dispatch attempt"),
     };
+    record_lease_wait(&pool, runner.machine_id, claimed_job).await;
     let process_a = Uuid::now_v7();
     let lease_a = Uuid::now_v7();
     let process_b = Uuid::now_v7();
@@ -5257,3 +5262,99 @@ mod coordinator;
 
 #[path = "maintenance_quiet/transport.rs"]
 mod transport;
+
+async fn record_lease_wait(pool: &PgPool, machine: Uuid, job: Uuid) {
+    let fact = pb::JobWaitingLease {
+        job_id: job.to_string(),
+        attempt: 1,
+        lease: pb::JobLease::Build as i32,
+    };
+    canterlot_hub::db::in_tx(pool, move |conn| {
+        Box::pin(
+            async move { facts::apply_waiting_lease(conn, machine, &fact, Uuid::now_v7()).await },
+        )
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn begin_waits_for_admission_of_claimed_and_stored_starts() {
+    let pool = testkit::db().await;
+    let (hub, machine, journal) = setup(&pool).await;
+    let id = machine.machine_id;
+    let owner = owner_for(&hub, id, 1).await;
+    let (job, command) = insert_unresolved_job(&pool, hub.installation.owner_id, id, true).await;
+    let (stored, other) = insert_unresolved_job(&pool, hub.installation.owner_id, id, true).await;
+    sqlx::query("update commands set delivery_state='stored_on_machine' where id=$1")
+        .bind(other)
+        .execute(&pool)
+        .await
+        .unwrap();
+    let view = maintenance::begin(&pool, &owner, "upgrade").await.unwrap();
+    assert!(
+        view.attempts
+            .iter()
+            .any(|a| a.issue == AttemptKind::DeliveredStart)
+    );
+    let process = Uuid::now_v7();
+    let lease = Uuid::now_v7();
+    let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
+    // Первый опрос опережает доставку. Затем пир принимает старт в очередь,
+    // но исполнение удерживаем до явной записи факта ожидания аренды.
+    for (seq, expected) in [(1, 2), (2, 2), (3, 1)] {
+        let result = maintenance_quiet::begin_worker_quiet(&pool, &hub.registry, &owner)
+            .await
+            .unwrap();
+        assert_eq!(
+            result.blockers,
+            vec![QuietBlocker::UnresolvedAttempts { count: expected }]
+        );
+        assert!(!result.ready && result.token.is_none());
+        peer.sync_heartbeat(seq).await;
+        assert!(peer.requests().is_empty());
+        if peer.start_commands().is_empty() {
+            hub.registry
+                .command_sender(id)
+                .unwrap()
+                .send(pb::ControlDown {
+                    msg: Some(Down::Command(pb::Command {
+                        command_id: command.to_string(),
+                        dispatch_attempt: 1,
+                        kind: Some(pb::command::Kind::StartInPlaceJob(pb::StartInPlaceJob {
+                            job_id: job.to_string(),
+                            attempt: 1,
+                            workdir: "/tmp/w".into(),
+                            shell: "true".into(),
+                            timeout_seconds: 60,
+                            lease: pb::JobLease::Build as i32,
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    })),
+                })
+                .await
+                .unwrap();
+            until("queued start", || !peer.start_commands().is_empty()).await;
+        } else if expected == 2 {
+            record_lease_wait(&pool, id, job).await;
+            finish_claimed_job(&pool, id, job).await;
+        }
+    }
+    record_lease_wait(&pool, id, stored).await;
+    let waiting = maintenance_quiet::begin_worker_quiet(&pool, &hub.registry, &owner)
+        .await
+        .unwrap();
+    assert!(!waiting.ready);
+    assert_bound_begin(&peer, id, &view, process, lease);
+    assert_eq!(peer.start_commands().len(), 1);
+    finish_claimed_job(&pool, id, stored).await;
+    assert!(
+        maintenance_quiet::check_worker_quiet(&pool, &hub.registry, &owner)
+            .await
+            .unwrap()
+            .ready
+    );
+    peer.close(&hub, id).await;
+    finish_hub(hub).await;
+}

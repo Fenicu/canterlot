@@ -488,8 +488,12 @@ pub(super) fn build_reply(
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn quiet_gate_refuses_overlap_and_busy_does_not_mutate_fence() {
+    fn quiet_fixture() -> (
+        tempfile::TempDir,
+        AdmissionFence,
+        QuietLocal,
+        JobQuietRequest,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let installation = uuid::Uuid::now_v7();
         let machine = uuid::Uuid::now_v7();
@@ -522,6 +526,114 @@ mod tests {
             release_proof: String::new(),
             scope_digest: job_quiet::scope_digest_hex(&[0x11; 32]),
         };
+        (dir, fence, local, request)
+    }
+
+    #[tokio::test]
+    async fn unseen_abort_survives_restart_and_rejects_delayed_begin() {
+        let (dir, fence, mut local, mut request) = quiet_fixture();
+        request.action = JobQuietAction::Release as i32;
+        request.release_proof = job_quiet::reconcile_release_proof(&[0x11; 32]);
+        let refused = evaluate(
+            request.clone(),
+            local.clone(),
+            fence.clone(),
+            None,
+            Arc::new(QuietGate::new()),
+        )
+        .await;
+        assert_ne!(refused.code, CODE_OK);
+        assert_eq!(fence.status().last_round, 0);
+        request.release_proof = job_quiet::release_proof(&[0x11; 32]);
+        let released = evaluate(
+            request.clone(),
+            local.clone(),
+            fence.clone(),
+            None,
+            Arc::new(QuietGate::new()),
+        )
+        .await;
+        let reply = build_reply(
+            &request,
+            &local,
+            released,
+            QuietJournal {
+                last_seq: 4,
+                acknowledged_seq: 4,
+                pending_batches: 0,
+                dirty: false,
+                ready_batch: false,
+                store_ack_pending: false,
+            },
+        );
+        assert!(job_quiet::valid_reply(&reply));
+        assert_eq!(reply.code, CODE_OK);
+        assert_eq!(reply.state, JobQuietFenceState::Open as i32);
+        assert_eq!(reply.operation_id, request.operation_id);
+        let reopened = AdmissionFence::managed(
+            dir.path(),
+            local.installation_id.parse().unwrap(),
+            local.machine_id.parse().unwrap(),
+        );
+        reopened.initialize().unwrap();
+        assert_eq!(reopened.status().last_round, 1);
+        local.process_generation = reopened.process_generation().to_string();
+        local.lease_generation = reopened.lease_generation().to_string();
+        request
+            .process_generation
+            .clone_from(&local.process_generation);
+        request.lease_generation.clone_from(&local.lease_generation);
+        let retry = evaluate(
+            request.clone(),
+            local.clone(),
+            reopened.clone(),
+            None,
+            Arc::new(QuietGate::new()),
+        )
+        .await;
+        assert_eq!(retry.code, CODE_OK);
+        request.release_proof = job_quiet::reconcile_release_proof(&[0x11; 32]);
+        let refused = evaluate(
+            request.clone(),
+            local.clone(),
+            reopened.clone(),
+            None,
+            Arc::new(QuietGate::new()),
+        )
+        .await;
+        assert_ne!(refused.code, CODE_OK);
+        request.action = JobQuietAction::Begin as i32;
+        request.release_proof.clear();
+        let stale = evaluate(
+            request.clone(),
+            local.clone(),
+            reopened.clone(),
+            None,
+            Arc::new(QuietGate::new()),
+        )
+        .await;
+        assert_eq!(stale.code, CODE_STALE);
+        assert_eq!(reopened.status().state, FenceState::Open);
+        request.round = 2;
+        request.operation_id = uuid::Uuid::now_v7().to_string();
+        let next = evaluate(
+            request,
+            local,
+            reopened.clone(),
+            None,
+            Arc::new(QuietGate::new()),
+        )
+        .await;
+        assert_eq!(next.code, CODE_OK);
+        assert_eq!(reopened.status().state, FenceState::Closed);
+    }
+
+    #[tokio::test]
+    async fn quiet_gate_refuses_overlap_and_busy_does_not_mutate_fence() {
+        let (_dir, fence, local, request) = quiet_fixture();
+        let installation = local.installation_id.parse().unwrap();
+        let machine = local.machine_id.parse().unwrap();
+        let operation = request.operation_id.parse().unwrap();
         let gate = Arc::new(QuietGate::new());
         assert!(gate.try_enter());
         let busy = evaluate(
