@@ -632,9 +632,9 @@ fn queue_boundary_query() -> String {
         if index > 0 {
             sql.push_str("union all\n");
         }
-        let _ = write!(
+        let _ = writeln!(
             sql,
-            "select '{table}', count(*)::text, encode(sha256(convert_to(coalesce(string_agg(k || ':' || h, ',' order by k), ''), 'UTF8')), 'hex') from (select {key} as k, encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex') as h from public.{table} t) s\n"
+            "select '{table}', count(*)::text, encode(sha256(convert_to(coalesce(string_agg(k || ':' || h, ',' order by k), ''), 'UTF8')), 'hex') from (select {key} as k, encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex') as h from public.{table} t) s"
         );
     }
     sql
@@ -646,9 +646,9 @@ fn queue_rows_query() -> String {
         if index > 0 {
             sql.push_str("union all\n");
         }
-        let _ = write!(
+        let _ = writeln!(
             sql,
-            "select '{table}', k, h from (select {key} as k, encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex') as h from public.{table} t) s\n"
+            "select '{table}', k, h from (select {key} as k, encode(sha256(convert_to(to_jsonb(t)::text, 'UTF8')), 'hex') as h from public.{table} t) s"
         );
     }
     sql

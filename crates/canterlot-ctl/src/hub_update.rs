@@ -1068,15 +1068,15 @@ impl Job<'_> {
     async fn revalidate_managed(&self, rec: &mut OpRecord) -> Result<(), CtlError> {
         let proof = rec.details.managed_rollback.clone();
         let target = self.target(rec)?;
-        if let (Some(proof), Some(identity)) = (&proof, &rec.db_identity) {
-            if proof.original_database_oid != identity.database_oid {
-                let _ = self.stop_hub().await;
-                return Err(self.managed_refusal(
-                    rec,
-                    "recorded database identity does not match the managed rollback proof".into(),
-                    Vec::new(),
-                ));
-            }
+        if let (Some(proof), Some(identity)) = (&proof, &rec.db_identity)
+            && proof.original_database_oid != identity.database_oid
+        {
+            let _ = self.stop_hub().await;
+            return Err(self.managed_refusal(
+                rec,
+                "recorded database identity does not match the managed rollback proof".into(),
+                Vec::new(),
+            ));
         }
         if let Some(proof) = proof.as_ref() {
             if matches!(rec.phase.as_str(), "rollback_swap" | "rollback_start") {
