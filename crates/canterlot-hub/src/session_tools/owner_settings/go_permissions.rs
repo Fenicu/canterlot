@@ -1107,6 +1107,7 @@ pub(crate) fn after_projection(
     let approvals = effect["explicit_approvals"]
         .as_str()
         .unwrap_or("Разовые одобрения не меняются.");
+    let notice = format!("{change_label}. {unissued} {approvals}");
     let mut after = before.clone();
     let object = after.as_object_mut()?;
     object.insert("auto_enabled".to_owned(), json!(auto_enabled));
@@ -1117,10 +1118,7 @@ pub(crate) fn after_projection(
         effective_json(auto_enabled, delegates_allowed),
     );
     object.insert("effect".to_owned(), effect);
-    object.insert(
-        "notice".to_owned(),
-        json!(format!("{change_label}. {unissued} {approvals}")),
-    );
+    object.insert("notice".to_owned(), json!(notice));
     Some(after)
 }
 
