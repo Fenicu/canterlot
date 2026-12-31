@@ -2326,7 +2326,7 @@ def test_snapshot_pending_continuation_and_slot_refusal(case):
             {"kind": "status", "payload": status_payload(0)},
             {"kind": "open"},
             {"kind": "prepare_prepared", "attempt_id": ATTEMPT, "issued_unix": int(time.time()) - 5},
-            {"kind": "raw", "stdout": '{"lock":"backup"}\\n', "exit": 0},
+            {"kind": "raw", "stdout": '{"lock":"backup"}\n', "exit": 0},
         )
         busy = local.run(local.snapshot_args())
         equal("snapshot slot busy exit", busy.returncode, 1)
@@ -2347,8 +2347,8 @@ def test_snapshot_pending_continuation_and_slot_refusal(case):
 
 def test_snapshot_capture_failures_and_restart(case):
     for name, vzdump_item, code in [
-        ("vzdump exit", {"kind": "raw", "stdout": "failed\\n", "exit": 1}, "vzdump_failed"),
-        ("vzdump malformed", {"kind": "raw", "stdout": "no archive here\\n", "exit": 0},
+        ("vzdump exit", {"kind": "raw", "stdout": "failed\n", "exit": 1}, "vzdump_failed"),
+        ("vzdump malformed", {"kind": "raw", "stdout": "no archive here\n", "exit": 0},
          "snapshot_capture_invalid"),
         ("vzdump wrong storage",
          vzdump_ok("other_storage:backup/ct/101/2026-12-31T05:00:00Z"),
@@ -2423,7 +2423,7 @@ def test_snapshot_pbs_evidence_refusals(case):
 
     local = Case()
     try:
-        responses = snapshot_responses()[:5] + [{"kind": "raw", "stdout": "not json\\n", "exit": 0}]
+        responses = snapshot_responses()[:5] + [{"kind": "raw", "stdout": "not json\n", "exit": 0}]
         local.script(*responses)
         broken = local.run(local.snapshot_args())
         equal("pbs content malformed uncertain exit", broken.returncode, 4)
@@ -2742,7 +2742,7 @@ def test_verify_abort_and_isolated_pbs_inputs(case):
         equal(name + " bad pbs setting exit", result.returncode, 2)
         equal(name + " bad pbs setting no rpc", len(case.calls()), before)
         ok(name + " bad pbs setting no traceback", "Traceback" not in result.stderr)
-    equal("abort test state pin retained", state["snapshot"]["pin"] is not None)
+    equal("abort test state pin retained", state["snapshot"]["pin"] is not None, True)
 
 def main():
     if not os.path.exists(HELPER):
