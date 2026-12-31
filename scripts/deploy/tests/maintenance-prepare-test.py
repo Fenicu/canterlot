@@ -16,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -32,7 +33,10 @@ ATTEMPT = "00000000-0000-7000-8000-000000000005"
 OTHER = "00000000-0000-7000-8000-000000000009"
 VERSION = "1.2.3"
 BUILD = "0123456789ab1111111111111111111111111111"
+EXPECTED_NOTES = "pre-" + BUILD[:12] + "-" + ATTEMPT
+VOLID = "backup_storage:backup/ct/101/2026-12-31T05:00:00Z"
 STATE_NAME = "maintenance-prepare.json"
+SNAPSHOT_NAME = "snapshot.json"
 LOCK_NAME = ".maintenance-prepare.lock"
 TEMP_NAME = ".maintenance-prepare.tmp"
 
@@ -130,6 +134,43 @@ def active_status_for_state(state, phase=None, attempt_id="same", binding=None):
     }
 
 
+SLOT_FREE = {"kind": "raw", "stdout": '{"lock":null}\n', "exit": 0}
+
+
+def vzdump_ok(volid=VOLID, exit_code=0):
+    return {
+        "kind": "raw",
+        "stdout": (
+            "creating Proxmox Backup Server archive '" + volid + "'\n"
+            "Backup job finished successfully\n"
+        ),
+        "exit": exit_code,
+    }
+
+
+def snapshot_responses(issued_unix=None, pbs="ok", pin_item=None):
+    if issued_unix is None:
+        issued_unix = int(time.time()) - 5
+    responses = [
+        {"kind": "status", "payload": status_payload(0)},
+        {"kind": "open"},
+        {"kind": "prepare_prepared", "attempt_id": ATTEMPT, "issued_unix": issued_unix},
+        SLOT_FREE,
+        vzdump_ok(),
+        {"kind": "pbs_content", "verification": pbs},
+        {"kind": "status_state", "phase": "pbs_pending", "attempt_id": ATTEMPT},
+        pin_item or {"kind": "pin"},
+    ]
+    return responses
+
+
+def run_snapshot_success(case):
+    case.script(*snapshot_responses())
+    result = case.run(case.snapshot_args())
+    equal("snapshot setup exit", result.returncode, 0)
+    return result
+
+
 def load_helper_module():
     spec = importlib.util.spec_from_file_location("installer_maintenance_test", HELPER)
     module = importlib.util.module_from_spec(spec)
@@ -138,7 +179,7 @@ def load_helper_module():
 
 
 FAKE_SSH = r'''#!__PYTHON__
-import fcntl, hashlib, json, os, signal, sys, uuid
+import fcntl, hashlib, json, os, signal, sys, time, uuid
 
 root = os.environ["FAKE_SSH_DIR"]
 lock_fd = os.open(os.path.join(root, "lock"), os.O_CREAT | os.O_RDWR, 0o600)
@@ -185,6 +226,14 @@ def save_fake_state(value):
         json.dump(value, file)
     os.replace(tmp, path)
 
+def helper_state():
+    if not state_at_call:
+        return {}
+    try:
+        return json.loads(state_at_call)
+    except Exception:
+        return {}
+
 try:
     request = json.loads(raw_in.decode("utf-8"))
 except Exception:
@@ -218,14 +267,71 @@ if kind == "raw":
         out = item.get("stdout", "").encode("utf-8")
     err = item.get("stderr", "").encode("utf-8")
     rc = item.get("exit", 0)
+elif kind == "pbs_content":
+    state = helper_state()
+    archive = (((state.get("snapshot") or {}).get("archive")) or {})
+    started = archive.get("started_unix", int(time.time()))
+    base = {
+        "volid": archive.get("volid", ""),
+        "notes": archive.get("notes", ""),
+        "vmid": item.get("vmid", 101),
+        "ctime": started,
+        "verification": {"state": item.get("verification", "ok")},
+    }
+    if "ctime" in item:
+        base["ctime"] = item["ctime"]
+    if "ctime_offset" in item:
+        base["ctime"] = started + item["ctime_offset"]
+    if isinstance(item.get("verification"), dict):
+        base["verification"] = item["verification"]
+    for key, value in (item.get("row_overrides") or {}).items():
+        base[key] = value
+    rows = []
+    if "rows" in item:
+        for template in item["rows"]:
+            row = json.loads(json.dumps(base))
+            for key, value in template.items():
+                if isinstance(value, str):
+                    value = (value.replace("__VOLID__", str(base["volid"]))
+                             .replace("__NOTES__", str(base["notes"]))
+                             .replace("__STARTED__", str(started))
+                             .replace("__CTIME__", str(base["ctime"])))
+                row[key] = value
+            rows.append(row)
+    else:
+        rows.append(base)
+    out = (json.dumps(rows, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
+    err = item.get("stderr", "").encode("utf-8")
+    rc = item.get("exit", 0)
 elif kind == "status":
     body = {"version": 1, "request_id": request_id, "ok": True,
             "result": {"outcome": "status", "payload": item["payload"]}}
     out = None
     err = item.get("stderr", "").encode("utf-8")
     rc = None
+elif kind == "status_state":
+    state = helper_state()
+    binding = json.loads(json.dumps(state.get("binding") or {}))
+    for key, value in (item.get("binding_overrides") or {}).items():
+        binding[key] = value
+    attempt_id = item["attempt_id"] if "attempt_id" in item else state.get("attempt_id")
+    phase = item.get("phase", state.get("phase"))
+    if item.get("active", True):
+        active = {"binding": binding, "phase": phase, "attempt_id": attempt_id}
+    else:
+        active = None
+    maximum = item.get("maximum_round", binding.get("round", 0))
+    payload = {
+        "installation_id": state.get("installation_id"),
+        "restore_generation": state.get("restore_generation"),
+        "maximum_round": maximum,
+        "active": active,
+        "last_aborted": item.get("last_aborted"),
+    }
+    body = {"version": 1, "request_id": request_id, "ok": True,
+            "result": {"outcome": "status", "payload": payload}}
 elif kind in ("open", "prepare_prepared", "prepare_waiting", "prepare_pending",
-              "abort", "release", "error"):
+              "abort", "release", "error", "pin", "verify"):
     if kind == "error":
         body = {"version": 1, "request_id": request_id, "ok": False,
                 "error": {"kind": item["error_kind"], "code": item["code"]}}
@@ -305,10 +411,35 @@ elif kind in ("open", "prepare_prepared", "prepare_waiting", "prepare_pending",
             payload = {"released": released, "blockers": blockers}
             body = {"version": 1, "request_id": request_id, "ok": True,
                     "result": {"outcome": "release_result", "payload": payload}}
+        elif kind == "pin":
+            attempt_req = request.get("expected_attempt") or {}
+            receipt = request.get("receipt")
+            binding = json.loads(json.dumps(attempt_req.get("binding") or {}))
+            for key, value in (item.get("binding_overrides") or {}).items():
+                binding[key] = value
+            pin = {
+                "binding": binding,
+                "attempt_id": attempt_req.get("attempt_id"),
+                "issued_unix": attempt_req.get("issued_unix"),
+                "receipt": receipt,
+            }
+            for key, value in (item.get("pin_overrides") or {}).items():
+                pin[key] = value
+            body = {"version": 1, "request_id": request_id, "ok": True,
+                    "result": {"outcome": "pinned", "payload": {"pin": pin}}}
+        elif kind == "verify":
+            pin_req = request.get("expected_pin") or {}
+            binding = json.loads(json.dumps(pin_req.get("binding") or {}))
+            for key, value in (item.get("binding_overrides") or {}).items():
+                binding[key] = value
+            attempt_id = item.get("attempt_id", pin_req.get("attempt_id"))
+            body = {"version": 1, "request_id": request_id, "ok": True,
+                    "result": {"outcome": "verified",
+                               "payload": {"binding": binding, "attempt_id": attempt_id}}}
 else:
     raise SystemExit("bad fake response kind: " + kind)
 
-if kind != "raw":
+if kind not in ("raw", "pbs_content"):
     if "request_id_override" in item:
         body["request_id"] = item["request_id_override"]
     if "version_override" in item:
@@ -391,6 +522,44 @@ class Case:
     @property
     def temp_path(self):
         return os.path.join(self.session, TEMP_NAME)
+
+    @property
+    def snapshot_path(self):
+        return os.path.join(self.session, SNAPSHOT_NAME)
+
+    def pbs_flags(self, **overrides):
+        values = {
+            "proxmox_ssh": "proxmox.example.internal",
+            "node": "pve-node1",
+            "ct": "101",
+            "storage": "backup_storage",
+            "max_age": "24",
+            "wait": "0",
+            "poll": "0",
+        }
+        values.update(overrides)
+        return [
+            "--proxmox-ssh", values["proxmox_ssh"],
+            "--proxmox-node", values["node"],
+            "--ct-id", values["ct"],
+            "--pbs-storage", values["storage"],
+            "--max-age-hours", values["max_age"],
+            "--snapshot-wait-seconds", values["wait"],
+            "--snapshot-poll-seconds", values["poll"],
+        ]
+
+    def with_pbs(self, command, **overrides):
+        pbs_keys = {"proxmox_ssh", "node", "ct", "storage", "max_age", "wait", "poll"}
+        pbs_overrides = {key: overrides.pop(key) for key in list(overrides) if key in pbs_keys}
+        args = self.prepare_args(**overrides)
+        args[0] = command
+        return args + self.pbs_flags(**pbs_overrides)
+
+    def snapshot_args(self, **overrides):
+        return self.with_pbs("snapshot", **overrides)
+
+    def verify_args(self, **overrides):
+        return self.with_pbs("verify", **overrides)
 
     def script(self, *items):
         self.responses = list(items)
@@ -1947,6 +2116,634 @@ def test_incomplete_io_rejected(case):
         os.environ.clear()
         os.environ.update(old_env)
 
+def test_snapshot_success_and_durable_pin(case):
+    issued = int(time.time()) - 5
+    case.script(*snapshot_responses(issued_unix=issued))
+    result = case.run(case.snapshot_args())
+    equal("snapshot success exit", result.returncode, 0)
+    equal("snapshot success stderr", result.stderr, "")
+    lines = parse_lines(result.stdout)
+    equal("snapshot success outcome", lines.get("outcome"), "verified")
+    equal("snapshot success volid", lines.get("snapshot"), VOLID)
+    equal("snapshot success attempt", lines.get("attempt_id"), ATTEMPT)
+    snapshot_raw = open(case.snapshot_path, "rb").read()
+    snapshot_hash = hashlib.sha256(snapshot_raw).hexdigest()
+    equal("snapshot output exact hash", lines.get("snapshot_sha256"), snapshot_hash)
+    ok("snapshot stdout has no raw receipt", "receipt" not in result.stdout and "expected_pin" not in result.stdout)
+    snapshot_record = json.loads(snapshot_raw.decode("utf-8"))
+    equal("snapshot record keys", set(snapshot_record.keys()), {"volid", "notes", "started"})
+    equal("snapshot record volid", snapshot_record["volid"], VOLID)
+    equal("snapshot record notes", snapshot_record["notes"], EXPECTED_NOTES)
+    started = snapshot_record["started"]
+    ok("snapshot started not before issued", type(started) is int and started >= issued)
+    ok("snapshot file private", stat.S_IMODE(os.stat(case.snapshot_path).st_mode) == 0o600)
+    state = case.state()
+    equal("snapshot state stage", state["stage"], "snapshot_pinned")
+    equal("snapshot state phase", state["phase"], "pbs_verified")
+    snap = state["snapshot"]
+    equal("snapshot intent exact", snap["intent"], {
+        "attempt_id": ATTEMPT,
+        "issued_unix": issued,
+        "notes": EXPECTED_NOTES,
+        "started_unix": started,
+    })
+    equal("snapshot archive exact", snap["archive"], {
+        "volid": VOLID,
+        "notes": EXPECTED_NOTES,
+        "started_unix": started,
+        "snapshot_record_sha256": snapshot_hash,
+    })
+    receipt = snap["receipt"]
+    equal("snapshot receipt attempt", receipt["attempt_id"], ATTEMPT)
+    equal("snapshot receipt hash", receipt["snapshot_record_sha256"], snapshot_hash)
+    equal("snapshot receipt identity volid", receipt["identity"]["volid"], VOLID)
+    equal("snapshot receipt identity notes", receipt["identity"]["notes"], EXPECTED_NOTES)
+    equal("snapshot receipt started", receipt["identity"]["started_unix"], started)
+    ok("snapshot receipt verified time", receipt["identity"]["verified_unix"] >= started)
+    pin = snap["pin"]
+    equal("snapshot pin exact", pin, {
+        "binding": state["binding"],
+        "attempt_id": ATTEMPT,
+        "issued_unix": issued,
+        "receipt": receipt,
+    })
+    calls = case.calls()
+    equal("snapshot call count", len(calls), 8)
+    hub_commands = [json.loads(call["stdin"])["command"] for call in calls if call["argv"][0] != "-n"]
+    equal("snapshot hub command order", hub_commands,
+          ["status", "open", "prepare_pbs_snapshot", "status", "record_pbs_receipt"])
+    proxmox = [call["argv"] for call in calls if call["argv"][0] == "-n"]
+    equal("snapshot proxmox call count", len(proxmox), 3)
+    equal("snapshot slot command", proxmox[0],
+          ["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+           "proxmox.example.internal",
+           "pvesh get /nodes/pve-node1/lxc/101/status/current --output-format json"])
+    equal("snapshot vzdump command", proxmox[1],
+          ["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+           "proxmox.example.internal",
+           "vzdump 101 --mode snapshot --storage backup_storage "
+           "--notes-template '" + EXPECTED_NOTES + "' 2>&1"])
+    equal("snapshot pbs content command", proxmox[2],
+          ["-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+           "proxmox.example.internal",
+           "pvesh get /nodes/pve-node1/storage/backup_storage/content --output-format json"])
+    pin_call_state = json.loads(calls[-1]["state"])
+    equal("snapshot pin rpc sees pinning state", pin_call_state["stage"], "pinning")
+    pin_request = json.loads(calls[-1]["stdin"])
+    equal("snapshot pin request keys", set(pin_request.keys()),
+          {"version", "request_id", "command", "operation", "expected_attempt", "receipt"})
+    equal("snapshot pin request command", pin_request["command"], "record_pbs_receipt")
+    equal("snapshot pin request attempt", pin_request["expected_attempt"], state["attempt"])
+    equal("snapshot pin request receipt", pin_request["receipt"], receipt)
+    equal("snapshot pin request operation",
+          pin_request["operation"], {
+              "installation_id": INSTALL,
+              "restore_generation": RESTORE,
+              "operation_id": state["operation"]["operation_id"],
+              "round": state["operation"]["round"],
+              "coordinator_id": state["operation"]["coordinator_id"],
+              "coordinator_generation": state["operation"]["coordinator_generation"],
+              "carrier_id": CARRIER,
+              "target": {"version": VERSION, "build_identity": BUILD},
+          })
+    before_calls = len(calls)
+    before_evidence = (open(case.state_path, "rb").read(), snapshot_raw)
+    repeat = case.run(case.snapshot_args())
+    equal("snapshot replay rejected", repeat.returncode, 2)
+    ok("snapshot replay code", "state_pinned" in repeat.stderr, repeat.stderr)
+    equal("snapshot replay no rpc", len(case.calls()), before_calls)
+    equal("snapshot replay evidence unchanged",
+          (open(case.state_path, "rb").read(), open(case.snapshot_path, "rb").read()),
+          before_evidence)
+
+
+def test_snapshot_prepare_only_and_old_snapshot(case):
+    local = Case()
+    try:
+        local.script(
+            {"kind": "status", "payload": status_payload(0)},
+            {"kind": "open"},
+            {"kind": "prepare_prepared", "attempt_id": ATTEMPT},
+        )
+        equal("prepare-only setup", local.run(local.prepare_args()).returncode, 0)
+        calls = len(local.calls())
+        refused = local.run(local.snapshot_args())
+        equal("snapshot after prepare-only rejected", refused.returncode, 2)
+        ok("snapshot after prepare-only code", "state_prepared" in refused.stderr, refused.stderr)
+        equal("snapshot after prepare-only no rpc", len(local.calls()), calls)
+        ok("snapshot after prepare-only no file", not os.path.exists(local.snapshot_path))
+        verify = local.run(local.verify_args())
+        equal("verify after prepare-only rejected", verify.returncode, 2)
+        equal("verify after prepare-only no rpc", len(local.calls()), calls)
+    finally:
+        local.cleanup()
+
+    for name, response in [
+        ("pending", {"kind": "prepare_pending", "attempt_id": ATTEMPT}),
+        ("waiting", {"kind": "prepare_waiting", "blockers": ["coordinator_worker_not_quiet"]}),
+    ]:
+        local = Case()
+        try:
+            local.script(
+                {"kind": "status", "payload": status_payload(0)},
+                {"kind": "open"},
+                response,
+            )
+            result = local.run(local.snapshot_args())
+            equal(name + " snapshot exit", result.returncode, 3)
+            equal(name + " snapshot outcome", parse_lines(result.stdout).get("outcome"), name)
+            equal(name + " snapshot no backup calls", len(local.calls()), 3)
+            ok(name + " snapshot no file", not os.path.exists(local.snapshot_path))
+        finally:
+            local.cleanup()
+
+    old = b'{"volid": "backup_storage:backup/ct/101/2026-12-30T00:00:00Z", "notes": "old", "started": 1}\n'
+    with open(case.snapshot_path, "wb") as file:
+        file.write(old)
+    os.chmod(case.snapshot_path, 0o600)
+    result = case.run(case.snapshot_args())
+    equal("old snapshot rejected", result.returncode, 2)
+    ok("old snapshot code", "snapshot_present" in result.stderr, result.stderr)
+    equal("old snapshot no rpc", len(case.calls()), 0)
+    equal("old snapshot bytes unchanged", open(case.snapshot_path, "rb").read(), old)
+    missing = case.run(case.verify_args())
+    equal("verify copied snapshot without state rejected", missing.returncode, 2)
+    ok("verify no state code", "state_missing" in missing.stderr, missing.stderr)
+    equal("verify copied snapshot no rpc", len(case.calls()), 0)
+
+
+def test_snapshot_pending_continuation_and_slot_refusal(case):
+    pending_responses = [
+        {"kind": "status", "payload": status_payload(0)},
+        {"kind": "open"},
+        {"kind": "prepare_prepared", "attempt_id": ATTEMPT, "issued_unix": int(time.time()) - 5},
+        SLOT_FREE,
+        vzdump_ok(),
+        {"kind": "pbs_content", "verification": "pending"},
+    ]
+    case.script(*pending_responses)
+    first = case.run(case.snapshot_args())
+    equal("snapshot pending first exit", first.returncode, 3)
+    lines = parse_lines(first.stdout)
+    equal("snapshot pending outcome", lines.get("outcome"), "pending")
+    equal("snapshot pending volid", lines.get("snapshot"), VOLID)
+    saved_bytes = open(case.snapshot_path, "rb").read()
+    saved_state = case.state()
+    equal("snapshot pending stage", saved_state["stage"], "snapshot_captured")
+    equal("snapshot pending no receipt", saved_state["snapshot"]["receipt"], None)
+    equal("snapshot pending no pin", saved_state["snapshot"]["pin"], None)
+    equal("snapshot pending calls", len(case.calls()), 6)
+    ok("snapshot pending no auto abort",
+       all(json.loads(call["stdin"]).get("command") != "abort"
+           for call in case.calls() if call["argv"][0] != "-n"))
+    verify_pending = case.run(case.verify_args())
+    equal("verify pending snapshot rejected", verify_pending.returncode, 2)
+    equal("verify pending no rpc", len(case.calls()), 6)
+    calls_before = len(case.calls())
+    case.script(
+        {"kind": "pbs_content", "verification": "ok"},
+        {"kind": "status_state", "phase": "pbs_pending", "attempt_id": ATTEMPT},
+        {"kind": "pin"},
+    )
+    second = case.run(case.snapshot_args())
+    equal("snapshot continuation exit", second.returncode, 0)
+    equal("snapshot continuation outcome", parse_lines(second.stdout).get("outcome"), "verified")
+    new_calls = case.calls()[calls_before:]
+    equal("snapshot continuation call order",
+          [("proxmox" if call["argv"][0] == "-n" else json.loads(call["stdin"])["command"])
+           for call in new_calls],
+          ["proxmox", "status", "record_pbs_receipt"])
+    equal("snapshot continuation no second vzdump",
+          sum(1 for call in case.calls()
+              if call["argv"][0] == "-n" and " vzdump " in " " + call["argv"][-1] + " "),
+          1)
+    equal("snapshot continuation bytes immutable", open(case.snapshot_path, "rb").read(), saved_bytes)
+    equal("snapshot continuation pinned stage", case.state()["stage"], "snapshot_pinned")
+
+    local = Case()
+    try:
+        local.script(
+            {"kind": "status", "payload": status_payload(0)},
+            {"kind": "open"},
+            {"kind": "prepare_prepared", "attempt_id": ATTEMPT, "issued_unix": int(time.time()) - 5},
+            {"kind": "raw", "stdout": '{"lock":"backup"}\\n', "exit": 0},
+        )
+        busy = local.run(local.snapshot_args())
+        equal("snapshot slot busy exit", busy.returncode, 1)
+        lines = parse_lines(busy.stdout)
+        equal("snapshot slot busy outcome", lines.get("outcome"), "refused")
+        equal("snapshot slot busy code", lines.get("code"), "snapshot_slot_busy")
+        equal("snapshot slot busy calls", len(local.calls()), 4)
+        ok("snapshot slot busy no vzdump",
+           all("vzdump" not in call["argv"][-1] for call in local.calls()))
+        equal("snapshot slot busy stage", local.state()["stage"], "prepared")
+        ok("snapshot slot busy no file", not os.path.exists(local.snapshot_path))
+        replay = local.run(local.snapshot_args())
+        equal("snapshot slot busy replay rejected", replay.returncode, 2)
+        equal("snapshot slot busy replay no rpc", len(local.calls()), 4)
+    finally:
+        local.cleanup()
+
+
+def test_snapshot_capture_failures_and_restart(case):
+    for name, vzdump_item, code in [
+        ("vzdump exit", {"kind": "raw", "stdout": "failed\\n", "exit": 1}, "vzdump_failed"),
+        ("vzdump malformed", {"kind": "raw", "stdout": "no archive here\\n", "exit": 0},
+         "snapshot_capture_invalid"),
+        ("vzdump wrong storage",
+         vzdump_ok("other_storage:backup/ct/101/2026-12-31T05:00:00Z"),
+         "snapshot_capture_invalid"),
+    ]:
+        local = Case()
+        try:
+            local.script(
+                {"kind": "status", "payload": status_payload(0)},
+                {"kind": "open"},
+                {"kind": "prepare_prepared", "attempt_id": ATTEMPT,
+                 "issued_unix": int(time.time()) - 5},
+                SLOT_FREE,
+                vzdump_item,
+            )
+            result = local.run(local.snapshot_args())
+            equal(name + " uncertain exit", result.returncode, 4)
+            lines = parse_lines(result.stdout)
+            equal(name + " outcome", lines.get("outcome"), "uncertain")
+            equal(name + " code", lines.get("code"), code)
+            equal(name + " calls", len(local.calls()), 5)
+            equal(name + " state uncertain", local.state()["stage"], "capture_uncertain")
+            ok(name + " no snapshot file", not os.path.exists(local.snapshot_path))
+            ok(name + " no auto abort",
+               all(json.loads(call["stdin"]).get("command") != "abort"
+                   for call in local.calls() if call["argv"][0] != "-n"))
+            repeat = local.run(local.snapshot_args())
+            equal(name + " restart uncertain exit", repeat.returncode, 4)
+            equal(name + " restart code", parse_lines(repeat.stdout).get("code"), "state_uncertain")
+            equal(name + " restart no second backup", len(local.calls()), 5)
+        finally:
+            local.cleanup()
+
+
+def test_snapshot_pbs_evidence_refusals(case):
+    variants = [
+        ("verify failed", {"verification": "failed"}, "snapshot_verification_failed"),
+        ("notes changed", {"row_overrides": {"notes": "changed"}}, "snapshot_evidence_mismatch"),
+        ("vmid changed", {"row_overrides": {"vmid": 999}}, "snapshot_evidence_mismatch"),
+        ("conflict rows", {"rows": [{}, {"notes": "changed"}]}, "snapshot_evidence_mismatch"),
+        ("wrong start", {"ctime_offset": -3600}, "snapshot_evidence_mismatch"),
+        ("future ctime", {"ctime_offset": 3600}, "snapshot_time_invalid"),
+        ("wrong storage volid",
+         {"row_overrides": {"volid": "other:backup/ct/101/2026-12-31T05:00:00Z"}},
+         "snapshot_evidence_mismatch"),
+        ("wrong ct volid",
+         {"row_overrides": {"volid": "backup_storage:backup/ct/202/2026-12-31T05:00:00Z"}},
+         "snapshot_evidence_mismatch"),
+    ]
+    for name, pbs_item, code in variants:
+        local = Case()
+        try:
+            responses = snapshot_responses()[:5] + [dict({"kind": "pbs_content"}, **pbs_item)]
+            local.script(*responses)
+            result = local.run(local.snapshot_args())
+            equal(name + " refused exit", result.returncode, 1)
+            lines = parse_lines(result.stdout)
+            equal(name + " outcome", lines.get("outcome"), "refused")
+            equal(name + " code", lines.get("code"), code)
+            equal(name + " state failed", local.state()["stage"], "snapshot_failed")
+            ok(name + " snapshot file retained", os.path.exists(local.snapshot_path))
+            equal(name + " calls", len(local.calls()), 6)
+            ok(name + " no pin recorded", local.state()["snapshot"]["pin"] is None)
+            ok(name + " no auto abort",
+               all(json.loads(call["stdin"]).get("command") != "abort"
+                   for call in local.calls() if call["argv"][0] != "-n"))
+            verify = local.run(local.verify_args())
+            equal(name + " verify after failure rejected", verify.returncode, 2)
+            equal(name + " verify no rpc", len(local.calls()), 6)
+        finally:
+            local.cleanup()
+
+    local = Case()
+    try:
+        responses = snapshot_responses()[:5] + [{"kind": "raw", "stdout": "not json\\n", "exit": 0}]
+        local.script(*responses)
+        broken = local.run(local.snapshot_args())
+        equal("pbs content malformed uncertain exit", broken.returncode, 4)
+        equal("pbs content malformed code",
+              parse_lines(broken.stdout).get("code"), "pbs_content_failed")
+        equal("pbs content malformed stage", local.state()["stage"], "snapshot_captured")
+        calls = len(local.calls())
+        local.script(
+            {"kind": "pbs_content", "verification": "ok"},
+            {"kind": "status_state", "phase": "pbs_pending", "attempt_id": ATTEMPT},
+            {"kind": "pin"},
+        )
+        resumed = local.run(local.snapshot_args())
+        equal("pbs content retry continuation exit", resumed.returncode, 0)
+        equal("pbs content retry no second vzdump",
+              sum(1 for call in local.calls()
+                  if call["argv"][0] == "-n" and " vzdump " in " " + call["argv"][-1] + " "),
+              1)
+        equal("pbs content retry call delta", len(local.calls()) - calls, 3)
+    finally:
+        local.cleanup()
+
+
+def test_snapshot_pin_refusal_uncertain_and_mismatch(case):
+    for name, last_item, want_exit, want_outcome, want_code, want_stage in [
+        ("pin refused",
+         {"kind": "error", "error_kind": "refused", "code": "coordinator_quiet_blocked"},
+         1, "refused", "coordinator_quiet_blocked", "pin_refused"),
+        ("pin uncertain",
+         {"kind": "error", "error_kind": "uncertain", "code": "coordinator_store_io"},
+         4, "uncertain", "coordinator_store_io", "pin_uncertain"),
+        ("pin mismatch",
+         {"kind": "pin", "binding_overrides": {
+             "target": {"version": "9.9.9", "build_identity": BUILD}}},
+         4, "uncertain", "response_mismatch", "pin_uncertain"),
+    ]:
+        local = Case()
+        try:
+            local.script(*snapshot_responses(pin_item=last_item))
+            result = local.run(local.snapshot_args())
+            equal(name + " exit", result.returncode, want_exit)
+            lines = parse_lines(result.stdout)
+            equal(name + " outcome", lines.get("outcome"), want_outcome)
+            equal(name + " code", lines.get("code"), want_code)
+            state = local.state()
+            equal(name + " stage", state["stage"], want_stage)
+            ok(name + " no pin", state["snapshot"]["pin"] is None)
+            ok(name + " snapshot retained", os.path.exists(local.snapshot_path))
+            equal(name + " calls", len(local.calls()), 8)
+            verify = local.run(local.verify_args())
+            equal(name + " verify rejected", verify.returncode, 2)
+            equal(name + " verify no rpc", len(local.calls()), 8)
+            repeat = local.run(local.snapshot_args())
+            if want_stage == "pin_uncertain":
+                equal(name + " repeat uncertain exit", repeat.returncode, 4)
+                equal(name + " repeat code", parse_lines(repeat.stdout).get("code"),
+                      "state_uncertain")
+            else:
+                equal(name + " repeat refused exit", repeat.returncode, 2)
+            equal(name + " repeat no rpc", len(local.calls()), 8)
+        finally:
+            local.cleanup()
+
+
+def test_verify_reuse_and_evidence_checks(case):
+    run_snapshot_success(case)
+    state = case.state()
+    state_bytes = open(case.state_path, "rb").read()
+    snapshot_bytes = open(case.snapshot_path, "rb").read()
+    snapshot_hash = hashlib.sha256(snapshot_bytes).hexdigest()
+    pin = state["snapshot"]["pin"]
+    started = state["snapshot"]["archive"]["started_unix"]
+    equal("verify setup pinned", state["stage"], "snapshot_pinned")
+
+    baseline = len(case.calls())
+    case.script(
+        {"kind": "pbs_content", "verification": "ok"},
+        {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
+        {"kind": "verify"},
+    )
+    verified = case.run(case.verify_args())
+    equal("verify success exit", verified.returncode, 0)
+    equal("verify success stderr", verified.stderr, "")
+    lines = parse_lines(verified.stdout)
+    equal("verify success outcome", lines.get("outcome"), "verified")
+    equal("verify success snapshot", lines.get("snapshot"), VOLID)
+    equal("verify success attempt", lines.get("attempt_id"), ATTEMPT)
+    equal("verify success hash", lines.get("snapshot_sha256"), snapshot_hash)
+    ok("verify success no raw pin", "receipt" not in verified.stdout and "expected_pin" not in verified.stdout)
+    calls = case.calls()[baseline:]
+    equal("verify call order",
+          [("proxmox" if call["argv"][0] == "-n" else json.loads(call["stdin"])["command"])
+           for call in calls],
+          ["proxmox", "status", "verify_pbs_continuity"])
+    verify_request = json.loads(calls[-1]["stdin"])
+    equal("verify request keys", set(verify_request.keys()),
+          {"version", "request_id", "command", "operation", "expected_pin"})
+    equal("verify request pin", verify_request["expected_pin"], pin)
+    equal("verify request operation",
+          verify_request["operation"], {
+              "installation_id": INSTALL,
+              "restore_generation": RESTORE,
+              "operation_id": state["operation"]["operation_id"],
+              "round": state["operation"]["round"],
+              "coordinator_id": state["operation"]["coordinator_id"],
+              "coordinator_generation": state["operation"]["coordinator_generation"],
+              "carrier_id": CARRIER,
+              "target": {"version": VERSION, "build_identity": BUILD},
+          })
+    ok("verify no dispatch", all(json.loads(call["stdin"]).get("command") != "dispatch_handoff"
+                                 for call in case.calls() if call["argv"][0] != "-n"))
+    equal("verify state immutable", open(case.state_path, "rb").read(), state_bytes)
+    equal("verify snapshot immutable", open(case.snapshot_path, "rb").read(), snapshot_bytes)
+
+    calls_before = len(case.calls())
+    replay_snapshot = case.run(case.snapshot_args())
+    equal("snapshot after pin rejected", replay_snapshot.returncode, 2)
+    ok("snapshot after pin code", "state_pinned" in replay_snapshot.stderr, replay_snapshot.stderr)
+    equal("snapshot after pin no rpc", len(case.calls()), calls_before)
+
+    with open(case.snapshot_path, "ab") as file:
+        file.write(b" ")
+    tampered = case.run(case.verify_args())
+    equal("verify tampered snapshot rejected", tampered.returncode, 2)
+    ok("verify tampered code", "snapshot_record_mismatch" in tampered.stderr, tampered.stderr)
+    equal("verify tampered no rpc", len(case.calls()), calls_before)
+    with open(case.snapshot_path, "wb") as file:
+        file.write(snapshot_bytes)
+    os.chmod(case.snapshot_path, 0o600)
+
+    for name, pbs_item, code in [
+        ("pending", {"verification": "pending"}, "snapshot_not_verified"),
+        ("failed", {"verification": "failed"}, "snapshot_verification_failed"),
+        ("notes", {"row_overrides": {"notes": "changed"}}, "snapshot_evidence_mismatch"),
+        ("conflict", {"rows": [{}, {"notes": "changed"}]}, "snapshot_evidence_mismatch"),
+        ("vmid", {"row_overrides": {"vmid": 999}}, "snapshot_evidence_mismatch"),
+        ("volid", {"row_overrides": {
+            "volid": "backup_storage:backup/ct/202/2026-12-31T05:00:00Z"}},
+         "snapshot_evidence_mismatch"),
+        ("ctime", {"ctime_offset": -3600}, "snapshot_evidence_mismatch"),
+        ("future ctime", {"ctime_offset": 3600}, "snapshot_time_invalid"),
+    ]:
+        before = len(case.calls())
+        item = dict({"kind": "pbs_content"}, **pbs_item)
+        case.script(item, {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT})
+        result = case.run(case.verify_args())
+        equal(name + " verify refused exit", result.returncode, 1)
+        lines = parse_lines(result.stdout)
+        equal(name + " verify outcome", lines.get("outcome"), "refused")
+        equal(name + " verify code", lines.get("code"), code)
+        equal(name + " verify no hub rpc", len(case.calls()) - before, 1)
+        equal(name + " verify evidence unchanged", open(case.state_path, "rb").read(), state_bytes)
+        equal(name + " verify snapshot unchanged", open(case.snapshot_path, "rb").read(), snapshot_bytes)
+
+    module = load_helper_module()
+    old_env = dict(os.environ)
+    os.environ.update(case.env)
+    original_now = module.now_unix
+    try:
+        for name, fake_now, code in [
+            ("expired", started + 25 * 3600, "snapshot_expired"),
+            ("future", started - 3600, "snapshot_time_invalid"),
+        ]:
+            before = len(case.calls())
+            module.now_unix = lambda value=fake_now: value
+            out = io.StringIO()
+            err = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                result_code = module.main(case.verify_args())
+            equal(name + " time exit", result_code, 1)
+            lines = parse_lines(out.getvalue())
+            equal(name + " time outcome", lines.get("outcome"), "refused")
+            equal(name + " time code", lines.get("code"), code)
+            equal(name + " time no rpc", len(case.calls()), before)
+    finally:
+        module.now_unix = original_now
+        os.environ.clear()
+        os.environ.update(old_env)
+
+    for name, status_item, code in [
+        ("missing active", {"kind": "status", "payload": status_payload(0)},
+         "status_no_active_operation"),
+        ("foreign binding", {"kind": "status_state", "phase": "pbs_verified",
+                             "attempt_id": ATTEMPT,
+                             "binding_overrides": {"round": state["operation"]["round"] + 1}},
+         "status_binding_mismatch"),
+        ("pending phase", {"kind": "status_state", "phase": "pbs_pending",
+                           "attempt_id": ATTEMPT}, "status_phase_mismatch"),
+        ("intent phase", {"kind": "status_state", "phase": "handoff_intent",
+                          "attempt_id": ATTEMPT}, "status_phase_intent"),
+        ("attempt mismatch", {"kind": "status_state", "phase": "pbs_verified",
+                              "attempt_id": OTHER}, "status_attempt_mismatch"),
+    ]:
+        before = len(case.calls())
+        case.script({"kind": "pbs_content", "verification": "ok"}, status_item, {"kind": "verify"})
+        result = case.run(case.verify_args())
+        equal(name + " verify status rejected", result.returncode, 2)
+        ok(name + " verify status code", code in result.stderr, result.stderr)
+        equal(name + " verify status no verify rpc", len(case.calls()) - before, 2)
+        equal(name + " verify status evidence unchanged",
+              open(case.state_path, "rb").read(), state_bytes)
+
+    for name, response, want_exit, want_outcome, want_code in [
+        ("verify mismatch", {"kind": "verify", "attempt_id": OTHER},
+         4, "uncertain", "response_mismatch"),
+        ("verify refused", {"kind": "error", "error_kind": "refused",
+                            "code": "coordinator_quiet_blocked"},
+         1, "refused", "coordinator_quiet_blocked"),
+        ("verify uncertain", {"kind": "error", "error_kind": "uncertain",
+                              "code": "coordinator_store_io"},
+         4, "uncertain", "coordinator_store_io"),
+    ]:
+        before = len(case.calls())
+        case.script(
+            {"kind": "pbs_content", "verification": "ok"},
+            {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
+            response,
+        )
+        result = case.run(case.verify_args())
+        equal(name + " exit", result.returncode, want_exit)
+        lines = parse_lines(result.stdout)
+        equal(name + " outcome", lines.get("outcome"), want_outcome)
+        equal(name + " code", lines.get("code"), want_code)
+        equal(name + " calls", len(case.calls()) - before, 3)
+        equal(name + " state unchanged", open(case.state_path, "rb").read(), state_bytes)
+        equal(name + " snapshot unchanged", open(case.snapshot_path, "rb").read(), snapshot_bytes)
+
+
+def test_verify_abort_and_isolated_pbs_inputs(case):
+    run_snapshot_success(case)
+    state = case.state()
+    snapshot_bytes = open(case.snapshot_path, "rb").read()
+    calls_before = len(case.calls())
+    case.script(
+        {"kind": "status_state", "phase": "pbs_verified", "attempt_id": ATTEMPT},
+        {"kind": "abort", "released": True},
+    )
+    aborted = case.run(case.abort_args())
+    equal("pinned snapshot abort exit", aborted.returncode, 0)
+    equal("pinned snapshot abort outcome", parse_lines(aborted.stdout).get("outcome"), "aborted")
+    equal("pinned snapshot abort call order",
+          [json.loads(call["stdin"])["command"] for call in case.calls()[calls_before:]],
+          ["status", "abort"])
+    after_abort = len(case.calls())
+    verify = case.run(case.verify_args())
+    equal("verify after abort rejected", verify.returncode, 2)
+    ok("verify after abort code", "state_terminal" in verify.stderr, verify.stderr)
+    equal("verify after abort no rpc", len(case.calls()), after_abort)
+    snapshot = case.run(case.snapshot_args())
+    equal("snapshot after abort rejected", snapshot.returncode, 2)
+    equal("snapshot after abort no rpc", len(case.calls()), after_abort)
+    equal("abort preserves snapshot bytes", open(case.snapshot_path, "rb").read(), snapshot_bytes)
+
+    # Явный pre-intent abort возможен и для ожидающего PBS снимка.
+    local = Case()
+    try:
+        local.script(
+            {"kind": "status", "payload": status_payload(0)},
+            {"kind": "open"},
+            {"kind": "prepare_prepared", "attempt_id": ATTEMPT,
+             "issued_unix": int(time.time()) - 5},
+            SLOT_FREE,
+            vzdump_ok(),
+            {"kind": "pbs_content", "verification": "pending"},
+        )
+        equal("captured setup exit", local.run(local.snapshot_args()).returncode, 3)
+        captured = local.state()
+        local.script(
+            {"kind": "status_state", "phase": "pbs_pending", "attempt_id": ATTEMPT},
+            {"kind": "abort", "released": True},
+        )
+        aborted = local.run(local.abort_args())
+        equal("captured abort exit", aborted.returncode, 0)
+        calls = len(local.calls())
+        restore = local.run(local.snapshot_args())
+        equal("snapshot after captured abort rejected", restore.returncode, 2)
+        equal("snapshot after captured abort no rpc", len(local.calls()), calls)
+        verify = local.run(local.verify_args())
+        equal("verify after captured abort rejected", verify.returncode, 2)
+        equal("verify after captured abort no rpc", len(local.calls()), calls)
+        equal("captured abort preserves snapshot file",
+              os.path.exists(local.snapshot_path), True)
+    finally:
+        local.cleanup()
+
+    # Скопированный snapshot.json без собственного состояния не является authority.
+    fresh = Case()
+    try:
+        with open(fresh.snapshot_path, "wb") as file:
+            file.write(snapshot_bytes)
+        os.chmod(fresh.snapshot_path, 0o600)
+        copied_snapshot = fresh.run(fresh.snapshot_args())
+        equal("new session copied snapshot rejected", copied_snapshot.returncode, 2)
+        ok("new session copied snapshot code", "snapshot_present" in copied_snapshot.stderr,
+           copied_snapshot.stderr)
+        equal("new session copied snapshot no rpc", len(fresh.calls()), 0)
+        copied_verify = fresh.run(fresh.verify_args())
+        equal("new session copied verify rejected", copied_verify.returncode, 2)
+        equal("new session copied verify no rpc", len(fresh.calls()), 0)
+    finally:
+        fresh.cleanup()
+
+    # Строгая проверка доверенных настроек PBS до любых RPC.
+    for name, overrides in [
+        ("proxmox host", {"proxmox_ssh": "-oProxyCommand=x"}),
+        ("node", {"node": "pve/node"}),
+        ("ct", {"ct": "1a"}),
+        ("storage", {"storage": "../bad"}),
+        ("max age", {"max_age": "0"}),
+        ("wait", {"wait": "-1"}),
+        ("poll", {"poll": "-1"}),
+    ]:
+        args = case.verify_args(**overrides)
+        before = len(case.calls())
+        result = case.run(args)
+        equal(name + " bad pbs setting exit", result.returncode, 2)
+        equal(name + " bad pbs setting no rpc", len(case.calls()), before)
+        ok(name + " bad pbs setting no traceback", "Traceback" not in result.stderr)
+    equal("abort test state pin retained", state["snapshot"]["pin"] is not None)
+
 def main():
     if not os.path.exists(HELPER):
         ok("helper exists", False, "missing " + HELPER)
@@ -1977,7 +2774,17 @@ def main():
         ("status precheck", test_status_precheck_before_mutation),
         ("bad local state and io bounds", test_bad_local_state_and_io_bounds),
         ("incomplete io", test_incomplete_io_rejected),
+        ("snapshot success pin", test_snapshot_success_and_durable_pin),
+        ("snapshot prepare only", test_snapshot_prepare_only_and_old_snapshot),
+        ("snapshot pending continuation", test_snapshot_pending_continuation_and_slot_refusal),
+        ("snapshot capture failures", test_snapshot_capture_failures_and_restart),
+        ("snapshot pbs evidence", test_snapshot_pbs_evidence_refusals),
+        ("snapshot pin outcomes", test_snapshot_pin_refusal_uncertain_and_mismatch),
+        ("verify reuse", test_verify_reuse_and_evidence_checks),
+        ("verify abort and inputs", test_verify_abort_and_isolated_pbs_inputs),
     ]
+    if len(sys.argv) > 1:
+        tests = [item for item in tests if sys.argv[1] in item[0]]
     for name, func in tests:
         run_case(name, func)
     print("maintenance prepare tests: %d passed, %d failed" % (PASS_COUNT, FAIL_COUNT))
