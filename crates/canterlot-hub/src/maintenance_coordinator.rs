@@ -910,7 +910,21 @@ impl MaintenanceCoordinator {
         if expected_pin.receipt.attempt_id != expected_pin.attempt_id {
             return Err(CoordinatorError::ReceiptRejected);
         }
-        self.reconcile().await?;
+        let checked = maintenance_startup::checked_installer_store_view(
+            &self.pool,
+            &self.store_dir,
+            &self.installation,
+        )
+        .await?;
+        if let Some(view) = checked.as_ref()
+            && let Some(binding) = view.binding.as_ref()
+        {
+            let phase = view.phase.ok_or(CoordinatorError::InvalidState)?;
+            check_binding_for_request(binding, request)?;
+            if phase == ExternalPhase::HandoffIntent {
+                return Err(CoordinatorError::HandoffIntentRecorded);
+            }
+        }
         let owner = owner_of(request);
         let maintenance_quiet::QuietReadiness { ready, token, .. } =
             maintenance_quiet::check_worker_quiet(&self.pool, &self.registry, &owner).await?;

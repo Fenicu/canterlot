@@ -184,6 +184,18 @@ pub(crate) async fn reconcile_installer_store(
     store_dir: &Path,
     installation: &Installation,
 ) -> Result<(), StartupReconcileError> {
+    checked_installer_store_view(pool, store_dir, installation)
+        .await
+        .map(|_| ())
+}
+
+/// Сверить запись и вернуть её проверенное представление под тем же замком и с
+/// прежней семантикой ошибок; замок отпускается до возврата, без повторного чтения.
+pub(crate) async fn checked_installer_store_view(
+    pool: &PgPool,
+    store_dir: &Path,
+    installation: &Installation,
+) -> Result<Option<ExternalOperationView>, StartupReconcileError> {
     let store = ExternalStore::open(store_dir)
         .await
         .map_err(map_store_error)?;
@@ -191,7 +203,7 @@ pub(crate) async fn reconcile_installer_store(
     // Замок записи удерживается до конца сверки; файловый ввод-вывод уже завершён
     // до начала снимка базы, под блокировками SQL файлы не читаются.
     validate_locked_view(pool, installation, locked.view()).await?;
-    Ok(())
+    Ok(locked.view().cloned())
 }
 
 /// Проверить уже прочитанное под замком записи представление с одним согласованным
