@@ -1020,3 +1020,480 @@ async fn a_record_without_previous_does_not_bypass_the_phase_check() {
     assert!(rec.result.is_none());
     assert!(fx.events().is_empty(), "{:#?}", fx.events());
 }
+
+// --- Управляемый откат после снимка PBS: сохранность очереди вне заменяемой БД ---
+
+fn managed_fixture() -> (Fixture, serde_json::Value) {
+    let fx = Fixture::new();
+    let binding = managed_binding(MANAGED_OPERATION, 1, NEW, MANAGED_BUILD);
+    fx.managed_hold(&binding);
+    (fx, binding)
+}
+
+fn proof_of(doc: &serde_json::Value) -> &serde_json::Value {
+    &doc["details"]["managed_rollback"]
+}
+
+fn assert_managed_hold_present(fx: &Fixture) {
+    let key = format!("{INSTALLATION}:1");
+    let row = fx
+        .world()
+        .row("canterlot", "maintenance_fences", &key)
+        .cloned()
+        .unwrap_or_else(|| panic!("maintenance fence {key} missing"));
+    assert_eq!(row.get("state").map(String::as_str), Some("held"));
+    assert_eq!(row.get("handoff").map(String::as_str), Some("unknown"));
+}
+
+/// Поздняя заявка владельца без ключа и отмена после снимка PBS попадают в дамп до
+/// остановки хаба и переживают автоматический локальный откат ровно один раз.
+#[tokio::test]
+async fn managed_rollback_preserves_late_owner_job_and_cancellation() {
+    let (fx, _binding) = managed_fixture();
+    let existing = "01900000-0000-7000-8000-000000000101";
+    let late = "01900000-0000-7000-8000-000000000102";
+    let canceled = "01900000-0000-7000-8000-000000000103";
+    fx.add_job(existing, "echo existing", "waiting_lease");
+    fx.add_job(canceled, "echo cancel me", "queued");
+    {
+        let mut world = fx.world();
+        world.fail.insert("candidate");
+        let late = late.to_owned();
+        let canceled = canceled.to_owned();
+        world.stop_hub_hook = Some(Box::new(move |w| {
+            w.put_row(
+                "canterlot",
+                "jobs",
+                &late,
+                &[
+                    ("id", &late),
+                    ("owner_id", OWNER),
+                    ("conversation_id", ""),
+                    ("call_id", ""),
+                    ("idempotency_key", ""),
+                    ("owner_job", "true"),
+                    ("machine_id", MANAGED_CARRIER),
+                    ("state", "queued"),
+                    ("attempt", "1"),
+                    ("shell", "late-secret-payload-do-not-record"),
+                    ("created_at", "2026-12-31T05:02:00Z"),
+                ],
+            );
+            w.update_row(
+                "canterlot",
+                "jobs",
+                &canceled,
+                &[
+                    ("state", "canceled"),
+                    ("cancel_requested_at", "2026-12-31T05:01:00Z"),
+                    ("cancel_reason", "owner"),
+                ],
+            );
+        }));
+    }
+
+    let rec = finished(fx.update().await.unwrap());
+    assert!(
+        matches!(rec.result, Some(OpResult::RolledBack { .. })),
+        "{rec:#?}"
+    );
+    assert_eq!(fx.world().hub.as_deref(), Some(OLD));
+    assert_eq!(fx.count("pg_dump"), 1);
+    assert_eq!(
+        fx.events()
+            .iter()
+            .filter(|e| e.starts_with("pg_restore into"))
+            .count(),
+        1
+    );
+    assert_eq!(fx.count("swap"), 1);
+    {
+        let world = fx.world();
+        let late_row = world
+            .row("canterlot", "jobs", late)
+            .expect("late owner job must survive in the restored database");
+        assert_eq!(late_row.get("state").map(String::as_str), Some("queued"));
+        assert_eq!(late_row.get("owner_job").map(String::as_str), Some("true"));
+        assert_eq!(
+            late_row.get("conversation_id").map(String::as_str),
+            Some("")
+        );
+        assert_eq!(late_row.get("call_id").map(String::as_str), Some(""));
+        assert_eq!(
+            late_row.get("idempotency_key").map(String::as_str),
+            Some("")
+        );
+        let canceled_row = world
+            .row("canterlot", "jobs", canceled)
+            .expect("cancellation must survive");
+        assert_eq!(
+            canceled_row.get("state").map(String::as_str),
+            Some("canceled")
+        );
+        assert_eq!(
+            canceled_row.get("cancel_reason").map(String::as_str),
+            Some("owner")
+        );
+        assert_eq!(
+            world.row_count("canterlot", "jobs"),
+            3,
+            "late job and canceled job exist once alongside the other rows"
+        );
+    }
+    assert_managed_hold_present(&fx);
+
+    let doc = fx.record_json(&rec.id);
+    let proof = proof_of(&doc);
+    assert_eq!(
+        proof["maintenance_operation_id"].as_str(),
+        Some(MANAGED_OPERATION)
+    );
+    assert_ne!(
+        proof["maintenance_operation_id"].as_str(),
+        Some(rec.id.0.as_str()),
+        "ctl operation id must not be confused with the maintenance operation id"
+    );
+    assert_eq!(proof["maintenance_round"].as_i64(), Some(1));
+    assert_eq!(proof["installation_id"].as_str(), Some(INSTALLATION));
+    assert_eq!(proof["restore_generation"].as_str(), Some(GENERATION));
+    assert_eq!(proof["target_version"].as_str(), Some(NEW));
+    assert_eq!(proof["target_build_identity"].as_str(), Some(MANAGED_BUILD));
+    assert_eq!(
+        proof["original_database_oid"].as_u64(),
+        Some(LIVE_OID as u64)
+    );
+    assert_eq!(
+        proof["dump_sha256"].as_str().map(str::len),
+        Some(64),
+        "proof must bind the dump bytes"
+    );
+    let queue = &proof["queue_boundary"];
+    assert_eq!(queue["sha256"].as_str().map(str::len), Some(64));
+    assert!(
+        queue["tables"]
+            .as_array()
+            .is_some_and(|tables| !tables.is_empty()),
+        "proof must bind the accepted queue boundary"
+    );
+    let serialized = doc.to_string();
+    assert!(serialized.contains("managed_rollback"));
+    assert!(!serialized.contains("late-secret-payload-do-not-record"));
+    assert!(!serialized.contains("echo cancel me"));
+    assert!(!rec.details.manual.iter().any(|m| m.contains("late-secret")));
+}
+
+/// Старый дамп с формально той же идентичностью и миграциями становится устаревшим,
+/// если живая очередь изменилась после снятия дампа: обмен запрещается, живой источник
+/// и восстановленная копия сохраняются, удержание остаётся.
+#[tokio::test]
+async fn managed_rollback_refuses_stale_dump_with_same_identity() {
+    let (fx, _binding) = managed_fixture();
+    let baseline = "01900000-0000-7000-8000-000000000111";
+    let late = "01900000-0000-7000-8000-000000000112";
+    fx.add_job(baseline, "echo baseline", "queued");
+    fx.world().fail.insert("candidate");
+    assert!(
+        fx.update_crashing(|_, cmd| stdin(cmd).contains("-- canterlot lock boundary"))
+            .await,
+        "first run must stop at the real swap boundary"
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "rollback_swap");
+    let restore = open.details.restore_db.clone().expect("scratch name");
+    assert!(fx.world().dbs.contains_key(&restore));
+
+    fx.world().put_row(
+        "canterlot",
+        "jobs",
+        late,
+        &[
+            ("id", late),
+            ("owner_id", OWNER),
+            ("conversation_id", ""),
+            ("state", "queued"),
+            ("shell", "stale-secret-payload-do-not-record"),
+        ],
+    );
+    let swaps = fx.count("swap");
+    let err = fx.update().await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous refusal, got {err}");
+    };
+    assert_eq!(rec.phase, "rollback_swap");
+    assert_eq!(fx.count("swap"), swaps, "no swap on a stale dump");
+    assert_eq!(fx.world().dbs["canterlot"], LIVE_OID);
+    assert_eq!(fx.world().dbs[&restore], rec.details.restore_oid.unwrap());
+    assert!(fx.world().hub.is_none());
+    assert_eq!(
+        fx.world()
+            .row("canterlot", "jobs", late)
+            .and_then(|row| row.get("state"))
+            .map(String::as_str),
+        Some("queued"),
+        "live source and its late write must stay intact"
+    );
+    assert_managed_hold_present(&fx);
+    assert_eq!(
+        fx.world()
+            .allow_connections
+            .get("canterlot")
+            .copied()
+            .unwrap_or(true),
+        true,
+        "refusal must restore connections to the preserved live source"
+    );
+    assert!(!rec.details.manual.is_empty());
+    let manual = rec.details.manual.join("\n");
+    assert!(manual.contains("jobs"), "{manual}");
+    assert!(!manual.contains("stale-secret-payload-do-not-record"));
+}
+
+/// Пропавшая или изменённая внешняя запись обслуживания при активном удержании не
+/// открывает традиционный путь и не запускает разрушительное восстановление.
+#[tokio::test]
+async fn managed_rollback_refuses_missing_or_changed_operation() {
+    let (fx, _binding) = managed_fixture();
+    fs::remove_file(
+        fx.layout
+            .hub_data()
+            .join("maintenance-external-operation.json"),
+    )
+    .unwrap();
+    let err = fx.update().await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous managed refusal, got {err}");
+    };
+    assert_eq!(rec.phase, "prepare");
+    assert_eq!(fx.count("stop hub"), 0);
+    assert_eq!(fx.count("pg_dump"), 0);
+    assert_eq!(fx.count("swap"), 0);
+    assert_eq!(fx.world().hub.as_deref(), Some(OLD));
+    assert_managed_hold_present(&fx);
+    assert!(!rec.details.manual.is_empty());
+
+    let (fx, _binding) = managed_fixture();
+    fx.add_job(
+        "01900000-0000-7000-8000-000000000121",
+        "echo keep",
+        "queued",
+    );
+    fx.world().fail.insert("candidate");
+    assert!(
+        fx.update_crashing(|w, cmd| {
+            !w.swapped && has(cmd, &["up", "-d", "--force-recreate", "--no-deps", "hub"])
+        })
+        .await,
+        "first run must stop before starting the candidate"
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "candidate");
+    let changed = managed_binding(
+        "01900000-0000-7000-8000-0000000000f9",
+        1,
+        NEW,
+        MANAGED_BUILD,
+    );
+    write_external_record(&fx.layout, &changed);
+    let err = fx.update().await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous changed-operation refusal, got {err}");
+    };
+    assert_eq!(rec.phase, "candidate");
+    assert_eq!(fx.count(&format!("up hub {NEW}")), 0);
+    assert_eq!(fx.count("swap"), 0);
+    assert!(fx.world().hub.is_none());
+    assert_managed_hold_present(&fx);
+    assert!(!rec.details.manual.is_empty());
+}
+
+/// Писатель, вернувшийся к моменту финальной сверки или обмена, останавливает обмен:
+/// живая база и восстановленная копия сохраняются, удержание не снимается.
+#[tokio::test]
+async fn managed_rollback_refuses_writer_race_at_swap_boundary() {
+    for mode in ["late_row", "active_session"] {
+        let (fx, _binding) = managed_fixture();
+        fx.add_job(
+            "01900000-0000-7000-8000-000000000131",
+            "echo baseline",
+            "queued",
+        );
+        fx.world().fail.insert("candidate");
+        let race = "01900000-0000-7000-8000-000000000132";
+        {
+            let mut world = fx.world();
+            if mode == "late_row" {
+                let race = race.to_owned();
+                world.lock_hook = Some(Box::new(move |w| {
+                    w.put_row(
+                        "canterlot",
+                        "jobs",
+                        &race,
+                        &[
+                            ("id", &race),
+                            ("owner_id", OWNER),
+                            ("state", "queued"),
+                            ("shell", "writer-race-secret-do-not-record"),
+                        ],
+                    );
+                }));
+            } else {
+                world.active_sessions = 1;
+            }
+        }
+        let err = fx.update().await.unwrap_err();
+        let CtlError::Ambiguous(rec) = err else {
+            panic!("{mode}: expected an ambiguous refusal, got {err}");
+        };
+        assert_eq!(rec.phase, "rollback_swap", "{mode}");
+        assert_eq!(fx.count("swap"), 0, "{mode}");
+        assert_eq!(fx.world().dbs["canterlot"], LIVE_OID, "{mode}");
+        assert!(fx.world().hub.is_none(), "{mode}");
+        assert_eq!(
+            fx.world()
+                .allow_connections
+                .get("canterlot")
+                .copied()
+                .unwrap_or(true),
+            true,
+            "{mode}: live source must be connectable after refusal"
+        );
+        let restore = rec.details.restore_db.clone().unwrap();
+        assert!(fx.world().dbs.contains_key(&restore), "{mode}");
+        assert!(!rec.details.manual.is_empty(), "{mode}");
+        let manual = rec.details.manual.join("\n");
+        assert!(
+            !manual.contains("writer-race-secret-do-not-record"),
+            "{mode}: {manual}"
+        );
+        if mode == "late_row" {
+            assert!(
+                fx.world().row("canterlot", "jobs", race).is_some(),
+                "live source keeps the raced row"
+            );
+            assert!(manual.contains("jobs"), "{manual}");
+        }
+        assert_managed_hold_present(&fx);
+    }
+}
+
+/// Прерванное восстановление продолжается один раз, а потерянный ответ после обмена
+/// распознаётся по oid: повтор не обменивает базы второй раз.
+#[tokio::test]
+async fn managed_rollback_resumes_interrupted_restore_and_lost_swap_reply() {
+    let (fx, _binding) = managed_fixture();
+    fx.add_job(
+        "01900000-0000-7000-8000-000000000141",
+        "echo restore",
+        "queued",
+    );
+    fx.world().fail.insert("candidate");
+    assert!(
+        fx.update_crashing(|_, cmd| {
+            cmd.program == "sh" && cmd.args.iter().any(|a| a == "--exit-on-error")
+        })
+        .await
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "rollback_restore");
+    let rec = finished(fx.update().await.unwrap());
+    assert!(
+        matches!(rec.result, Some(OpResult::RolledBack { .. })),
+        "{rec:#?}"
+    );
+    assert_eq!(fx.count("pg_dump"), 1);
+    assert_eq!(
+        fx.events()
+            .iter()
+            .filter(|e| e.starts_with("pg_restore into"))
+            .count(),
+        1
+    );
+    assert_eq!(fx.count("swap"), 1);
+    assert_eq!(fx.world().hub.as_deref(), Some(OLD));
+    assert_managed_hold_present(&fx);
+
+    let (fx, _binding) = managed_fixture();
+    fx.add_job(
+        "01900000-0000-7000-8000-000000000142",
+        "echo swap",
+        "queued",
+    );
+    fx.world().fail.insert("candidate");
+    assert!(
+        fx.update_crashing(|w, cmd| w.swapped && stdin(cmd).contains("from pg_database"))
+            .await,
+        "first run must lose the response after swapping"
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "rollback_swap");
+    assert_eq!(fx.count("swap"), 1);
+    let rec = finished(fx.update().await.unwrap());
+    assert!(
+        matches!(rec.result, Some(OpResult::RolledBack { .. })),
+        "{rec:#?}"
+    );
+    assert_eq!(fx.count("swap"), 1, "resume must not swap again");
+    assert_eq!(fx.count("pg_dump"), 1);
+    assert_eq!(fx.world().hub.as_deref(), Some(OLD));
+    assert!(
+        fx.world()
+            .row("canterlot", "jobs", "01900000-0000-7000-8000-000000000142")
+            .is_some()
+    );
+    assert_managed_hold_present(&fx);
+}
+
+/// Перед запуском прежнего хаба шаг rollback_start заново сверяет границу очереди:
+/// поздняя запись в восстановленную базу не даёт запустить службу и снять удержание.
+#[tokio::test]
+async fn managed_rollback_revalidates_before_restarting_previous_hub() {
+    let (fx, _binding) = managed_fixture();
+    fx.add_job(
+        "01900000-0000-7000-8000-000000000151",
+        "echo start",
+        "queued",
+    );
+    fx.world().fail.insert("candidate");
+    assert!(
+        fx.update_crashing(|w, cmd| {
+            w.swapped && has(cmd, &["up", "-d", "--force-recreate", "--no-deps", "hub"])
+        })
+        .await,
+        "first run must stop at rollback_start before starting the old hub"
+    );
+    let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+    assert_eq!(open.phase, "rollback_start");
+    assert_eq!(fx.count(&format!("up hub {OLD}")), 0);
+    let late = "01900000-0000-7000-8000-000000000152";
+    fx.world().put_row(
+        "canterlot",
+        "jobs",
+        late,
+        &[
+            ("id", late),
+            ("owner_id", OWNER),
+            ("state", "queued"),
+            ("shell", "restart-secret-payload-do-not-record"),
+        ],
+    );
+    let err = fx.update().await.unwrap_err();
+    let CtlError::Ambiguous(rec) = err else {
+        panic!("expected an ambiguous rollback_start refusal, got {err}");
+    };
+    assert_eq!(rec.phase, "rollback_start");
+    assert_eq!(
+        fx.count(&format!("up hub {OLD}")),
+        0,
+        "previous hub must not start after the boundary changed"
+    );
+    assert!(fx.world().hub.is_none());
+    assert!(fx.world().row("canterlot", "jobs", late).is_some());
+    assert_managed_hold_present(&fx);
+    assert!(!rec.details.manual.is_empty());
+    assert!(
+        !rec.details
+            .manual
+            .iter()
+            .any(|m| m.contains("restart-secret-payload-do-not-record"))
+    );
+}

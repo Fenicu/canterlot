@@ -37,6 +37,25 @@ pub const SYSID: &str = "7300000000000000001";
 pub const INSTALLATION: &str = "00000000-0000-7000-8000-000000000001";
 pub const GENERATION: &str = "00000000-0000-7000-8000-000000000002";
 pub const OWNER: &str = "00000000-0000-7000-8000-000000000004";
+pub const MANAGED_OPERATION: &str = "01900000-0000-7000-8000-0000000000f1";
+pub const MANAGED_COORDINATOR: &str = "01900000-0000-7000-8000-0000000000f2";
+pub const MANAGED_COORDINATOR_GENERATION: &str = "01900000-0000-7000-8000-0000000000f3";
+pub const MANAGED_CARRIER: &str = "00000000-0000-7000-8000-0000000000ab";
+pub const MANAGED_BUILD: &str = "0123456789ab1111111111111111111111111111";
+pub const MANAGED_SCOPE: &str = "abababababababababababababababababababababababababababababababab";
+pub const MANAGED_ATTEMPT: &str = "01900000-0000-7000-8000-0000000000a1";
+pub const QUEUE_TABLES: &[&str] = &[
+    "commands",
+    "idempotency_keys",
+    "inputs",
+    "job_wait_reservations",
+    "jobs",
+    "maintenance_fence_attempts",
+    "maintenance_fence_members",
+    "maintenance_fence_withdrawals",
+    "maintenance_fences",
+    "scheduled_jobs",
+];
 
 pub fn v(text: &str) -> Version {
     Version::parse(text).unwrap()
@@ -146,7 +165,14 @@ pub struct World {
     pub live_sessions: u64,
     /// Ответ команды от имени воркера: по умолчанию успешный, тест подменяет им отказ.
     pub worker_output: Option<Output>,
-    next_oid: u32,
+    pub next_oid: u32,
+    pub data: BTreeMap<String, BTreeMap<String, BTreeMap<String, String>>>,
+    pub dumped_data: Option<BTreeMap<String, BTreeMap<String, String>>>,
+    pub maintenance_tables: bool,
+    pub active_sessions: u64,
+    pub allow_connections: BTreeMap<String, bool>,
+    pub stop_hub_hook: Option<Box<dyn FnOnce(&mut World) + Send>>,
+    pub lock_hook: Option<Box<dyn FnOnce(&mut World) + Send>>,
 }
 
 impl Default for World {
@@ -169,6 +195,262 @@ impl Default for World {
             live_sessions: 0,
             worker_output: None,
             next_oid: 30000,
+            data: BTreeMap::new(),
+            dumped_data: None,
+            maintenance_tables: false,
+            active_sessions: 0,
+            allow_connections: BTreeMap::new(),
+            stop_hub_hook: None,
+            lock_hook: None,
+        }
+    }
+}
+
+fn row_digest(row: &BTreeMap<String, String>) -> String {
+    let mut text = String::new();
+    for (key, value) in row {
+        text.push_str(key);
+        text.push('=');
+        text.push_str(value);
+        text.push('\u{1f}');
+    }
+    hex(&Sha256::digest(text.as_bytes()))
+}
+
+fn boundary_output(data: &BTreeMap<String, BTreeMap<String, String>>) -> String {
+    let mut out = String::new();
+    for table in QUEUE_TABLES {
+        let rows = data.get(*table).cloned().unwrap_or_default();
+        let mut pairs: Vec<(String, String)> = rows
+            .iter()
+            .map(|(key, row)| (key.clone(), row_digest(row)))
+            .collect();
+        pairs.sort();
+        let joined = pairs
+            .iter()
+            .map(|(key, hash)| format!("{key}:{hash}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let digest = hex(&Sha256::digest(joined.as_bytes()));
+        let _ = writeln!(out, "{table}|{}|{digest}", pairs.len());
+    }
+    out
+}
+
+fn rows_output(data: &BTreeMap<String, BTreeMap<String, String>>) -> String {
+    let mut out = String::new();
+    for table in QUEUE_TABLES {
+        let rows = data.get(*table).cloned().unwrap_or_default();
+        let mut lines: Vec<(String, String)> = rows
+            .iter()
+            .map(|(key, row)| (key.clone(), row_digest(row)))
+            .collect();
+        lines.sort();
+        for (key, hash) in lines {
+            let _ = writeln!(out, "{table}|{key}|{hash}");
+        }
+    }
+    out
+}
+
+fn maintenance_output(data: &BTreeMap<String, BTreeMap<String, String>>) -> String {
+    let mut out = String::new();
+    let fences = data.get("maintenance_fences").cloned().unwrap_or_default();
+    let members = data
+        .get("maintenance_fence_members")
+        .cloned()
+        .unwrap_or_default();
+    let get = |row: &BTreeMap<String, String>, key: &str| row.get(key).cloned().unwrap_or_default();
+    for (_, fence) in fences {
+        let state = get(&fence, "state");
+        let handoff = get(&fence, "handoff");
+        if state != "held" && handoff != "unknown" {
+            continue;
+        }
+        let installation = get(&fence, "installation_id");
+        let round = get(&fence, "round");
+        let _ = writeln!(
+            out,
+            "fence|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+            installation,
+            round,
+            get(&fence, "operation_id"),
+            get(&fence, "coordinator_id"),
+            get(&fence, "coordinator_generation"),
+            get(&fence, "carrier_id"),
+            get(&fence, "restore_generation"),
+            state,
+            handoff,
+            get(&fence, "scope_digest")
+        );
+        for (_, member) in &members {
+            if get(member, "installation_id") == installation && get(member, "round") == round {
+                let _ = writeln!(
+                    out,
+                    "member|{}|{}|{}|{}|{}",
+                    installation,
+                    round,
+                    get(member, "machine_id"),
+                    get(member, "role"),
+                    get(member, "admission_generation")
+                );
+            }
+        }
+    }
+    out
+}
+
+impl World {
+    pub fn put_row(&mut self, db: &str, table: &str, key: &str, columns: &[(&str, &str)]) {
+        let row = columns
+            .iter()
+            .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+            .collect();
+        self.data
+            .entry(db.to_owned())
+            .or_default()
+            .entry(table.to_owned())
+            .or_default()
+            .insert(key.to_owned(), row);
+    }
+
+    pub fn update_row(&mut self, db: &str, table: &str, key: &str, columns: &[(&str, &str)]) {
+        let row = self
+            .data
+            .entry(db.to_owned())
+            .or_default()
+            .entry(table.to_owned())
+            .or_default()
+            .entry(key.to_owned())
+            .or_default();
+        for (name, value) in columns {
+            row.insert((*name).to_owned(), (*value).to_owned());
+        }
+    }
+
+    pub fn remove_row(&mut self, db: &str, table: &str, key: &str) {
+        if let Some(rows) = self
+            .data
+            .get_mut(db)
+            .and_then(|tables| tables.get_mut(table))
+        {
+            rows.remove(key);
+        }
+    }
+
+    pub fn row(&self, db: &str, table: &str, key: &str) -> Option<&BTreeMap<String, String>> {
+        self.data.get(db)?.get(table)?.get(key)
+    }
+
+    pub fn row_count(&self, db: &str, table: &str) -> usize {
+        self.data
+            .get(db)
+            .and_then(|tables| tables.get(table))
+            .map(BTreeMap::len)
+            .unwrap_or(0)
+    }
+}
+
+/// Привязка фиктивного внешнего обслуживания для управляемого обновления.
+pub fn managed_binding(
+    operation: &str,
+    round: i64,
+    version: &str,
+    build: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "installation_id": INSTALLATION,
+        "operation_id": operation,
+        "round": round,
+        "coordinator_id": MANAGED_COORDINATOR,
+        "coordinator_generation": MANAGED_COORDINATOR_GENERATION,
+        "carrier_id": MANAGED_CARRIER,
+        "restore_generation": GENERATION,
+        "members": [
+            {"machine_id": MANAGED_CARRIER, "role": "carrier", "admission_generation": 1}
+        ],
+        "scope_digest": MANAGED_SCOPE,
+        "target": {"version": version, "build_identity": build}
+    })
+}
+
+pub fn write_external_record(layout: &Layout, binding: &serde_json::Value) {
+    let installation = binding["installation_id"].as_str().unwrap();
+    let document = serde_json::json!({
+        "format": 1,
+        "installation_id": installation,
+        "current": {
+            "phase": "handoff_intent",
+            "binding": binding,
+            "attempt_id": MANAGED_ATTEMPT,
+            "attempt_issued_unix": 1760000000,
+            "receipt": {
+                "attempt_id": MANAGED_ATTEMPT,
+                "snapshot_record_sha256": "cd".repeat(32),
+                "identity": {
+                    "volid": "backup_storage:backup/ct/101/2026-12-31T05:00:00Z",
+                    "notes": format!("pre-0123456789ab-{MANAGED_ATTEMPT}"),
+                    "started_unix": 1760000000,
+                    "verified_unix": 1760000001
+                }
+            }
+        },
+        "last_aborted": null
+    });
+    let path = layout
+        .hub_data()
+        .join("maintenance-external-operation.json");
+    fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+}
+
+/// Кладёт в фиктивную БД строку удерживаемого запрета и его состав.
+pub fn install_hold_row(world: &mut World, binding: &serde_json::Value) {
+    world.maintenance_tables = true;
+    let installation = binding["installation_id"].as_str().unwrap();
+    let round = binding["round"].as_i64().unwrap().to_string();
+    let operation = binding["operation_id"].as_str().unwrap();
+    let coordinator = binding["coordinator_id"].as_str().unwrap();
+    let coordinator_generation = binding["coordinator_generation"].as_str().unwrap();
+    let carrier = binding["carrier_id"].as_str().unwrap();
+    let restore = binding["restore_generation"].as_str().unwrap();
+    let scope = binding["scope_digest"].as_str().unwrap();
+    let key = format!("{installation}:{round}");
+    world.put_row(
+        "canterlot",
+        "maintenance_fences",
+        &key,
+        &[
+            ("installation_id", installation),
+            ("round", &round),
+            ("operation_id", operation),
+            ("coordinator_id", coordinator),
+            ("coordinator_generation", coordinator_generation),
+            ("carrier_id", carrier),
+            ("restore_generation", restore),
+            ("state", "held"),
+            ("handoff", "unknown"),
+            ("scope_digest", scope),
+            ("reason", "update"),
+        ],
+    );
+    if let Some(members) = binding["members"].as_array() {
+        for member in members {
+            let machine = member["machine_id"].as_str().unwrap();
+            let role = member["role"].as_str().unwrap();
+            let generation = member["admission_generation"].as_i64().unwrap().to_string();
+            let member_key = format!("{installation}:{round}:{machine}:{role}");
+            world.put_row(
+                "canterlot",
+                "maintenance_fence_members",
+                &member_key,
+                &[
+                    ("installation_id", installation),
+                    ("round", &round),
+                    ("machine_id", machine),
+                    ("role", role),
+                    ("admission_generation", &generation),
+                ],
+            );
         }
     }
 }
@@ -229,6 +511,7 @@ impl World {
             }
             fs::write(&file, "PGDMP fake").unwrap();
             self.dumped = self.migrations["canterlot"].clone();
+            self.dumped_data = Some(self.data.get("canterlot").cloned().unwrap_or_default());
             self.events.push("pg_dump ok".into());
             return ok("");
         }
@@ -252,6 +535,8 @@ impl World {
             }
             assert!(self.dbs.contains_key(&db), "restore into missing {db}");
             self.migrations.insert(db.clone(), self.dumped.clone());
+            self.data
+                .insert(db.clone(), self.dumped_data.clone().unwrap_or_default());
             self.events.push(format!("pg_restore into {db}"));
             return ok("");
         }
@@ -268,6 +553,9 @@ impl World {
             return self.sql(&db, &stdin(cmd));
         }
         if has(cmd, &["stop", "hub"]) {
+            if let Some(hook) = self.stop_hub_hook.take() {
+                hook(self);
+            }
             let traffic = ops::unfinished(&layout.ops_dir())
                 .unwrap()
                 .map(|r| format!("{:?}", r.traffic))
@@ -327,6 +615,65 @@ impl World {
 
     fn sql(&mut self, db: &str, sql: &str) -> Option<Output> {
         let lower = sql.to_lowercase();
+        let allowed = self.allow_connections.get(db).copied().unwrap_or(true);
+        if db != "postgres" && !allowed && !lower.contains("-- canterlot lock boundary") {
+            return failed();
+        }
+        if lower.contains("-- canterlot maintenance exists") {
+            return ok(if self.maintenance_tables {
+                "t\n"
+            } else {
+                "f\n"
+            });
+        }
+        if lower.contains("-- canterlot maintenance hold") {
+            if !self.maintenance_tables {
+                return failed();
+            }
+            let data = self.data.get(db).cloned().unwrap_or_default();
+            return ok(maintenance_output(&data));
+        }
+        if lower.contains("-- canterlot active sessions") {
+            return ok(format!("{}\n", self.active_sessions));
+        }
+        if lower.contains("-- canterlot allow connections") {
+            let names = quoted(sql);
+            let Some(name) = names.first() else {
+                return failed();
+            };
+            let allow = lower.contains("allow_connections true");
+            self.allow_connections.insert(name.clone(), allow);
+            self.events
+                .push(format!("allow connections {name} {allow}"));
+            return ok("");
+        }
+        if lower.contains("-- canterlot lock boundary") {
+            if let Some(hook) = self.lock_hook.take() {
+                hook(self);
+            }
+            if self.active_sessions > 0 || self.fail.contains("lock") {
+                return failed();
+            }
+            let Some(data) = self.data.get(db).cloned() else {
+                return failed();
+            };
+            let out = boundary_output(&data);
+            self.allow_connections.insert(db.to_owned(), false);
+            self.events.push(format!("lock boundary {db}"));
+            return ok(out);
+        }
+        if lower.contains("-- canterlot queue boundary") {
+            let Some(data) = self.data.get(db).cloned() else {
+                return failed();
+            };
+            return ok(boundary_output(&data));
+        }
+        if lower.contains("-- canterlot queue rows") {
+            let Some(data) = self.data.get(db).cloned() else {
+                return failed();
+            };
+            return ok(rows_output(&data));
+        }
         if lower.contains("pg_database_size") {
             return ok(format!("{}\n", self.db_size));
         }
@@ -365,6 +712,8 @@ impl World {
             self.next_oid += 1;
             self.dbs.insert(name.clone(), self.next_oid);
             self.dbs_created.insert(name.clone(), self.next_oid);
+            self.data.entry(name.clone()).or_default();
+            self.allow_connections.insert(name.clone(), true);
             self.events.push(format!("create database {name}"));
             return ok("");
         }
@@ -385,6 +734,8 @@ impl World {
                 return failed();
             };
             let mut dbs = self.dbs.clone();
+            let mut data = self.data.clone();
+            let mut allowed = self.allow_connections.clone();
             for (from, to) in [(from1, to1), (from2, to2)] {
                 let Some(oid) = dbs.remove(from) else {
                     return failed();
@@ -396,8 +747,14 @@ impl World {
                 if let Some(rows) = self.migrations.remove(from) {
                     self.migrations.insert(to.clone(), rows);
                 }
+                let moved_data = data.remove(from).unwrap_or_default();
+                data.insert(to.clone(), moved_data);
+                let moved_allow = allowed.remove(from).unwrap_or(true);
+                allowed.insert(to.clone(), moved_allow);
             }
             self.dbs = dbs;
+            self.data = data;
+            self.allow_connections = allowed;
             self.swapped = true;
             self.events
                 .push(format!("swap {from1}->{to1} {from2}->{to2}"));
@@ -667,6 +1024,38 @@ impl Fixture {
         )
         .unwrap();
         dir
+    }
+
+    pub fn record_json(&self, id: &ops::OpId) -> serde_json::Value {
+        let path = self.layout.ops_dir().join(format!("{}.json", id.0));
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    }
+
+    /// Включает синтетический управляемый выпуск: внешняя запись handoff_intent и
+    /// удерживаемый запрет в фиктивной БД.
+    pub fn managed_hold(&self, binding: &serde_json::Value) {
+        write_external_record(&self.layout, binding);
+        let mut world = self.world();
+        install_hold_row(&mut world, binding);
+    }
+
+    pub fn add_job(&self, id: &str, shell: &str, state: &str) {
+        let mut world = self.world();
+        world.put_row(
+            "canterlot",
+            "jobs",
+            id,
+            &[
+                ("id", id),
+                ("owner_id", OWNER),
+                ("conversation_id", ""),
+                ("machine_id", MANAGED_CARRIER),
+                ("state", state),
+                ("shell", shell),
+                ("attempt", "1"),
+                ("created_at", "2026-12-31T05:00:00Z"),
+            ],
+        );
     }
 
     fn args(dir: PathBuf) -> UpdateArgs {
