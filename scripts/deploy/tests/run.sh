@@ -44,7 +44,8 @@ python_syntax() {
     local py
     for py in scripts/deploy/config-check.py scripts/deploy/ownership-check.py scripts/deploy/spec-shape.py \
         scripts/deploy/installer-evidence.py scripts/deploy/installer-payload.py \
-        scripts/deploy/expectations.py scripts/deploy/tests/pipe-lint.py; do
+        scripts/deploy/expectations.py scripts/deploy/tests/pipe-lint.py \
+        scripts/deploy/tests/maintenance-prepare-test.py; do
         python3 -I -c "import ast, sys; ast.parse(open(sys.argv[1]).read())" "${py}" || return 1
     done
 }
@@ -108,7 +109,7 @@ fi
 rm -rf "${pgroot}"
 log "fake pg_restore contract OK"
 
-ALL_SUITES="changed lint token fastpath fastcutover fastguards guardrails invariants site-env preflight stage retain verify dryrun rehearse rollback-db cutover cutover-signals cutover-guarantees geoip speech check-proxy release release-fast release-signals release-installer release-installer-window release-split"
+ALL_SUITES="changed lint token fastpath fastcutover fastguards guardrails invariants site-env preflight stage retain verify dryrun rehearse rollback-db cutover cutover-signals cutover-guarantees geoip speech check-proxy maintenance-prepare release release-fast release-signals release-installer release-installer-window release-split"
 SUITES="${RUN_SUITES:-${ALL_SUITES}}"
 JOBS="${RUN_JOBS:-0}"
 log "suites: ${SUITES} (logs in ${RUN_LOG_DIR}, jobs ${JOBS:-all})"
