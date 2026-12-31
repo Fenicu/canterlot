@@ -34,7 +34,7 @@ type StagingCommandRow = (
     Option<String>,
     Option<String>,
 );
-type CapturedCommandRow = (Uuid, String, i32, String, Option<DateTime<Utc>>);
+type CapturedCommandRow = (Uuid, String, i32, String, Option<DateTime<Utc>>, i32);
 type MachinePauseInterval = (Uuid, DateTime<Utc>, Option<DateTime<Utc>>);
 
 /// Владелец раунда запрета: установка, операция, монотонный раунд, координатор и несущая.
@@ -1375,7 +1375,7 @@ async fn capture_attempts(
             match carrier_id {
                 Some(carrier) => {
                     sqlx::query_as(
-                        "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at
+                        "select id, kind, dispatch_attempt, delivery_state, dispatch_claimed_at, proven_unsent_through
                                from commands
                               where machine_id=$1 and kind='stage_source'
                                 and payload->>'job_id'=$2
@@ -1395,7 +1395,7 @@ async fn capture_attempts(
         } else {
             let retired = retired_start_sql();
             let sql = format!(
-                "select c.id, c.kind, c.dispatch_attempt, c.delivery_state, c.dispatch_claimed_at
+                "select c.id, c.kind, c.dispatch_attempt, c.delivery_state, c.dispatch_claimed_at, c.proven_unsent_through
                        from commands c
                       where c.machine_id=$1 and c.kind='start_inplace_job'
                         and c.payload->>'job_id'=$2
@@ -1454,11 +1454,13 @@ fn classify_issue(job_state: &str, command: Option<&CapturedCommandRow>) -> Atte
             }
         }
         "dispatched" => match command {
-            Some((_, _, _, state, claimed)) if state == "pending" && claimed.is_none() => {
+            Some((_, _, attempt, state, None, unsent))
+                if state == "pending" && attempt == unsent =>
+            {
                 AttemptKind::PendingUndeliveredStart
             }
-            Some((_, _, _, state, _)) if state == "pending" => AttemptKind::ClaimedStart,
-            Some((_, _, _, state, _))
+            Some((_, _, _, state, _, _)) if state == "pending" => AttemptKind::ClaimedStart,
+            Some((_, _, _, state, _, _))
                 if matches!(state.as_str(), "stored_on_machine" | "completed") =>
             {
                 AttemptKind::DeliveredStart

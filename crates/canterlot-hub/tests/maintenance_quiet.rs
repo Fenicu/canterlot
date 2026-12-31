@@ -1147,6 +1147,8 @@ async fn begin_with_unfinished_work_contacts_all_members_and_waits_for_drain() {
     assert_eq!(claimed_attempt.command_dispatch_attempt, Some(1));
     assert!(!claimed_attempt.resolved);
 
+    record_lease_wait(&pool, runner.machine_id, claimed_job).await;
+    let view = maintenance::inspect(&pool).await.unwrap().unwrap();
     let process_a = Uuid::now_v7();
     let lease_a = Uuid::now_v7();
     let process_b = Uuid::now_v7();
@@ -1341,6 +1343,7 @@ async fn begin_with_claimed_start_contacts_peer_then_fresh_status_after_fact() {
     assert_eq!(attempt.command_id, Some(claimed_command));
     assert_eq!(attempt.command_dispatch_attempt, Some(1));
     assert!(!attempt.resolved);
+    record_lease_wait(&pool, machine.machine_id, claimed_job).await;
     let process = Uuid::now_v7();
     let lease = Uuid::now_v7();
     let peer = QuietPeer::connect(&hub, &machine, peer_spec(journal, process, lease, 4)).await;
@@ -1926,6 +1929,7 @@ async fn mixed_pending_and_claimed_work_withdraws_exact_pending_then_finishes_cl
             .expect("pending dispatch generation"),
     };
 
+    record_lease_wait(&pool, runner.machine_id, claimed_job).await;
     let process_a = Uuid::now_v7();
     let lease_a = Uuid::now_v7();
     let process_b = Uuid::now_v7();
@@ -3174,6 +3178,7 @@ async fn consume_handoff_succeeds_on_two_members_after_withdrawal_and_runner_fin
             .command_dispatch_attempt
             .expect("pending dispatch attempt"),
     };
+    record_lease_wait(&pool, runner.machine_id, claimed_job).await;
     let process_a = Uuid::now_v7();
     let lease_a = Uuid::now_v7();
     let process_b = Uuid::now_v7();
