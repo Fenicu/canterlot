@@ -2113,18 +2113,18 @@ fn validate_result(result: &WireResult, request: &ValidatedRequest) -> Result<()
                     return Err(());
                 }
             }
-            if status.active.is_none() {
-                if status.last_aborted.is_none()
-                    && status.last_reconciled.is_none()
-                    && status.maximum_round != 0
-                {
-                    return Err(());
-                }
-                if (status.last_aborted.is_some() || status.last_reconciled.is_some())
-                    && status.maximum_round != history_max
-                {
-                    return Err(());
-                }
+            if status.active.is_none()
+                && status.last_aborted.is_none()
+                && status.last_reconciled.is_none()
+                && status.maximum_round != 0
+            {
+                return Err(());
+            }
+            if status.active.is_none()
+                && (status.last_aborted.is_some() || status.last_reconciled.is_some())
+                && status.maximum_round != history_max
+            {
+                return Err(());
             }
         }
         WireResult::Opened(opened) => {

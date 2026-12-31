@@ -1575,10 +1575,11 @@ pub async fn reconcile_terminal(
                 return Err(MaintenanceError::ScopeMismatch);
             }
             if pre_fence.state == "reconciled" {
-                if pre_fence.terminal_outcome.as_deref() == Some(outcome.as_str()) {
-                    return Ok(build_view(conn, &pre_fence).await?);
-                }
-                return Err(MaintenanceError::ReconcileConflict);
+                return if pre_fence.terminal_outcome.as_deref() == Some(outcome.as_str()) {
+                    Ok(build_view(conn, &pre_fence).await?)
+                } else {
+                    Err(MaintenanceError::ReconcileConflict)
+                };
             }
             if pre_fence.state != "held" {
                 return Err(MaintenanceError::NotReconcilable);
@@ -1632,12 +1633,13 @@ pub async fn reconcile_terminal(
                 return Err(MaintenanceError::GenerationChanged);
             }
             if fence.state == "reconciled" {
-                if fence.terminal_outcome.as_deref() == Some(outcome.as_str())
+                return if fence.terminal_outcome.as_deref() == Some(outcome.as_str())
                     && fence.scope_digest.as_slice() == expected_scope_digest
                 {
-                    return Ok(build_view(conn, &fence).await?);
-                }
-                return Err(MaintenanceError::ReconcileConflict);
+                    Ok(build_view(conn, &fence).await?)
+                } else {
+                    Err(MaintenanceError::ReconcileConflict)
+                };
             }
             if fence.state != "held" || fence.handoff != "unknown" {
                 return Err(MaintenanceError::NotReconcilable);

@@ -1349,8 +1349,8 @@ async fn transport_reconcile_handoff_updates_once_and_keeps_old_paths_pre_intent
         "version": 1,
         "request_id": Uuid::now_v7().to_string(),
         "command": "reconcile_handoff",
-        "operation": operation,
-        "expected_pin": pin,
+        "operation": operation.clone(),
+        "expected_pin": pin.clone(),
         "reconcile": {"outcome": "updated"},
     });
     let early = rpc_call(&socket, &reconcile).await;
@@ -1360,8 +1360,8 @@ async fn transport_reconcile_handoff_updates_once_and_keeps_old_paths_pre_intent
         "version": 1,
         "request_id": Uuid::now_v7().to_string(),
         "command": "dispatch_handoff",
-        "operation": operation,
-        "expected_pin": pin,
+        "operation": operation.clone(),
+        "expected_pin": pin.clone(),
     });
     let dispatched = rpc_call(&socket, &dispatch).await;
     assert_eq!(dispatched["ok"], json!(true), "{dispatched}");
@@ -1459,8 +1459,8 @@ async fn transport_reconcile_handoff_rollback_requires_exact_evidence_and_pin() 
         "version": 1,
         "request_id": Uuid::now_v7().to_string(),
         "command": "dispatch_handoff",
-        "operation": operation,
-        "expected_pin": pin,
+        "operation": operation.clone(),
+        "expected_pin": pin.clone(),
     });
     let dispatched = rpc_call(&socket, &dispatch).await;
     assert_eq!(dispatched["ok"], json!(true), "{dispatched}");
@@ -1475,8 +1475,8 @@ async fn transport_reconcile_handoff_rollback_requires_exact_evidence_and_pin() 
         "version": 1,
         "request_id": Uuid::now_v7().to_string(),
         "command": "reconcile_handoff",
-        "operation": operation,
-        "expected_pin": pin,
+        "operation": operation.clone(),
+        "expected_pin": pin.clone(),
         "reconcile": {
             "outcome": "rolled_back",
             "rollback": {

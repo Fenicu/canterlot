@@ -1135,9 +1135,9 @@ async fn client_accepts_reconcile_handoff_requests_and_replies() {
             "version": 1,
             "request_id": request_id.to_string(),
             "command": "reconcile_handoff",
-            "operation": operation,
-            "expected_pin": pin,
-            "reconcile": reconcile,
+            "operation": operation.clone(),
+            "expected_pin": pin.clone(),
+            "reconcile": reconcile.clone(),
         });
         let reply = json!({
             "version": 1,
@@ -1166,9 +1166,9 @@ async fn client_accepts_reconcile_handoff_requests_and_replies() {
             "version": 1,
             "request_id": request_id.to_string(),
             "command": "reconcile_handoff",
-            "operation": operation,
-            "expected_pin": pin,
-            "reconcile": reconcile,
+            "operation": operation.clone(),
+            "expected_pin": pin.clone(),
+            "reconcile": reconcile.clone(),
         });
         let bad = json!({
             "version": 1,
