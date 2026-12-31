@@ -1845,13 +1845,17 @@ fn validate_request(wire: &WireRequest) -> Result<ValidatedRequest, ProtocolErro
             | WireCommand::DispatchHandoff
             | WireCommand::Abort
             | WireCommand::ReleaseAfterAbort
+            | WireCommand::ReconcileHandoff
     );
     let uses_attempt = command == WireCommand::RecordPbsReceipt;
     let uses_receipt = command == WireCommand::RecordPbsReceipt;
     let uses_pin = matches!(
         command,
-        WireCommand::VerifyPbsContinuity | WireCommand::DispatchHandoff
+        WireCommand::VerifyPbsContinuity
+            | WireCommand::DispatchHandoff
+            | WireCommand::ReconcileHandoff
     );
+    let uses_reconcile = command == WireCommand::ReconcileHandoff;
     let check_field = |present: bool, required: bool| -> Result<(), ProtocolError> {
         match (required, present) {
             (true, true) | (false, false) => Ok(()),
