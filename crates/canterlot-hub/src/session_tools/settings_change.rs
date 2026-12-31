@@ -24,6 +24,7 @@ use crate::{
 
 use super::owner_settings::go_legacy_conversion;
 use super::owner_settings::go_native_pair as go_pair;
+use super::owner_settings::go_permissions;
 use super::owner_settings::go_registration;
 use super::{
     Caller, ToolContext, ToolError, ToolErrorCode, origin, owner_settings, routing, send,
@@ -76,6 +77,7 @@ pub enum SettingsProposal {
     CloudBudget(owner_settings::SettingChange),
     CloudBlock(owner_settings::SettingChange),
     GoNativePair(owner_settings::SettingChange),
+    GoPermissions(owner_settings::SettingChange),
     GoRegistration(owner_settings::SettingChange),
     GoLegacyConversion(owner_settings::SettingChange),
     OpencodeCatalog {
@@ -167,6 +169,7 @@ impl SettingsProposal {
             | Self::CloudBudget(change)
             | Self::CloudBlock(change)
             | Self::GoNativePair(change)
+            | Self::GoPermissions(change)
             | Self::GoRegistration(change)
             | Self::GoLegacyConversion(change) => change.base_revision,
         }
@@ -359,6 +362,7 @@ async fn live_access_fingerprint(
             Ok(evidence.access_fingerprint)
         }
         "go_native_pair" => Ok(go_pair::access_fingerprint(caller.owner_id)),
+        "go_permissions" => Ok(go_permissions::access_fingerprint(caller.owner_id)),
         "go_registration" => Ok(go_registration::access_fingerprint(caller.owner_id)),
         "go_legacy_conversion" => Ok(go_legacy_conversion::access_fingerprint(caller.owner_id)),
         "routing" => Ok(settings_evidence::access_hash(
@@ -473,6 +477,12 @@ async fn revalidate_live_binding_live(
     let live = match expected.kind.as_str() {
         "go_native_pair" => {
             if go_pair::revalidate(conn, caller, role, expected, native_pair, limits).await? {
+                return Ok(Revalidation::Fresh);
+            }
+            return stale();
+        }
+        "go_permissions" => {
+            if go_permissions::revalidate(conn, caller, role, expected, limits).await? {
                 return Ok(Revalidation::Fresh);
             }
             return stale();
@@ -2402,6 +2412,7 @@ struct SettingProposeArgs {
     snippet_id: Option<String>,
     schedule_id: Option<String>,
     go_pair: Option<go_pair::GoPairSelectorArgs>,
+    go_account: Option<String>,
     go_registration: Option<go_registration::GoRegistrationSelectorArgs>,
     go_legacy_conversion: Option<go_legacy_conversion::GoLegacyConversionSelectorArgs>,
     #[serde(
@@ -2542,6 +2553,12 @@ async fn propose_setting_with_go_live(
     go_live: Option<owner_settings::GoLiveReadContext>,
 ) -> Result<Value, ToolError> {
     let args: SettingProposeArgs = super::parse_arguments("settings.propose", arguments)?;
+    if args.setting == go_permissions::SETTING_ID {
+        return propose_go_permissions(context, caller, args).await;
+    }
+    if args.go_account.is_some() {
+        return Err(invalid("go_account is only for the go_permissions setting"));
+    }
     if args.setting != go_legacy_conversion::SETTING_ID && args.go_legacy_conversion.is_some() {
         return Err(invalid(
             "go_legacy_conversion is only for the go_legacy_conversion setting",
@@ -3013,6 +3030,151 @@ async fn propose_go_registration(
             intent_hash: intent,
         },
         runtime,
+    )
+    .await
+}
+
+async fn propose_go_permissions(
+    context: &ToolContext,
+    caller: &Caller,
+    args: SettingProposeArgs,
+) -> Result<Value, ToolError> {
+    if args.snippet_id.is_some() {
+        return Err(invalid("snippet_id is only for the snippet setting"));
+    }
+    if args.schedule_id.is_some() {
+        return Err(invalid("schedule_id is only for the schedule setting"));
+    }
+    if args.go_pair.is_some() {
+        return Err(invalid("go_pair is only for the go_native_pair setting"));
+    }
+    if args.go_registration.is_some() {
+        return Err(invalid(
+            "go_registration is only for the go_registration setting",
+        ));
+    }
+    if args.go_legacy_conversion.is_some() {
+        return Err(invalid(
+            "go_legacy_conversion is only for the go_legacy_conversion setting",
+        ));
+    }
+    let selector = go_permissions::parse_selector(args.go_account.as_deref())?;
+    let patch = go_permissions::parse_after(&args.after)?;
+    if crate::memory::secrets::scan(&args.reason).is_some() {
+        return Err(invalid(
+            "reason looks_like_secret; ask the owner for secrets with secret_request instead of putting them in a proposal",
+        ));
+    }
+    let mut conn = context.pool.acquire().await?;
+    let role = owner_settings::current_role(&mut conn, caller).await?;
+    ensure_can_propose(&role)?;
+    let op_key = operation_key(args.operation_key.as_deref(), caller)?;
+    let mut intent_after = serde_json::Map::new();
+    intent_after.insert(patch.toggle.field().to_owned(), Value::Bool(patch.value));
+    let intent = intent_hash(
+        "go_permissions",
+        json!({"account": selector.account}),
+        &Value::Object(intent_after),
+        &args.reason,
+    );
+    let access = go_permissions::access_fingerprint(caller.owner_id);
+    if let Some(answer) =
+        replay_operation(&mut conn, caller, &role, &op_key, &intent, &access).await?
+    {
+        return Ok(answer);
+    }
+    let facts = match go_permissions::facts_in_tx(
+        &mut conn,
+        caller.owner_id,
+        caller.conversation_id,
+        &role,
+        &selector.account,
+        context.limits.as_ref(),
+    )
+    .await
+    {
+        Ok(Some(facts)) => facts,
+        Ok(None) => return Err(invalid("not_found")),
+        Err(crate::go_sources::GoSourcesError::Db(error)) => return Err(error.into()),
+        Err(_) => {
+            return Err(ToolError::with_message(
+                ToolErrorCode::Internal,
+                "go_permissions_unavailable",
+            ));
+        }
+    };
+    if !facts.incomplete.is_empty() {
+        return Err(invalid(format!(
+            "go_permissions_incomplete: {}",
+            facts.incomplete.join(",")
+        )));
+    }
+    let before = go_permissions::projection_for(&facts);
+    let Some(after) = go_permissions::after_projection(&before, &facts, patch) else {
+        let no_op = match patch.toggle {
+            go_permissions::PermissionToggle::AutoEnabled => facts.auto_enabled == patch.value,
+            go_permissions::PermissionToggle::DelegatesAllowed => {
+                facts.delegates_allowed == patch.value
+            }
+        };
+        if no_op {
+            return Err(identical());
+        }
+        return Err(invalid("go_permissions_incomplete"));
+    };
+    let Some(binding) = go_permissions::evidence_for_complete_facts(
+        &mut conn,
+        &facts,
+        caller.owner_id,
+        caller.conversation_id,
+    )
+    .await?
+    else {
+        return Err(invalid("go_permissions_incomplete"));
+    };
+    if args.base_revision != binding.visible_revision {
+        return Err(invalid(format!(
+            "the setting changed (base revision {}, current {}); read canterlot_settings again",
+            args.base_revision, binding.visible_revision
+        )));
+    }
+    let role_fingerprint = role.rights_fingerprint(caller.owner_id, caller.conversation_id);
+    let proof_token = settings_evidence::authorize_replacement(
+        &mut conn,
+        caller,
+        &role_fingerprint,
+        &args.read_proof,
+        &binding,
+        false,
+    )
+    .await?;
+    if proposal_bytes(go_permissions::SETTING_ID, &after, args.base_revision)
+        > MAX_CALL_BYTES.saturating_sub(256)
+    {
+        return Err(invalid(
+            "go_permissions_too_large: proposal exceeds the agent call limit",
+        ));
+    }
+    drop(conn);
+    open_proposal(
+        context,
+        caller,
+        SettingsProposal::GoPermissions(owner_settings::SettingChange {
+            before,
+            after,
+            reason: args.reason,
+            base_revision: args.base_revision,
+            snippet_id: None,
+            schedule_id: None,
+        }),
+        ProposalBasis {
+            binding,
+            role_fingerprint,
+            proof_token,
+            operation_key: op_key,
+            intent_hash: intent,
+        },
+        go_pair::NativePairRuntime::unavailable(),
     )
     .await
 }
@@ -4180,6 +4342,10 @@ async fn apply(
             return apply_go_native_pair(conn, owner, parent, request, change, native_pair, limits)
                 .await;
         }
+        SettingsProposal::GoPermissions(change) => {
+            return apply_go_permissions(conn, owner, parent, request, change, correlation, limits)
+                .await;
+        }
         SettingsProposal::GoRegistration(change) => {
             return apply_go_registration(
                 conn,
@@ -4692,6 +4858,191 @@ async fn apply_go_legacy_conversion(
             request,
             "allowed",
             "the legacy Go pair was converted to a named pair; enabled schedules targeting it were suspended, applicable free blocks were carried over, and a transition reading was published. No Auto, delegates, native approval, legacy poller shutdown, measurement start or paid readiness were granted.",
+        ),
+    })
+}
+
+async fn apply_go_permissions(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    parent: Uuid,
+    request: Uuid,
+    change: owner_settings::SettingChange,
+    correlation: Uuid,
+    limits: &crate::config::LimitsConfig,
+) -> Result<Resolution, SubmitError> {
+    let stale = || {
+        Ok(Resolution {
+            state: RequestState::SettingChanged,
+            reason: "setting_changed",
+            text: outcome_text(
+                request,
+                "not applied",
+                "The managed Go permissions, their account scope or access changed while the card was open. Read it again and propose the change again.",
+            ),
+        })
+    };
+    let invalid = |message: &str| {
+        Ok(Resolution {
+            state: RequestState::DecisionNotApplied,
+            reason: "invalid_value",
+            text: outcome_text(request, "not applied", message),
+        })
+    };
+    let Some(stored_basis) = settings_evidence::load_proposal_basis(&mut *conn, request).await?
+    else {
+        return invalid("the proposal basis is unavailable; read the setting again");
+    };
+    if stored_basis.basis_hash != settings_evidence::hash_json(&stored_basis.basis.0)
+        || stored_basis.setting_kind != go_permissions::KIND
+    {
+        return invalid("the proposal basis is invalid; read the setting again");
+    }
+    let expected = EvidenceBinding {
+        kind: stored_basis.setting_kind.clone(),
+        resource_id: stored_basis.resource_id,
+        projection_hash: stored_basis.projection_hash.clone(),
+        visible_revision: stored_basis.visible_revision,
+        basis: stored_basis.basis.0.clone(),
+        access_fingerprint: stored_basis.access_fingerprint.clone(),
+    };
+    let Some(pin) = go_permissions::pin_from_basis(&expected.basis) else {
+        return invalid("the proposal basis is invalid; read the setting again");
+    };
+    let Some(restore) = go_pair::current_restore_generation(&mut *conn).await? else {
+        return stale();
+    };
+    if restore != pin.restore_generation {
+        return stale();
+    }
+    let caller = Caller {
+        owner_id: owner,
+        conversation_id: parent,
+        execution_id: Uuid::nil(),
+        machine_id: Uuid::nil(),
+        call_id: Uuid::now_v7(),
+    };
+    let role = match owner_settings::current_role(&mut *conn, &caller).await {
+        Ok(role) => role,
+        Err(error) if error.code == ToolErrorCode::Internal => {
+            return Err(sqlx::Error::Protocol(error.message).into());
+        }
+        Err(_) => return stale(),
+    };
+    if !role.can_propose
+        || role.rights_fingerprint(owner, parent) != stored_basis.role_fingerprint
+        || !settings_evidence::dependencies_live_match(&mut *conn, &expected.basis).await?
+        || !go_permissions::revalidate(&mut *conn, &caller, &role, &expected, limits).await?
+    {
+        return stale();
+    }
+    let facts =
+        match go_permissions::facts_in_tx(&mut *conn, owner, parent, &role, &pin.account, limits)
+            .await
+        {
+            Ok(Some(facts)) => facts,
+            Ok(None) => return stale(),
+            Err(crate::go_sources::GoSourcesError::Db(error)) => return Err(error.into()),
+            Err(_) => return stale(),
+        };
+    if !go_permissions::change_matches(&change, &expected, &facts) {
+        return invalid("the proposal does not match the pinned Go permissions");
+    }
+    let Some(patch) = go_permissions::patch_from_change(&change) else {
+        return invalid("the proposal does not match the pinned Go permissions");
+    };
+    if request_expired_in_tx(conn, request).await? {
+        return Ok(expired_after_wait(request));
+    }
+    let (auto_after, delegates_after) = match patch.toggle {
+        go_permissions::PermissionToggle::AutoEnabled => (patch.value, facts.delegates_allowed),
+        go_permissions::PermissionToggle::DelegatesAllowed => (facts.auto_enabled, patch.value),
+    };
+    let revoke_auto = facts.auto_enabled && !auto_after;
+    let revoke_delegates = facts.delegates_allowed && !delegates_after;
+    let expected_auto_epoch = facts.auto_epoch + i64::from(revoke_auto);
+    let expected_delegate_epoch = facts.delegate_epoch + i64::from(revoke_delegates);
+    let body = crate::go_sources::GoAccountPermissionsBody {
+        auto_enabled: auto_after,
+        delegates_allowed: delegates_after,
+        base_revision: facts.permission_revision,
+    };
+    let mut savepoint = conn.begin().await?;
+    let saved = match crate::go_sources::save_permissions_in_tx(
+        &mut savepoint,
+        owner,
+        &pin.account,
+        &body,
+        Utc::now(),
+        correlation,
+    )
+    .await
+    {
+        Ok(saved) => saved,
+        Err(crate::go_sources::GoSourcesError::Db(error)) => {
+            savepoint.rollback().await?;
+            return Err(error.into());
+        }
+        Err(crate::go_sources::GoSourcesError::RevisionConflict(_)) => {
+            savepoint.rollback().await?;
+            return stale();
+        }
+        Err(_) => {
+            savepoint.rollback().await?;
+            return stale();
+        }
+    };
+    if saved.auto_enabled != auto_after
+        || saved.delegates_allowed != delegates_after
+        || saved.revision != facts.permission_revision + 1
+    {
+        savepoint.rollback().await?;
+        return stale();
+    }
+    let (auto_epoch_after, delegate_epoch_after) =
+        crate::go_policy::load_permission_epochs_in_tx(&mut savepoint, owner, &pin.account).await?;
+    if auto_epoch_after != expected_auto_epoch || delegate_epoch_after != expected_delegate_epoch {
+        savepoint.rollback().await?;
+        return stale();
+    }
+    let role_after = match owner_settings::current_role(&mut savepoint, &caller).await {
+        Ok(role) => role,
+        Err(error) if error.code == ToolErrorCode::Internal => {
+            savepoint.rollback().await?;
+            return Err(sqlx::Error::Protocol(error.message).into());
+        }
+        Err(_) => {
+            savepoint.rollback().await?;
+            return stale();
+        }
+    };
+    let deps_ok =
+        settings_evidence::dependencies_live_match(&mut savepoint, &expected.basis).await?;
+    let restore_after = go_pair::current_restore_generation(&mut savepoint).await?;
+    if !role_after.can_propose
+        || role_after.rights_fingerprint(owner, parent) != stored_basis.role_fingerprint
+        || !deps_ok
+        || restore_after != Some(restore)
+    {
+        savepoint.rollback().await?;
+        return stale();
+    }
+    let expired_after_write = request_expired_in_tx(&mut savepoint, request).await?;
+    if expired_after_write {
+        savepoint.rollback().await?;
+        return Ok(expired_after_wait(request));
+    }
+    savepoint.commit().await?;
+    Ok(Resolution {
+        state: RequestState::DecisionApplied,
+        reason: "allowed",
+        text: outcome_text(
+            request,
+            "allowed",
+            &format!(
+                "the managed Go permissions for {} were updated: auto_enabled={}, delegates_allowed={}. Already issued or running work was not stopped; native profile grants and paid readiness are unchanged.",
+                pin.account, auto_after, delegates_after
+            ),
         ),
     })
 }

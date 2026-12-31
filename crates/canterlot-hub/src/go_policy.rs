@@ -296,7 +296,7 @@ pub async fn load_account_permissions_in_tx(
     })
 }
 
-async fn load_permission_epochs_in_tx(
+pub(crate) async fn load_permission_epochs_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     account: &str,
@@ -692,19 +692,26 @@ pub(crate) async fn settle_released_retired_command_in_tx(
     Ok(true)
 }
 
-async fn invalidate_unissued_operations_in_tx(
+#[derive(Clone, Debug)]
+pub(crate) struct UnissuedPermissionCommand {
+    pub(crate) command_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) intent: String,
+    pub(crate) actor: String,
+}
+
+pub(crate) async fn unissued_permission_commands_in_tx(
     conn: &mut PgConnection,
     owner_id: Uuid,
     account: &str,
     revoke_auto: bool,
     revoke_delegates: bool,
-) -> Result<(), sqlx::Error> {
+) -> Result<Vec<UnissuedPermissionCommand>, sqlx::Error> {
     if !revoke_auto && !revoke_delegates {
-        return Ok(());
+        return Ok(Vec::new());
     }
-    crate::go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, account).await?;
-    let candidates: Vec<(Uuid, Uuid)> = sqlx::query_as(
-        "select c.id, c.conversation_id
+    let rows: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
+        "select c.id, c.conversation_id, p.intent, p.actor
            from commands c
            join go_command_policies p on p.command_id=c.id
            join go_command_bindings b on b.command_id=c.id
@@ -724,13 +731,45 @@ async fn invalidate_unissued_operations_in_tx(
     .bind(revoke_delegates)
     .fetch_all(&mut *conn)
     .await?;
+    Ok(rows
+        .into_iter()
+        .map(
+            |(command_id, conversation_id, intent, actor)| UnissuedPermissionCommand {
+                command_id,
+                conversation_id,
+                intent,
+                actor,
+            },
+        )
+        .collect())
+}
+
+async fn invalidate_unissued_operations_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    revoke_auto: bool,
+    revoke_delegates: bool,
+) -> Result<(), sqlx::Error> {
+    if !revoke_auto && !revoke_delegates {
+        return Ok(());
+    }
+    crate::go_usage::lock_poll_pair_in_tx(&mut *conn, owner_id, account).await?;
+    let candidates = unissued_permission_commands_in_tx(
+        &mut *conn,
+        owner_id,
+        account,
+        revoke_auto,
+        revoke_delegates,
+    )
+    .await?;
     let mut by_conversation: std::collections::BTreeMap<Uuid, Vec<Uuid>> =
         std::collections::BTreeMap::new();
-    for (command_id, conversation_id) in candidates {
+    for candidate in candidates {
         by_conversation
-            .entry(conversation_id)
+            .entry(candidate.conversation_id)
             .or_default()
-            .push(command_id);
+            .push(candidate.command_id);
     }
     for (conversation_id, commands) in by_conversation {
         let queue_locked = sqlx::query_scalar::<_, Uuid>(

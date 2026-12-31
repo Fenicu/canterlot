@@ -561,18 +561,10 @@ type RuleRow = (
     i64,
 );
 
-pub(crate) async fn inventory_in_tx(
+async fn owner_accounts_in_tx(
     conn: &mut PgConnection,
-    native: NativeCatalog<'_>,
     owner_id: Uuid,
-    now: DateTime<Utc>,
-    limits: &LimitsConfig,
-) -> Result<GoAccountsView, GoSourcesError> {
-    if owner_id.is_nil() {
-        return Err(GoSourcesError::Invalid("owner_id"));
-    }
-    let turn_cost = go_policy::load_turn_cost_in_tx(&mut *conn, owner_id).await?;
-    let names = machine_names_in_tx(&mut *conn, owner_id).await?;
+) -> Result<BTreeSet<String>, sqlx::Error> {
     let mut accounts: BTreeSet<String> = BTreeSet::new();
     let declared: Vec<String> = sqlx::query_scalar(
         "select distinct s.account from go_profile_sources s join machines m on m.id=s.machine_id where m.owner_id=$1",
@@ -616,6 +608,41 @@ pub(crate) async fn inventory_in_tx(
             .filter(|item| item.provider == GO_SUBSCRIPTION && valid_account(&item.account))
             .map(|item| item.account),
     );
+    Ok(accounts)
+}
+
+pub(crate) async fn account_in_tx(
+    conn: &mut PgConnection,
+    owner_id: Uuid,
+    account: &str,
+    now: DateTime<Utc>,
+    limits: &LimitsConfig,
+) -> Result<Option<GoAccountView>, GoSourcesError> {
+    if owner_id.is_nil() || !valid_account(account) {
+        return Ok(None);
+    }
+    let accounts = owner_accounts_in_tx(&mut *conn, owner_id).await?;
+    if !accounts.contains(account) {
+        return Ok(None);
+    }
+    let names = machine_names_in_tx(&mut *conn, owner_id).await?;
+    let (view, _) = account_view_in_tx(conn, owner_id, account, now, &names, limits, None).await?;
+    Ok(Some(view))
+}
+
+pub(crate) async fn inventory_in_tx(
+    conn: &mut PgConnection,
+    native: NativeCatalog<'_>,
+    owner_id: Uuid,
+    now: DateTime<Utc>,
+    limits: &LimitsConfig,
+) -> Result<GoAccountsView, GoSourcesError> {
+    if owner_id.is_nil() {
+        return Err(GoSourcesError::Invalid("owner_id"));
+    }
+    let turn_cost = go_policy::load_turn_cost_in_tx(&mut *conn, owner_id).await?;
+    let names = machine_names_in_tx(&mut *conn, owner_id).await?;
+    let accounts = owner_accounts_in_tx(&mut *conn, owner_id).await?;
     let mut out = Vec::new();
     let mut readings = BTreeMap::new();
     for account in accounts {

@@ -23,6 +23,7 @@ use super::{
 pub(crate) mod go_conversion;
 pub(crate) mod go_legacy_conversion;
 pub(crate) mod go_native_pair;
+pub(crate) mod go_permissions;
 mod go_profiles;
 pub(crate) mod go_registration;
 
@@ -139,6 +140,9 @@ pub fn title_of(setting: &str) -> Option<&'static str> {
     }
     if setting == go_native_pair::SETTING_ID {
         return Some("Связка профиля Go");
+    }
+    if setting == go_permissions::SETTING_ID {
+        return Some(go_permissions::TITLE);
     }
     if setting == go_conversion::SETTING_ID {
         return Some(go_conversion::TITLE);
@@ -1681,6 +1685,16 @@ fn catalog_references(role: &RoleProjection) -> Value {
             "propose_tool": "settings_propose",
             "actions": ["read", "propose"],
             "note": "Владелец подтверждает go_pair и смену прав через go_action.",
+        }));
+        references.push(json!({
+            "id": "go_permissions",
+            "title": go_permissions::TITLE,
+            "read_tool": "canterlot_settings",
+            "read_rpc": "settings.read",
+            "propose_tool": "settings_propose",
+            "propose_rpc": "settings.propose",
+            "actions": ["read", "propose"],
+            "note": "Права Авто и делегатов одного аккаунта Go.",
         }));
         references.push(json!({
             "id": "go_conversion",
@@ -4408,7 +4422,9 @@ async fn read_setting_in_tx(
             return Err(invalid("schedule_id needs setting 'schedule'"));
         }
         if args.go_account.is_some() {
-            return Err(invalid("go_account needs setting 'go_profiles'"));
+            return Err(invalid(
+                "go_account needs setting 'go_profiles' or 'go_permissions'",
+            ));
         }
         if args.go_pair.is_some() {
             return Err(invalid("go_pair needs setting 'go_native_pair'"));
@@ -4483,11 +4499,16 @@ async fn read_setting_in_tx(
             "go_registration is only for the go_registration setting",
         ));
     }
+    if raw == go_permissions::SETTING_ID {
+        return go_permissions::read_go_permissions(context, caller, args, conn).await;
+    }
     if raw == "go_profiles" {
         return go_profiles::read_go_profiles(context, caller, args, conn, go_live).await;
     }
     if args.go_account.is_some() {
-        return Err(invalid("go_account is only for the go_profiles setting"));
+        return Err(invalid(
+            "go_account is only for the go_profiles or go_permissions setting",
+        ));
     }
     let id = parse_setting(raw)?;
     let snippet = parse_snippet_id(id, args.snippet_id.as_deref())?;
