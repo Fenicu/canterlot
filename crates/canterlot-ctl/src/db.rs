@@ -316,6 +316,62 @@ pub async fn swap(
     Ok(())
 }
 
+/// Обмен имён с проверкой точных OID в той же транзакции: имена меняются только
+/// для доказанных сторон, чужие базы и лишнее имя `failed` отвергаются до rename.
+pub async fn swap_guarded(
+    runner: &dyn Runner,
+    layout: &Layout,
+    restored: &ScratchDb,
+    failed: &ScratchDb,
+    live_oid: u32,
+    restore_oid: u32,
+) -> Result<(), CtlError> {
+    let sql = format!(
+        "begin;\n-- canterlot swap guard {live_oid} {restore_oid}\n\
+         do $canterlot_guard$\n\
+         begin\n\
+           if (select oid from pg_database where datname = '{LIVE_DB}') is distinct from {live_oid} then\n\
+             raise exception 'canterlot_swap_identity';\n\
+           end if;\n\
+           if (select oid from pg_database where datname = '{restore}') is distinct from {restore_oid} then\n\
+             raise exception 'canterlot_swap_identity';\n\
+           end if;\n\
+           if exists(select 1 from pg_database where datname = '{failed}') then\n\
+             raise exception 'canterlot_swap_name';\n\
+           end if;\n\
+           if exists(select 1 from pg_stat_activity where datname in ('{LIVE_DB}', '{restore}') and pid <> pg_backend_pid()) then\n\
+             raise exception 'canterlot_swap_sessions';\n\
+           end if;\n\
+         end\n\
+         $canterlot_guard$;\n\
+         alter database \"{LIVE_DB}\" rename to \"{failed}\";\n\
+         alter database \"{restore}\" rename to \"{LIVE_DB}\";\n\
+         do $canterlot_guard$\n\
+         begin\n\
+           if (select oid from pg_database where datname = '{LIVE_DB}') is distinct from {restore_oid} then\n\
+             raise exception 'canterlot_swap_identity';\n\
+           end if;\n\
+           if (select oid from pg_database where datname = '{failed}') is distinct from {live_oid} then\n\
+             raise exception 'canterlot_swap_identity';\n\
+           end if;\n\
+           if exists(select 1 from pg_database where datname = '{restore}') then\n\
+             raise exception 'canterlot_swap_name';\n\
+           end if;\n\
+         end\n\
+         $canterlot_guard$;\n\
+         commit;\n",
+        restore = restored.as_str(),
+        failed = failed.as_str(),
+    );
+    run_ok(
+        runner,
+        "psql swap databases",
+        psql(layout, "postgres", &sql),
+    )
+    .await?;
+    Ok(())
+}
+
 /// oid баз с данными именами; отсутствующей базы в ответе нет.
 pub async fn oids(
     runner: &dyn Runner,
@@ -339,6 +395,47 @@ pub async fn oids(
             .parse()
             .map_err(|_| CtlError::BadOutput("database oids".into()))?;
         found.insert(name.trim().to_owned(), oid);
+    }
+    Ok(found)
+}
+
+/// oid и разрешение подключений для перечисленных баз. Отсутствующей базы нет.
+pub async fn database_access(
+    runner: &dyn Runner,
+    layout: &Layout,
+    names: &[&str],
+) -> Result<BTreeMap<String, (u32, bool)>, CtlError> {
+    let list: Vec<String> = names.iter().map(|n| format!("'{n}'")).collect();
+    let sql = format!(
+        "-- canterlot database access\nselect datname, oid, datallowconn from pg_database where datname in ({});\n",
+        list.join(", ")
+    );
+    let out = run_ok(
+        runner,
+        "psql database access",
+        psql(layout, "postgres", &sql),
+    )
+    .await?;
+    let mut found = BTreeMap::new();
+    for line in stdout(&out).lines().filter(|l| !l.trim().is_empty()) {
+        let mut parts = line.split('|');
+        let (Some(name), Some(oid), Some(allow)) = (parts.next(), parts.next(), parts.next())
+        else {
+            return Err(CtlError::BadOutput("database access".into()));
+        };
+        if parts.next().is_some() {
+            return Err(CtlError::BadOutput("database access".into()));
+        }
+        let oid = oid
+            .trim()
+            .parse()
+            .map_err(|_| CtlError::BadOutput("database access".into()))?;
+        let allow = match allow.trim() {
+            "t" => true,
+            "f" => false,
+            _ => return Err(CtlError::BadOutput("database access".into())),
+        };
+        found.insert(name.trim().to_owned(), (oid, allow));
     }
     Ok(found)
 }
@@ -640,7 +737,7 @@ pub async fn queue_rows(
     Ok(rows)
 }
 
-fn lock_writers_query(database: &str) -> Result<String, CtlError> {
+fn lock_writers_query(database: &str, expected_oid: Option<u32>) -> Result<String, CtlError> {
     if database != LIVE_DB {
         ScratchDb::parse(database)?;
     }
@@ -649,14 +746,26 @@ fn lock_writers_query(database: &str) -> Result<String, CtlError> {
         .map(|(table, _)| format!("public.{table}"))
         .collect();
     let boundary = queue_boundary_query();
+    let header = match expected_oid {
+        Some(oid) => format!("-- canterlot lock boundary {database} {oid}\n"),
+        None => format!("-- canterlot lock boundary {database}\n"),
+    };
+    let oid_guard = match expected_oid {
+        Some(oid) => format!(
+            "           if (select oid from pg_database where datname = '{database}') is distinct from {oid} then\n\
+             raise exception 'canterlot_database_identity';\n\
+           end if;\n"
+        ),
+        None => String::new(),
+    };
     Ok(format!(
-        "-- canterlot lock boundary
-\
+        "{header}\
          do $canterlot_guard$\n\
          begin\n\
            if (select count(*) from pg_stat_activity where datname = '{database}' and pid <> pg_backend_pid()) <> 0 then\n\
              raise exception 'canterlot_other_sessions';\n\
            end if;\n\
+{oid_guard}\
          end\n\
          $canterlot_guard$;\n\
          alter database \"{database}\" allow_connections false;\n\
@@ -686,7 +795,25 @@ pub async fn lock_writers_and_boundary(
     layout: &Layout,
     database: &str,
 ) -> Result<QueueBoundary, CtlError> {
-    let sql = lock_writers_query(database)?;
+    let sql = lock_writers_query(database, None)?;
+    let out = run_ok(
+        runner,
+        "psql lock writers boundary",
+        psql(layout, database, &sql),
+    )
+    .await?;
+    parse_boundary(&stdout(&out))
+}
+
+/// То же с проверкой точного OID базы до запрета подключений: если имя уже
+/// указывает на другую базу, блокировка и смена доступа не выполняются.
+pub async fn lock_writers_and_boundary_checked(
+    runner: &dyn Runner,
+    layout: &Layout,
+    database: &str,
+    expected_oid: u32,
+) -> Result<QueueBoundary, CtlError> {
+    let sql = lock_writers_query(database, Some(expected_oid))?;
     let out = run_ok(
         runner,
         "psql lock writers boundary",

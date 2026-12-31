@@ -1075,6 +1075,64 @@ impl Job<'_> {
                 ));
             }
         }
+        if let Some(proof) = proof.as_ref() {
+            if matches!(rec.phase.as_str(), "rollback_swap" | "rollback_start") {
+                let allowed_restored = rec.details.restore_oid;
+                let state = match db::database_access(self.runner, self.layout, &[db::LIVE_DB])
+                    .await
+                {
+                    Ok(state) => state,
+                    Err(_) => {
+                        let _ = self.stop_hub().await;
+                        return Err(self.managed_refusal(
+                                rec,
+                                "could not read the live database identity for the managed rollback check"
+                                    .into(),
+                                Vec::new(),
+                            ));
+                    }
+                };
+                let Some((live_oid, allowed)) = state.get(db::LIVE_DB).copied() else {
+                    let _ = self.stop_hub().await;
+                    return Err(self.managed_refusal(
+                        rec,
+                        "the live database is missing at the managed rollback check".into(),
+                        Vec::new(),
+                    ));
+                };
+                let proven =
+                    live_oid == proof.original_database_oid || Some(live_oid) == allowed_restored;
+                if !proven {
+                    let _ = self.stop_hub().await;
+                    let details = vec![format!(
+                        "The live database canterlot has oid {live_oid}, expected {} or the recorded restored oid {:?}; its access was not changed.",
+                        proof.original_database_oid, allowed_restored
+                    )];
+                    return Err(self.managed_refusal(
+                        rec,
+                        "the live database identity does not match a proven managed rollback side"
+                            .into(),
+                        details,
+                    ));
+                }
+                // Завершение для прерванной фазы отката может застать проверенную
+                // сторону закрытой: открываем только доказанный OID, затем все
+                // сверки и обмен заново берут запрет подключений.
+                if !allowed
+                    && db::set_allow_connections(self.runner, self.layout, db::LIVE_DB, true)
+                        .await
+                        .is_err()
+                {
+                    let _ = self.stop_hub().await;
+                    return Err(self.managed_refusal(
+                        rec,
+                        "could not reopen the proven live database for the managed rollback check"
+                            .into(),
+                        Vec::new(),
+                    ));
+                }
+            }
+        }
         let (installation, restore) = match &proof {
             Some(proof) => (proof.installation_id, proof.restore_generation),
             None => match &rec.db_identity {
@@ -1140,6 +1198,125 @@ impl Job<'_> {
                 ));
             }
             (None, None) => {}
+        }
+        Ok(())
+    }
+
+    async fn open_proven_managed_database(
+        &self,
+        name: &str,
+        expected_oid: u32,
+    ) -> Result<(), &'static str> {
+        let state = db::database_access(self.runner, self.layout, &[name])
+            .await
+            .map_err(|_| "database_access_failed")?;
+        match state.get(name) {
+            Some((oid, true)) if *oid == expected_oid => Ok(()),
+            Some((oid, false)) if *oid == expected_oid => {
+                db::set_allow_connections(self.runner, self.layout, name, true)
+                    .await
+                    .map_err(|_| "database_open_failed")?;
+                Ok(())
+            }
+            Some(_) => Err("database_identity_mismatch"),
+            None => Err("database_missing"),
+        }
+    }
+
+    async fn lock_managed_database(
+        &self,
+        name: &str,
+        expected_oid: u32,
+    ) -> Result<QueueBoundary, String> {
+        self.open_proven_managed_database(name, expected_oid)
+            .await
+            .map_err(str::to_owned)?;
+        db::lock_writers_and_boundary_checked(self.runner, self.layout, name, expected_oid)
+            .await
+            .map_err(|err| err.to_string())
+    }
+
+    async fn restore_proven_managed_access(&self, proven: &[(&str, u32)]) -> Vec<String> {
+        let mut failures = Vec::new();
+        for (name, oid) in proven {
+            if let Err(code) = self.open_proven_managed_database(name, *oid).await {
+                failures.push(format!(
+                    "could not restore connections to preserved database {name} (oid {oid}): {code}; check its identity and restore access by hand"
+                ));
+            }
+        }
+        failures
+    }
+
+    async fn finish_managed_after_swap(
+        &self,
+        rec: &mut OpRecord,
+        proof: &ManagedRollbackProof,
+        restore: &ScratchDb,
+        failed: &ScratchDb,
+        orig: u32,
+        restore_oid: u32,
+    ) -> Result<(), CtlError> {
+        let names = [db::LIVE_DB, restore.as_str(), failed.as_str()];
+        let expected_boundary = proof.queue_boundary.as_ref().expect("complete proof");
+        let oids = match db::oids(self.runner, self.layout, &names).await {
+            Ok(oids) => oids,
+            Err(_) => {
+                return Err(self.managed_refusal(
+                    rec,
+                    "could not read database oids after the managed swap".into(),
+                    Vec::new(),
+                ));
+            }
+        };
+        if oids.get(db::LIVE_DB) != Some(&restore_oid)
+            || oids.get(failed.as_str()) != Some(&orig)
+            || oids.contains_key(restore.as_str())
+        {
+            let details = vec![format!(
+                "expected after swap: canterlot={restore_oid}, {}={orig}, {} absent; got: {:?}; access was not changed for unrecognized names or oids",
+                failed.as_str(),
+                restore.as_str(),
+                oids
+            )];
+            return Err(self.managed_refusal(
+                rec,
+                "post-swap database oids do not match the expected side".into(),
+                details,
+            ));
+        }
+        let proven = [(db::LIVE_DB, restore_oid), (failed.as_str(), orig)];
+        let boundary = match self.lock_managed_database(db::LIVE_DB, restore_oid).await {
+            Ok(boundary) => boundary,
+            Err(err) => {
+                let mut details = self.restore_proven_managed_access(&proven).await;
+                details.push(format!("lock restored live database: {err}"));
+                return Err(self.managed_refusal(
+                    rec,
+                    "could not lock and verify the restored live database after the swap".into(),
+                    details,
+                ));
+            }
+        };
+        if !boundary.matches(expected_boundary) {
+            let summary = managed::boundary_diff_summary(expected_boundary, &boundary);
+            let details = self.restore_proven_managed_access(&proven).await;
+            return Err(self.managed_refusal(
+                rec,
+                format!(
+                    "the restored live queue differs from the recorded proof after the swap ({summary})"
+                ),
+                details,
+            ));
+        }
+        let failures = self.restore_proven_managed_access(&proven).await;
+        if !failures.is_empty() {
+            return Err(self.managed_refusal(
+                rec,
+                "could not restore connections to the proven databases after the managed swap"
+                    .into(),
+                failures,
+            ));
         }
         Ok(())
     }
@@ -1824,14 +2001,14 @@ impl Job<'_> {
             ));
         };
         let orig = expected.database_oid;
-        let names = [LIVE_DB, restore.as_str(), failed.as_str()];
+        let names = [db::LIVE_DB, restore.as_str(), failed.as_str()];
         let before = |o: &std::collections::BTreeMap<String, u32>| {
-            o.get(LIVE_DB) == Some(&orig)
+            o.get(db::LIVE_DB) == Some(&orig)
                 && o.get(restore.as_str()) == Some(&restore_oid)
                 && !o.contains_key(failed.as_str())
         };
         let after = |o: &std::collections::BTreeMap<String, u32>| {
-            o.get(LIVE_DB) == Some(&restore_oid)
+            o.get(db::LIVE_DB) == Some(&restore_oid)
                 && o.get(failed.as_str()) == Some(&orig)
                 && !o.contains_key(restore.as_str())
         };
@@ -1855,98 +2032,133 @@ impl Job<'_> {
             }
         };
         if before(&oids) {
-            let scratch_boundary =
-                match db::queue_boundary(self.runner, self.layout, restore.as_str()).await {
-                    Ok(boundary) => boundary,
-                    Err(_) => {
-                        return Err(self.managed_refusal(
-                            rec,
-                            "could not read the restored copy queue boundary before swap".into(),
-                            Vec::new(),
-                        ));
-                    }
-                };
-            if !scratch_boundary.matches(expected_boundary) {
-                let summary = managed::boundary_diff_summary(expected_boundary, &scratch_boundary);
-                let details = self
-                    .managed_key_diff(expected_boundary, restore.as_str())
-                    .await;
-                return Err(self.managed_refusal(
-                    rec,
-                    format!("the restored copy changed before the swap ({summary})"),
-                    details,
-                ));
-            }
-            let live_boundary =
-                match db::lock_writers_and_boundary(self.runner, self.layout, LIVE_DB).await {
-                    Ok(boundary) => boundary,
-                    Err(_) => {
-                        let _ = db::set_allow_connections(self.runner, self.layout, LIVE_DB, true)
-                            .await;
-                        return Err(self.managed_refusal(
+            let proven = [(db::LIVE_DB, orig), (restore.as_str(), restore_oid)];
+            let live_boundary = match self.lock_managed_database(db::LIVE_DB, orig).await {
+                Ok(boundary) => boundary,
+                Err(err) => {
+                    let mut details = self.restore_proven_managed_access(&proven).await;
+                    details.push(format!("lock live database: {err}"));
+                    return Err(self.managed_refusal(
                         rec,
                         "could not lock out writers and read the live queue boundary at the swap"
                             .into(),
-                        Vec::new(),
+                        details,
                     ));
-                    }
-                };
-            let sessions = db::active_sessions(self.runner, self.layout, LIVE_DB).await;
-            if !matches!(sessions, Ok(0)) {
-                let _ = db::set_allow_connections(self.runner, self.layout, LIVE_DB, true).await;
-                return Err(self.managed_refusal(
-                    rec,
-                    "another database session exists at the managed swap boundary".into(),
-                    Vec::new(),
-                ));
-            }
-            if !live_boundary.matches(expected_boundary)
-                || !live_boundary.matches(&scratch_boundary)
+                }
+            };
+            let restore_boundary = match self
+                .lock_managed_database(restore.as_str(), restore_oid)
+                .await
             {
-                let _ = db::set_allow_connections(self.runner, self.layout, LIVE_DB, true).await;
-                let summary = managed::boundary_diff_summary(expected_boundary, &live_boundary);
-                let details = self
-                    .managed_key_diff(expected_boundary, restore.as_str())
-                    .await;
+                Ok(boundary) => boundary,
+                Err(err) => {
+                    let mut details = self.restore_proven_managed_access(&proven).await;
+                    details.push(format!("lock restored copy: {err}"));
+                    return Err(self.managed_refusal(
+                        rec,
+                        "could not lock out writers and read the restored copy boundary at the swap"
+                            .into(),
+                        details,
+                    ));
+                }
+            };
+            let access = match db::database_access(self.runner, self.layout, &names).await {
+                Ok(access) => access,
+                Err(err) => {
+                    let mut details = self.restore_proven_managed_access(&proven).await;
+                    details.push(format!("read database access: {err}"));
+                    return Err(self.managed_refusal(
+                        rec,
+                        "could not verify the locked database sides at the managed swap".into(),
+                        details,
+                    ));
+                }
+            };
+            let both_locked = matches!(
+                access.get(db::LIVE_DB),
+                Some((oid, false)) if *oid == orig
+            ) && matches!(
+                access.get(restore.as_str()),
+                Some((oid, false)) if *oid == restore_oid
+            ) && !access.contains_key(failed.as_str());
+            if !both_locked {
+                let mut details = self.restore_proven_managed_access(&proven).await;
+                details.push(
+                    "the live source and restored copy must keep the recorded oids with connections disabled through the swap"
+                        .into(),
+                );
                 return Err(self.managed_refusal(
                     rec,
-                    format!("the live queue differs from the verified dump at the swap boundary ({summary})"),
+                    "database identities or access changed at the managed swap boundary".into(),
                     details,
                 ));
             }
-            if db::swap(self.runner, self.layout, &restore, &failed)
-                .await
-                .is_err()
+            if !live_boundary.matches(expected_boundary)
+                || !restore_boundary.matches(expected_boundary)
             {
+                let summary = if !live_boundary.matches(expected_boundary) {
+                    managed::boundary_diff_summary(expected_boundary, &live_boundary)
+                } else {
+                    managed::boundary_diff_summary(expected_boundary, &restore_boundary)
+                };
+                let details = self.restore_proven_managed_access(&proven).await;
+                let mut details = details;
+                details.extend(
+                    self.managed_key_diff(expected_boundary, restore.as_str())
+                        .await,
+                );
+                return Err(self.managed_refusal(
+                    rec,
+                    format!("the queue changed at the managed swap boundary ({summary})"),
+                    details,
+                ));
+            }
+            let swap_error = match db::swap_guarded(
+                self.runner,
+                self.layout,
+                &restore,
+                &failed,
+                orig,
+                restore_oid,
+            )
+            .await
+            {
+                Ok(()) => None,
+                Err(err) => Some(err),
+            };
+            if let Some(err) = swap_error {
                 let now = match db::oids(self.runner, self.layout, &names).await {
                     Ok(now) => now,
                     Err(_) => {
-                        let _ = db::set_allow_connections(self.runner, self.layout, LIVE_DB, true)
-                            .await;
+                        let mut details = self.restore_proven_managed_access(&proven).await;
+                        details.push(
+                            "the swap reply was lost and database oids cannot be read".into(),
+                        );
                         return Err(self.managed_refusal(
                             rec,
                             "the swap reply was lost and database oids cannot be read".into(),
-                            Vec::new(),
+                            details,
                         ));
                     }
                 };
                 if before(&now) {
-                    let _ =
-                        db::set_allow_connections(self.runner, self.layout, LIVE_DB, true).await;
+                    let mut details = self.restore_proven_managed_access(&proven).await;
+                    details.push(format!("swap failed before renaming: {err}"));
                     return Err(self.managed_refusal(
                         rec,
                         "the managed swap failed before renaming; the live source is preserved"
                             .into(),
-                        Vec::new(),
+                        details,
                     ));
                 }
                 if !after(&now) {
-                    let _ =
-                        db::set_allow_connections(self.runner, self.layout, LIVE_DB, true).await;
                     let details = vec![format!(
-                        "expected before: canterlot={orig}, {}={restore_oid}; after: canterlot={restore_oid}, {}={orig}",
+                        "expected before: canterlot={orig}, {}={restore_oid}, {} absent; after: canterlot={restore_oid}, {}={orig}, {} absent; actual: {:?}; access was not changed for unrecognized names or oids",
                         restore.as_str(),
-                        failed.as_str()
+                        failed.as_str(),
+                        failed.as_str(),
+                        restore.as_str(),
+                        now
                     )];
                     return Err(self.managed_refusal(
                         rec,
@@ -1955,77 +2167,21 @@ impl Job<'_> {
                     ));
                 }
             }
-            let now = match db::oids(self.runner, self.layout, &names).await {
-                Ok(now) => now,
-                Err(_) => {
-                    return Err(self.managed_refusal(
-                        rec,
-                        "could not read database oids after the managed swap".into(),
-                        Vec::new(),
-                    ));
-                }
-            };
-            if !after(&now) {
-                let _ = db::set_allow_connections(self.runner, self.layout, LIVE_DB, true).await;
-                return Err(self.managed_refusal(
-                    rec,
-                    "post-swap database oids do not match the expected side".into(),
-                    Vec::new(),
-                ));
-            }
-            let _ =
-                db::set_allow_connections(self.runner, self.layout, failed.as_str(), true).await;
-            let restored_boundary =
-                match db::queue_boundary(self.runner, self.layout, LIVE_DB).await {
-                    Ok(boundary) => boundary,
-                    Err(_) => {
-                        return Err(self.managed_refusal(
-                            rec,
-                            "could not verify the restored queue boundary after the swap".into(),
-                            Vec::new(),
-                        ));
-                    }
-                };
-            if !restored_boundary.matches(expected_boundary) {
-                let summary = managed::boundary_diff_summary(expected_boundary, &restored_boundary);
-                return Err(self.managed_refusal(
-                    rec,
-                    format!("the restored live queue changed after the swap ({summary})"),
-                    Vec::new(),
-                ));
-            }
+            self.finish_managed_after_swap(rec, &proof, &restore, &failed, orig, restore_oid)
+                .await?;
             self.advance(rec, "rollback_start")
         } else if after(&oids) {
-            let _ =
-                db::set_allow_connections(self.runner, self.layout, failed.as_str(), true).await;
-            let restored_boundary =
-                match db::queue_boundary(self.runner, self.layout, LIVE_DB).await {
-                    Ok(boundary) => boundary,
-                    Err(_) => {
-                        return Err(self.managed_refusal(
-                        rec,
-                        "could not verify the restored queue boundary after the interrupted swap"
-                            .into(),
-                        Vec::new(),
-                    ));
-                    }
-                };
-            if !restored_boundary.matches(expected_boundary) {
-                let summary = managed::boundary_diff_summary(expected_boundary, &restored_boundary);
-                return Err(self.managed_refusal(
-                    rec,
-                    format!("the restored live queue differs from the recorded proof after the swap ({summary})"),
-                    Vec::new(),
-                ));
-            }
+            self.finish_managed_after_swap(rec, &proof, &restore, &failed, orig, restore_oid)
+                .await?;
             self.advance(rec, "rollback_start")
         } else {
             let details = vec![format!(
-                "expected before: canterlot={orig}, {}={restore_oid}, {} absent; after: canterlot={restore_oid}, {}={orig}, {} absent",
+                "expected before: canterlot={orig}, {}={restore_oid}, {} absent; after: canterlot={restore_oid}, {}={orig}, {} absent; actual: {:?}; access was not changed for unrecognized names or oids",
                 restore.as_str(),
                 failed.as_str(),
                 failed.as_str(),
-                restore.as_str()
+                restore.as_str(),
+                oids
             )];
             Err(self.managed_refusal(
                 rec,
@@ -2161,7 +2317,21 @@ impl Job<'_> {
                 details,
             ));
         }
-        let _ = db::set_allow_connections(self.runner, self.layout, failed.as_str(), true).await;
+        if let Err(code) = self
+            .open_proven_managed_database(failed.as_str(), expected.database_oid)
+            .await
+        {
+            return Err(self.managed_refusal(
+                rec,
+                "could not restore connections to the preserved failed database before restarting the previous hub"
+                    .into(),
+                vec![format!(
+                    "database {} (oid {}) was not reopened: {code}",
+                    failed.as_str(),
+                    expected.database_oid
+                )],
+            ));
+        }
         self.verify_managed_dump(rec, &proof).await?;
         let boundary = match db::queue_boundary(self.runner, self.layout, LIVE_DB).await {
             Ok(boundary) => boundary,
