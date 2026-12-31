@@ -499,6 +499,33 @@ assert_eq "$(installer_calls | wc -l)" "0" "replay after intent refusal sends no
 teardown_case
 case_end
 
+case_begin "competing handoff holding the session lock is uncertain and mutates nothing"
+PREV_VERSION=1.83.0 RVER=1.83.1
+prepare_managed lock-busy
+run_window --with-backup
+assert_eq "${IRC}" "0" "window ready"
+WINDOW_SHA="$(installer_fact window_sha256)"
+state_hash="$(sha256sum "${SESSION}/maintenance-prepare.json" | cut -d' ' -f1)"
+snapshot_hash="$(sha256sum "${SESSION}/snapshot.json" | cut -d' ' -f1)"
+window_hash="$(sha256sum "${SESSION}/window.facts" | cut -d' ' -f1)"
+maint_before="$(maint_calls | wc -l)"
+lock_file="${SESSION}/.maintenance-prepare.lock"
+exec 9>>"${lock_file}"
+flock -x 9
+run_hub --window-sha256 "${WINDOW_SHA}"
+exec 9>&-
+assert_eq "${IRC}" "3" "locked competing handoff is uncertain rc3"
+assert_not_contains "${FAKE_ROOT}/state/installer.out" "dispatched=yes" "no dispatch marker while lock held"
+assert_not_contains "${FAKE_ROOT}/state/installer.out" "REFUSED:" "locked handoff is not a retryable refusal"
+assert_eq "$(maint_get dispatch_count)" "0" "locked handoff sends no dispatch"
+assert_eq "$(installer_calls | wc -l)" "0" "locked handoff sends no update"
+assert_eq "$(sha256sum "${SESSION}/maintenance-prepare.json" | cut -d' ' -f1)" "${state_hash}" "locked handoff does not mutate maintenance state"
+assert_eq "$(sha256sum "${SESSION}/snapshot.json" | cut -d' ' -f1)" "${snapshot_hash}" "locked handoff does not mutate snapshot"
+assert_eq "$(sha256sum "${SESSION}/window.facts" | cut -d' ' -f1)" "${window_hash}" "locked handoff does not mutate window facts"
+assert_eq "$(maint_calls | wc -l)" "${maint_before}" "locked handoff sends no maintenance RPC"
+teardown_case
+case_end
+
 if [ "${FAIL_COUNT}" = "0" ]; then
     printf 'PASS: maintenance handoff cases\n'
 else

@@ -2107,8 +2107,8 @@ cmd_hub() {
                 case "${stage}:${code}" in
                     dispatch_intent:* | handoff_dispatched:* | \
                     *:coordinator_handoff_intent_recorded | *:status_phase_intent | \
-                    *:state_handoff_intent | *:state_uncertain | *:state_corrupt | \
-                    *:state_unsafe | *:state_write_failed)
+                    *:state_handoff_intent | *:state_uncertain | *:state_busy | \
+                    *:state_corrupt | *:state_unsafe | *:state_write_failed)
                         log "the managed maintenance handoff may have recorded an intent; manual reconciliation is required${code:+ (${code})}"
                         exit 3 ;;
                 esac
