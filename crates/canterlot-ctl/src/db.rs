@@ -760,12 +760,12 @@ fn lock_writers_query(database: &str, expected_oid: Option<u32>) -> Result<Strin
     };
     let admin_sql = match expected_oid {
         Some(oid) => format!(
-            "do $canterlot_admin$ begin if (select oid from pg_database where datname = $canterlot_name${database}$canterlot_name$) is distinct from {oid} then raise exception $canterlot_admin_error$canterlot_database_identity$canterlot_admin_error$; end if; end $canterlot_admin$; alter database \"{database}\" allow_connections false;"
+            "do \\$canterlot_admin\\$ begin if (select oid from pg_database where datname = '{database}') is distinct from {oid} then raise exception 'canterlot_database_identity'; end if; end \\$canterlot_admin\\$; alter database {database} allow_connections false;"
         ),
-        None => format!("alter database \"{database}\" allow_connections false;"),
+        None => format!("alter database {database} allow_connections false;"),
     };
     let admin_command = format!(
-        "\\! psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -q -c '{admin_sql}' >/dev/null </dev/null\n"
+        "\\! psql -X -U postgres -d postgres -v ON_ERROR_STOP=1 -q -c \"{admin_sql}\" >/dev/null </dev/null\n"
     );
     let verified_oid_guard = match expected_oid {
         Some(oid) => format!(
