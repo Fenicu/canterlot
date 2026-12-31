@@ -593,6 +593,16 @@ mod tests {
         )
         .await;
         assert_eq!(retry.code, CODE_OK);
+        request.release_proof = job_quiet::reconcile_release_proof(&[0x11; 32]);
+        let refused = evaluate(
+            request.clone(),
+            local.clone(),
+            reopened.clone(),
+            None,
+            gate.clone(),
+        )
+        .await;
+        assert_ne!(refused.code, CODE_OK);
         request.action = JobQuietAction::Begin as i32;
         request.release_proof.clear();
         let stale = evaluate(

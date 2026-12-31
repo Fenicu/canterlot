@@ -267,6 +267,8 @@ struct FenceFile {
     installation_id: Uuid,
     participant_id: Uuid,
     active: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    aborted_without_begin: bool,
     last_operation_id: Option<Uuid>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<FenceBinding>,
@@ -291,6 +293,7 @@ impl FenceFile {
             installation_id,
             participant_id,
             active: false,
+            aborted_without_begin: false,
             last_operation_id: None,
             binding: None,
             last_round: 0,
@@ -322,7 +325,9 @@ impl FenceFile {
         if let Some(binding) = &self.binding {
             validate_binding(binding).map_err(|_| FenceError::Corrupt)?;
         }
-        if self.last_round == 0 && self.binding.is_some() {
+        if (self.last_round == 0 && self.binding.is_some())
+            || (self.aborted_without_begin && (self.active || self.binding.is_none()))
+        {
             return Err(FenceError::Corrupt);
         }
         FallbackFile {
@@ -704,6 +709,7 @@ impl AdmissionFence {
         if issued_fallbacks.len() > MAX_ISSUED {
             return Err(FenceError::Corrupt);
         }
+        file.aborted_without_begin = false;
         file.active = true;
         file.last_operation_id = Some(identity.operation_id);
         file.binding = binding;
@@ -781,7 +787,8 @@ impl AdmissionFence {
         validate_binding(binding)?;
         let _guard = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
         let file = self.read_scoped_locked()?.ok_or(FenceError::Corrupt)?;
-        if file.last_round != identity.round
+        if file.aborted_without_begin
+            || file.last_round != identity.round
             || file.last_operation_id != Some(identity.operation_id)
         {
             return Err(FenceError::Stale);
@@ -822,6 +829,26 @@ impl AdmissionFence {
         let _guard = self.inner.lock.lock().unwrap_or_else(|p| p.into_inner());
         let _file_lock = FileLock::acquire(&self.inner.path, true)?;
         let mut file = self.read_scoped_locked()?.ok_or(FenceError::Corrupt)?;
+        if release.process_generation != self.inner.process_generation
+            || release.lease_generation != self.lease_generation()
+        {
+            return Err(FenceError::GenerationMismatch);
+        }
+        let abort =
+            canterlot_proto::job_quiet::release_proof_matches_scope(proof, &binding.scope_digest);
+        // Отмена могла обогнать первый BEGIN. Под тем же замком сохраняем
+        // верхнюю границу раунда до ответа, не затрагивая чужой активный запрет.
+        if !file.active && identity.round > file.last_round && abort {
+            file.last_round = identity.round;
+            file.last_operation_id = Some(identity.operation_id);
+            file.binding = Some(binding.clone());
+            file.aborted_without_begin = true;
+            self.write_locked(&file)?;
+            return Ok(self.status_for(Some(&file)));
+        }
+        if file.aborted_without_begin && !abort {
+            return Err(FenceError::ProofMismatch);
+        }
         if file.last_operation_id != Some(identity.operation_id)
             || file.last_round != identity.round
         {
@@ -836,11 +863,6 @@ impl AdmissionFence {
         if !canterlot_proto::job_quiet::any_release_proof_matches_scope(proof, &stored.scope_digest)
         {
             return Err(FenceError::ProofMismatch);
-        }
-        if release.process_generation != self.inner.process_generation
-            || release.lease_generation != self.lease_generation()
-        {
-            return Err(FenceError::GenerationMismatch);
         }
         if !file.active {
             return Ok(self.status_for(Some(&file)));
