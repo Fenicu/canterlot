@@ -16,13 +16,19 @@ Helper вызывает только фиксированную команду `
     --config PATH         абсолютный путь hub.toml на узле
   status:
     --installation-id UUID --restore-generation UUID
-  prepare, abort, release:
+  prepare, abort, release, snapshot, verify:
     --session-dir DIR     частный каталог сеанса (0700, владелец euid), вне
                           откатываемого состояния хаба
     --installation-id UUID --restore-generation UUID
     --carrier-id UUID --version X.Y.Z --build-identity <40 hex>
+  snapshot и verify дополнительно требуют доверенные настройки PBS:
+    --proxmox-ssh HOST --proxmox-node NODE --ct-id ID
+    --pbs-storage STORAGE --max-age-hours N
+    --snapshot-wait-seconds N --snapshot-poll-seconds N
   Все UUID — канонические строчные, не nil. Версия и полная сборка сверяются
-  без нормализации. Каталог сеанса должен быть создан вызывающим заранее.
+  без нормализации. Каталог сеанса должен быть создан вызывающим заранее;
+  node/ct/storage/host и числовые границы проверяются до любых RPC, команды
+  pvesh/vzdump фиксированы.
 
 Команды и исходы (stdout — только строки key=value, stderr — `error: КОД`):
   status (код 0): outcome=status, installation_match=yes, maximum_round=N,
@@ -52,6 +58,37 @@ Helper вызывает только фиксированную команду `
     * outcome=released, released=yes (код 0) или outcome=release, released=no,
       blockers=... (код 3); при блокерах явный повтор release разрешён;
     * иначе отказ/неизвестность как выше, состояние не подменяется.
+  snapshot — захват единственного PBS-снимка и его закрепление:
+    * без записи сначала выполняет свежую подготовку in-process под тем же
+      замком (status->open->prepare), и только свежий prepared в этом же вызове
+      (не из сохранённого результата prepare) допускает один vzdump;
+      slot-busy/отказы подготовки/старый snapshot.json/неизвестность бэкап не
+      запускают; перед vzdump атомарно сохраняется одноразовое намерение с
+      точной попыткой и notes pre-<12 hex сборки>-<attempt>;
+    * notes, volid, started (>= issued_unix), точный sha256 файла snapshot.json
+      и неизменность его байтов проверяются; PBS content сверяет архив, storage,
+      CT, notes, ctime/start, verification и возраст, отвергая конфликты,
+      будущее/просроченное время и чужие тома;
+    * outcome=verified, snapshot=VOLID, attempt_id=UUID, snapshot_sha256=hex
+      (код 0): независимая проверка PBS пройдена, record_pbs_receipt принят,
+      точный pinned.pin сверен и durable сохранён в состоянии до вывода;
+    * outcome=pending, snapshot=VOLID, attempt_id, snapshot_sha256 (код 3):
+      архив уже снят и записан, проверка PBS ещё не завершена; повторный
+      snapshot продолжает только проверку этого архива, никогда не второй
+      vzdump; иной исход подготовки выводится как у prepare, без бэкапа;
+    * определённый отказ PBS/слотов/записи — outcome=refused, code=Код (код 1);
+      обрыв/неизвестность операции/записи — outcome=uncertain, code=Код (код 4).
+  verify — только повторная проверка уже закреплённого снимка:
+    * требует состояние snapshot_pinned с тем же точным входом, неизменные
+      байты snapshot.json и точный сохранённый pin; заново проверяет время,
+      фактический PBS content и возраст, status активной операции (точные
+      binding, phase=pbs_verified, attempt), затем fresh verify_pbs_continuity
+      с точным expected_pin и сверяет verified(binding, attempt_id);
+    * outcome=verified с теми же полями (код 0) — только разрешение на
+      повторное использование в рамках той же проверки, не dispatch-решение;
+      статус/сохранённый успех сами по себе не разрешают использование;
+    * иначе outcome=refused/uncertain или локальная ошибка; состояние и
+      snapshot.json не меняются, повторной подготовки/бэкапа нет.
   Локальные ошибки входа/состояния/замка: `error: КОД` на stderr, код 2, без
   изменений на хабе и без stdout. Занятый замок — state_busy.
 
@@ -79,28 +116,33 @@ pbs_verified); неизвестный attempt_id из статуса не усы
 же 256 КиБ (плюс точный финальный перевод строки), локальное состояние и
 временные файлы открываются неблокирующе без перехода по ссылкам.
 
-Ручная сверка (manual reconciliation): этапы opening/preparing/aborting/releasing
-и uncertain-записи (open_uncertain, prepare_uncertain, abort_uncertain,
-release_uncertain), оставшиеся после обрыва или негодного ответа, helper не
-повторяет и не отменяет сам. Свежий prepared сохраняется до вывода, поэтому
-обрыв после записи до получения stdout тоже не повторяется. Оператор обязан
-внешне сверить состояние хаба и внешнюю запись операции (без доверия одному
-status), сохранить исходный файл сеанса как свидетельство и только после
+Ручная сверка (manual reconciliation): этапы opening/preparing/aborting/releasing,
+capture_intent/capture_uncertain, pinning/pin_uncertain и uncertain-записи
+(open_uncertain, prepare_uncertain, abort_uncertain, release_uncertain),
+оставшиеся после обрыва или негодного ответа, helper не повторяет и не
+отменяет сам; второй vzdump и второй record_pbs_receipt после неизвестности не
+запускаются. Свежий prepared сохраняется до вывода, поэтому обрыв после записи
+до получения stdout тоже не повторяется. Оператор обязан внешне сверить
+состояние хаба и внешнюю запись операции (без доверия одному status), сохранить
+исходный файл сеанса и snapshot.json как свидетельство и только после
 подтверждённой сверки использовать новый каталог сеанса. Удалять или править
-запись сеанса вручную нельзя.
+запись сеанса и snapshot.json вручную нельзя.
 
-Контракт следующего шага: после outcome=prepared вызывающий использует
-attempt_id/issued_unix из этого единственного вывода для PBS; позднее
-свидетельство PBS записывается отдельно. Повторный prepare, pending,
-pbs_pending/pbs_verified, handoff_intent и потерянный ответ не дают нового
-разрешения на резервную копию или передачу. dispatch_handoff и verify в этом
-helper не вызываются.
+Контракт следующего шага: prepare по-прежнему только готовит одну попытку и
+никогда не запускает по ней бэкап на следующем вызове. snapshot — отдельная
+внутренняя точка входа для installer.sh window: она сама проводит свежую
+подготовку и ровно один PBS-снимок, а при pending продолжает проверку того же
+архива. verify — отдельная точка входа для повторного использования: только
+она после всех локальных, PBS- и свежих hub-проверок печатает verified; это не
+dispatch_handoff. dispatch_handoff, обновление установщика, восстановление и
+rollout в этом helper не реализованы.
 """
 import argparse
 import errno
 import fcntl
 import hashlib
 import json
+import math
 import os
 import re
 import selectors
@@ -120,12 +162,24 @@ RPC_DEADLINE_SECONDS = 170.0
 STATE_FILE = "maintenance-prepare.json"
 LOCK_FILE = ".maintenance-prepare.lock"
 TEMP_FILE = ".maintenance-prepare.tmp"
+SNAPSHOT_FILE = "snapshot.json"
+SNAPSHOT_TEMP = ".snapshot.json.tmp"
+MAX_SNAPSHOT_BYTES = 16 * 1024
+PROBE_MAX_BYTES = 2 * 1024 * 1024
+SLOT_MAX_BYTES = 256 * 1024
+VZDUMP_MAX_BYTES = 2 * 1024 * 1024
+PROBE_DEADLINE_SECONDS = 30.0
+VZDUMP_DEADLINE_SECONDS = 1800.0
 
 I64_MAX = 9_223_372_036_854_775_807
 MAX_UNIX = 9_999_999_999
 NIL_UUID = "00000000-0000-0000-0000-000000000000"
 UUID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 HOST_RE = re.compile(r"[A-Za-z0-9._@:%\[\]-]+")
+NODE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+STORAGE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}")
+CTID_RE = re.compile(r"[1-9][0-9]{0,8}")
+PBS_TIME_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?Z")
 HEX = set("0123456789abcdef")
 
 BLOCKERS = {
@@ -262,6 +316,14 @@ STAGES = {
     "released",
     "release_refused",
     "release_uncertain",
+    "capture_intent",
+    "capture_uncertain",
+    "snapshot_captured",
+    "snapshot_failed",
+    "pinning",
+    "pin_refused",
+    "pin_uncertain",
+    "snapshot_pinned",
 }
 TRANSITIONS = {
     "opening": {"opened", "open_refused", "open_uncertain"},
@@ -269,20 +331,33 @@ TRANSITIONS = {
     "preparing": {"prepare_waiting", "prepared", "pending", "prepare_refused",
                   "prepare_uncertain", "aborting"},
     "prepare_waiting": {"preparing", "aborting"},
-    "prepared": {"aborting"},
+    "prepared": {"aborting", "capture_intent"},
     "pending": {"aborting"},
     "prepare_uncertain": {"aborting"},
     "aborting": {"aborted_released", "aborted_blocked", "abort_refused", "abort_uncertain"},
     "aborted_blocked": {"releasing"},
     "releasing": {"released", "aborted_blocked", "release_refused", "release_uncertain"},
+    "capture_intent": {"snapshot_captured", "capture_uncertain"},
+    "snapshot_captured": {"pinning", "snapshot_failed", "aborting"},
+    "snapshot_failed": {"aborting"},
+    "pinning": {"snapshot_pinned", "pin_refused", "pin_uncertain"},
+    "pin_refused": {"aborting"},
+    "pin_uncertain": {"aborting"},
+    "snapshot_pinned": {"aborting"},
 }
-REFUSAL_STAGES = {"open_refused", "prepare_refused", "abort_refused", "release_refused"}
+REFUSAL_STAGES = {"open_refused", "prepare_refused", "abort_refused", "release_refused", "pin_refused"}
 
 STATE_KEYS = {
     "format", "installation_id", "restore_generation", "carrier_id", "target",
     "operation", "stage", "phase", "binding", "attempt_id", "attempt",
-    "waiting_blockers", "abort", "release", "refusal_code", "history",
+    "waiting_blockers", "abort", "release", "refusal_code", "history", "snapshot",
 }
+SNAPSHOT_KEYS = {"intent", "archive", "receipt", "pin"}
+SNAPSHOT_INTENT_KEYS = {"attempt_id", "issued_unix", "notes", "started_unix"}
+SNAPSHOT_ARCHIVE_KEYS = {"volid", "notes", "started_unix", "snapshot_record_sha256"}
+RECEIPT_KEYS = {"attempt_id", "snapshot_record_sha256", "identity"}
+IDENTITY_KEYS = {"volid", "notes", "started_unix", "verified_unix"}
+PIN_KEYS = {"binding", "attempt_id", "issued_unix", "receipt"}
 OPERATION_KEYS = {"operation_id", "round", "coordinator_id", "coordinator_generation"}
 TARGET_KEYS = {"version", "build_identity"}
 BINDING_KEYS = {
@@ -314,6 +389,18 @@ class HubRefused(Exception):
 
 
 class HubUncertain(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class ProbeFailure(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
+
+
+class SnapshotRefusal(Exception):
     def __init__(self, code):
         super().__init__(code)
         self.code = code
@@ -512,6 +599,130 @@ def p_result(value):
     return {"released": released, "blockers": blockers}
 
 
+def p_volid(value):
+    if (
+        type(value) is not str
+        or not value
+        or len(value) > 512
+        or any(not (ch.isascii() and (ch.isalnum() or ch in "/:._-")) for ch in value)
+    ):
+        raise ValueError("volid")
+    return value
+
+
+def p_notes(value):
+    if (
+        type(value) is not str
+        or not value
+        or len(value) > 256
+        or any(not (ch.isascii() and (ch.isalnum() or ch in "-_.:+")) for ch in value)
+    ):
+        raise ValueError("notes")
+    return value
+
+
+def p_receipt(value):
+    if type(value) is not dict or set(value.keys()) != RECEIPT_KEYS:
+        raise ValueError("receipt")
+    attempt_id = p_uuid(value["attempt_id"])
+    digest = value["snapshot_record_sha256"]
+    if not valid_hex(digest, 64):
+        raise ValueError("receipt digest")
+    ident_value = value["identity"]
+    if type(ident_value) is not dict or set(ident_value.keys()) != IDENTITY_KEYS:
+        raise ValueError("identity")
+    volid = p_volid(ident_value["volid"])
+    notes = p_notes(ident_value["notes"])
+    started = p_int(ident_value["started_unix"], 1, MAX_UNIX)
+    verified = p_int(ident_value["verified_unix"], started, MAX_UNIX)
+    return {
+        "attempt_id": attempt_id,
+        "snapshot_record_sha256": digest,
+        "identity": {
+            "volid": volid,
+            "notes": notes,
+            "started_unix": started,
+            "verified_unix": verified,
+        },
+    }
+
+
+def p_pin(value):
+    if type(value) is not dict or set(value.keys()) != PIN_KEYS:
+        raise ValueError("pin")
+    binding = p_binding(value["binding"])
+    attempt_id = p_uuid(value["attempt_id"])
+    issued = p_int(value["issued_unix"], 1, MAX_UNIX)
+    receipt = p_receipt(value["receipt"])
+    check_receipt_for_attempt(receipt, binding, attempt_id, issued)
+    return {
+        "binding": binding,
+        "attempt_id": attempt_id,
+        "issued_unix": issued,
+        "receipt": receipt,
+    }
+
+
+def expected_snapshot_notes(target, attempt_id):
+    return "pre-" + target["build_identity"][:12] + "-" + attempt_id
+
+
+def check_receipt_for_attempt(receipt, binding, attempt_id, issued_unix):
+    if receipt["attempt_id"] != attempt_id:
+        raise ValueError("receipt attempt")
+    if receipt["identity"]["notes"] != expected_snapshot_notes(binding["target"], attempt_id):
+        raise ValueError("receipt notes")
+    if receipt["identity"]["started_unix"] < issued_unix:
+        raise ValueError("receipt started")
+
+
+def p_snapshot_intent(value):
+    if type(value) is not dict or set(value.keys()) != SNAPSHOT_INTENT_KEYS:
+        raise ValueError("intent")
+    attempt_id = p_uuid(value["attempt_id"])
+    issued = p_int(value["issued_unix"], 1, MAX_UNIX)
+    notes = p_notes(value["notes"])
+    started = p_int(value["started_unix"], issued, MAX_UNIX)
+    return {
+        "attempt_id": attempt_id,
+        "issued_unix": issued,
+        "notes": notes,
+        "started_unix": started,
+    }
+
+
+def p_snapshot_archive(value):
+    if type(value) is not dict or set(value.keys()) != SNAPSHOT_ARCHIVE_KEYS:
+        raise ValueError("archive")
+    volid = p_volid(value["volid"])
+    notes = p_notes(value["notes"])
+    started = p_int(value["started_unix"], 1, MAX_UNIX)
+    digest = value["snapshot_record_sha256"]
+    if not valid_hex(digest, 64):
+        raise ValueError("archive digest")
+    return {
+        "volid": volid,
+        "notes": notes,
+        "started_unix": started,
+        "snapshot_record_sha256": digest,
+    }
+
+
+def p_snapshot(value):
+    if type(value) is not dict or set(value.keys()) != SNAPSHOT_KEYS:
+        raise ValueError("snapshot")
+    intent_value = value["intent"]
+    archive_value = value["archive"]
+    receipt_value = value["receipt"]
+    pin_value = value["pin"]
+    return {
+        "intent": None if intent_value is None else p_snapshot_intent(intent_value),
+        "archive": None if archive_value is None else p_snapshot_archive(archive_value),
+        "receipt": None if receipt_value is None else p_receipt(receipt_value),
+        "pin": None if pin_value is None else p_pin(pin_value),
+    }
+
+
 def p_status_payload(value):
     if type(value) is not dict:
         raise ValueError("status")
@@ -618,6 +829,25 @@ def p_aborted_payload(value, expected_binding):
     return {"released": released, "blockers": blockers}
 
 
+def p_pinned_payload(value, expected_pin):
+    if type(value) is not dict or set(value.keys()) != {"pin"}:
+        raise ValueError("pinned")
+    pin = p_pin(value["pin"])
+    if pin != expected_pin:
+        raise ResponseFailure("response_mismatch")
+    return pin
+
+
+def p_verified_payload(value, expected_pin):
+    if type(value) is not dict or set(value.keys()) != {"binding", "attempt_id"}:
+        raise ValueError("verified")
+    binding = p_binding(value["binding"])
+    attempt_id = p_uuid(value["attempt_id"])
+    if binding != expected_pin["binding"] or attempt_id != expected_pin["attempt_id"]:
+        raise ResponseFailure("response_mismatch")
+    return {"binding": binding, "attempt_id": attempt_id}
+
+
 def strict_json(text):
     def pairs(items):
         obj = {}
@@ -634,6 +864,23 @@ def strict_json(text):
         return json.loads(text, object_pairs_hook=pairs, parse_constant=constant)
     except RecursionError:
         raise ValueError("recursion")
+
+
+def parse_snapshot_record(raw):
+    try:
+        text = raw.decode("utf-8")
+        value = strict_json(text)
+    except (UnicodeDecodeError, ValueError):
+        raise LocalFailure("snapshot_record_mismatch")
+    if type(value) is not dict or set(value.keys()) != {"volid", "notes", "started"}:
+        raise LocalFailure("snapshot_record_mismatch")
+    try:
+        volid = p_volid(value["volid"])
+        notes = p_notes(value["notes"])
+        started = p_int(value["started"], 1, MAX_UNIX)
+    except ValueError:
+        raise LocalFailure("snapshot_record_mismatch")
+    return {"volid": volid, "notes": notes, "started": started}
 
 
 def shq(value):
@@ -882,6 +1129,348 @@ def run_ssh(conn, payload):
             _kill_process_group(proc)
 
 
+def now_unix():
+    return int(time.time())
+
+
+def run_ssh_probe(host, remote, max_bytes, deadline_seconds):
+    argv = [
+        "ssh", "-n", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10",
+        host, remote,
+    ]
+    try:
+        proc = subprocess.Popen(
+            argv,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            close_fds=True,
+            start_new_session=True,
+            shell=False,
+        )
+    except OSError:
+        return {"spawn_error": True}
+    deadline = time.monotonic() + deadline_seconds
+    selector = selectors.DefaultSelector()
+    stdout_data = bytearray()
+    stdout_fd = proc.stdout.fileno()
+    stderr_fd = proc.stderr.fileno()
+    for fd in (stdout_fd, stderr_fd):
+        os.set_blocking(fd, False)
+    selector.register(stdout_fd, selectors.EVENT_READ, "stdout")
+    selector.register(stderr_fd, selectors.EVENT_READ, "stderr")
+    stdout_open = True
+    stderr_open = True
+    timed_out = False
+    too_large = False
+    read_error = False
+    try:
+        while stdout_open or stderr_open:
+            now = time.monotonic()
+            if now >= deadline:
+                timed_out = True
+                break
+            events = selector.select(max(0.0, deadline - now))
+            if not events:
+                if time.monotonic() >= deadline:
+                    timed_out = True
+                    break
+                continue
+            for key, _mask in events:
+                fd = key.fd
+                tag = key.data
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    read_error = True
+                    break
+                if not chunk:
+                    try:
+                        selector.unregister(fd)
+                    except Exception:
+                        pass
+                    if tag == "stdout":
+                        stdout_open = False
+                    else:
+                        stderr_open = False
+                    continue
+                if tag == "stdout":
+                    stdout_data.extend(chunk)
+                    if len(stdout_data) > max_bytes:
+                        too_large = True
+                        break
+            if read_error or too_large:
+                break
+        if read_error or timed_out or too_large:
+            _kill_process_group(proc)
+            return {"read_error": read_error, "timed_out": timed_out, "too_large": too_large}
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_process_group(proc)
+            return {"timed_out": True}
+        try:
+            returncode = proc.wait(timeout=remaining)
+        except subprocess.TimeoutExpired:
+            _kill_process_group(proc)
+            return {"timed_out": True}
+        return {"returncode": returncode, "stdout": bytes(stdout_data)}
+    finally:
+        try:
+            selector.close()
+        except Exception:
+            pass
+        for handle in (proc.stdout, proc.stderr):
+            try:
+                handle.close()
+            except Exception:
+                pass
+        if proc.poll() is None:
+            _kill_process_group(proc)
+
+
+def parse_pbs_settings(args):
+    host = args.proxmox_ssh
+    if type(host) is not str or not host or host.startswith("-") or HOST_RE.fullmatch(host) is None:
+        raise LocalFailure("invalid_proxmox_host")
+    node = args.proxmox_node
+    if type(node) is not str or NODE_RE.fullmatch(node) is None:
+        raise LocalFailure("invalid_proxmox_node")
+    ctid = args.ct_id
+    if type(ctid) is not str or CTID_RE.fullmatch(ctid) is None:
+        raise LocalFailure("invalid_ct_id")
+    storage = args.pbs_storage
+    if type(storage) is not str or STORAGE_RE.fullmatch(storage) is None:
+        raise LocalFailure("invalid_pbs_storage")
+
+    def number(value, code, low, high):
+        if type(value) is not str or not value.isascii() or not value.isdigit() or len(value) > 6:
+            raise LocalFailure(code)
+        parsed = int(value)
+        if parsed < low or parsed > high:
+            raise LocalFailure(code)
+        return parsed
+
+    max_age = number(args.max_age_hours, "invalid_max_age_hours", 1, 8760)
+    wait = number(args.snapshot_wait_seconds, "invalid_snapshot_wait", 0, 86400)
+    poll = number(args.snapshot_poll_seconds, "invalid_snapshot_poll", 0, 3600)
+    return {
+        "proxmox_ssh": host,
+        "node": node,
+        "ct_id": ctid,
+        "storage": storage,
+        "max_age_hours": max_age,
+        "wait": wait,
+        "poll": poll,
+    }
+
+
+def canonical_pbs_volid(value, storage, ctid):
+    if type(value) is not str:
+        return ""
+    try:
+        p_volid(value)
+    except ValueError:
+        return ""
+    if value != value.strip():
+        return ""
+    if ":" in value:
+        prefix, rest = value.split(":", 1)
+        if prefix != storage:
+            return ""
+        raw_parts = rest.split("/")
+        if len(raw_parts) == 4 and raw_parts[0] == "backup" and raw_parts[1] == "ct":
+            parts = raw_parts[1:]
+        elif len(raw_parts) == 3 and raw_parts[0] == "ct":
+            parts = raw_parts
+        else:
+            return ""
+    else:
+        parts = value.split("/")
+        if len(parts) != 3 or parts[0] != "ct":
+            return ""
+    if any(not part for part in parts):
+        return ""
+    if parts[1] != str(ctid) or PBS_TIME_RE.fullmatch(parts[2]) is None:
+        return ""
+    return "ct/" + parts[1] + "/" + parts[2]
+
+
+def run_probe_ok(settings, remote, max_bytes, deadline_seconds, failure_code):
+    result = run_ssh_probe(settings["proxmox_ssh"], remote, max_bytes, deadline_seconds)
+    if result.get("spawn_error") or result.get("timed_out") or result.get("too_large") or result.get("read_error"):
+        raise ProbeFailure(failure_code)
+    if result.get("returncode") != 0:
+        raise ProbeFailure(failure_code)
+    return result.get("stdout", b"")
+
+
+def check_snapshot_slot(settings):
+    remote = (
+        "pvesh get /nodes/" + settings["node"] + "/lxc/" + settings["ct_id"]
+        + "/status/current --output-format json"
+    )
+    raw = run_probe_ok(settings, remote, SLOT_MAX_BYTES, PROBE_DEADLINE_SECONDS,
+                       "snapshot_slot_failed")
+    try:
+        value = strict_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ProbeFailure("snapshot_slot_failed")
+    if type(value) is not dict:
+        raise ProbeFailure("snapshot_slot_failed")
+    lock = value.get("lock")
+    if lock is None or lock == "":
+        return
+    if type(lock) is not str:
+        raise ProbeFailure("snapshot_slot_failed")
+    raise SnapshotRefusal("snapshot_slot_busy")
+
+
+def parse_vzdump_output(raw, settings):
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ProbeFailure("snapshot_capture_invalid")
+    if "Backup job finished successfully" not in text:
+        raise ProbeFailure("snapshot_capture_invalid")
+    archive_names = re.findall(
+        r"creating (?:vzdump archive|Proxmox Backup Server archive) '([^']+)'", text
+    )
+    fallback_names = re.findall(
+        r"ct/" + re.escape(settings["ct_id"]) + r"/[0-9T:.-]+Z", text
+    )
+    candidates = archive_names if archive_names else fallback_names
+    if not candidates:
+        raise ProbeFailure("snapshot_capture_invalid")
+    unique = sorted(set(candidates))
+    if len(unique) != 1:
+        raise ProbeFailure("snapshot_capture_invalid")
+    volid = unique[0]
+    if not canonical_pbs_volid(volid, settings["storage"], settings["ct_id"]):
+        raise ProbeFailure("snapshot_capture_invalid")
+    return volid
+
+
+def run_vzdump(settings, notes):
+    remote = (
+        "vzdump " + settings["ct_id"] + " --mode snapshot --storage "
+        + settings["storage"] + " --notes-template " + shq(notes) + " 2>&1"
+    )
+    raw = run_probe_ok(settings, remote, VZDUMP_MAX_BYTES, VZDUMP_DEADLINE_SECONDS,
+                       "vzdump_failed")
+    return parse_vzdump_output(raw, settings)
+
+
+def query_pbs_content(settings):
+    remote = (
+        "pvesh get /nodes/" + settings["node"] + "/storage/" + settings["storage"]
+        + "/content --output-format json"
+    )
+    raw = run_probe_ok(settings, remote, PROBE_MAX_BYTES, PROBE_DEADLINE_SECONDS,
+                       "pbs_content_failed")
+    try:
+        rows = strict_json(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ProbeFailure("pbs_content_failed")
+    if type(rows) is not list:
+        raise ProbeFailure("pbs_content_failed")
+    return rows
+
+
+def check_snapshot_time(snapshot, settings, now):
+    started = snapshot["started_unix"]
+    if started > now:
+        raise SnapshotRefusal("snapshot_time_invalid")
+    if now - started > settings["max_age_hours"] * 3600:
+        raise SnapshotRefusal("snapshot_expired")
+
+
+def evaluate_pbs_evidence(rows, settings, snapshot, now):
+    expected_volid = canonical_pbs_volid(
+        snapshot["volid"], settings["storage"], settings["ct_id"]
+    )
+    if not expected_volid:
+        raise SnapshotRefusal("snapshot_evidence_mismatch")
+    expected_notes = snapshot["notes"]
+    started = snapshot["started_unix"]
+    matches = []
+    for row in rows:
+        if type(row) is not dict:
+            raise ProbeFailure("pbs_content_failed")
+        row_vol = row.get("volid")
+        if row_vol is not None and type(row_vol) is not str:
+            raise ProbeFailure("pbs_content_failed")
+        row_notes = row.get("notes")
+        if row_notes is None:
+            row_notes = ""
+        if type(row_notes) is not str:
+            raise ProbeFailure("pbs_content_failed")
+        row_canonical = (
+            canonical_pbs_volid(row_vol, settings["storage"], settings["ct_id"])
+            if type(row_vol) is str else ""
+        )
+        if row_canonical == expected_volid or row_notes == expected_notes:
+            matches.append((row, row_canonical, row_notes))
+    if not matches:
+        return "missing"
+    if len(matches) != 1:
+        raise SnapshotRefusal("snapshot_evidence_mismatch")
+    row, row_canonical, row_notes = matches[0]
+    if row_canonical != expected_volid or row_notes != expected_notes:
+        raise SnapshotRefusal("snapshot_evidence_mismatch")
+    if "storage" in row and row["storage"] is not None:
+        if type(row["storage"]) is not str or row["storage"] != settings["storage"]:
+            raise SnapshotRefusal("snapshot_evidence_mismatch")
+    vmid = row.get("vmid")
+    if type(vmid) is bool or type(vmid) not in (int, str):
+        raise SnapshotRefusal("snapshot_evidence_mismatch")
+    if str(vmid) != settings["ct_id"]:
+        raise SnapshotRefusal("snapshot_evidence_mismatch")
+    ctime = row.get("ctime")
+    if type(ctime) is bool or type(ctime) not in (int, float) or not math.isfinite(ctime):
+        raise ProbeFailure("pbs_content_failed")
+    if ctime > now:
+        raise SnapshotRefusal("snapshot_time_invalid")
+    if ctime + 60 < started:
+        raise SnapshotRefusal("snapshot_evidence_mismatch")
+    verification = row.get("verification")
+    if verification is None:
+        return "pending"
+    if type(verification) is not dict:
+        raise ProbeFailure("pbs_content_failed")
+    state_value = verification.get("state")
+    if state_value is None:
+        return "pending"
+    if type(state_value) is not str:
+        raise ProbeFailure("pbs_content_failed")
+    state_value = state_value.lower()
+    if state_value == "ok":
+        return "ok"
+    if state_value in ("failed", "error"):
+        return "failed"
+    return "pending"
+
+
+def wait_pbs_verification(settings, snapshot):
+    deadline = time.monotonic() + settings["wait"]
+    while True:
+        now = now_unix()
+        check_snapshot_time(snapshot, settings, now)
+        rows = query_pbs_content(settings)
+        state_value = evaluate_pbs_evidence(rows, settings, snapshot, now)
+        if state_value == "ok":
+            return now
+        if state_value == "failed":
+            raise SnapshotRefusal("snapshot_verification_failed")
+        if settings["poll"] <= 0:
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        time.sleep(min(settings["poll"], remaining))
+
+
 def validate_response_error(value):
     if type(value) is not dict or set(value.keys()) != {"kind", "code"}:
         raise ValueError("error")
@@ -900,11 +1489,18 @@ def validate_response_error(value):
     return kind, code
 
 
-def rpc_call(conn, command, operation, validator):
+def rpc_call(conn, command, operation, validator, expected_attempt=None,
+             receipt=None, expected_pin=None):
     request_id = str(uuid.uuid4())
     request = {"version": PROTOCOL_VERSION, "request_id": request_id, "command": command}
     if operation is not None:
         request["operation"] = operation
+    if expected_attempt is not None:
+        request["expected_attempt"] = expected_attempt
+    if receipt is not None:
+        request["receipt"] = receipt
+    if expected_pin is not None:
+        request["expected_pin"] = expected_pin
     try:
         payload_bytes = json.dumps(request, separators=(",", ":"), ensure_ascii=True).encode("utf-8")
     except (TypeError, ValueError, RecursionError):
@@ -982,6 +1578,8 @@ def rpc_call(conn, command, operation, validator):
         "status": {"status"},
         "open": {"opened"},
         "prepare_pbs_snapshot": {"prepared", "pending", "waiting"},
+        "record_pbs_receipt": {"pinned"},
+        "verify_pbs_continuity": {"verified"},
         "abort": {"aborted"},
         "release_after_abort": {"release_result"},
     }[command]
@@ -1168,6 +1766,143 @@ class Session:
         finally:
             os.close(fd)
 
+    def snapshot_exists(self):
+        try:
+            os.stat(SNAPSHOT_FILE, dir_fd=self.dir_fd, follow_symlinks=False)
+            return True
+        except FileNotFoundError:
+            return False
+        except OSError:
+            raise LocalFailure("snapshot_unsafe")
+
+    def read_snapshot_raw(self):
+        try:
+            fd = os.open(
+                SNAPSHOT_FILE,
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+                dir_fd=self.dir_fd,
+            )
+        except FileNotFoundError:
+            raise LocalFailure("snapshot_missing")
+        except OSError:
+            raise LocalFailure("snapshot_unsafe")
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) & 0o077
+            ):
+                raise LocalFailure("snapshot_unsafe")
+            if info.st_size <= 0 or info.st_size > MAX_SNAPSHOT_BYTES:
+                raise LocalFailure("snapshot_unsafe")
+            chunks = []
+            total = 0
+            while True:
+                chunk = os.read(fd, 4096)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > MAX_SNAPSHOT_BYTES:
+                    raise LocalFailure("snapshot_unsafe")
+                chunks.append(chunk)
+            if total != info.st_size:
+                raise LocalFailure("snapshot_unsafe")
+            return b"".join(chunks)
+        except LocalFailure:
+            raise
+        except OSError:
+            raise LocalFailure("snapshot_unsafe")
+        finally:
+            os.close(fd)
+
+    def write_snapshot_raw(self, raw):
+        if len(raw) <= 0 or len(raw) > MAX_SNAPSHOT_BYTES:
+            raise LocalFailure("snapshot_write_failed")
+        try:
+            os.stat(SNAPSHOT_FILE, dir_fd=self.dir_fd, follow_symlinks=False)
+            raise LocalFailure("snapshot_present")
+        except FileNotFoundError:
+            pass
+        except LocalFailure:
+            raise
+        except OSError:
+            raise LocalFailure("snapshot_unsafe")
+        try:
+            os.stat(SNAPSHOT_TEMP, dir_fd=self.dir_fd, follow_symlinks=False)
+            raise LocalFailure("snapshot_unsafe")
+        except FileNotFoundError:
+            pass
+        except LocalFailure:
+            raise
+        except OSError:
+            raise LocalFailure("snapshot_unsafe")
+        try:
+            fd = os.open(
+                SNAPSHOT_TEMP,
+                os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_NONBLOCK,
+                0o600,
+                dir_fd=self.dir_fd,
+            )
+        except OSError:
+            raise LocalFailure("snapshot_write_failed")
+        linked = False
+        try:
+            info = os.fstat(fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+            ):
+                raise LocalFailure("snapshot_unsafe")
+            os.fchmod(fd, 0o600)
+            view = memoryview(raw)
+            offset = 0
+            while offset < len(view):
+                written = os.write(fd, view[offset:])
+                if written <= 0:
+                    raise LocalFailure("snapshot_write_failed")
+                offset += written
+            os.fsync(fd)
+            os.close(fd)
+            fd = None
+            try:
+                os.link(
+                    SNAPSHOT_TEMP,
+                    SNAPSHOT_FILE,
+                    src_dir_fd=self.dir_fd,
+                    dst_dir_fd=self.dir_fd,
+                    follow_symlinks=False,
+                )
+            except FileExistsError:
+                raise LocalFailure("snapshot_present")
+            except OSError:
+                raise LocalFailure("snapshot_write_failed")
+            linked = True
+            try:
+                os.unlink(SNAPSHOT_TEMP, dir_fd=self.dir_fd)
+            except OSError:
+                pass
+            os.fsync(self.dir_fd)
+        except LocalFailure:
+            raise
+        except OSError:
+            raise LocalFailure("snapshot_write_failed")
+        finally:
+            if fd is not None:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            if not linked:
+                try:
+                    info = os.stat(SNAPSHOT_TEMP, dir_fd=self.dir_fd, follow_symlinks=False)
+                    if stat.S_ISREG(info.st_mode) and info.st_uid == os.geteuid():
+                        os.unlink(SNAPSHOT_TEMP, dir_fd=self.dir_fd)
+                except OSError:
+                    pass
+
     def load_state(self):
         raw = self._read_state_bytes()
         if raw is None:
@@ -1305,7 +2040,10 @@ def normalize_history(history):
 
 
 def parse_state(value):
-    if type(value) is not dict or set(value.keys()) != STATE_KEYS:
+    if type(value) is not dict:
+        raise LocalFailure("state_corrupt")
+    incoming_keys = set(value.keys())
+    if incoming_keys not in (STATE_KEYS, STATE_KEYS - {"snapshot"}):
         raise LocalFailure("state_corrupt")
     try:
         if type(value["format"]) is not int or value["format"] != 1:
@@ -1331,10 +2069,10 @@ def parse_state(value):
             phase = p_phase(phase_value)
             if phase == "handoff_intent":
                 raise LocalFailure("state_phase_intent")
-            if phase == "pbs_verified":
-                raise LocalFailure("state_corrupt")
         else:
             phase = None
+        snapshot_value = value.get("snapshot")
+        snapshot = None if snapshot_value is None else p_snapshot(snapshot_value)
         binding_value = value["binding"]
         binding = None if binding_value is None else p_binding(binding_value)
         attempt_id_value = value["attempt_id"]
@@ -1460,31 +2198,107 @@ def parse_state(value):
     elif stage == "release_uncertain":
         need(abort is not None and abort["released"] is False)
         need(release is None or release["released"] is False)
+    elif stage in {"capture_intent", "capture_uncertain"}:
+        need(phase == "pbs_pending" and attempt is not None and attempt_id is not None)
+        need(refusal is None and abort is None and release is None)
+    elif stage in {"snapshot_captured", "snapshot_failed"}:
+        need(phase == "pbs_pending" and attempt is not None and attempt_id is not None)
+        need(refusal is None and abort is None and release is None)
+    elif stage in {"pinning", "pin_uncertain"}:
+        need(phase == "pbs_pending" and attempt is not None and attempt_id is not None)
+        need(refusal is None and abort is None and release is None)
+    elif stage == "pin_refused":
+        need(phase == "pbs_pending" and attempt is not None and attempt_id is not None)
+        need(abort is None and release is None)
+    elif stage == "snapshot_pinned":
+        need(phase == "pbs_verified" and attempt is not None and attempt_id is not None)
+        need(refusal is None and abort is None and release is None)
 
     if attempt is not None:
         need(stage in {
             "prepared", "aborting", "aborted_released", "aborted_blocked",
             "abort_refused", "abort_uncertain", "releasing", "released",
-            "release_refused", "release_uncertain",
+            "release_refused", "release_uncertain", "capture_intent",
+            "capture_uncertain", "snapshot_captured", "snapshot_failed",
+            "pinning", "pin_refused", "pin_uncertain", "snapshot_pinned",
         })
         if binding is None or attempt["binding"] != binding:
             raise LocalFailure("state_corrupt")
 
+    snapshot_anchor = any(item in history for item in (
+        "capture_intent", "capture_uncertain", "snapshot_captured",
+        "snapshot_failed", "pinning", "pin_refused", "pin_uncertain",
+        "snapshot_pinned",
+    ))
+    if not snapshot_anchor:
+        need(snapshot is None)
+    else:
+        need(snapshot is not None)
+        need(binding is not None and attempt is not None and attempt_id is not None)
+        intent = snapshot["intent"]
+        archive = snapshot["archive"]
+        receipt = snapshot["receipt"]
+        pin = snapshot["pin"]
+        need(intent is not None)
+        need(intent["attempt_id"] == attempt_id)
+        need(intent["issued_unix"] == attempt["issued_unix"])
+        need(intent["notes"] == expected_snapshot_notes(binding["target"], attempt_id))
+        need(intent["started_unix"] >= intent["issued_unix"])
+        has_archive = any(item in history for item in (
+            "snapshot_captured", "snapshot_failed", "pinning", "pin_refused",
+            "pin_uncertain", "snapshot_pinned",
+        ))
+        has_receipt = any(item in history for item in (
+            "pinning", "pin_refused", "pin_uncertain", "snapshot_pinned",
+        ))
+        has_pin = "snapshot_pinned" in history
+        need((archive is not None) == has_archive)
+        need((receipt is not None) == has_receipt)
+        need((pin is not None) == has_pin)
+        if archive is not None:
+            need(archive["notes"] == intent["notes"])
+            need(archive["started_unix"] == intent["started_unix"])
+        if receipt is not None:
+            need(archive is not None)
+            try:
+                check_receipt_for_attempt(
+                    receipt, binding, attempt_id, attempt["issued_unix"]
+                )
+            except ValueError:
+                raise LocalFailure("state_corrupt")
+            need(receipt["snapshot_record_sha256"] == archive["snapshot_record_sha256"])
+            identity = receipt["identity"]
+            need(identity["volid"] == archive["volid"])
+            need(identity["notes"] == archive["notes"])
+            need(identity["started_unix"] == archive["started_unix"])
+        if pin is not None:
+            need(receipt is not None)
+            need(pin["binding"] == binding)
+            need(pin["attempt_id"] == attempt_id)
+            need(pin["issued_unix"] == attempt["issued_unix"])
+            need(pin["receipt"] == receipt)
+
     has_prepared = "prepared" in history
     has_pending = "pending" in history
+    has_snapshot_pinned = "snapshot_pinned" in history
     if phase is None:
-        need(not has_prepared and not has_pending)
+        need(not has_prepared and not has_pending and not snapshot_anchor)
         need(attempt_id is None and attempt is None)
     elif phase == "bound":
         need(attempt_id is None and attempt is None)
-        need(not has_prepared and not has_pending)
-    elif phase == "pbs_pending":
+        need(not has_prepared and not has_pending and not snapshot_anchor)
+    elif phase in {"pbs_pending", "pbs_verified"}:
         need(attempt_id is not None)
         need(has_prepared != has_pending)
         if has_prepared:
             need(attempt is not None)
         else:
-            need(attempt is None)
+            need(attempt is None and not snapshot_anchor)
+        if phase == "pbs_verified":
+            need(has_snapshot_pinned and snapshot is not None and snapshot["pin"] is not None)
+        else:
+            need(not has_snapshot_pinned)
+            need(snapshot is None or snapshot["pin"] is None)
 
     return {
         "format": 1,
@@ -1503,6 +2317,7 @@ def parse_state(value):
         "release": release,
         "refusal_code": refusal,
         "history": list(history),
+        "snapshot": snapshot,
     }
 
 
@@ -1629,6 +2444,7 @@ def make_opening_state(inputs, round_no):
         "release": None,
         "refusal_code": None,
         "history": ["opening"],
+        "snapshot": None,
     }
 
 
@@ -1651,6 +2467,38 @@ def cmd_status(conn, args):
     return 0
 
 
+def make_prepare_result(outcome, exit_code, fields=None, code=None, state=None, attempt=None):
+    return {
+        "outcome": outcome,
+        "exit": exit_code,
+        "fields": fields or [],
+        "code": code,
+        "state": state,
+        "attempt": attempt,
+    }
+
+
+def emit_prepare_result(result):
+    outcome = result["outcome"]
+    if outcome == "prepared":
+        emit_lines("prepared", [
+            ("attempt_id", result["fields"][0][1]),
+            ("issued_unix", result["fields"][1][1]),
+        ])
+        return 0
+    if outcome == "pending":
+        emit_lines("pending")
+        return 3
+    if outcome == "waiting":
+        emit_lines("waiting", result["fields"])
+        return 3
+    if outcome == "refused":
+        return emit_refused(result["code"])
+    if outcome == "uncertain":
+        return emit_uncertain(result["code"])
+    raise LocalFailure("state_corrupt")
+
+
 def do_prepare_step(session, conn, state):
     operation = operation_request_from_state(state)
     preparing = transition(state, "preparing")
@@ -1671,13 +2519,13 @@ def do_prepare_step(session, conn, state):
     except HubRefused as err:
         new_state = transition(preparing, "prepare_refused", refusal_code=err.code)
         if not save_after_rpc(session, new_state):
-            return emit_uncertain("state_write_failed")
-        return emit_refused(err.code)
+            return make_prepare_result("uncertain", 4, code="state_write_failed")
+        return make_prepare_result("refused", 1, code=err.code)
     except (HubUncertain, ResponseFailure) as err:
         new_state = transition(preparing, "prepare_uncertain", refusal_code=None)
         if not save_after_rpc(session, new_state):
-            return emit_uncertain("state_write_failed")
-        return emit_uncertain(err.code)
+            return make_prepare_result("uncertain", 4, code="state_write_failed")
+        return make_prepare_result("uncertain", 4, code=err.code)
 
     kind, data = result
     if kind == "prepared":
@@ -1691,12 +2539,12 @@ def do_prepare_step(session, conn, state):
             refusal_code=None,
         )
         if not save_after_rpc(session, new_state):
-            return emit_uncertain("state_write_failed")
-        emit_lines("prepared", [
-            ("attempt_id", attempt["attempt_id"]),
-            ("issued_unix", attempt["issued_unix"]),
-        ])
-        return 0
+            return make_prepare_result("uncertain", 4, code="state_write_failed")
+        return make_prepare_result(
+            "prepared", 0,
+            fields=[("attempt_id", attempt["attempt_id"]), ("issued_unix", attempt["issued_unix"])],
+            state=new_state, attempt=attempt,
+        )
     if kind == "pending":
         new_state = transition(
             preparing,
@@ -1707,9 +2555,8 @@ def do_prepare_step(session, conn, state):
             refusal_code=None,
         )
         if not save_after_rpc(session, new_state):
-            return emit_uncertain("state_write_failed")
-        emit_lines("pending")
-        return 3
+            return make_prepare_result("uncertain", 4, code="state_write_failed")
+        return make_prepare_result("pending", 3, state=new_state)
     blockers = data
     new_state = transition(
         preparing,
@@ -1718,9 +2565,65 @@ def do_prepare_step(session, conn, state):
         refusal_code=None,
     )
     if not save_after_rpc(session, new_state):
-        return emit_uncertain("state_write_failed")
-    emit_lines("waiting", [("blockers", ",".join(blockers))])
-    return 3
+        return make_prepare_result("uncertain", 4, code="state_write_failed")
+    return make_prepare_result(
+        "waiting", 3, fields=[("blockers", ",".join(blockers))], state=new_state
+    )
+
+
+def fresh_prepare_locked(session, conn, inputs):
+    try:
+        status = call_status(
+            conn, inputs["installation_id"], inputs["restore_generation"]
+        )
+    except HubRefused as err:
+        return make_prepare_result("refused", 1, code=err.code)
+    except (HubUncertain, ResponseFailure) as err:
+        return make_prepare_result("uncertain", 4, code=err.code)
+    if status["active"] is not None:
+        raise LocalFailure("status_active_operation")
+    maximum = status["maximum_round"]
+    if maximum >= I64_MAX:
+        raise LocalFailure("round_overflow")
+    state = make_opening_state(inputs, maximum + 1)
+    session.save_state(state)
+    operation = operation_request_from_state(state)
+
+    def open_validator(payload, _outcome):
+        return p_opened_payload(payload, operation)
+
+    try:
+        opened = rpc_call(conn, "open", operation, open_validator)
+    except HubRefused as err:
+        new_state = transition(state, "open_refused", refusal_code=err.code)
+        if not save_after_rpc(session, new_state):
+            return make_prepare_result("uncertain", 4, code="state_write_failed")
+        return make_prepare_result("refused", 1, code=err.code)
+    except (HubUncertain, ResponseFailure) as err:
+        new_state = transition(state, "open_uncertain", refusal_code=None)
+        if not save_after_rpc(session, new_state):
+            return make_prepare_result("uncertain", 4, code="state_write_failed")
+        return make_prepare_result("uncertain", 4, code=err.code)
+    if (
+        opened["replayed"] is not False
+        or opened["phase"] != "bound"
+        or opened["attempt_id"] is not None
+    ):
+        new_state = transition(state, "open_uncertain", refusal_code=None)
+        if not save_after_rpc(session, new_state):
+            return make_prepare_result("uncertain", 4, code="state_write_failed")
+        return make_prepare_result("uncertain", 4, code="response_mismatch")
+    opened_state = transition(
+        state,
+        "opened",
+        phase="bound",
+        binding=opened["binding"],
+        attempt_id=None,
+        refusal_code=None,
+    )
+    if not save_after_rpc(session, opened_state):
+        return make_prepare_result("uncertain", 4, code="state_write_failed")
+    return do_prepare_step(session, conn, opened_state)
 
 
 def cmd_prepare(conn, args):
@@ -1735,7 +2638,7 @@ def cmd_prepare(conn, args):
                     verify_status_for_state(conn, state)
                 except (HubRefused, HubUncertain, ResponseFailure) as err:
                     return emit_hub_failure(err)
-                return do_prepare_step(session, conn, state)
+                return emit_prepare_result(do_prepare_step(session, conn, state))
             if stage in {"opening", "preparing", "open_uncertain", "prepare_uncertain"}:
                 return emit_uncertain("state_uncertain")
             if stage == "prepared":
@@ -1745,57 +2648,295 @@ def cmd_prepare(conn, args):
             if stage in REFUSAL_STAGES:
                 raise LocalFailure("state_refused")
             raise LocalFailure("state_terminal")
+        return emit_prepare_result(fresh_prepare_locked(session, conn, inputs))
 
-        try:
-            status = call_status(
-                conn, inputs["installation_id"], inputs["restore_generation"]
+
+def make_snapshot_value(intent=None, archive=None, receipt=None, pin=None):
+    return {
+        "intent": intent,
+        "archive": archive,
+        "receipt": receipt,
+        "pin": pin,
+    }
+
+
+def snapshot_record_bytes(volid, notes, started):
+    data = {"volid": volid, "notes": notes, "started": int(started)}
+    return (json.dumps(data) + "\n").encode("utf-8")
+
+
+def validate_snapshot_file(session, state):
+    snapshot = state.get("snapshot")
+    if snapshot is None or snapshot.get("archive") is None:
+        raise LocalFailure("snapshot_missing")
+    archive = snapshot["archive"]
+    raw = session.read_snapshot_raw()
+    record = parse_snapshot_record(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    expected = {
+        "volid": archive["volid"],
+        "notes": archive["notes"],
+        "started": archive["started_unix"],
+    }
+    if digest != archive["snapshot_record_sha256"] or record != expected:
+        raise LocalFailure("snapshot_record_mismatch")
+    return raw, digest, record
+
+
+def emit_snapshot_state(outcome, state):
+    archive = state["snapshot"]["archive"]
+    fields = [
+        ("snapshot", archive["volid"]),
+        ("attempt_id", state["attempt_id"]),
+        ("snapshot_sha256", archive["snapshot_record_sha256"]),
+    ]
+    emit_lines(outcome, fields)
+    return 0 if outcome == "verified" else 3
+
+
+def snapshot_continue_verify(session, conn, state, settings):
+    snapshot_value = state["snapshot"]
+    archive = snapshot_value["archive"]
+    intent = snapshot_value["intent"]
+    validate_snapshot_file(session, state)
+    try:
+        verified_unix = wait_pbs_verification(settings, archive)
+    except ProbeFailure as err:
+        return emit_uncertain(err.code)
+    except SnapshotRefusal as err:
+        new_state = transition(state, "snapshot_failed", refusal_code=None)
+        if not save_after_rpc(session, new_state):
+            return emit_uncertain("state_write_failed")
+        return emit_refused(err.code)
+    if verified_unix is None:
+        return emit_snapshot_state("pending", state)
+    try:
+        verify_status_for_state(conn, state)
+    except (HubRefused, HubUncertain, ResponseFailure) as err:
+        return emit_hub_failure(err)
+    receipt = {
+        "attempt_id": state["attempt_id"],
+        "snapshot_record_sha256": archive["snapshot_record_sha256"],
+        "identity": {
+            "volid": archive["volid"],
+            "notes": archive["notes"],
+            "started_unix": archive["started_unix"],
+            "verified_unix": verified_unix,
+        },
+    }
+    pinning_snapshot = make_snapshot_value(
+        intent=intent, archive=archive, receipt=receipt, pin=None
+    )
+    pinning_state = transition(state, "pinning", snapshot=pinning_snapshot)
+    session.save_state(pinning_state)
+    expected_pin = {
+        "binding": pinning_state["binding"],
+        "attempt_id": pinning_state["attempt_id"],
+        "issued_unix": pinning_state["attempt"]["issued_unix"],
+        "receipt": receipt,
+    }
+
+    def pin_validator(payload, _outcome):
+        return p_pinned_payload(payload, expected_pin)
+
+    try:
+        returned_pin = rpc_call(
+            conn,
+            "record_pbs_receipt",
+            operation_request_from_state(pinning_state),
+            pin_validator,
+            expected_attempt=pinning_state["attempt"],
+            receipt=receipt,
+        )
+    except HubRefused as err:
+        new_state = transition(pinning_state, "pin_refused", refusal_code=err.code)
+        if not save_after_rpc(session, new_state):
+            return emit_uncertain("state_write_failed")
+        return emit_refused(err.code)
+    except (HubUncertain, ResponseFailure) as err:
+        new_state = transition(pinning_state, "pin_uncertain", refusal_code=None)
+        if not save_after_rpc(session, new_state):
+            return emit_uncertain("state_write_failed")
+        return emit_uncertain(err.code)
+    pinned_snapshot = make_snapshot_value(
+        intent=intent, archive=archive, receipt=receipt, pin=returned_pin
+    )
+    pinned_state = transition(
+        pinning_state,
+        "snapshot_pinned",
+        phase="pbs_verified",
+        snapshot=pinned_snapshot,
+        refusal_code=None,
+    )
+    if not save_after_rpc(session, pinned_state):
+        return emit_uncertain("state_write_failed")
+    return emit_snapshot_state("verified", pinned_state)
+
+
+def cmd_snapshot(conn, args):
+    inputs = parse_prepare_inputs(args)
+    settings = parse_pbs_settings(args)
+    with Session(args.session_dir) as session:
+        state = session.load_state()
+        if state is None:
+            if session.snapshot_exists():
+                raise LocalFailure("snapshot_present")
+            result = fresh_prepare_locked(session, conn, inputs)
+            if result["outcome"] != "prepared":
+                return emit_prepare_result(result)
+            state = result["state"]
+            attempt = state["attempt"]
+            if session.snapshot_exists():
+                raise LocalFailure("snapshot_present")
+            now = now_unix()
+            started = max(now, attempt["issued_unix"])
+            if started > now:
+                return emit_refused("snapshot_time_invalid")
+            notes = expected_snapshot_notes(state["target"], attempt["attempt_id"])
+            try:
+                check_snapshot_slot(settings)
+            except ProbeFailure as err:
+                return emit_uncertain(err.code)
+            except SnapshotRefusal as err:
+                return emit_refused(err.code)
+            intent = {
+                "attempt_id": attempt["attempt_id"],
+                "issued_unix": attempt["issued_unix"],
+                "notes": notes,
+                "started_unix": started,
+            }
+            intent_state = transition(
+                state, "capture_intent",
+                snapshot=make_snapshot_value(intent=intent),
             )
+            session.save_state(intent_state)
+            try:
+                volid = run_vzdump(settings, notes)
+            except ProbeFailure as err:
+                new_state = transition(intent_state, "capture_uncertain", refusal_code=None)
+                if not save_after_rpc(session, new_state):
+                    return emit_uncertain("state_write_failed")
+                return emit_uncertain(err.code)
+            raw = snapshot_record_bytes(volid, notes, started)
+            digest = hashlib.sha256(raw).hexdigest()
+            try:
+                session.write_snapshot_raw(raw)
+            except LocalFailure as err:
+                new_state = transition(intent_state, "capture_uncertain", refusal_code=None)
+                if not save_after_rpc(session, new_state):
+                    return emit_uncertain("state_write_failed")
+                if err.code == "snapshot_present":
+                    return emit_uncertain("snapshot_present")
+                return emit_uncertain("snapshot_write_failed")
+            archive = {
+                "volid": volid,
+                "notes": notes,
+                "started_unix": started,
+                "snapshot_record_sha256": digest,
+            }
+            captured_state = transition(
+                intent_state, "snapshot_captured",
+                snapshot=make_snapshot_value(intent=intent, archive=archive),
+            )
+            if not save_after_rpc(session, captured_state):
+                return emit_uncertain("state_write_failed")
+            return snapshot_continue_verify(session, conn, captured_state, settings)
+
+        check_state_inputs(state, inputs)
+        stage = state["stage"]
+        if stage == "snapshot_pinned":
+            raise LocalFailure("state_pinned")
+        if stage == "snapshot_captured":
+            return snapshot_continue_verify(session, conn, state, settings)
+        if stage in {
+            "opening", "preparing", "open_uncertain", "prepare_uncertain",
+            "capture_intent", "capture_uncertain", "pinning", "pin_uncertain",
+        }:
+            return emit_uncertain("state_uncertain")
+        if stage == "prepared":
+            raise LocalFailure("state_prepared")
+        if stage == "pending":
+            raise LocalFailure("state_pending")
+        if stage == "snapshot_failed":
+            raise LocalFailure("state_failed")
+        if stage in REFUSAL_STAGES:
+            raise LocalFailure("state_refused")
+        raise LocalFailure("state_terminal")
+
+
+def cmd_verify(conn, args):
+    inputs = parse_prepare_inputs(args)
+    settings = parse_pbs_settings(args)
+    with Session(args.session_dir) as session:
+        state = session.load_state()
+        if state is None:
+            raise LocalFailure("state_missing")
+        check_state_inputs(state, inputs)
+        stage = state["stage"]
+        if stage in {
+            "aborting", "abort_refused", "abort_uncertain", "aborted_released",
+            "aborted_blocked", "releasing", "released", "release_refused",
+            "release_uncertain", "opening", "open_refused", "opened",
+            "preparing", "prepare_waiting", "prepared", "pending",
+            "prepare_refused", "prepare_uncertain", "snapshot_failed",
+            "pin_refused",
+        }:
+            raise LocalFailure("state_terminal")
+        if stage in {"open_uncertain", "capture_intent", "capture_uncertain",
+                     "pinning", "pin_uncertain"}:
+            raise LocalFailure("state_uncertain")
+        if stage != "snapshot_pinned":
+            raise LocalFailure("state_not_pinned")
+        snapshot_value = state["snapshot"]
+        archive = snapshot_value["archive"]
+        receipt = snapshot_value["receipt"]
+        pin = snapshot_value["pin"]
+        if archive is None or receipt is None or pin is None:
+            raise LocalFailure("state_corrupt")
+        raw, digest, _record = validate_snapshot_file(session, state)
+        if (
+            receipt["snapshot_record_sha256"] != digest
+            or receipt["identity"]["volid"] != archive["volid"]
+            or receipt["identity"]["notes"] != archive["notes"]
+            or receipt["identity"]["started_unix"] != archive["started_unix"]
+        ):
+            raise LocalFailure("snapshot_record_mismatch")
+        now = now_unix()
+        try:
+            check_snapshot_time(archive, settings, now)
+            if receipt["identity"]["verified_unix"] > now:
+                raise SnapshotRefusal("snapshot_time_invalid")
+            rows = query_pbs_content(settings)
+            pbs_state = evaluate_pbs_evidence(rows, settings, archive, now)
+        except ProbeFailure as err:
+            return emit_uncertain(err.code)
+        except SnapshotRefusal as err:
+            return emit_refused(err.code)
+        if pbs_state == "failed":
+            return emit_refused("snapshot_verification_failed")
+        if pbs_state in {"pending", "missing"}:
+            return emit_refused("snapshot_not_verified")
+        try:
+            verify_status_for_state(conn, state)
         except (HubRefused, HubUncertain, ResponseFailure) as err:
             return emit_hub_failure(err)
-        if status["active"] is not None:
-            raise LocalFailure("status_active_operation")
-        maximum = status["maximum_round"]
-        if maximum >= I64_MAX:
-            raise LocalFailure("round_overflow")
-        state = make_opening_state(inputs, maximum + 1)
-        session.save_state(state)
-        operation = operation_request_from_state(state)
 
-        def open_validator(payload, _outcome):
-            return p_opened_payload(payload, operation)
+        def verify_validator(payload, _outcome):
+            return p_verified_payload(payload, pin)
 
         try:
-            opened = rpc_call(conn, "open", operation, open_validator)
+            rpc_call(
+                conn,
+                "verify_pbs_continuity",
+                operation_request_from_state(state),
+                verify_validator,
+                expected_pin=pin,
+            )
         except HubRefused as err:
-            new_state = transition(state, "open_refused", refusal_code=err.code)
-            if not save_after_rpc(session, new_state):
-                return emit_uncertain("state_write_failed")
             return emit_refused(err.code)
         except (HubUncertain, ResponseFailure) as err:
-            new_state = transition(state, "open_uncertain", refusal_code=None)
-            if not save_after_rpc(session, new_state):
-                return emit_uncertain("state_write_failed")
             return emit_uncertain(err.code)
-        if (
-            opened["replayed"] is not False
-            or opened["phase"] != "bound"
-            or opened["attempt_id"] is not None
-        ):
-            new_state = transition(state, "open_uncertain", refusal_code=None)
-            if not save_after_rpc(session, new_state):
-                return emit_uncertain("state_write_failed")
-            return emit_uncertain("response_mismatch")
-        opened_state = transition(
-            state,
-            "opened",
-            phase="bound",
-            binding=opened["binding"],
-            attempt_id=None,
-            refusal_code=None,
-        )
-        if not save_after_rpc(session, opened_state):
-            return emit_uncertain("state_write_failed")
-        return do_prepare_step(session, conn, opened_state)
+        return emit_snapshot_state("verified", state)
 
 
 def cmd_abort(conn, args):
@@ -1806,17 +2947,24 @@ def cmd_abort(conn, args):
             raise LocalFailure("state_missing")
         check_state_inputs(state, inputs)
         stage = state["stage"]
-        if stage in {"aborting", "abort_uncertain"}:
+        safe_stages = {
+            "opened", "preparing", "prepare_waiting", "prepared",
+            "pending", "prepare_uncertain", "snapshot_captured",
+            "snapshot_failed", "snapshot_pinned", "pin_refused", "pin_uncertain",
+        }
+        if stage in {"aborting", "abort_uncertain", "capture_intent",
+                     "capture_uncertain", "pinning"}:
             return emit_uncertain("state_uncertain")
         if stage in {"opening", "open_uncertain"}:
             raise LocalFailure("state_uncertain")
-        if stage in REFUSAL_STAGES:
+        if stage in safe_stages:
+            pass
+        elif stage in REFUSAL_STAGES:
             raise LocalFailure("state_refused")
-        if stage in {"aborted_released", "aborted_blocked", "releasing", "released",
-                     "release_refused", "release_uncertain"}:
+        elif stage in {"aborted_released", "aborted_blocked", "releasing", "released",
+                       "release_refused", "release_uncertain"}:
             raise LocalFailure("state_terminal")
-        if stage not in {"opened", "preparing", "prepare_waiting", "prepared",
-                         "pending", "prepare_uncertain"}:
+        else:
             raise LocalFailure("state_terminal")
         if state["binding"] is None or state["phase"] not in {"bound", "pbs_pending", "pbs_verified"}:
             raise LocalFailure("state_phase_intent")
@@ -1957,6 +3105,20 @@ def build_parser():
         command.add_argument("--carrier-id", required=True)
         command.add_argument("--version", required=True)
         command.add_argument("--build-identity", required=True)
+        command.set_defaults(handler=handler)
+    for name, handler in (("snapshot", cmd_snapshot), ("verify", cmd_verify)):
+        command = sub.add_parser(name, parents=[common])
+        command.add_argument("--session-dir", required=True)
+        command.add_argument("--carrier-id", required=True)
+        command.add_argument("--version", required=True)
+        command.add_argument("--build-identity", required=True)
+        command.add_argument("--proxmox-ssh", required=True)
+        command.add_argument("--proxmox-node", required=True)
+        command.add_argument("--ct-id", required=True)
+        command.add_argument("--pbs-storage", required=True)
+        command.add_argument("--max-age-hours", required=True)
+        command.add_argument("--snapshot-wait-seconds", required=True)
+        command.add_argument("--snapshot-poll-seconds", required=True)
         command.set_defaults(handler=handler)
     return parser
 
