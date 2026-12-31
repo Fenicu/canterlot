@@ -3,7 +3,9 @@
 # запускается с подменённым ssh в PATH; ни настоящие ssh, docker, хаб, сеть или
 # прод-каталоги не используются. Все ответы синтетические и идут через stdin/stdout.
 import contextlib
+import copy
 import fcntl
+import hashlib
 import importlib.util
 import io
 import json
@@ -14,6 +16,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import uuid
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(HERE)))
@@ -65,9 +68,77 @@ def parse_lines(text):
             result[key] = value
     return result
 
+FIXED_SCOPE_VECTOR = "3d24ebeec2c02621f3de2b22b25a47db957b0368cc262d96a1bfc7fca6d7a4bf"
+
+
+def scope_digest_for(members):
+    ordered = sorted(
+        members,
+        key=lambda member: (uuid.UUID(member["machine_id"]).bytes, member["role"]),
+    )
+    hasher = hashlib.sha256()
+    hasher.update(b"canterlot-maintenance-scope-v1\n")
+    for member in ordered:
+        hasher.update(member["role"].encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(uuid.UUID(member["machine_id"]).bytes)
+        hasher.update(int(member["admission_generation"]).to_bytes(8, "big", signed=True))
+        hasher.update(b"\x00")
+    return hasher.hexdigest()
+
+
+def make_binding(round_no=1, operation=OTHER, coordinator=OTHER,
+                 carrier=CARRIER, restore=RESTORE, members=None, target=None, scope=None):
+    if members is None:
+        members = [
+            {"machine_id": carrier, "role": "carrier", "admission_generation": 7},
+            {"machine_id": RUNNER, "role": "runner", "admission_generation": 3},
+        ]
+        members.sort(key=lambda member: member["machine_id"])
+    if target is None:
+        target = {"version": VERSION, "build_identity": BUILD}
+    if scope is None:
+        scope = scope_digest_for(members)
+    return {
+        "installation_id": INSTALL,
+        "operation_id": operation,
+        "round": round_no,
+        "coordinator_id": coordinator,
+        "coordinator_generation": coordinator,
+        "carrier_id": carrier,
+        "restore_generation": restore,
+        "members": members,
+        "scope_digest": scope,
+        "target": target,
+    }
+
+
+def active_status_for_state(state, phase=None, attempt_id="same", binding=None):
+    if phase is None:
+        phase = state["phase"]
+    if attempt_id == "same":
+        attempt_id = state["attempt_id"]
+    if binding is None:
+        binding = state["binding"]
+    return {
+        "kind": "status",
+        "payload": status_payload(state["operation"]["round"], active={
+            "binding": binding,
+            "phase": phase,
+            "attempt_id": attempt_id,
+        }),
+    }
+
+
+def load_helper_module():
+    spec = importlib.util.spec_from_file_location("installer_maintenance_test", HELPER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
 
 FAKE_SSH = r'''#!__PYTHON__
-import fcntl, json, os, signal, sys
+import fcntl, hashlib, json, os, signal, sys, uuid
 
 root = os.environ["FAKE_SSH_DIR"]
 lock_fd = os.open(os.path.join(root, "lock"), os.O_CREAT | os.O_RDWR, 0o600)
@@ -125,6 +196,19 @@ fake_state = load_fake_state()
 def plain(raw):
     return json.dumps(raw, separators=(",", ":"), ensure_ascii=True)
 
+def scope_digest_for(members):
+    ordered = sorted(members, key=lambda member: (
+        uuid.UUID(member["machine_id"]).bytes, member["role"]))
+    hasher = hashlib.sha256()
+    hasher.update(b"canterlot-maintenance-scope-v1\n")
+    for member in ordered:
+        hasher.update(member["role"].encode("ascii"))
+        hasher.update(b"\x00")
+        hasher.update(uuid.UUID(member["machine_id"]).bytes)
+        hasher.update(int(member["admission_generation"]).to_bytes(8, "big", signed=True))
+        hasher.update(b"\x00")
+    return hasher.hexdigest()
+
 if kind == "raw":
     if "stdout_hex" in item:
         out = bytes.fromhex(item["stdout_hex"])
@@ -164,8 +248,11 @@ elif kind in ("open", "prepare_prepared", "prepare_waiting", "prepare_pending",
                 "scope_digest": "ab" * 32,
                 "target": target,
             }
-            for key, value in (item.get("binding_overrides") or {}).items():
+            overrides = item.get("binding_overrides") or {}
+            for key, value in overrides.items():
                 binding[key] = value
+            if "scope_digest" not in overrides:
+                binding["scope_digest"] = scope_digest_for(binding["members"])
             fake_state["binding"] = binding
             save_fake_state(fake_state)
             payload = {
@@ -181,8 +268,11 @@ elif kind in ("open", "prepare_prepared", "prepare_waiting", "prepare_pending",
                 binding = item["binding"]
             else:
                 binding = json.loads(json.dumps(fake_state.get("binding") or {}))
-                for key, value in (item.get("binding_overrides") or {}).items():
+                overrides = item.get("binding_overrides") or {}
+                for key, value in overrides.items():
                     binding[key] = value
+                if "members" in overrides and "scope_digest" not in overrides:
+                    binding["scope_digest"] = scope_digest_for(binding["members"])
             payload = {"attempt": {
                 "attempt_id": item.get("attempt_id", "__DEFAULT_ATTEMPT__"),
                 "binding": binding,
@@ -221,7 +311,14 @@ if kind != "raw":
         body["request_id"] = item["request_id_override"]
     if "version_override" in item:
         body["version"] = item["version_override"]
-    text = plain(body) + item.get("suffix", "\n")
+    text = plain(body)
+    if "pad_to_size" in item:
+        target = int(item["pad_to_size"])
+        if target < len(text) + 1:
+            raise SystemExit("pad_to_size too small")
+        text = text + " " * (target - len(text) - 1) + "\n"
+    else:
+        text = text + item.get("suffix", "\n")
     out = text.encode("utf-8")
     err = item.get("stderr", "").encode("utf-8")
     rc = item.get("exit")
@@ -484,18 +581,10 @@ def test_status_read_only(case):
     ok("status identity mismatch code", "status_identity_mismatch" in bad.stderr, bad.stderr)
 
     case.script({"kind": "status", "payload": status_payload(0, active={
-        "binding": {
-            "installation_id": INSTALL,
-            "operation_id": OTHER,
-            "round": 0,
-            "coordinator_id": OTHER,
-            "coordinator_generation": OTHER,
-            "carrier_id": CARRIER,
-            "restore_generation": RESTORE,
-            "members": [{"machine_id": CARRIER, "role": "carrier", "admission_generation": 1}],
-            "scope_digest": "ab" * 32,
-            "target": {"version": VERSION, "build_identity": BUILD},
-        },
+        "binding": make_binding(
+            round_no=0,
+            members=[{"machine_id": CARRIER, "role": "carrier", "admission_generation": 1}],
+        ),
         "phase": "bound",
         "attempt_id": None,
     })})
@@ -506,22 +595,13 @@ def test_status_read_only(case):
 
 def test_wait_resume_and_no_polling(case):
     case.script(
-        {"kind": "status", "payload": status_payload(2, last={
-            "installation_id": INSTALL,
-            "operation_id": OTHER,
-            "round": 2,
-            "coordinator_id": OTHER,
-            "coordinator_generation": OTHER,
-            "carrier_id": CARRIER,
-            "restore_generation": RESTORE,
-            "members": [{"machine_id": CARRIER, "role": "carrier", "admission_generation": 1}],
-            "scope_digest": "cd" * 32,
-            "target": {"version": "1.2.2", "build_identity": "f" * 40},
-        })},
+        {"kind": "status", "payload": status_payload(2, last=make_binding(
+            round_no=2,
+            members=[{"machine_id": CARRIER, "role": "carrier", "admission_generation": 1}],
+            target={"version": "1.2.2", "build_identity": "f" * 40},
+        ))},
         {"kind": "open"},
         {"kind": "prepare_waiting", "blockers": ["coordinator_pending_starts", "coordinator_worker_not_quiet"]},
-        {"kind": "prepare_waiting", "blockers": ["coordinator_worker_not_quiet"]},
-        {"kind": "prepare_prepared", "attempt_id": ATTEMPT, "issued_unix": 1760000999},
     )
     first = case.run(case.prepare_args())
     equal("wait first exit 3", first.returncode, 3)
@@ -534,6 +614,13 @@ def test_wait_resume_and_no_polling(case):
     equal("wait state blockers", state["waiting_blockers"],
           ["coordinator_pending_starts", "coordinator_worker_not_quiet"])
     equal("wait state round allocated next", state["operation"]["round"], 3)
+    good_status = active_status_for_state(state)
+    case.add(
+        good_status,
+        {"kind": "prepare_waiting", "blockers": ["coordinator_worker_not_quiet"]},
+        good_status,
+        {"kind": "prepare_prepared", "attempt_id": ATTEMPT, "issued_unix": 1760000999},
+    )
     second = case.run(case.prepare_args())
     equal("wait recheck exit 3", second.returncode, 3)
     equal("wait recheck blockers", parse_lines(second.stdout).get("blockers"),
@@ -543,10 +630,12 @@ def test_wait_resume_and_no_polling(case):
     equal("wait prepared outcome", parse_lines(third.stdout).get("outcome"), "prepared")
     calls = case.calls()
     requests = [json.loads(call["stdin"]) for call in calls]
-    equal("resume no extra status/open", [r["command"] for r in requests],
-          ["status", "open", "prepare_pbs_snapshot", "prepare_pbs_snapshot", "prepare_pbs_snapshot"])
-    operations = [r["operation"] for r in requests[1:]]
+    equal("resume status precheck then prepare, no extra open", [r["command"] for r in requests],
+          ["status", "open", "prepare_pbs_snapshot", "status", "prepare_pbs_snapshot",
+           "status", "prepare_pbs_snapshot"])
+    operations = [requests[index]["operation"] for index in (1, 2, 4, 6)]
     ok("resume same operation binding fields", all(op == operations[0] for op in operations))
+    equal("prepare rpc sees persisted preparing state", json.loads(calls[4]["state"])["stage"], "preparing")
 
 
 def test_pending_replay_not_authorized(case):
@@ -685,12 +774,14 @@ def test_unsafe_temp_preserves_evidence(case):
         {"kind": "status", "payload": status_payload(0)},
         {"kind": "open"},
         {"kind": "prepare_waiting", "blockers": ["coordinator_worker_not_quiet"]},
-        {"kind": "prepare_prepared", "attempt_id": ATTEMPT},
     )
     first = case.run(case.prepare_args())
     equal("wait setup exit", first.returncode, 3)
     before = open(case.state_path, "rb").read()
     calls = len(case.calls())
+    state = case.state()
+    good_status = active_status_for_state(state)
+    case.add(good_status, good_status, {"kind": "prepare_prepared", "attempt_id": ATTEMPT})
     outside = os.path.join(case.root, "outside")
     with open(outside, "w", encoding="utf-8") as file:
         file.write("unchanged")
@@ -699,7 +790,8 @@ def test_unsafe_temp_preserves_evidence(case):
     equal("unsafe temp write rejected", result.returncode, 2)
     ok("unsafe temp code", "state_unsafe" in result.stderr or "state_write_failed" in result.stderr,
        result.stderr)
-    equal("unsafe temp no rpc", len(case.calls()), calls)
+    equal("unsafe temp only status precheck", len(case.calls()), calls + 1)
+    equal("unsafe temp no prepare rpc", json.loads(case.calls()[-1]["stdin"])["command"], "status")
     equal("unsafe temp preserves previous state", open(case.state_path, "rb").read(), before)
     equal("unsafe temp target untouched", open(outside, encoding="utf-8").read(), "unchanged")
     os.unlink(case.temp_path)
@@ -780,6 +872,16 @@ def make_waiting_state(case):
     equal("waiting setup", result.returncode, 3)
     return case.state()
 
+def make_prepared_state(case):
+    case.script(
+        {"kind": "status", "payload": status_payload(0)},
+        {"kind": "open"},
+        {"kind": "prepare_prepared", "attempt_id": ATTEMPT, "issued_unix": 1760000000},
+    )
+    result = case.run(case.prepare_args())
+    equal("prepared setup", result.returncode, 0)
+    return case.state()
+
 
 def test_state_mismatch_and_validation(case):
     state = make_waiting_state(case)
@@ -856,9 +958,13 @@ def test_open_and_prepare_binding_mismatches(case):
             equal(name + " no prepare after bad open", len(local.calls()), 2)
         finally:
             local.cleanup()
+    other_scope = scope_digest_for([
+        {"machine_id": CARRIER, "role": "carrier", "admission_generation": 8},
+    ])
     for name, override in [
         ("members", {"members": [{"machine_id": OTHER, "role": "carrier", "admission_generation": 8}]}),
         ("scope", {"scope_digest": "cd" * 31}),
+        ("scope-drift", {"scope_digest": other_scope}),
     ]:
         local = Case()
         try:
@@ -873,15 +979,14 @@ def test_open_and_prepare_binding_mismatches(case):
             equal(name + " no prepare after invalid open", len(local.calls()), 2)
         finally:
             local.cleanup()
-    variants = [
+    mismatch_variants = [
         ("restore", {"restore_generation": OTHER}),
         ("round", {"round": 9}),
         ("build", {"target": {"version": VERSION, "build_identity": "f" * 40}}),
         ("members", {"members": [{"machine_id": CARRIER, "role": "carrier", "admission_generation": 8}]}),
-        ("scope", {"scope_digest": "cd" * 32}),
     ]
-    # Prepare response with a changed binding field.
-    for name, override in variants:
+    # Prepare response with a changed but internally valid binding.
+    for name, override in mismatch_variants:
         local = Case()
         try:
             local.script(
@@ -896,23 +1001,35 @@ def test_open_and_prepare_binding_mismatches(case):
             ok(name + " prepare mismatch no fresh", result.stdout.count("outcome=uncertain") == 1)
         finally:
             local.cleanup()
+    # Prepare response whose scope digest does not represent its members.
+    for name, override in [
+        ("scope-drift", {"scope_digest": "cd" * 32}),
+        ("members-drift", {"members": [{"machine_id": CARRIER, "role": "carrier",
+                                        "admission_generation": 99}],
+                           "scope_digest": FIXED_SCOPE_VECTOR}),
+    ]:
+        local = Case()
+        try:
+            local.script(
+                {"kind": "status", "payload": status_payload(0)},
+                {"kind": "open"},
+                {"kind": "prepare_prepared", "attempt_id": ATTEMPT, "binding_overrides": override},
+            )
+            result = local.run(local.prepare_args())
+            equal(name + " prepare invalid binding uncertain", result.returncode, 4)
+            equal(name + " prepare invalid binding code", parse_lines(result.stdout).get("code"), "response_invalid")
+            equal(name + " prepare invalid binding stage", local.state()["stage"], "prepare_uncertain")
+        finally:
+            local.cleanup()
 
 
 def test_abort_refused_and_status_identity(case):
     # Свежий status с активной операцией не даёт начать новый раунд.
     case.script({"kind": "status", "payload": status_payload(0, active={
-        "binding": {
-            "installation_id": INSTALL,
-            "operation_id": OTHER,
-            "round": 1,
-            "coordinator_id": OTHER,
-            "coordinator_generation": OTHER,
-            "carrier_id": CARRIER,
-            "restore_generation": RESTORE,
-            "members": [{"machine_id": CARRIER, "role": "carrier", "admission_generation": 1}],
-            "scope_digest": "ab" * 32,
-            "target": {"version": VERSION, "build_identity": BUILD},
-        },
+        "binding": make_binding(
+            round_no=1,
+            members=[{"machine_id": CARRIER, "role": "carrier", "admission_generation": 1}],
+        ),
         "phase": "bound",
         "attempt_id": None,
     })})
@@ -922,18 +1039,10 @@ def test_abort_refused_and_status_identity(case):
     ok("active invalid no state", not os.path.exists(case.state_path))
     # Валидный активный статус: helper не усыновляет чужую операцию.
     case.script({"kind": "status", "payload": status_payload(1, active={
-        "binding": {
-            "installation_id": INSTALL,
-            "operation_id": OTHER,
-            "round": 1,
-            "coordinator_id": OTHER,
-            "coordinator_generation": OTHER,
-            "carrier_id": CARRIER,
-            "restore_generation": RESTORE,
-            "members": [{"machine_id": CARRIER, "role": "carrier", "admission_generation": 1}],
-            "scope_digest": "ab" * 32,
-            "target": {"version": VERSION, "build_identity": BUILD},
-        },
+        "binding": make_binding(
+            round_no=1,
+            members=[{"machine_id": CARRIER, "role": "carrier", "admission_generation": 1}],
+        ),
         "phase": "bound",
         "attempt_id": None,
     })})
@@ -949,8 +1058,11 @@ def test_abort_blocked_release_and_terminal(case):
     state = make_waiting_state(case)
     binding = state["binding"]
     round_no = state["operation"]["round"]
-    # Запись вне release: блокирующий abort сохраняется как last_aborted.
-    case.script({"kind": "abort", "released": False, "blockers": ["coordinator_pending_starts"]})
+    precheck = active_status_for_state(state)
+    baseline = len(case.calls())
+    # Запись вне release: статус-сверка до мутации, затем блокирующий abort.
+    case.script(precheck, {"kind": "abort", "released": False,
+                           "blockers": ["coordinator_pending_starts"]})
     aborted = case.run(case.abort_args())
     equal("abort blocked exit 3", aborted.returncode, 3)
     lines = parse_lines(aborted.stdout)
@@ -961,13 +1073,18 @@ def test_abort_blocked_release_and_terminal(case):
     equal("abort blocked stage", after_abort["stage"], "aborted_blocked")
     equal("abort result recorded", after_abort["abort"],
           {"released": False, "blockers": ["coordinator_pending_starts"]})
-    abort_call = case.calls()[-1]
+    calls = case.calls()
+    equal("abort precheck order", [json.loads(call["stdin"])["command"] for call in calls[baseline:]],
+          ["status", "abort"])
+    equal("abort rpc sees persisted aborting state", json.loads(calls[-1]["state"])["stage"], "aborting")
+    abort_call = calls[-1]
     abort_req = json.loads(abort_call["stdin"])
     equal("abort command", abort_req["command"], "abort")
-    waiting_req = json.loads(case.calls()[1]["stdin"])
-    abort_calls = len(case.calls())
+    waiting_req = json.loads(calls[1]["stdin"])
+    abort_calls = len(calls)
 
     # Статус перед release: активная операция — release опасен, состояние не меняется.
+    before_release = open(case.state_path, "rb").read()
     case.script({"kind": "status", "payload": status_payload(round_no, active={
         "binding": binding, "phase": "bound", "attempt_id": None,
     })})
@@ -975,7 +1092,7 @@ def test_abort_blocked_release_and_terminal(case):
     equal("release while active refused", active.returncode, 2)
     ok("release active code", "release_active_operation" in active.stderr, active.stderr)
     equal("release active only status call", len(case.calls()) - abort_calls, 1)
-    ok("release active state preserved", case.state()["stage"] == "aborted_blocked")
+    equal("release active evidence preserved", open(case.state_path, "rb").read(), before_release)
     calls_before = len(case.calls())
 
     # Release сверяет точный last_aborted и отсутствие активной операции.
@@ -988,6 +1105,7 @@ def test_abort_blocked_release_and_terminal(case):
     equal("release wrong last_aborted no release rpc", len(case.calls()), calls_before + 1)
     equal("release wrong last_aborted only status",
           json.loads(case.calls()[-1]["stdin"])["command"], "status")
+    equal("release wrong last_aborted evidence preserved", open(case.state_path, "rb").read(), before_release)
 
     # Валидное состояние: release возвращает блокеры, затем успех, затем терминал.
     good_status = {"kind": "status", "payload": status_payload(round_no, last=binding)}
@@ -1036,14 +1154,20 @@ def test_abort_released_and_explicit_after_uncertain(case):
         {"kind": "prepare_waiting", "blockers": ["coordinator_worker_not_quiet"]},
     )
     equal("released setup", case.run(case.prepare_args()).returncode, 3)
-    case.add({"kind": "abort", "released": True})
+    state = case.state()
+    base_calls = len(case.calls())
+    case.script(active_status_for_state(state), {"kind": "abort", "released": True})
     aborted = case.run(case.abort_args())
     equal("abort released exit 0", aborted.returncode, 0)
     lines = parse_lines(aborted.stdout)
     equal("abort released outcome", lines.get("outcome"), "aborted")
     equal("abort released yes", lines.get("released"), "yes")
     equal("abort released stage", case.state()["stage"], "aborted_released")
-    calls = len(case.calls())
+    calls_after = case.calls()
+    equal("abort released precheck order",
+          [json.loads(call["stdin"])["command"] for call in calls_after[base_calls:]],
+          ["status", "abort"])
+    calls = len(calls_after)
     again = case.run(case.abort_args())
     equal("repeat abort rejected", again.returncode, 2)
     ok("repeat abort terminal", "state_terminal" in again.stderr, again.stderr)
@@ -1052,7 +1176,8 @@ def test_abort_released_and_explicit_after_uncertain(case):
     equal("release after released abort rejected", release_after.returncode, 2)
     equal("release after released abort no rpc", len(case.calls()), calls)
 
-    # После неопределённого prepare автоматического abort нет; явный abort возможен.
+    # После неопределённого prepare автоматического abort нет; явный abort возможен
+    # при точной привязке и pre-intent фазе, даже если попытка в хабе неизвестна.
     local = Case()
     try:
         local.script(
@@ -1062,19 +1187,35 @@ def test_abort_released_and_explicit_after_uncertain(case):
         )
         equal("uncertain setup exit", local.run(local.prepare_args()).returncode, 4)
         equal("uncertain setup no auto abort", len(local.calls()), 3)
-        local.add({"kind": "abort", "released": True})
+        uncertain_state = local.state()
+        local.add(
+            active_status_for_state(uncertain_state, phase="pbs_pending", attempt_id=ATTEMPT),
+            {"kind": "abort", "released": True},
+        )
         explicit = local.run(local.abort_args())
         equal("explicit abort after uncertain exit", explicit.returncode, 0)
-        equal("explicit abort stage", local.state()["stage"], "aborted_released")
-        equal("explicit abort sent abort", json.loads(local.calls()[-1]["stdin"])["command"], "abort")
+        explicit_state = local.state()
+        equal("explicit abort stage", explicit_state["stage"], "aborted_released")
+        equal("explicit abort does not adopt unknown attempt", explicit_state["attempt_id"], None)
+        equal("explicit abort does not adopt status phase", explicit_state["phase"], "bound")
+        calls = local.calls()
+        equal("explicit abort precheck order",
+              [json.loads(call["stdin"])["command"] for call in calls[3:]],
+              ["status", "abort"])
+        open_operation = json.loads(calls[1]["stdin"])["operation"]
+        equal("explicit abort same operation",
+              json.loads(calls[-1]["stdin"])["operation"], open_operation)
     finally:
         local.cleanup()
 
     # Испорченный ответ abort не даёт release и не повторяется автоматически.
     local = Case()
     try:
-        make_waiting_state(local)
-        local.script({"kind": "abort", "released": True, "binding_overrides": {"round": 99}})
+        waiting = make_waiting_state(local)
+        local.script(
+            active_status_for_state(waiting),
+            {"kind": "abort", "released": True, "binding_overrides": {"round": 99}},
+        )
         bad = local.run(local.abort_args())
         equal("abort mismatch uncertain", bad.returncode, 4)
         equal("abort mismatch code", parse_lines(bad.stdout).get("code"), "response_mismatch")
@@ -1094,13 +1235,20 @@ def test_prepare_refusal_and_release_refusal(case):
     state = make_waiting_state(case)
     binding = state["binding"]
     round_no = state["operation"]["round"]
-    case.add({"kind": "error", "error_kind": "refused", "code": "coordinator_binding_mismatch"})
+    baseline = len(case.calls())
+    case.add(
+        active_status_for_state(state),
+        {"kind": "error", "error_kind": "refused", "code": "coordinator_binding_mismatch"},
+    )
     refused = case.run(case.prepare_args())
     equal("prepare refused exit 1", refused.returncode, 1)
     lines = parse_lines(refused.stdout)
     equal("prepare refused outcome", lines.get("outcome"), "refused")
     equal("prepare refused code", lines.get("code"), "coordinator_binding_mismatch")
     equal("prepare refused stage", case.state()["stage"], "prepare_refused")
+    equal("prepare refused precheck order",
+          [json.loads(call["stdin"])["command"] for call in case.calls()[baseline:]],
+          ["status", "prepare_pbs_snapshot"])
     calls = len(case.calls())
     again = case.run(case.prepare_args())
     equal("prepare_refused repeat rejected", again.returncode, 2)
@@ -1115,6 +1263,7 @@ def test_prepare_refusal_and_release_refusal(case):
         binding = st["binding"]
         round_no = st["operation"]["round"]
         local.script(
+            active_status_for_state(st),
             {"kind": "abort", "released": False, "blockers": ["coordinator_pending_starts"]},
         )
         equal("release refusal setup abort", local.run(local.abort_args()).returncode, 3)
@@ -1153,6 +1302,604 @@ def test_prepare_refusal_and_release_refusal(case):
         local.cleanup()
 
 
+def test_scope_digest_vector_and_drift(case):
+    members = [
+        {"machine_id": CARRIER, "role": "carrier", "admission_generation": 7},
+        {"machine_id": RUNNER, "role": "runner", "admission_generation": 3},
+    ]
+    equal("fixed cross-checked scope vector", scope_digest_for(members), FIXED_SCOPE_VECTOR)
+    binding = make_binding(round_no=1, members=members, scope=FIXED_SCOPE_VECTOR)
+    equal("make_binding uses fixed vector", binding["scope_digest"], FIXED_SCOPE_VECTOR)
+    case.script({"kind": "status", "payload": status_payload(1, active={
+        "binding": binding, "phase": "bound", "attempt_id": None,
+    })})
+    accepted = case.run(case.status_args())
+    equal("fixed vector binding accepted", accepted.returncode, 0)
+    ok("fixed vector status outcome", parse_lines(accepted.stdout).get("outcome") == "status")
+
+    other_digest = scope_digest_for([
+        {"machine_id": CARRIER, "role": "carrier", "admission_generation": 8},
+        {"machine_id": RUNNER, "role": "runner", "admission_generation": 3},
+    ])
+    ok("other scope digest differs", other_digest != FIXED_SCOPE_VECTOR)
+    for name, members_override, scope_override in [
+        ("scope drift", members, other_digest),
+        ("membership drift",
+         [{"machine_id": CARRIER, "role": "carrier", "admission_generation": 8},
+          {"machine_id": RUNNER, "role": "runner", "admission_generation": 3}],
+         FIXED_SCOPE_VECTOR),
+        ("role drift",
+         [{"machine_id": CARRIER, "role": "runner", "admission_generation": 7},
+          {"machine_id": RUNNER, "role": "runner", "admission_generation": 3}],
+         scope_digest_for([
+             {"machine_id": CARRIER, "role": "runner", "admission_generation": 7},
+             {"machine_id": RUNNER, "role": "runner", "admission_generation": 3},
+         ])),
+    ]:
+        bad_binding = make_binding(round_no=1, members=members_override, scope=scope_override)
+        case.script({"kind": "status", "payload": status_payload(1, active={
+            "binding": bad_binding, "phase": "bound", "attempt_id": None,
+        })})
+        rejected = case.run(case.status_args())
+        equal(name + " status rejected", rejected.returncode, 4)
+        equal(name + " status code", parse_lines(rejected.stdout).get("code"), "response_invalid")
+
+
+def test_state_tamper_attempt_phase_and_ids(case):
+    module = load_helper_module()
+    state = make_prepared_state(case)
+    calls = len(case.calls())
+    parsed = module.parse_state(copy.deepcopy(state))
+    equal("prepared state parses", parsed["stage"], "prepared")
+
+    # Точное вложенное равенство attempt.binding == binding.
+    target_tamper = copy.deepcopy(state)
+    target_tamper["attempt"]["binding"]["target"]["version"] = "1.2.4"
+    try:
+        module.parse_state(target_tamper)
+        ok("target-only attempt tamper rejected", False)
+    except module.LocalFailure as err:
+        equal("target-only attempt tamper code", err.code, "state_corrupt")
+
+    member_tamper = copy.deepcopy(state)
+    member_tamper["attempt"]["binding"]["members"][1]["admission_generation"] = 4
+    member_tamper["attempt"]["binding"]["scope_digest"] = scope_digest_for(
+        member_tamper["attempt"]["binding"]["members"])
+    try:
+        module.parse_state(member_tamper)
+        ok("members-only attempt tamper rejected", False)
+    except module.LocalFailure as err:
+        equal("members-only attempt tamper code", err.code, "state_corrupt")
+
+    scope_tamper = copy.deepcopy(state)
+    scope_tamper["attempt"]["binding"]["scope_digest"] = scope_digest_for([
+        {"machine_id": CARRIER, "role": "carrier", "admission_generation": 8},
+    ])
+    try:
+        module.parse_state(scope_tamper)
+        ok("attempt scope drift rejected", False)
+    except module.LocalFailure as err:
+        equal("attempt scope drift code", err.code, "state_corrupt")
+
+    binding_scope_tamper = copy.deepcopy(state)
+    binding_scope_tamper["binding"]["members"][1]["admission_generation"] = 4
+    try:
+        module.parse_state(binding_scope_tamper)
+        ok("state membership drift rejected", False)
+    except module.LocalFailure as err:
+        equal("state membership drift code", err.code, "state_corrupt")
+
+    # История и фаза обязаны соответствовать сохранённым попыткам/терминалу.
+    verified_phase = copy.deepcopy(state)
+    verified_phase["phase"] = "pbs_verified"
+    try:
+        module.parse_state(verified_phase)
+        ok("impossible pbs_verified rejected", False)
+    except module.LocalFailure as err:
+        equal("impossible pbs_verified code", err.code, "state_corrupt")
+
+    pending = copy.deepcopy(state)
+    pending["stage"] = "pending"
+    pending["phase"] = "pbs_pending"
+    pending["attempt"] = None
+    pending["attempt_id"] = ATTEMPT
+    pending["history"] = ["opening", "opened", "preparing", "pending"]
+    equal("pending state parses", module.parse_state(pending)["stage"], "pending")
+
+    aborted = module.transition(parsed, "aborting")
+    aborted = module.transition(aborted, "aborted_blocked",
+                                abort={"released": False,
+                                       "blockers": ["coordinator_worker_not_quiet"]})
+    equal("aborted path parses", module.parse_state(aborted)["stage"], "aborted_blocked")
+    aborted_no_attempt = copy.deepcopy(aborted)
+    aborted_no_attempt["attempt"] = None
+    try:
+        module.parse_state(aborted_no_attempt)
+        ok("aborted history without retained attempt rejected", False)
+    except module.LocalFailure as err:
+        equal("aborted history without retained attempt code", err.code, "state_corrupt")
+
+    aborted_verified = copy.deepcopy(aborted)
+    aborted_verified["phase"] = "pbs_verified"
+    try:
+        module.parse_state(aborted_verified)
+        ok("terminal impossible phase rejected", False)
+    except module.LocalFailure as err:
+        equal("terminal impossible phase code", err.code, "state_corrupt")
+
+    # Канонический UUID и хост без завершающего перевода строки.
+    newline_state = copy.deepcopy(state)
+    newline_state["installation_id"] = INSTALL + "\n"
+    try:
+        module.parse_state(newline_state)
+        ok("state uuid trailing newline rejected", False)
+    except module.LocalFailure as err:
+        equal("state uuid trailing newline code", err.code, "state_corrupt")
+
+    before = open(case.state_path, "rb").read()
+    persisted = copy.deepcopy(state)
+    persisted["attempt"]["binding"]["target"]["version"] = "1.2.4"
+    case.write_state(persisted)
+    corrupt = case.run(case.abort_args())
+    equal("persisted attempt tamper exit", corrupt.returncode, 2)
+    ok("persisted attempt tamper code", "state_corrupt" in corrupt.stderr, corrupt.stderr)
+    equal("persisted attempt tamper no rpc", len(case.calls()), calls)
+    case.write_state(state)
+    equal("prepared state restored", open(case.state_path, "rb").read(), before)
+
+    for name, args in [
+        ("uuid newline", case.prepare_args(installation=INSTALL + "\n")),
+        ("restore newline", case.prepare_args(restore=RESTORE + "\n")),
+    ]:
+        bad = case.run(args)
+        equal(name + " rejected", bad.returncode, 2)
+        equal(name + " no rpc", len(case.calls()), calls)
+    bad_host = case.prepare_args()
+    bad_host[bad_host.index("--hub-ssh") + 1] = "hub.example.internal\n"
+    host_result = case.run(bad_host)
+    equal("host trailing newline rejected", host_result.returncode, 2)
+    ok("host trailing newline code", "invalid_host" in host_result.stderr, host_result.stderr)
+    equal("host trailing newline no rpc", len(case.calls()), calls)
+
+
+def test_long_history_compaction(case):
+    module = load_helper_module()
+    prepared = make_prepared_state(case)
+    waiting = copy.deepcopy(prepared)
+    waiting.update({
+        "stage": "prepare_waiting",
+        "phase": "bound",
+        "attempt_id": None,
+        "attempt": None,
+        "waiting_blockers": ["coordinator_worker_not_quiet"],
+        "abort": None,
+        "release": None,
+        "refusal_code": None,
+        "history": ["opening", "opened", "preparing", "prepare_waiting"],
+    })
+    waiting_pairs = 127
+    long_waiting = copy.deepcopy(waiting)
+    long_waiting["history"] = ["opening", "opened"] + ["preparing", "prepare_waiting"] * waiting_pairs
+    equal("long waiting raw history length", len(long_waiting["history"]), 256)
+    parsed = module.parse_state(long_waiting)
+    equal("completed waiting compacted",
+          parsed["history"], ["opening", "opened", "preparing", "prepare_waiting"])
+    equal("compaction is idempotent", module.parse_state(parsed)["history"], parsed["history"])
+    aborted = module.parse_state(module.transition(parsed, "aborting"))
+    equal("transition after long completed wait", aborted["history"][-1], "aborting")
+    ok("long completed wait abort parses", aborted["history"][-3:] ==
+       ["opened", "preparing", "aborting"] or aborted["history"][-3:] ==
+       ["prepare_waiting", "preparing", "aborting"] or aborted["history"][-3:] ==
+       ["prepare_waiting", "aborting"])
+
+    interrupted = copy.deepcopy(waiting)
+    interrupted["stage"] = "preparing"
+    interrupted["waiting_blockers"] = None
+    interrupted["history"] = (
+        ["opening", "opened"] + ["preparing", "prepare_waiting"] * waiting_pairs + ["preparing"]
+    )
+    parsed_interrupted = module.parse_state(interrupted)
+    ok("interrupted waiting history bounded", len(parsed_interrupted["history"]) <= 8,
+       parsed_interrupted["history"])
+    equal("interrupted waiting preserves final preparing",
+          parsed_interrupted["history"][-2:], ["prepare_waiting", "preparing"])
+    interrupted_abort = module.parse_state(module.transition(parsed_interrupted, "aborting"))
+    equal("interrupted wait abort history final", interrupted_abort["history"][-1], "aborting")
+
+    long_prepared = copy.deepcopy(prepared)
+    long_prepared["history"] = (
+        ["opening", "opened"] + ["preparing", "prepare_waiting"] * waiting_pairs
+        + ["preparing", "prepared"]
+    )
+    parsed_prepared = module.parse_state(long_prepared)
+    equal("long completed prepare compacted", parsed_prepared["history"],
+          ["opening", "opened", "preparing", "prepare_waiting", "preparing", "prepared"])
+    prepared_abort = module.parse_state(module.transition(parsed_prepared, "aborting"))
+    ok("long completed prepare abort parses", prepared_abort["attempt"] is not None)
+
+    aborted_base = copy.deepcopy(waiting)
+    aborted_base.update({
+        "stage": "aborted_blocked",
+        "phase": "bound",
+        "attempt_id": None,
+        "attempt": None,
+        "waiting_blockers": None,
+        "abort": {"released": False, "blockers": ["coordinator_worker_not_quiet"]},
+        "release": None,
+        "history": ["opening", "opened", "preparing", "prepare_waiting",
+                    "aborting", "aborted_blocked"],
+    })
+    equal("aborted base parses", module.parse_state(aborted_base)["stage"], "aborted_blocked")
+    release_pairs = 127
+    long_blocked = copy.deepcopy(aborted_base)
+    long_blocked["history"] = (
+        aborted_base["history"] + ["releasing", "aborted_blocked"] * release_pairs
+    )
+    parsed_blocked = module.parse_state(long_blocked)
+    equal("long blocked releases compacted", parsed_blocked["history"],
+          ["opening", "opened", "preparing", "prepare_waiting", "aborting",
+           "aborted_blocked", "releasing", "aborted_blocked"])
+    equal("blocked release transition works",
+          module.parse_state(module.transition(parsed_blocked, "releasing"))["stage"], "releasing")
+    long_releasing = copy.deepcopy(aborted_base)
+    long_releasing.update({
+        "stage": "releasing",
+        "release": None,
+        "history": aborted_base["history"]
+        + ["releasing", "aborted_blocked"] * (release_pairs - 1) + ["releasing"],
+    })
+    parsed_releasing = module.parse_state(long_releasing)
+    ok("interrupted release bounded", len(parsed_releasing["history"]) <= 8,
+       parsed_releasing["history"])
+    equal("interrupted release preserves final releasing",
+          parsed_releasing["history"][-1], "releasing")
+    long_released = copy.deepcopy(aborted_base)
+    long_released.update({
+        "stage": "released",
+        "release": {"released": True, "blockers": []},
+        "history": aborted_base["history"]
+        + ["releasing", "aborted_blocked"] * release_pairs + ["releasing", "released"],
+    })
+    parsed_released = module.parse_state(long_released)
+    ok("terminal released release bounded", len(parsed_released["history"]) <= 9,
+       parsed_released["history"])
+    equal("terminal released history last", parsed_released["history"][-1], "released")
+
+
+def test_long_history_after_rpc(case):
+    module = load_helper_module()
+    state = make_waiting_state(case)
+    long_state = copy.deepcopy(state)
+    long_state["history"] = ["opening", "opened"] + ["preparing", "prepare_waiting"] * 127
+    case.write_state(long_state)
+    baseline = len(case.calls())
+    case.add(
+        active_status_for_state(long_state),
+        {"kind": "prepare_prepared", "attempt_id": ATTEMPT},
+    )
+    result = case.run(case.prepare_args())
+    equal("long history prepare after rpc exit", result.returncode, 0)
+    equal("long history prepare outcome", parse_lines(result.stdout).get("outcome"), "prepared")
+    final = module.parse_state(case.state())
+    equal("long history prepare persisted compacted stage", final["stage"], "prepared")
+    ok("long history prepare compacted after rpc", len(final["history"]) <= 8,
+       final["history"])
+    calls = case.calls()
+    equal("long history prepare calls", [json.loads(call["stdin"])["command"] for call in calls[baseline:]],
+          ["status", "prepare_pbs_snapshot"])
+    equal("long history prepare persisted preparing before rpc",
+          json.loads(calls[-1]["state"])["stage"], "preparing")
+    ok("long history prepare state_at_rpc compacts",
+       len(json.loads(calls[-1]["state"])["history"]) <= 8)
+
+    local = Case()
+    try:
+        waiting = make_waiting_state(local)
+        aborted = copy.deepcopy(waiting)
+        aborted.update({
+            "stage": "aborted_blocked",
+            "phase": "bound",
+            "attempt_id": None,
+            "attempt": None,
+            "waiting_blockers": None,
+            "abort": {"released": False, "blockers": ["coordinator_worker_not_quiet"]},
+            "release": None,
+            "history": ["opening", "opened", "preparing", "prepare_waiting",
+                        "aborting", "aborted_blocked"]
+            + ["releasing", "aborted_blocked"] * 127,
+        })
+        local.write_state(aborted)
+        base_calls = len(local.calls())
+        local.script(
+            {"kind": "status", "payload": status_payload(
+                aborted["operation"]["round"], last=aborted["binding"])},
+            {"kind": "release", "released": True},
+        )
+        released = local.run(local.release_args())
+        equal("long history release after rpc exit", released.returncode, 0)
+        released_final = module.parse_state(local.state())
+        equal("long history release persisted stage", released_final["stage"], "released")
+        ok("long history release compacted after rpc", len(released_final["history"]) <= 9,
+           released_final["history"])
+        release_calls = local.calls()
+        equal("long history release calls",
+              [json.loads(call["stdin"])["command"] for call in release_calls[base_calls:]],
+              ["status", "release_after_abort"])
+        equal("long history release persisted releasing before rpc",
+              json.loads(release_calls[-1]["state"])["stage"], "releasing")
+    finally:
+        local.cleanup()
+
+    # Прерванная история preparing сохраняется и позволяет явный abort после RPC.
+    local = Case()
+    try:
+        waiting = make_waiting_state(local)
+        interrupted = copy.deepcopy(waiting)
+        interrupted.update({
+            "stage": "preparing",
+            "waiting_blockers": None,
+            "history": ["opening", "opened"]
+            + ["preparing", "prepare_waiting"] * 127 + ["preparing"],
+        })
+        local.write_state(interrupted)
+        base_calls = len(local.calls())
+        local.script(
+            active_status_for_state(interrupted, phase="bound", attempt_id=None),
+            {"kind": "abort", "released": True},
+        )
+        result = local.run(local.abort_args())
+        equal("long interrupted abort after rpc exit", result.returncode, 0)
+        final = module.parse_state(local.state())
+        equal("long interrupted abort stage", final["stage"], "aborted_released")
+        ok("long interrupted abort compacted", len(final["history"]) <= 9, final["history"])
+        calls = local.calls()
+        equal("long interrupted abort calls",
+              [json.loads(call["stdin"])["command"] for call in calls[base_calls:]],
+              ["status", "abort"])
+    finally:
+        local.cleanup()
+
+
+def test_status_precheck_before_mutation(case):
+    state = make_waiting_state(case)
+    binding = state["binding"]
+    round_no = state["operation"]["round"]
+    baseline = len(case.calls())
+    original = open(case.state_path, "rb").read()
+
+    foreign_binding = copy.deepcopy(binding)
+    foreign_binding["round"] = round_no + 1
+    resume_bad = [
+        ("missing active", {"kind": "status", "payload": status_payload(0)},
+         "status_no_active_operation"),
+        ("foreign binding", {"kind": "status", "payload": status_payload(
+            round_no + 1, active={"binding": foreign_binding, "phase": "bound",
+                                  "attempt_id": None})},
+         "status_binding_mismatch"),
+        ("changed attempt", {"kind": "status", "payload": status_payload(
+            round_no, active={"binding": binding, "phase": "pbs_pending",
+                              "attempt_id": ATTEMPT})},
+         "status_phase_mismatch"),
+        ("intent", {"kind": "status", "payload": status_payload(
+            round_no, active={"binding": binding, "phase": "handoff_intent",
+                              "attempt_id": ATTEMPT})},
+         "status_phase_intent"),
+    ]
+    for name, response, code in resume_bad:
+        case.script(response)
+        calls_before = len(case.calls())
+        result = case.run(case.prepare_args())
+        equal(name + " resume refused", result.returncode, 2)
+        ok(name + " resume code", code in result.stderr, result.stderr)
+        equal(name + " resume only status precheck", len(case.calls()), calls_before + 1)
+        equal(name + " resume last command",
+              json.loads(case.calls()[-1]["stdin"])["command"], "status")
+        equal(name + " resume evidence unchanged", open(case.state_path, "rb").read(), original)
+
+    for name, response, code in resume_bad:
+        case.script(response)
+        calls_before = len(case.calls())
+        result = case.run(case.abort_args())
+        equal(name + " abort refused", result.returncode, 2)
+        ok(name + " abort code", code in result.stderr, result.stderr)
+        equal(name + " abort only status precheck", len(case.calls()), calls_before + 1)
+        equal(name + " abort last command",
+              json.loads(case.calls()[-1]["stdin"])["command"], "status")
+        equal(name + " abort evidence unchanged", open(case.state_path, "rb").read(), original)
+
+    # Успешная сверка: порядок status -> prepare, затем сохраняется preparing.
+    case.script(
+        active_status_for_state(state),
+        {"kind": "prepare_prepared", "attempt_id": ATTEMPT},
+    )
+    calls_before = len(case.calls())
+    prepared = case.run(case.prepare_args())
+    equal("resume precheck valid exit", prepared.returncode, 0)
+    calls = case.calls()
+    equal("resume precheck valid order",
+          [json.loads(call["stdin"])["command"] for call in calls[calls_before:]],
+          ["status", "prepare_pbs_snapshot"])
+    equal("resume precheck prepare state persisted",
+          json.loads(calls[-1]["state"])["stage"], "preparing")
+
+    # Известная попытка: abort требует точного совпадения фазы и attempt_id.
+    local = Case()
+    try:
+        prepared_state = make_prepared_state(local)
+        prepared_before = open(local.state_path, "rb").read()
+        for name, status_phase, status_attempt, code in [
+            ("attempt mismatch", "pbs_pending", OTHER, "status_attempt_mismatch"),
+            ("phase mismatch", "pbs_verified", ATTEMPT, "status_phase_mismatch"),
+            ("missing attempt", "bound", None, "status_attempt_mismatch"),
+        ]:
+            local.script({"kind": "status", "payload": status_payload(
+                prepared_state["operation"]["round"],
+                active={"binding": prepared_state["binding"], "phase": status_phase,
+                        "attempt_id": status_attempt},
+            )})
+            calls_before = len(local.calls())
+            result = local.run(local.abort_args())
+            equal(name + " known abort refused", result.returncode, 2)
+            ok(name + " known abort code", code in result.stderr, result.stderr)
+            equal(name + " known abort only status", len(local.calls()), calls_before + 1)
+            equal(name + " known abort unchanged", open(local.state_path, "rb").read(), prepared_before)
+        local.script(
+            active_status_for_state(prepared_state),
+            {"kind": "abort", "released": True},
+        )
+        calls_before = len(local.calls())
+        aborted = local.run(local.abort_args())
+        equal("known attempt abort exit", aborted.returncode, 0)
+        equal("known attempt abort order",
+              [json.loads(call["stdin"])["command"] for call in local.calls()[calls_before:]],
+              ["status", "abort"])
+        final = local.state()
+        equal("known attempt abort preserves attempt", final["attempt_id"], ATTEMPT)
+        equal("known attempt abort stage", final["stage"], "aborted_released")
+    finally:
+        local.cleanup()
+
+
+def test_bad_local_state_and_io_bounds(case):
+    # FIFO вместо state не должен блокировать открытие.
+    os.mkfifo(case.state_path)
+    os.chmod(case.state_path, 0o600)
+    fifo = case.run(case.prepare_args())
+    equal("fifo state rejected", fifo.returncode, 2)
+    ok("fifo state code", "state_unsafe" in fifo.stderr, fifo.stderr)
+    equal("fifo state no rpc", len(case.calls()), 0)
+    ok("fifo state no traceback", "Traceback" not in fifo.stderr)
+
+    # Ссылка в компоненте пути и ссылка с завершающим слешем отвергаются.
+    real = os.path.join(case.root, "real")
+    real_session = os.path.join(real, "session")
+    os.makedirs(real_session, mode=0o700)
+    os.chmod(real, 0o700)
+    os.chmod(real_session, 0o700)
+    alias = os.path.join(case.root, "alias")
+    os.symlink(real, alias)
+    linked_component = case.run(case.prepare_args(session=os.path.join(alias, "session")))
+    equal("symlink component rejected", linked_component.returncode, 2)
+    ok("symlink component code", "session_unsafe" in linked_component.stderr,
+       linked_component.stderr)
+    link_session = os.path.join(case.root, "session-link")
+    os.symlink(real_session, link_session)
+    linked_trailing = case.run(case.prepare_args(session=link_session + "/"))
+    equal("symlink trailing slash rejected", linked_trailing.returncode, 2)
+    ok("symlink trailing slash code", "session_unsafe" in linked_trailing.stderr,
+       linked_trailing.stderr)
+    equal("symlink paths no rpc", len(case.calls()), 0)
+
+    # Вложенное состояние: RecursionError -> фиксированный код без traceback.
+    local = Case()
+    try:
+        nested = '{"format":1,"x":' + "[" * 2000 + "0" + "]" * 2000 + "}"
+        with open(local.state_path, "w", encoding="utf-8") as file:
+            file.write(nested)
+        os.chmod(local.state_path, 0o600)
+        nested_state = local.run(local.prepare_args())
+        equal("nested state rejected", nested_state.returncode, 2)
+        ok("nested state code", "state_corrupt" in nested_state.stderr, nested_state.stderr)
+        ok("nested state no traceback", "Traceback" not in nested_state.stderr)
+        equal("nested state no raw", nested_state.stdout, "")
+        # Вложенный ответ хаба: без traceback, без эха сырого ответа.
+        raw_nested = ('{"version":1,"request_id":"x","ok":true,"result":'
+                      + "[" * 2000 + '"RAWSECRET"' + "]" * 2000 + "}")
+        local.script({"kind": "raw", "stdout": raw_nested, "exit": 0})
+        nested_reply = local.run(local.prepare_args())
+        equal("nested reply uncertain exit", nested_reply.returncode, 4)
+        equal("nested reply code", parse_lines(nested_reply.stdout).get("code"), "response_invalid")
+        ok("nested reply no traceback", "Traceback" not in nested_reply.stderr)
+        ok("nested reply no raw echo", "RAWSECRET" not in nested_reply.stdout + nested_reply.stderr)
+    finally:
+        local.cleanup()
+
+    # Граница ответа 256KiB: точный финальный перевод строки допустим.
+    exact = Case()
+    try:
+        exact.script({"kind": "status", "payload": status_payload(0),
+                      "pad_to_size": 256 * 1024})
+        exact_result = exact.run(exact.status_args())
+        equal("exact 256KiB response accepted", exact_result.returncode, 0)
+        exact.script({"kind": "status", "payload": status_payload(0),
+                      "pad_to_size": 256 * 1024 + 1})
+        newline_result = exact.run(exact.status_args())
+        equal("256KiB plus final newline accepted", newline_result.returncode, 0)
+        exact.script({"kind": "status", "payload": status_payload(0),
+                      "pad_to_size": 256 * 1024 + 2})
+        over_result = exact.run(exact.status_args())
+        equal("oversized response uncertain", over_result.returncode, 4)
+        equal("oversized response code", parse_lines(over_result.stdout).get("code"),
+              "response_too_large")
+    finally:
+        exact.cleanup()
+
+
+def test_incomplete_io_rejected(case):
+    module = load_helper_module()
+    old_env = dict(os.environ)
+    os.environ.update(case.env)
+    try:
+        # Чтение stdout: полный валидный ответ, затем ошибка чтения вместо EOF.
+        case.script({"kind": "status", "payload": status_payload(0)})
+        original_read = os.read
+        read_state = {"fd": None}
+
+        def failing_read(fd, size):
+            data = original_read(fd, size)
+            if data.startswith(b"{"):
+                read_state["fd"] = fd
+                return data
+            if read_state["fd"] == fd:
+                raise OSError(5, "injected read error")
+            return data
+
+        os.read = failing_read
+        out = io.StringIO()
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = module.main(case.status_args())
+        finally:
+            os.read = original_read
+        equal("stdout read failure exit", code, 4)
+        lines = parse_lines(out.getvalue())
+        equal("stdout read failure outcome", lines.get("outcome"), "uncertain")
+        equal("stdout read failure code", lines.get("code"), "transport_failed")
+        ok("stdout read failure no traceback", "Traceback" not in err.getvalue() + out.getvalue())
+
+        # STDIN: полный запрос дошёл (и ответил хаб), но запись в stdin оборвалась.
+        case.script({"kind": "status", "payload": status_payload(0)})
+        original_write = os.write
+        write_state = {"fd": None, "first": True}
+
+        def partial_write(fd, data):
+            if data.startswith(b'{"version"'):
+                write_state["fd"] = fd
+                original_write(fd, data)
+                write_state["first"] = False
+                return min(5, len(data))
+            if write_state["fd"] == fd:
+                raise BrokenPipeError(32, "injected write error")
+            return original_write(fd, data)
+
+        os.write = partial_write
+        out = io.StringIO()
+        err = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                code = module.main(case.status_args())
+        finally:
+            os.write = original_write
+        equal("stdin incomplete exit", code, 4)
+        lines = parse_lines(out.getvalue())
+        equal("stdin incomplete outcome", lines.get("outcome"), "uncertain")
+        equal("stdin incomplete code", lines.get("code"), "transport_failed")
+        ok("stdin incomplete no traceback", "Traceback" not in err.getvalue() + out.getvalue())
+    finally:
+        os.environ.clear()
+        os.environ.update(old_env)
+
 def main():
     if not os.path.exists(HELPER):
         ok("helper exists", False, "missing " + HELPER)
@@ -1176,6 +1923,13 @@ def main():
         ("abort blocked release", test_abort_blocked_release_and_terminal),
         ("abort released", test_abort_released_and_explicit_after_uncertain),
         ("refusals", test_prepare_refusal_and_release_refusal),
+        ("scope digest", test_scope_digest_vector_and_drift),
+        ("state tamper", test_state_tamper_attempt_phase_and_ids),
+        ("long history", test_long_history_compaction),
+        ("long history after rpc", test_long_history_after_rpc),
+        ("status precheck", test_status_precheck_before_mutation),
+        ("bad local state and io bounds", test_bad_local_state_and_io_bounds),
+        ("incomplete io", test_incomplete_io_rejected),
     ]
     for name, func in tests:
         run_case(name, func)
