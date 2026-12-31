@@ -1110,10 +1110,7 @@ async fn go_legacy_conversion_settings_matches_direct_pwa_and_applies_only_after
     assert_eq!(rule, ("pair".into(), Some(ACCOUNT.into()), 1));
 
     let applied_state = conversion_state(&f, ACCOUNT).await;
-    assert_eq!(
-        applied_state["limit_snapshots"].as_array().unwrap().len(),
-        3
-    );
+    assert_eq!(applied_state["limit_snapshots"], 3);
     let replay_after = propose_ok(&f, execution, generation, &args).await;
     assert_eq!(replay_after["state"], "decision_applied");
     assert_eq!(replay_after["replayed"], true);
@@ -1169,7 +1166,7 @@ async fn go_legacy_conversion_settings_matches_direct_pwa_and_applies_only_after
 #[tokio::test]
 async fn go_legacy_conversion_already_fresh_named_pair_is_not_a_legacy_conversion() {
     let pool = testkit::db().await;
-    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
+    let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
     let owner = f.scope().owner;
     let machine = f.scope().machine;
     let (_, execution, generation) = reader(&f, owner, "ask", None).await;
@@ -1266,7 +1263,7 @@ async fn go_legacy_conversion_already_fresh_named_pair_is_not_a_legacy_conversio
     assert_eq!(request_count(&f).await, requests_before);
     assert_eq!(conversion_state(&f, ACCOUNT).await, before);
 
-    let _ = add_hidden_rows(&f, &setup, now, 1, "fresh").await;
+    let hidden_ids = add_hidden_rows(&f, &setup, now, 1, "fresh").await;
     let before_incomplete = conversion_state(&f, ACCOUNT).await;
     let incomplete = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
     assert_eq!(incomplete["value_complete"], false);
@@ -1298,15 +1295,16 @@ async fn go_legacy_conversion_already_fresh_named_pair_is_not_a_legacy_conversio
         "unknown"
     );
     assert_eq!(incomplete["value"]["proposed"]["limit_alarms"], "unknown");
-    assert!(
-        incomplete["value"]["incomplete"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reason| reason == "hidden_chat"),
+    assert_eq!(
+        incomplete["value"]["incomplete"],
+        json!(["hidden_rule"]),
         "{incomplete}"
     );
     let incomplete_text = incomplete.to_string();
+    assert!(!incomplete_text.contains("hidden..fresh-0"));
+    for hidden_id in hidden_ids {
+        assert!(!incomplete_text.contains(&hidden_id.to_string()));
+    }
     for forbidden in [
         "converted_named_pair",
         "convert_legacy_pair",
