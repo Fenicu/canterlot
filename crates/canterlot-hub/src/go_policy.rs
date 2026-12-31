@@ -696,9 +696,40 @@ pub(crate) async fn settle_released_retired_command_in_tx(
 pub(crate) struct UnissuedPermissionCommand {
     pub(crate) command_id: Uuid,
     pub(crate) conversation_id: Uuid,
+    pub(crate) kind: String,
+    pub(crate) delivery_state: String,
+    pub(crate) claimed: bool,
     pub(crate) intent: String,
     pub(crate) actor: String,
+    pub(crate) approval_id: Option<Uuid>,
+    pub(crate) auto_epoch: i64,
+    pub(crate) delegate_epoch: i64,
+    pub(crate) machine_id: Uuid,
+    pub(crate) harness: String,
+    pub(crate) profile_id: Uuid,
+    pub(crate) binding_revision: Uuid,
+    pub(crate) account_revision: i64,
+    pub(crate) catalog_generation: i64,
 }
+
+type UnissuedPermissionRow = (
+    Uuid,
+    Uuid,
+    String,
+    String,
+    bool,
+    String,
+    String,
+    Option<Uuid>,
+    i64,
+    i64,
+    Uuid,
+    String,
+    Uuid,
+    Uuid,
+    i64,
+    i64,
+);
 
 pub(crate) async fn unissued_permission_commands_in_tx(
     conn: &mut PgConnection,
@@ -706,12 +737,17 @@ pub(crate) async fn unissued_permission_commands_in_tx(
     account: &str,
     revoke_auto: bool,
     revoke_delegates: bool,
+    limit: Option<i64>,
 ) -> Result<Vec<UnissuedPermissionCommand>, sqlx::Error> {
     if !revoke_auto && !revoke_delegates {
         return Ok(Vec::new());
     }
-    let rows: Vec<(Uuid, Uuid, String, String)> = sqlx::query_as(
-        "select c.id, c.conversation_id, p.intent, p.actor
+    let rows: Vec<UnissuedPermissionRow> = sqlx::query_as(
+        "select c.id, c.conversation_id, c.kind, c.delivery_state,
+                c.dispatch_claimed_at is not null,
+                p.intent, p.actor, p.approval_id, p.auto_epoch, p.delegate_epoch,
+                b.machine_id, b.harness, b.profile_id, b.binding_revision,
+                b.account_revision, b.catalog_generation
            from commands c
            join go_command_policies p on p.command_id=c.id
            join go_command_bindings b on b.command_id=c.id
@@ -723,22 +759,53 @@ pub(crate) async fn unissued_permission_commands_in_tx(
             and (($3 and p.intent='auto') or ($4 and p.actor='delegate'))
           order by c.conversation_id,
                    case c.kind when 'go_steer' then 0 when 'go_input' then 1 else 2 end,
-                   c.id",
+                   c.id
+          limit $5",
     )
     .bind(owner_id)
     .bind(account)
     .bind(revoke_auto)
     .bind(revoke_delegates)
+    .bind(limit.unwrap_or(i64::MAX))
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows
         .into_iter()
         .map(
-            |(command_id, conversation_id, intent, actor)| UnissuedPermissionCommand {
+            |(
                 command_id,
                 conversation_id,
+                kind,
+                delivery_state,
+                claimed,
                 intent,
                 actor,
+                approval_id,
+                auto_epoch,
+                delegate_epoch,
+                machine_id,
+                harness,
+                profile_id,
+                binding_revision,
+                account_revision,
+                catalog_generation,
+            )| UnissuedPermissionCommand {
+                command_id,
+                conversation_id,
+                kind,
+                delivery_state,
+                claimed,
+                intent,
+                actor,
+                approval_id,
+                auto_epoch,
+                delegate_epoch,
+                machine_id,
+                harness,
+                profile_id,
+                binding_revision,
+                account_revision,
+                catalog_generation,
             },
         )
         .collect())
@@ -761,6 +828,7 @@ async fn invalidate_unissued_operations_in_tx(
         account,
         revoke_auto,
         revoke_delegates,
+        None,
     )
     .await?;
     let mut by_conversation: std::collections::BTreeMap<Uuid, Vec<Uuid>> =

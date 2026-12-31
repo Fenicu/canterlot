@@ -2554,7 +2554,7 @@ async fn propose_setting_with_go_live(
 ) -> Result<Value, ToolError> {
     let args: SettingProposeArgs = super::parse_arguments("settings.propose", arguments)?;
     if args.setting == go_permissions::SETTING_ID {
-        return propose_go_permissions(context, caller, args).await;
+        return propose_go_permissions(context, caller, args, go_live).await;
     }
     if args.go_account.is_some() {
         return Err(invalid("go_account is only for the go_permissions setting"));
@@ -3038,6 +3038,7 @@ async fn propose_go_permissions(
     context: &ToolContext,
     caller: &Caller,
     args: SettingProposeArgs,
+    go_live: Option<owner_settings::GoLiveReadContext>,
 ) -> Result<Value, ToolError> {
     if args.snippet_id.is_some() {
         return Err(invalid("snippet_id is only for the snippet setting"));
@@ -3065,9 +3066,18 @@ async fn propose_go_permissions(
             "reason looks_like_secret; ask the owner for secrets with secret_request instead of putting them in a proposal",
         ));
     }
+    let Some(live) = go_live else {
+        return Err(go_permissions::capability_missing());
+    };
     let mut conn = context.pool.acquire().await?;
     let role = owner_settings::current_role(&mut conn, caller).await?;
     ensure_can_propose(&role)?;
+    let Some(restore) = go_pair::current_restore_generation(&mut conn).await? else {
+        return Err(go_permissions::capability_missing());
+    };
+    if live.restore_generation != restore {
+        return Err(go_permissions::capability_missing());
+    }
     let op_key = operation_key(args.operation_key.as_deref(), caller)?;
     let mut intent_after = serde_json::Map::new();
     intent_after.insert(patch.toggle.field().to_owned(), Value::Bool(patch.value));
@@ -4909,6 +4919,9 @@ async fn apply_go_permissions(
     let Some(pin) = go_permissions::pin_from_basis(&expected.basis) else {
         return invalid("the proposal basis is invalid; read the setting again");
     };
+    // Сначала берём общие замки писателя в его порядке (владелец, затем пара),
+    // и только под ними повторно сверяем права, область и зависимости.
+    go_permissions::lock_writer_locks(&mut *conn, owner, &pin.account).await?;
     let Some(restore) = go_pair::current_restore_generation(&mut *conn).await? else {
         return stale();
     };
@@ -4945,6 +4958,12 @@ async fn apply_go_permissions(
             Err(crate::go_sources::GoSourcesError::Db(error)) => return Err(error.into()),
             Err(_) => return stale(),
         };
+    if facts.permission_revision != pin.permission_revision
+        || facts.scope != pin.scope
+        || facts.identity != pin.identity
+    {
+        return stale();
+    }
     if !go_permissions::change_matches(&change, &expected, &facts) {
         return invalid("the proposal does not match the pinned Go permissions");
     }
@@ -4962,12 +4981,18 @@ async fn apply_go_permissions(
     let revoke_delegates = facts.delegates_allowed && !delegates_after;
     let expected_auto_epoch = facts.auto_epoch + i64::from(revoke_auto);
     let expected_delegate_epoch = facts.delegate_epoch + i64::from(revoke_delegates);
+    let pinned_scope = facts.scope.clone();
+    let pinned_identity = facts.identity.clone();
     let body = crate::go_sources::GoAccountPermissionsBody {
         auto_enabled: auto_after,
         delegates_allowed: delegates_after,
         base_revision: facts.permission_revision,
     };
     let mut savepoint = conn.begin().await?;
+    if let Err(error) = go_permissions::set_writer_flag(&mut savepoint, true).await {
+        savepoint.rollback().await?;
+        return Err(error.into());
+    }
     let saved = match crate::go_sources::save_permissions_in_tx(
         &mut savepoint,
         owner,
@@ -4980,18 +5005,30 @@ async fn apply_go_permissions(
     {
         Ok(saved) => saved,
         Err(crate::go_sources::GoSourcesError::Db(error)) => {
+            let _ = go_permissions::set_writer_flag(&mut savepoint, false).await;
             savepoint.rollback().await?;
             return Err(error.into());
         }
         Err(crate::go_sources::GoSourcesError::RevisionConflict(_)) => {
+            let _ = go_permissions::set_writer_flag(&mut savepoint, false).await;
             savepoint.rollback().await?;
             return stale();
         }
         Err(_) => {
+            let _ = go_permissions::set_writer_flag(&mut savepoint, false).await;
             savepoint.rollback().await?;
             return stale();
         }
     };
+    if let Err(error) = go_permissions::set_writer_flag(&mut savepoint, false).await {
+        savepoint.rollback().await?;
+        return Err(error.into());
+    }
+    let expired_after_write = request_expired_in_tx(&mut savepoint, request).await?;
+    if expired_after_write {
+        savepoint.rollback().await?;
+        return Ok(expired_after_wait(request));
+    }
     if saved.auto_enabled != auto_after
         || saved.delegates_allowed != delegates_after
         || saved.revision != facts.permission_revision + 1
@@ -5027,8 +5064,48 @@ async fn apply_go_permissions(
         savepoint.rollback().await?;
         return stale();
     }
-    let expired_after_write = request_expired_in_tx(&mut savepoint, request).await?;
-    if expired_after_write {
+    let current_facts = match go_permissions::facts_in_tx(
+        &mut savepoint,
+        owner,
+        parent,
+        &role_after,
+        &pin.account,
+        limits,
+    )
+    .await
+    {
+        Ok(Some(facts)) => facts,
+        Ok(None) => {
+            savepoint.rollback().await?;
+            return stale();
+        }
+        Err(crate::go_sources::GoSourcesError::Db(error)) => {
+            savepoint.rollback().await?;
+            return Err(error.into());
+        }
+        Err(_) => {
+            savepoint.rollback().await?;
+            return stale();
+        }
+    };
+    if !current_facts.incomplete.is_empty()
+        || current_facts.auto_enabled != auto_after
+        || current_facts.delegates_allowed != delegates_after
+        || current_facts.permission_revision != facts.permission_revision + 1
+        || current_facts.auto_epoch != expected_auto_epoch
+        || current_facts.delegate_epoch != expected_delegate_epoch
+        || current_facts.identity != pinned_identity
+        || !go_permissions::scope_after_write_matches(
+            &pinned_scope,
+            &current_facts.scope,
+            revoke_auto,
+            revoke_delegates,
+        )
+    {
+        savepoint.rollback().await?;
+        return stale();
+    }
+    if request_expired_in_tx(&mut savepoint, request).await? {
         savepoint.rollback().await?;
         return Ok(expired_after_wait(request));
     }

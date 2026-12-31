@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use canterlot_proto::limits::valid_account;
 use chrono::{DateTime, SecondsFormat, Utc};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::PgConnection;
 use uuid::Uuid;
@@ -20,6 +21,8 @@ pub(crate) const TITLE: &str = "Права аккаунта Go";
 const DESCRIPTION: &str = "Сохранённые права Авто и делегатов одного управляемого аккаунта Go без запуска и платной готовности";
 const NOTICE: &str = "Только сохранённые права управляемой пары Go. Изменение не связывает нативный профиль, не выдаёт платную готовность и не останавливает уже выданную или идущую работу.";
 const MAX_BLOCKER_CODES: usize = 32;
+const MAX_SCOPE_IDENTITIES: usize = 64;
+const SCOPE_FETCH_LIMIT: i64 = MAX_SCOPE_IDENTITIES as i64 + 1;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct GoPermissionsSelector {
@@ -111,6 +114,140 @@ pub(crate) struct PermissionImpact {
     pub(crate) rules: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct UnissuedScopeIdentity {
+    pub(crate) command_id: Uuid,
+    pub(crate) conversation_id: Uuid,
+    pub(crate) kind: String,
+    pub(crate) delivery_state: String,
+    pub(crate) claimed: bool,
+    pub(crate) intent: String,
+    pub(crate) actor: String,
+    pub(crate) approval_id: Option<Uuid>,
+    pub(crate) auto_epoch: i64,
+    pub(crate) delegate_epoch: i64,
+    pub(crate) machine_id: Uuid,
+    pub(crate) harness: String,
+    pub(crate) profile_id: Uuid,
+    pub(crate) binding_revision: Uuid,
+    pub(crate) account_revision: i64,
+    pub(crate) catalog_generation: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BindingScopeIdentity {
+    pub(crate) conversation_id: Uuid,
+    pub(crate) machine_id: Uuid,
+    pub(crate) harness: String,
+    pub(crate) profile_id: Uuid,
+    pub(crate) current_binding_revision: Uuid,
+    pub(crate) last_account_revision: i64,
+    pub(crate) last_catalog_generation: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ApprovalScopeIdentity {
+    pub(crate) approval_id: Uuid,
+    pub(crate) operation_key: String,
+    pub(crate) requested_by_conversation_id: Uuid,
+    pub(crate) target_conversation_id: Option<Uuid>,
+    pub(crate) machine_id: Uuid,
+    pub(crate) harness: String,
+    pub(crate) profile_id: Uuid,
+    pub(crate) binding_revision: Uuid,
+    pub(crate) account_revision: i64,
+    pub(crate) catalog_generation: i64,
+    pub(crate) model: String,
+    pub(crate) pricing: String,
+    pub(crate) state: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ScheduleScopeIdentity {
+    pub(crate) id: Uuid,
+    pub(crate) enabled: bool,
+    pub(crate) memory_domain: String,
+    pub(crate) target: Value,
+    pub(crate) go_intent: Option<String>,
+    pub(crate) go_account: Option<String>,
+    pub(crate) visible_revision: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct RuleScopeIdentity {
+    pub(crate) machine_id: Uuid,
+    pub(crate) harness: String,
+    pub(crate) group_kind: String,
+    pub(crate) provider_group: String,
+    pub(crate) revision: i64,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PermissionScope {
+    pub(crate) unissued: Vec<UnissuedScopeIdentity>,
+    pub(crate) bindings: Vec<BindingScopeIdentity>,
+    pub(crate) approvals: Vec<ApprovalScopeIdentity>,
+    pub(crate) schedules: Vec<ScheduleScopeIdentity>,
+    pub(crate) rules: Vec<RuleScopeIdentity>,
+}
+
+impl PermissionScope {
+    fn total(&self) -> usize {
+        self.unissued.len()
+            + self.bindings.len()
+            + self.approvals.len()
+            + self.schedules.len()
+            + self.rules.len()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LifecycleScopeIdentity {
+    pub(crate) mode: Option<String>,
+    pub(crate) origin: Option<String>,
+    pub(crate) polling_machine_id: Option<Uuid>,
+    pub(crate) converted_at: Option<String>,
+    pub(crate) confirmation_id: Option<Uuid>,
+    pub(crate) activation_epoch: Option<Uuid>,
+    pub(crate) activation_attempt_floor: Option<i64>,
+    pub(crate) activation_established_at: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SourceScopeIdentity {
+    pub(crate) machine_id: Uuid,
+    pub(crate) profile_id: Uuid,
+    pub(crate) binding_revision: Uuid,
+    pub(crate) source_state: String,
+    pub(crate) account_revision: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ConsumerScopeIdentity {
+    pub(crate) machine_id: Uuid,
+    pub(crate) harness: String,
+    pub(crate) profile_id: Uuid,
+    pub(crate) binding_revision: Uuid,
+    pub(crate) account_revision: i64,
+    pub(crate) catalog_state: String,
+    pub(crate) catalog_generation: i64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LegacyScopeIdentity {
+    pub(crate) machine_id: Uuid,
+    pub(crate) harness: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PermissionIdentity {
+    pub(crate) account: String,
+    pub(crate) lifecycle: LifecycleScopeIdentity,
+    pub(crate) sources: Vec<SourceScopeIdentity>,
+    pub(crate) consumers: Vec<ConsumerScopeIdentity>,
+    pub(crate) legacy_scopes: Vec<LegacyScopeIdentity>,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct PermissionFacts {
     pub(crate) account: String,
@@ -124,6 +261,8 @@ pub(crate) struct PermissionFacts {
     pub(crate) lifecycle_origin: Option<&'static str>,
     pub(crate) blockers: Vec<String>,
     pub(crate) impact: PermissionImpact,
+    pub(crate) scope: PermissionScope,
+    pub(crate) identity: PermissionIdentity,
     pub(crate) incomplete: Vec<&'static str>,
 }
 
@@ -173,77 +312,160 @@ async fn visible_conversations_in_tx(
     Ok(out)
 }
 
+fn sort_scope(scope: &mut PermissionScope) {
+    scope.unissued.sort_by(|left, right| {
+        left.conversation_id
+            .cmp(&right.conversation_id)
+            .then_with(|| left.kind.cmp(&right.kind))
+            .then_with(|| left.command_id.cmp(&right.command_id))
+    });
+    scope.bindings.sort_by_key(|item| item.conversation_id);
+    scope.approvals.sort_by_key(|item| item.approval_id);
+    scope.schedules.sort_by_key(|item| item.id);
+    scope.rules.sort_by(|left, right| {
+        left.machine_id
+            .cmp(&right.machine_id)
+            .then_with(|| left.harness.cmp(&right.harness))
+            .then_with(|| left.group_kind.cmp(&right.group_kind))
+            .then_with(|| left.provider_group.cmp(&right.provider_group))
+    });
+}
+
 async fn impact_in_tx(
     conn: &mut PgConnection,
     owner: Uuid,
     caller_conversation: Uuid,
     role: &RoleProjection,
     account: &str,
-) -> Result<(PermissionImpact, Vec<&'static str>), sqlx::Error> {
+) -> Result<(PermissionImpact, PermissionScope, Vec<&'static str>), sqlx::Error> {
     let mut incomplete = BTreeSet::new();
     let unissued = crate::go_policy::unissued_permission_commands_in_tx(
-        &mut *conn, owner, account, true, true,
+        &mut *conn,
+        owner,
+        account,
+        true,
+        true,
+        Some(SCOPE_FETCH_LIMIT),
     )
     .await?;
-    let bound: Vec<Uuid> = sqlx::query_scalar(
-        "select distinct conversation_id from go_chat_bindings
-          where owner_id=$1 and account=$2",
+    if unissued.len() > MAX_SCOPE_IDENTITIES {
+        incomplete.insert("response_budget");
+    }
+    let bound: Vec<(Uuid, Uuid, String, Uuid, Uuid, i64, i64)> = sqlx::query_as(
+        "select conversation_id,machine_id,harness,profile_id,current_binding_revision,
+                last_account_revision,last_catalog_generation
+           from go_chat_bindings
+          where owner_id=$1 and account=$2
+          order by conversation_id
+          limit $3",
     )
     .bind(owner)
     .bind(account)
+    .bind(SCOPE_FETCH_LIMIT)
     .fetch_all(&mut *conn)
     .await?;
-    let approvals: Vec<(Uuid, Option<Uuid>, String)> = sqlx::query_as(
-        "select requested_by_conversation_id,target_conversation_id,state
+    if bound.len() > MAX_SCOPE_IDENTITIES {
+        incomplete.insert("response_budget");
+    }
+    let approvals: Vec<(
+        Uuid,
+        String,
+        Uuid,
+        Option<Uuid>,
+        Uuid,
+        String,
+        Uuid,
+        Uuid,
+        i64,
+        i64,
+        String,
+        String,
+        String,
+    )> = sqlx::query_as(
+        "select approval_id,operation_key,requested_by_conversation_id,target_conversation_id,
+                machine_id,harness,profile_id,binding_revision,account_revision,
+                catalog_generation,model,pricing,state
            from go_explicit_approvals
-          where owner_id=$1 and account=$2 and state in ('pending','granted')",
+          where owner_id=$1 and account=$2 and state in ('pending','granted')
+          order by approval_id
+          limit $3",
     )
     .bind(owner)
     .bind(account)
+    .bind(SCOPE_FETCH_LIMIT)
     .fetch_all(&mut *conn)
     .await?;
-    let schedule_rows: Vec<(Uuid, Option<String>, Value, bool)> = sqlx::query_as(
-        "select id,memory_domain,target,enabled
-           from schedules where owner_id=$1 and go_account=$2",
+    if approvals.len() > MAX_SCOPE_IDENTITIES {
+        incomplete.insert("response_budget");
+    }
+    let schedule_rows: Vec<(
+        Uuid,
+        Option<String>,
+        Value,
+        bool,
+        Option<String>,
+        Option<String>,
+        i64,
+    )> = sqlx::query_as(
+        "select id,memory_domain,target,enabled,go_intent,go_account,visible_revision
+           from schedules
+          where owner_id=$1 and go_account=$2
+          order by id
+          limit $3",
     )
     .bind(owner)
     .bind(account)
+    .bind(SCOPE_FETCH_LIMIT)
     .fetch_all(&mut *conn)
     .await?;
-    let rule_rows: Vec<String> = sqlx::query_scalar(
-        "select provider_group from quota_binding_overrides
+    if schedule_rows.len() > MAX_SCOPE_IDENTITIES {
+        incomplete.insert("response_budget");
+    }
+    let rule_rows: Vec<(Uuid, String, String, String, i64)> = sqlx::query_as(
+        "select machine_id,harness,group_kind,provider_group,revision
+           from quota_binding_overrides
           where owner_id=$1 and target_kind='pair' and target_subscription='opencode'
-            and target_account=$2",
+            and target_account=$2
+          order by machine_id,harness,group_kind,provider_group
+          limit $3",
     )
     .bind(owner)
     .bind(account)
+    .bind(SCOPE_FETCH_LIMIT)
     .fetch_all(&mut *conn)
     .await?;
+    if rule_rows.len() > MAX_SCOPE_IDENTITIES {
+        incomplete.insert("response_budget");
+    }
 
     let mut conversation_ids: Vec<Uuid> = Vec::new();
     for command in &unissued {
         conversation_ids.push(command.conversation_id);
     }
-    conversation_ids.extend(bound.iter().copied());
-    for (requested, target, _) in &approvals {
+    for (conversation_id, ..) in &bound {
+        conversation_ids.push(*conversation_id);
+    }
+    for (_, _, requested, target, ..) in &approvals {
         conversation_ids.push(*requested);
         if let Some(target) = target {
             conversation_ids.push(*target);
         }
     }
-    let mut parsed_schedules = Vec::new();
-    for (id, domain, target, enabled) in &schedule_rows {
-        let Some(domain) = domain.as_deref() else {
+    let mut parsed_schedules: Vec<(ScheduleScopeIdentity, Option<Uuid>)> = Vec::new();
+    for (id, domain, target_value, enabled, go_intent, go_account, visible_revision) in
+        schedule_rows
+    {
+        let Some(domain) = domain else {
             incomplete.insert("hidden_schedule");
             continue;
         };
-        if role.domain.as_deref() != Some(domain) {
+        if role.domain.as_deref() != Some(domain.as_str()) {
             incomplete.insert("hidden_schedule");
             continue;
         }
-        let target =
-            serde_json::from_value::<crate::schedules::ScheduleTarget>(target.clone()).ok();
-        let target_chat = match target.as_ref() {
+        let parsed =
+            serde_json::from_value::<crate::schedules::ScheduleTarget>(target_value.clone()).ok();
+        let target_chat = match parsed.as_ref() {
             Some(crate::schedules::ScheduleTarget::ExistingSession { conversation_id })
             | Some(crate::schedules::ScheduleTarget::SessionReport { conversation_id }) => {
                 conversation_ids.push(*conversation_id);
@@ -255,7 +477,18 @@ async fn impact_in_tx(
                 continue;
             }
         };
-        parsed_schedules.push((*id, *enabled, target_chat));
+        parsed_schedules.push((
+            ScheduleScopeIdentity {
+                id,
+                enabled,
+                memory_domain: domain,
+                target: target_value,
+                go_intent,
+                go_account,
+                visible_revision,
+            },
+            target_chat,
+        ));
     }
     let visible = visible_conversations_in_tx(
         &mut *conn,
@@ -265,79 +498,360 @@ async fn impact_in_tx(
         &conversation_ids,
     )
     .await?;
-    if unissued.iter().any(|command| {
-        !visible
+
+    let mut scope = PermissionScope::default();
+    for command in unissued {
+        if !visible
             .get(&command.conversation_id)
             .copied()
             .unwrap_or(false)
-    }) {
-        incomplete.insert("hidden_unissued_operation");
+        {
+            incomplete.insert("hidden_unissued_operation");
+            continue;
+        }
+        scope.unissued.push(UnissuedScopeIdentity {
+            command_id: command.command_id,
+            conversation_id: command.conversation_id,
+            kind: command.kind,
+            delivery_state: command.delivery_state,
+            claimed: command.claimed,
+            intent: command.intent,
+            actor: command.actor,
+            approval_id: command.approval_id,
+            auto_epoch: command.auto_epoch,
+            delegate_epoch: command.delegate_epoch,
+            machine_id: command.machine_id,
+            harness: command.harness,
+            profile_id: command.profile_id,
+            binding_revision: command.binding_revision,
+            account_revision: command.account_revision,
+            catalog_generation: command.catalog_generation,
+        });
     }
-    if bound
-        .iter()
-        .any(|id| !visible.get(id).copied().unwrap_or(false))
+    for (
+        conversation_id,
+        machine_id,
+        harness,
+        profile_id,
+        current_binding_revision,
+        last_account_revision,
+        last_catalog_generation,
+    ) in bound
     {
-        incomplete.insert("hidden_chat");
+        if !visible.get(&conversation_id).copied().unwrap_or(false) {
+            incomplete.insert("hidden_chat");
+            continue;
+        }
+        scope.bindings.push(BindingScopeIdentity {
+            conversation_id,
+            machine_id,
+            harness,
+            profile_id,
+            current_binding_revision,
+            last_account_revision,
+            last_catalog_generation,
+        });
     }
-    if approvals.iter().any(|(requested, target, _)| {
-        !visible.get(requested).copied().unwrap_or(false)
-            || target.is_some_and(|id| !visible.get(&id).copied().unwrap_or(false))
-    }) {
-        incomplete.insert("hidden_approval");
+    for (
+        approval_id,
+        operation_key,
+        requested_by_conversation_id,
+        target_conversation_id,
+        machine_id,
+        harness,
+        profile_id,
+        binding_revision,
+        account_revision,
+        catalog_generation,
+        model,
+        pricing,
+        state,
+    ) in approvals
+    {
+        if !visible
+            .get(&requested_by_conversation_id)
+            .copied()
+            .unwrap_or(false)
+            || target_conversation_id
+                .is_some_and(|target| !visible.get(&target).copied().unwrap_or(false))
+        {
+            incomplete.insert("hidden_approval");
+            continue;
+        }
+        scope.approvals.push(ApprovalScopeIdentity {
+            approval_id,
+            operation_key,
+            requested_by_conversation_id,
+            target_conversation_id,
+            machine_id,
+            harness,
+            profile_id,
+            binding_revision,
+            account_revision,
+            catalog_generation,
+            model,
+            pricing,
+            state,
+        });
     }
-    let mut schedule_count = 0_usize;
-    let mut enabled_schedules = 0_usize;
-    for (_, enabled, target_chat) in parsed_schedules {
-        if target_chat.is_some_and(|id| !visible.get(&id).copied().unwrap_or(false)) {
+    for (identity, target_chat) in parsed_schedules {
+        if target_chat.is_some_and(|chat| !visible.get(&chat).copied().unwrap_or(false)) {
             incomplete.insert("hidden_schedule");
             continue;
         }
-        schedule_count += 1;
-        if enabled {
-            enabled_schedules += 1;
+        scope.schedules.push(identity);
+    }
+    for (machine_id, harness, group_kind, provider_group, revision) in rule_rows {
+        if !provider_group.is_empty()
+            && super::go_profiles::safe_label(&provider_group, 64).is_none()
+        {
+            incomplete.insert("hidden_rule");
+            continue;
         }
+        scope.rules.push(RuleScopeIdentity {
+            machine_id,
+            harness,
+            group_kind,
+            provider_group,
+            revision,
+        });
     }
-    if rule_rows.iter().any(|provider_group| {
-        !provider_group.is_empty() && super::go_profiles::safe_label(provider_group, 64).is_none()
-    }) {
-        incomplete.insert("hidden_rule");
+    sort_scope(&mut scope);
+    if scope.total() > MAX_SCOPE_IDENTITIES {
+        incomplete.insert("response_budget");
     }
-    let unissued_auto = unissued
+
+    let unissued_auto = scope
+        .unissued
         .iter()
         .filter(|command| command.intent.as_str() == "auto")
         .count();
-    let unissued_delegate = unissued
+    let unissued_delegate = scope
+        .unissued
         .iter()
         .filter(|command| command.actor.as_str() == "delegate")
         .count();
-    let unissued_conversations = unissued
+    let unissued_conversations = scope
+        .unissued
         .iter()
         .map(|command| command.conversation_id)
         .collect::<BTreeSet<_>>()
         .len();
-    let pending_approvals = approvals
+    let pending_approvals = scope
+        .approvals
         .iter()
-        .filter(|(_, _, state)| state.as_str() == "pending")
+        .filter(|approval| approval.state.as_str() == "pending")
         .count();
-    let granted_approvals = approvals
+    let granted_approvals = scope
+        .approvals
         .iter()
-        .filter(|(_, _, state)| state.as_str() == "granted")
+        .filter(|approval| approval.state.as_str() == "granted")
         .count();
     Ok((
         PermissionImpact {
             unissued_auto,
             unissued_delegate,
-            unissued_total: unissued.len(),
-            bound_conversations: bound.iter().collect::<BTreeSet<_>>().len(),
+            unissued_total: scope.unissued.len(),
+            bound_conversations: scope.bindings.len(),
             unissued_conversations,
             pending_approvals,
             granted_approvals,
-            schedules: schedule_count,
-            enabled_schedules,
-            rules: rule_rows.len(),
+            schedules: scope.schedules.len(),
+            enabled_schedules: scope
+                .schedules
+                .iter()
+                .filter(|schedule| schedule.enabled)
+                .count(),
+            rules: scope.rules.len(),
         },
+        scope,
         incomplete.into_iter().collect(),
     ))
+}
+
+async fn identity_in_tx(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    account: &str,
+    view: &go_sources::GoAccountView,
+) -> Result<PermissionIdentity, sqlx::Error> {
+    let lifecycle_row: Option<(
+        String,
+        String,
+        Option<Uuid>,
+        Option<DateTime<Utc>>,
+        Option<Uuid>,
+        Option<Uuid>,
+        Option<i64>,
+        Option<DateTime<Utc>>,
+    )> = sqlx::query_as(
+        "select mode,origin,polling_machine_id,converted_at,confirmation_id,activation_epoch,
+                activation_attempt_floor,activation_established_at
+           from quota_pair_lifecycle
+          where owner_id=$1 and provider='opencode' and account=$2",
+    )
+    .bind(owner)
+    .bind(account)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let lifecycle = match lifecycle_row {
+        Some((
+            mode,
+            origin,
+            polling_machine_id,
+            converted_at,
+            confirmation_id,
+            activation_epoch,
+            activation_attempt_floor,
+            activation_established_at,
+        )) => LifecycleScopeIdentity {
+            mode: Some(mode),
+            origin: Some(origin),
+            polling_machine_id,
+            converted_at: converted_at.map(|at| at.to_rfc3339_opts(SecondsFormat::Micros, true)),
+            confirmation_id,
+            activation_epoch,
+            activation_attempt_floor,
+            activation_established_at: activation_established_at
+                .map(|at| at.to_rfc3339_opts(SecondsFormat::Micros, true)),
+        },
+        None => LifecycleScopeIdentity {
+            mode: None,
+            origin: None,
+            polling_machine_id: None,
+            converted_at: None,
+            confirmation_id: None,
+            activation_epoch: None,
+            activation_attempt_floor: None,
+            activation_established_at: None,
+        },
+    };
+    let mut sources: Vec<SourceScopeIdentity> = view
+        .sources
+        .iter()
+        .map(|source| SourceScopeIdentity {
+            machine_id: source.machine_id,
+            profile_id: source.profile_id,
+            binding_revision: source.binding_revision,
+            source_state: source.source_state.clone(),
+            account_revision: source.account_revision,
+        })
+        .collect();
+    sources.sort_by(|left, right| {
+        left.machine_id
+            .cmp(&right.machine_id)
+            .then_with(|| left.profile_id.cmp(&right.profile_id))
+    });
+    let mut consumers: Vec<ConsumerScopeIdentity> = view
+        .consumers
+        .iter()
+        .map(|consumer| ConsumerScopeIdentity {
+            machine_id: consumer.machine_id,
+            harness: consumer.harness.clone(),
+            profile_id: consumer.profile_id,
+            binding_revision: consumer.binding_revision,
+            account_revision: consumer.account_revision,
+            catalog_state: consumer.catalog_state.clone(),
+            catalog_generation: consumer.catalog_generation,
+        })
+        .collect();
+    consumers.sort_by(|left, right| {
+        left.machine_id
+            .cmp(&right.machine_id)
+            .then_with(|| left.harness.cmp(&right.harness))
+            .then_with(|| left.profile_id.cmp(&right.profile_id))
+    });
+    let mut legacy_scopes: Vec<LegacyScopeIdentity> = view
+        .legacy_scopes
+        .iter()
+        .map(|scope| LegacyScopeIdentity {
+            machine_id: scope.machine_id,
+            harness: scope.harness.clone(),
+        })
+        .collect();
+    legacy_scopes.sort_by(|left, right| {
+        left.machine_id
+            .cmp(&right.machine_id)
+            .then_with(|| left.harness.cmp(&right.harness))
+    });
+    Ok(PermissionIdentity {
+        account: account.to_owned(),
+        lifecycle,
+        sources,
+        consumers,
+        legacy_scopes,
+    })
+}
+
+fn scope_dependency_key(owner: Uuid, account: &str) -> String {
+    format!("value:go_permissions_scope:{owner}:{account}")
+}
+
+fn approval_dependency_key(approval_id: Uuid) -> String {
+    format!("value:go_permissions_approval:{approval_id}")
+}
+
+fn binding_dependency_key(conversation_id: Uuid) -> String {
+    format!("value:go_permissions_binding:{conversation_id}")
+}
+
+fn command_dependency_key(command_id: Uuid) -> String {
+    format!("value:go_permissions_command:{command_id}")
+}
+
+fn rule_dependency_key(
+    owner: Uuid,
+    machine_id: Uuid,
+    harness: &str,
+    group_kind: &str,
+    provider_group: &str,
+) -> String {
+    format!("value:limit_rule:{owner}:{machine_id}:{harness}:{group_kind}:{provider_group}")
+}
+
+fn dependency_keys(owner: Uuid, facts: &PermissionFacts) -> Vec<String> {
+    let mut keys = BTreeSet::new();
+    keys.insert(scope_dependency_key(owner, &facts.account));
+    keys.insert(format!("value:go_legacy_rules:{}:{}", owner, facts.account));
+    for approval in &facts.scope.approvals {
+        keys.insert(role_dependency_key(approval.requested_by_conversation_id));
+        if let Some(target) = approval.target_conversation_id {
+            keys.insert(role_dependency_key(target));
+        }
+        keys.insert(approval_dependency_key(approval.approval_id));
+    }
+    for binding in &facts.scope.bindings {
+        keys.insert(role_dependency_key(binding.conversation_id));
+        keys.insert(binding_dependency_key(binding.conversation_id));
+    }
+    for command in &facts.scope.unissued {
+        keys.insert(role_dependency_key(command.conversation_id));
+        keys.insert(command_dependency_key(command.command_id));
+    }
+    for schedule in &facts.scope.schedules {
+        keys.insert(format!("value:schedule:{}", schedule.id));
+        if let Ok(target) =
+            serde_json::from_value::<crate::schedules::ScheduleTarget>(schedule.target.clone())
+        {
+            match target {
+                crate::schedules::ScheduleTarget::ExistingSession { conversation_id }
+                | crate::schedules::ScheduleTarget::SessionReport { conversation_id } => {
+                    keys.insert(role_dependency_key(conversation_id));
+                }
+                crate::schedules::ScheduleTarget::NewSession { .. } => {}
+            }
+        }
+    }
+    for rule in &facts.scope.rules {
+        keys.insert(rule_dependency_key(
+            owner,
+            rule.machine_id,
+            &rule.harness,
+            &rule.group_kind,
+            &rule.provider_group,
+        ));
+    }
+    keys.into_iter().collect()
 }
 
 pub(crate) async fn facts_in_tx(
@@ -370,9 +884,15 @@ pub(crate) async fn facts_in_tx(
         blockers = blockers.into_iter().take(MAX_BLOCKER_CODES).collect();
         incomplete.insert("blockers_truncated");
     }
-    let (impact, impact_incomplete) =
+    let (impact, scope, impact_incomplete) =
         impact_in_tx(&mut *conn, owner, caller_conversation, role, account).await?;
     incomplete.extend(impact_incomplete);
+    let identity = identity_in_tx(&mut *conn, owner, account, &view).await?;
+    if identity.sources.len() + identity.consumers.len() + identity.legacy_scopes.len()
+        > MAX_SCOPE_IDENTITIES
+    {
+        incomplete.insert("response_budget");
+    }
     let lifecycle_mode = match view.lifecycle.mode {
         GoPairLifecycleMode::Legacy => "legacy",
         GoPairLifecycleMode::Named => "named",
@@ -394,6 +914,8 @@ pub(crate) async fn facts_in_tx(
         lifecycle_origin,
         blockers: blockers.into_iter().collect(),
         impact,
+        scope,
+        identity,
         incomplete: incomplete.into_iter().collect(),
     }))
 }
@@ -656,10 +1178,15 @@ pub(crate) async fn evidence_for_complete_facts(
             "auto_epoch": facts.auto_epoch,
             "delegate_epoch": facts.delegate_epoch,
         },
+        "scope": facts.scope,
+        "identity": facts.identity,
         "projection": projection,
         "revision": revision,
     });
-    let keys = vec![role_dependency_key(conversation)];
+    let mut keys = dependency_keys(owner, facts);
+    keys.push(role_dependency_key(conversation));
+    keys.sort();
+    keys.dedup();
     settings_evidence::attach_dependencies(conn, &mut basis, &keys).await?;
     Ok(Some(EvidenceBinding {
         kind: KIND.to_owned(),
@@ -680,6 +1207,8 @@ pub(crate) struct PermissionPin {
     pub(crate) delegates_allowed: bool,
     pub(crate) auto_epoch: i64,
     pub(crate) delegate_epoch: i64,
+    pub(crate) scope: PermissionScope,
+    pub(crate) identity: PermissionIdentity,
 }
 
 fn parse_uuid(value: Option<&Value>) -> Option<Uuid> {
@@ -708,6 +1237,15 @@ pub(crate) fn pin_from_basis(basis: &Value) -> Option<PermissionPin> {
     if auto_epoch < 0 || delegate_epoch < 0 {
         return None;
     }
+    let scope: PermissionScope = serde_json::from_value(object.get("scope")?.clone()).ok()?;
+    if scope.total() > MAX_SCOPE_IDENTITIES {
+        return None;
+    }
+    let identity: PermissionIdentity =
+        serde_json::from_value(object.get("identity")?.clone()).ok()?;
+    if identity.account != account {
+        return None;
+    }
     Some(PermissionPin {
         account,
         restore_generation,
@@ -716,6 +1254,8 @@ pub(crate) fn pin_from_basis(basis: &Value) -> Option<PermissionPin> {
         delegates_allowed,
         auto_epoch,
         delegate_epoch,
+        scope,
+        identity,
     })
 }
 
@@ -765,6 +1305,8 @@ pub(crate) async fn revalidate(
         || facts.auto_epoch != pin.auto_epoch
         || facts.delegate_epoch != pin.delegate_epoch
         || facts.restore_generation != pin.restore_generation
+        || facts.scope != pin.scope
+        || facts.identity != pin.identity
     {
         return Ok(false);
     }
@@ -822,11 +1364,80 @@ fn answer_for(
     })
 }
 
+pub(crate) fn capability_missing() -> ToolError {
+    ToolError::with_message(
+        ToolErrorCode::CapabilityMissing,
+        "go_permissions is unavailable without trusted live context",
+    )
+}
+
+pub(crate) async fn lock_writer_locks(
+    conn: &mut PgConnection,
+    owner: Uuid,
+    account: &str,
+) -> Result<(), sqlx::Error> {
+    crate::conversations::lock_owner(&mut *conn, owner).await?;
+    crate::go_usage::lock_poll_pair_in_tx(&mut *conn, owner, account).await?;
+    Ok(())
+}
+
+pub(crate) async fn set_writer_flag(
+    conn: &mut PgConnection,
+    active: bool,
+) -> Result<(), sqlx::Error> {
+    sqlx::query_scalar::<_, String>("select set_config('canterlot.go_permissions_writer',$1,true)")
+        .bind(if active { "1" } else { "0" })
+        .fetch_one(&mut *conn)
+        .await?;
+    Ok(())
+}
+
+pub(crate) fn scope_after_write_matches(
+    pinned: &PermissionScope,
+    current: &PermissionScope,
+    revoke_auto: bool,
+    revoke_delegates: bool,
+) -> bool {
+    if pinned.bindings != current.bindings
+        || pinned.schedules != current.schedules
+        || pinned.rules != current.rules
+    {
+        return false;
+    }
+    if revoke_delegates {
+        if !current.approvals.is_empty() {
+            return false;
+        }
+    } else if pinned.approvals != current.approvals {
+        return false;
+    }
+    if !revoke_auto && !revoke_delegates {
+        return pinned.unissued == current.unissued;
+    }
+    for item in &current.unissued {
+        if !pinned.unissued.contains(item) {
+            return false;
+        }
+    }
+    for item in &pinned.unissued {
+        if current.unissued.contains(item) {
+            continue;
+        }
+        let allowed = (revoke_auto && item.intent == "auto")
+            || (revoke_delegates && item.actor == "delegate");
+        if !allowed {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) async fn read_go_permissions(
     context: &ToolContext,
     caller: &Caller,
     args: SettingReadArgs,
     conn: &mut PgConnection,
+    go_live: Option<GoLiveReadContext>,
 ) -> Result<Value, ToolError> {
     if args.snippet_id.is_some() {
         return Err(invalid("snippet_id is only for the snippet setting"));
@@ -865,6 +1476,17 @@ pub(super) async fn read_go_permissions(
             ToolErrorCode::ReadOnlySession,
             "go_permissions is available only to a live root session with owner settings proposal authority",
         ));
+    }
+    let Some(live) = go_live else {
+        return Err(capability_missing());
+    };
+    let restore = match restore_generation(conn).await {
+        Ok(restore) => restore,
+        Err(sqlx::Error::RowNotFound) => return Err(capability_missing()),
+        Err(error) => return Err(error.into()),
+    };
+    if live.restore_generation != restore {
+        return Err(capability_missing());
     }
     let facts = match facts_in_tx(
         conn,

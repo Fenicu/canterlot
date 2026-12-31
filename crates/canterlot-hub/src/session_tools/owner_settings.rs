@@ -4500,7 +4500,7 @@ async fn read_setting_in_tx(
         ));
     }
     if raw == go_permissions::SETTING_ID {
-        return go_permissions::read_go_permissions(context, caller, args, conn).await;
+        return go_permissions::read_go_permissions(context, caller, args, conn, go_live).await;
     }
     if raw == "go_profiles" {
         return go_profiles::read_go_profiles(context, caller, args, conn, go_live).await;
