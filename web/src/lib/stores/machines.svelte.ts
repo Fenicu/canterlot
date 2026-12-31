@@ -1,3 +1,5 @@
+import { clock } from '#lib/clock.js';
+import { sampleAgeMs } from './metrics-time.js';
 import type { components } from '#lib/api/generated/openapi.js';
 import { SvelteMap } from 'svelte/reactivity';
 import type { ConnectionManager } from '#lib/sync/connection.js';
@@ -126,7 +128,12 @@ export class MachinesStore {
 					const previous = this.items.get(item.id)?.management;
 					const management = previous && item.management && previous.revision > item.management.revision
 						? previous : item.management;
-					return { ...item, management, heartbeat_received_at: this.deps.clock.now() };
+					const now = this.deps.clock.now();
+					// Без времени приёма у старого снимка есть только первая проверка на клиенте.
+					const warnings = item.metrics && !item.metrics.received_at && !item.warnings.includes('metrics_stale')
+						&& sampleAgeMs(item.metrics, now + clock.offset) === null
+						? [...item.warnings, 'metrics_stale'] : item.warnings;
+					return { ...item, management, warnings, heartbeat_received_at: now };
 				});
 				this.items.clear();
 				for (const item of next) this.items.set(item.id, item);
@@ -175,10 +182,9 @@ export class MachinesStore {
 		const machine = this.items.get(id);
 		if (!machine) return false;
 		if (machine.warnings.includes('metrics_stale')) return true;
-		if (!machine.metrics?.observed_at) return !!machine.metrics;
-		const observed = Date.parse(machine.metrics.observed_at);
-		if (Number.isNaN(observed)) return true;
-		return this.deps.clock.now() - observed >= (this.deps.staleAfterMs ?? 90_000);
+		if (!machine.metrics) return false;
+		const age = sampleAgeMs(machine.metrics, this.deps.clock.now() + clock.offset);
+		return age === null || age >= (this.deps.staleAfterMs ?? 90_000);
 	}
 
 	#apply(event: HubEvent): void {
@@ -235,7 +241,8 @@ export class MachinesStore {
 				observed_at: event.payload.observed_at ?? null
 			};
 			machine.warnings = machine.warnings.filter(warning => warning !== 'metrics_stale');
-			if (this.metricsStale(machine.id)) machine.warnings.push('metrics_stale');
+			const unknown = sampleAgeMs(machine.metrics, Date.parse(event.committed_at)) === null;
+			if (unknown || this.metricsStale(machine.id)) machine.warnings.push('metrics_stale');
 			this.items.set(machine.id, { ...machine });
 			return;
 		}

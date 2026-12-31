@@ -160,6 +160,22 @@ it('rejects a future observation even on delayed replay and recovers with a lowe
   apply(received_at);
   expect(store.metricsStale(id)).toBe(false);
 });
+it('keeps an implausible legacy sample stale without a receipt timestamp', () => {
+  const id = 'machine';
+  const committed_at = '2026-01-01T01:00:00Z';
+  const observed_at = '2026-01-01T01:02:00Z';
+  let now = Date.parse(committed_at);
+  const store = new MachinesStore({ api: { snapshot: vi.fn(), events: vi.fn() }, connection: {} as never, clock: { now: () => now } });
+  const machine = { id, name: 'Машина', os: null, availability: 'available', warnings: [], metrics: { observed_at }, harnesses: [] };
+  store.applier.applySnapshot({ items: [machine] }, '0');
+  expect(store.metricsStale(id)).toBe(true);
+  now = Date.parse(observed_at);
+  expect(store.metricsStale(id)).toBe(true);
+  store.applier.applySnapshot({ items: [{ ...machine, metrics: { observed_at: new Date(now - 1000).toISOString() } }] }, '1');
+  expect(store.metricsStale(id)).toBe(false);
+  store.applier.applyEvents([{ event: { kind: 'machine_metrics', committed_at, payload: { machine_id: id, observed_at, disks: [], executions: [] } } }] as never);
+  expect(store.metricsStale(id)).toBe(true);
+});
 it('an immediate reconnect invalidates pre-disconnect metrics even at unchanged availability', () => {
   const id = 'machine';
   const committed_at = '2026-01-01T01:00:00Z';
