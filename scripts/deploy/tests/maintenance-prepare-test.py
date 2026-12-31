@@ -3293,6 +3293,75 @@ def test_snapshot_probe_time_binding(case):
         os.environ.clear()
         os.environ.update(old_env)
 
+def test_pbs_vzdump_fallback_tokens(case):
+    # Точное воспроизведение: без строки creating квалифицированный чужой storage
+    # не должен терять префикс и приниматься как bare-архив.
+    sequence = snapshot_responses()
+    sequence[4] = {
+        "kind": "raw",
+        "stdout": (
+            "archive: other_storage:backup/ct/101/2026-12-31T05:00:00Z\n"
+            "Backup job finished successfully\n"
+        ),
+        "exit": 0,
+    }
+    sequence[5]["row_overrides"] = {"volid": VOLID}
+    case.script(*sequence)
+    reproduced = case.run(case.snapshot_args())
+    equal("fallback other storage rejected exit", reproduced.returncode, 4)
+    lines = parse_lines(reproduced.stdout)
+    equal("fallback other storage outcome", lines.get("outcome"), "uncertain")
+    equal("fallback other storage code", lines.get("code"), "snapshot_capture_invalid")
+    equal("fallback other storage stage", case.state()["stage"], "capture_uncertain")
+    ok("fallback other storage no snapshot file", not os.path.exists(case.snapshot_path))
+    equal("fallback other storage no content or pin", len(case.calls()), 5)
+    ok("fallback other storage no record rpc",
+       all(json.loads(call["stdin"]).get("command") != "record_pbs_receipt"
+           for call in case.calls() if call["argv"][0] != "-n"))
+
+    for name, output in [
+        ("suffix", "archive: ct/101/2026-12-31T05:00:00Z.partial\nBackup job finished successfully\n"),
+        ("prefix", "archive: x/ct/101/2026-12-31T05:00:00Z\nBackup job finished successfully\n"),
+        ("conflict", "first ct/101/2026-12-31T05:00:00Z second ct/101/2026-12-31T06:00:00Z\n"
+                     "Backup job finished successfully\n"),
+    ]:
+        local = Case()
+        try:
+            seq = snapshot_responses()
+            seq[4] = {"kind": "raw", "stdout": output, "exit": 0}
+            local.script(*seq)
+            result = local.run(local.snapshot_args())
+            equal(name + " fallback token rejected exit", result.returncode, 4)
+            equal(name + " fallback token code",
+                  parse_lines(result.stdout).get("code"), "snapshot_capture_invalid")
+            equal(name + " fallback token stage", local.state()["stage"], "capture_uncertain")
+            ok(name + " fallback token no file", not os.path.exists(local.snapshot_path))
+            equal(name + " fallback token calls", len(local.calls()), 5)
+        finally:
+            local.cleanup()
+
+    # Квалифицированный fallback сохраняется целиком и валидируется по storage.
+    qualified = "backup_storage:backup/ct/101/2026-12-31T05:00:00Z"
+    local = Case()
+    try:
+        seq = snapshot_responses()
+        seq[4] = {
+            "kind": "raw",
+            "stdout": "archive " + qualified + "\nBackup job finished successfully\n",
+            "exit": 0,
+        }
+        local.script(*seq)
+        accepted = local.run(local.snapshot_args())
+        equal("qualified fallback accepted exit", accepted.returncode, 0)
+        equal("qualified fallback output volid",
+              parse_lines(accepted.stdout).get("snapshot"), qualified)
+        record = json.loads(open(local.snapshot_path, "rb").read().decode("utf-8"))
+        equal("qualified fallback stored volid", record["volid"], qualified)
+        equal("qualified fallback state archive volid",
+              local.state()["snapshot"]["archive"]["volid"], qualified)
+    finally:
+        local.cleanup()
+
 def main():
     if not os.path.exists(HELPER):
         ok("helper exists", False, "missing " + HELPER)
@@ -3333,6 +3402,7 @@ def main():
         ("verify abort and inputs", test_verify_abort_and_isolated_pbs_inputs),
         ("snapshot waiting resume", test_snapshot_waiting_resume_flow),
         ("pbs volid forms", test_pbs_volid_forms_and_conflicts),
+        ("pbs fallback tokens", test_pbs_vzdump_fallback_tokens),
         ("pbs binding identity", test_pbs_binding_immutable_identity),
         ("snapshot probe time", test_snapshot_probe_time_binding),
     ]
