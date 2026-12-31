@@ -534,13 +534,12 @@ mod tests {
         let (dir, fence, mut local, mut request) = quiet_fixture();
         request.action = JobQuietAction::Release as i32;
         request.release_proof = job_quiet::reconcile_release_proof(&[0x11; 32]);
-        let gate = Arc::new(QuietGate::new());
         let refused = evaluate(
             request.clone(),
             local.clone(),
             fence.clone(),
             None,
-            gate.clone(),
+            Arc::new(QuietGate::new()),
         )
         .await;
         assert_ne!(refused.code, CODE_OK);
@@ -551,7 +550,7 @@ mod tests {
             local.clone(),
             fence.clone(),
             None,
-            gate.clone(),
+            Arc::new(QuietGate::new()),
         )
         .await;
         let reply = build_reply(
@@ -589,7 +588,7 @@ mod tests {
             local.clone(),
             reopened.clone(),
             None,
-            gate.clone(),
+            Arc::new(QuietGate::new()),
         )
         .await;
         assert_eq!(retry.code, CODE_OK);
@@ -599,7 +598,7 @@ mod tests {
             local.clone(),
             reopened.clone(),
             None,
-            gate.clone(),
+            Arc::new(QuietGate::new()),
         )
         .await;
         assert_ne!(refused.code, CODE_OK);
@@ -610,14 +609,21 @@ mod tests {
             local.clone(),
             reopened.clone(),
             None,
-            gate.clone(),
+            Arc::new(QuietGate::new()),
         )
         .await;
         assert_eq!(stale.code, CODE_STALE);
         assert_eq!(reopened.status().state, FenceState::Open);
         request.round = 2;
         request.operation_id = uuid::Uuid::now_v7().to_string();
-        let next = evaluate(request, local, reopened.clone(), None, gate).await;
+        let next = evaluate(
+            request,
+            local,
+            reopened.clone(),
+            None,
+            Arc::new(QuietGate::new()),
+        )
+        .await;
         assert_eq!(next.code, CODE_OK);
         assert_eq!(reopened.status().state, FenceState::Closed);
     }
