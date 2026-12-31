@@ -1840,3 +1840,89 @@ async fn coordinator_reconcile_allows_compatible_runner_but_requires_exact_carri
     peer_b.close(&hub, runner.machine_id).await;
     finish_hub(hub).await;
 }
+
+#[tokio::test]
+async fn abort_keeps_queue_closed_across_partial_and_lost_release() {
+    let pool = testkit::db().await;
+    let (hub, carrier, runner, a, b) = setup_two_members(&pool).await;
+    let dir = tempfile::tempdir().unwrap();
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let owner = owner_for(&hub, carrier.machine_id, 1).await;
+    let target = external_target(EXTERNAL_BUILD_A);
+    let request = operation_request(&hub, &owner, &target);
+    coordinator.open(&request).await.unwrap();
+    let peer = QuietPeer::connect(
+        &hub,
+        &carrier,
+        peer_spec(a, Uuid::now_v7(), Uuid::now_v7(), 4),
+    )
+    .await;
+    assert!(matches!(
+        coordinator.prepare_pbs_snapshot(&request).await.unwrap(),
+        PreparePbsOutcome::Waiting { .. }
+    ));
+    assert_eq!(peer.requests().len(), 1);
+    let job = Uuid::now_v7();
+    sqlx::query("insert into jobs (id,owner_id,domain,machine_id,workdir,shell,timeout_seconds,state,attempt)
+        values ($1,$2,'personal',$3,'/tmp/w','true',60,'queued',1)")
+        .bind(job).bind(hub.installation.owner_id).bind(runner.machine_id).execute(&pool).await.unwrap();
+    assert!(!coordinator.abort(&request).await.unwrap().released);
+    assert_eq!(peer.state.fence_open.load(Ordering::SeqCst), 1);
+    let coordinator = coordinator_for(&pool, &hub, &dir).await;
+    let status = maintenance::owner_status(&pool, hub.installation.owner_id)
+        .await
+        .unwrap();
+    assert!(status.active && status.queued_jobs.iter().any(|row| row.id == job));
+    let next = owner_for(&hub, carrier.machine_id, 2).await;
+    assert!(
+        coordinator
+            .open(&operation_request(&hub, &next, &target))
+            .await
+            .is_err()
+    );
+    let missing = QuietPeer::connect(
+        &hub,
+        &runner,
+        peer_spec(b, Uuid::now_v7(), Uuid::now_v7(), 4),
+    )
+    .await;
+    missing.set_mode(Mode::Hold);
+    let mut retry = Box::pin(coordinator.release_after_abort(&request));
+    tokio::select! {
+        result = &mut retry => panic!("early release: {result:?}"),
+        _ = missing.wait_seen(1) => {}
+    }
+    sync_heartbeat_without_start(&peer, 1).await;
+    assert!(missing.start_commands().is_empty());
+    missing.close(&hub, runner.machine_id).await;
+    assert!(!retry.await.unwrap().released);
+    assert!(
+        maintenance::owner_status(&pool, hub.installation.owner_id)
+            .await
+            .unwrap()
+            .active
+    );
+    let back = QuietPeer::connect(
+        &hub,
+        &runner,
+        peer_spec(b, Uuid::now_v7(), Uuid::now_v7(), 4),
+    )
+    .await;
+    sync_heartbeat_without_start(&back, 1).await;
+    assert!(
+        coordinator
+            .release_after_abort(&request)
+            .await
+            .unwrap()
+            .released
+    );
+    assert!(
+        !maintenance::owner_status(&pool, hub.installation.owner_id)
+            .await
+            .unwrap()
+            .active
+    );
+    back.close(&hub, runner.machine_id).await;
+    peer.close(&hub, carrier.machine_id).await;
+    finish_hub(hub).await;
+}
