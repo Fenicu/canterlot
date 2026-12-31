@@ -52,8 +52,10 @@ function normalizeStatus(data: unknown): MaintenanceStatusView | null {
 /**
  * Одна владельческая проекция обслуживания на приложение: обновляется по общей
  * каденции, пока вкладка видна, и сразу на возврат вкладки, фокус, переподключение.
- * Последнее известное состояние остаётся при обрыве с отметкой возраста, а свежий
- * неактивный ответ его снимает; опоздавшие ответы прежнего владельца игнорируются.
+ * Последнее известное состояние остаётся при обрыве с отметкой возраста; снять его
+ * может только свежий живой неактивный ответ, а ответы, завершившиеся во время
+ * обрыва, состояние и время получения не меняют. Опоздавшие ответы прежнего
+ * владельца игнорируются.
  */
 export class MaintenanceStore {
   status = $state<MaintenanceStatusView | null>(null);
@@ -181,30 +183,48 @@ export class MaintenanceStore {
   }
 
   async refresh(): Promise<void> {
-    if (!this.#started || !this.#visible) return;
+    if (!this.#started || !this.#visible || this.#down || this.#phase !== 'live') return;
     this.#cancelNext?.();
     this.#cancelNext = null;
     const request = ++this.#request;
     const generation = this.#generation;
     try {
       const response = await this.#api();
-      if (!this.#started || generation !== this.#generation || request !== this.#request) return;
+      if (
+        !this.#started ||
+        generation !== this.#generation ||
+        request !== this.#request ||
+        this.#down ||
+        this.#phase !== 'live'
+      ) {
+        return;
+      }
       const next = normalizeStatus(response?.data);
       if (!next) {
         if (this.status) this.retainedStale = true;
         return;
       }
+      // Успешный живой ответ снова разрешает общую каденцию, даже после старого 404.
+      this.#unsupported = false;
       if (next.active) {
         this.status = next;
         this.fetchedAt = this.#now();
-        this.retainedStale = this.#down || this.#phase !== 'live';
+        this.retainedStale = false;
       } else {
         this.status = null;
         this.fetchedAt = null;
         this.retainedStale = false;
       }
     } catch (error) {
-      if (!this.#started || generation !== this.#generation || request !== this.#request) return;
+      if (
+        !this.#started ||
+        generation !== this.#generation ||
+        request !== this.#request ||
+        this.#down ||
+        this.#phase !== 'live'
+      ) {
+        return;
+      }
       if ((error as { status?: unknown } | null)?.status === 404) {
         this.#unsupported = true;
         this.status = null;
@@ -214,7 +234,13 @@ export class MaintenanceStore {
       }
       if (this.status) this.retainedStale = true;
     } finally {
-      if (this.#started && generation === this.#generation) this.#scheduleNext();
+      if (
+        this.#started &&
+        generation === this.#generation &&
+        request === this.#request
+      ) {
+        this.#scheduleNext();
+      }
     }
   }
 
