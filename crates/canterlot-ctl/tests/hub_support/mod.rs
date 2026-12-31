@@ -156,6 +156,8 @@ pub fn identity(oid: u32) -> DbIdentity {
     }
 }
 
+type WorldHook = Box<dyn FnOnce(&mut World) + Send>;
+
 /// Состояние подделанного хоста.
 pub struct World {
     pub dbs: BTreeMap<String, u32>,
@@ -178,8 +180,8 @@ pub struct World {
     pub maintenance_tables: bool,
     pub active_sessions: u64,
     pub allow_connections: BTreeMap<String, bool>,
-    pub stop_hub_hook: Option<Box<dyn FnOnce(&mut World) + Send>>,
-    pub lock_hook: Option<Box<dyn FnOnce(&mut World) + Send>>,
+    pub stop_hub_hook: Option<WorldHook>,
+    pub lock_hook: Option<WorldHook>,
 }
 
 impl Default for World {
@@ -295,7 +297,7 @@ fn maintenance_output(data: &DbData, sql: &str) -> String {
             handoff,
             get(&fence, "scope_digest")
         );
-        for (_, member) in &members {
+        for member in members.values() {
             if get(member, "installation_id") == installation && get(member, "round") == round {
                 let _ = writeln!(
                     out,
@@ -1267,7 +1269,7 @@ impl Fixture {
     pub fn managed_hold(&self, binding: &serde_json::Value) {
         write_external_record(&self.layout, binding);
         let mut world = self.world();
-        install_hold_row(&mut *world, binding);
+        install_hold_row(&mut world, binding);
     }
 
     pub fn add_job(&self, id: &str, shell: &str, state: &str) {

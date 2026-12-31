@@ -1034,15 +1034,19 @@ fn proof_of(doc: &serde_json::Value) -> &serde_json::Value {
     &doc["details"]["managed_rollback"]
 }
 
-fn assert_managed_hold_present(fx: &Fixture) {
-    let key = format!("{INSTALLATION}:1");
+fn assert_managed_hold(fx: &Fixture, round: i64, handoff: &str) {
+    let key = format!("{INSTALLATION}:{round}");
     let row = fx
         .world()
         .row("canterlot", "maintenance_fences", &key)
         .cloned()
         .unwrap_or_else(|| panic!("maintenance fence {key} missing"));
     assert_eq!(row.get("state").map(String::as_str), Some("held"));
-    assert_eq!(row.get("handoff").map(String::as_str), Some("unknown"));
+    assert_eq!(row.get("handoff").map(String::as_str), Some(handoff));
+}
+
+fn assert_managed_hold_present(fx: &Fixture) {
+    assert_managed_hold(fx, 1, "unknown");
 }
 
 /// Поздняя заявка владельца без ключа и отмена после снимка PBS попадают в дамп до
@@ -1586,7 +1590,7 @@ async fn managed_validation_matches_hub_external_contract() {
                 }
                 "receipt_notes_mismatch" => {
                     current["receipt"]["identity"]["notes"] =
-                        serde_json::Value::String(format!("pre-0123456789ab-{}", MANAGED_ATTEMPT));
+                        serde_json::Value::String(format!("pre-abcdef012345-{}", MANAGED_ATTEMPT));
                 }
                 "receipt_started_before_issued" => {
                     current["receipt"]["identity"]["started_unix"] =
@@ -1616,7 +1620,23 @@ async fn managed_validation_matches_hub_external_contract() {
         }
         write_external_document(&fx.layout, &doc);
         install_hold_row(&mut fx.world(), &doc["current"]["binding"]);
-        let err = fx.update().await.unwrap_err();
+        if case == "receipt_notes_mismatch" {
+            let notes = doc["current"]["receipt"]["identity"]["notes"]
+                .as_str()
+                .unwrap();
+            let valid_notes = format!("pre-0123456789ab-{MANAGED_ATTEMPT}");
+            assert_ne!(
+                notes,
+                valid_notes.as_str(),
+                "mismatch case must differ from the valid receipt notes"
+            );
+        }
+        let err = match fx.update().await {
+            Ok(report) => panic!(
+                "{case}: expected an ambiguous managed refusal, got unexpected success {report:?}"
+            ),
+            Err(err) => err,
+        };
         let CtlError::Ambiguous(rec) = err else {
             panic!("{case}: expected an ambiguous managed refusal, got {err}");
         };
@@ -1829,21 +1849,19 @@ async fn managed_rollback_refuses_restored_copy_writer_at_swap_boundary() {
     assert_eq!(fx.world().dbs["canterlot"], LIVE_OID);
     let restore = rec.details.restore_db.clone().unwrap();
     assert!(fx.world().dbs.contains_key(&restore));
-    assert_eq!(
+    assert!(
         fx.world()
             .allow_connections
             .get("canterlot")
             .copied()
-            .unwrap_or(true),
-        true
+            .unwrap_or(true)
     );
-    assert_eq!(
+    assert!(
         fx.world()
             .allow_connections
             .get(&restore)
             .copied()
-            .unwrap_or(true),
-        true
+            .unwrap_or(true)
     );
     assert!(
         fx.world().row(&restore, "jobs", race).is_some(),
@@ -2290,10 +2308,25 @@ async fn managed_rollback_refuses_swap_when_admin_seal_fails_or_stays_open() {
         );
         fx.world().fail.insert("candidate");
         fx.world().fail.insert(mode);
+        fx.world()
+            .allow_connections
+            .insert("canterlot".into(), true);
         let err = fx.update().await.unwrap_err();
         let CtlError::Ambiguous(rec) = err else {
             panic!("{mode}: expected an ambiguous refusal, got {err}");
         };
+        let event_prefix = match mode {
+            "admin" => "lock admin failed ",
+            "admin_still_open" => "lock admin still open ",
+            _ => unreachable!(),
+        };
+        assert!(
+            fx.events()
+                .iter()
+                .any(|event| event.starts_with(event_prefix)),
+            "{mode}: expected simulated lock admin event, got {:?}",
+            fx.events()
+        );
         assert_eq!(rec.phase, "rollback_swap", "{mode}");
         assert_eq!(fx.count("swap"), 0, "{mode}");
         assert_eq!(fx.world().dbs["canterlot"], LIVE_OID, "{mode}");
@@ -2450,7 +2483,7 @@ async fn terminal_record_with_held_database_but_no_current_fails_closed() {
             Some(OLD),
             "{handoff}/{with_terminal}"
         );
-        assert_managed_hold_present(&fx);
+        assert_managed_hold(&fx, 1, handoff);
         assert!(!rec.details.manual.is_empty(), "{handoff}/{with_terminal}");
     }
 }
@@ -2555,7 +2588,7 @@ async fn managed_terminal_history_validation_rejects_malformed_or_contradictory(
         assert_eq!(fx.count("pg_dump"), 0, "{case}");
         assert_eq!(fx.count("swap"), 0, "{case}");
         assert_eq!(fx.world().hub.as_deref(), Some(OLD), "{case}");
-        assert_managed_hold_present(&fx);
+        assert_managed_hold(&fx, 3, "unknown");
         assert!(!rec.details.manual.is_empty(), "{case}");
     }
 }
