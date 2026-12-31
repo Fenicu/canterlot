@@ -42,7 +42,8 @@ pub const MANAGED_COORDINATOR: &str = "01900000-0000-7000-8000-0000000000f2";
 pub const MANAGED_COORDINATOR_GENERATION: &str = "01900000-0000-7000-8000-0000000000f3";
 pub const MANAGED_CARRIER: &str = "00000000-0000-7000-8000-0000000000ab";
 pub const MANAGED_BUILD: &str = "0123456789ab1111111111111111111111111111";
-pub const MANAGED_SCOPE: &str = "abababababababababababababababababababababababababababababababab";
+pub const MANAGED_SCOPE: &str = "f3ee8e525826901376c679a61f03f8ecde36aa8a94faa127858b3baccf94d0a9";
+pub const MANAGED_RUNNER: &str = "00000000-0000-7000-8000-0000000000ac";
 pub const MANAGED_ATTEMPT: &str = "01900000-0000-7000-8000-0000000000a1";
 pub const QUEUE_TABLES: &[&str] = &[
     "commands",
@@ -356,13 +357,41 @@ impl World {
     }
 }
 
-/// Привязка фиктивного внешнего обслуживания для управляемого обновления.
-pub fn managed_binding(
+/// Отпечаток области по тем же правилам, что и в хабе (`maintenance::scope_digest`).
+pub fn scope_digest_hex(members: &serde_json::Value) -> String {
+    let mut sorted: Vec<(uuid::Uuid, String, i64)> = members
+        .as_array()
+        .expect("members array")
+        .iter()
+        .map(|member| {
+            (
+                member["machine_id"].as_str().unwrap().parse().unwrap(),
+                member["role"].as_str().unwrap().to_owned(),
+                member["admission_generation"].as_i64().unwrap(),
+            )
+        })
+        .collect();
+    sorted.sort_by_key(|(machine_id, role, _)| (*machine_id, role.clone()));
+    let mut hasher = Sha256::new();
+    hasher.update(b"canterlot-maintenance-scope-v1\n");
+    for (machine_id, role, generation) in sorted {
+        hasher.update(role.as_bytes());
+        hasher.update([0]);
+        hasher.update(machine_id.as_bytes());
+        hasher.update(generation.to_be_bytes());
+        hasher.update([0]);
+    }
+    hex(&hasher.finalize())
+}
+
+pub fn managed_binding_with_members(
     operation: &str,
     round: i64,
     version: &str,
     build: &str,
+    members: serde_json::Value,
 ) -> serde_json::Value {
+    let scope = scope_digest_hex(&members);
     serde_json::json!({
         "installation_id": INSTALLATION,
         "operation_id": operation,
@@ -371,17 +400,33 @@ pub fn managed_binding(
         "coordinator_generation": MANAGED_COORDINATOR_GENERATION,
         "carrier_id": MANAGED_CARRIER,
         "restore_generation": GENERATION,
-        "members": [
-            {"machine_id": MANAGED_CARRIER, "role": "carrier", "admission_generation": 1}
-        ],
-        "scope_digest": MANAGED_SCOPE,
+        "members": members,
+        "scope_digest": scope,
         "target": {"version": version, "build_identity": build}
     })
 }
 
-pub fn write_external_record(layout: &Layout, binding: &serde_json::Value) {
+/// Привязка фиктивного внешнего обслуживания для управляемого обновления.
+pub fn managed_binding(
+    operation: &str,
+    round: i64,
+    version: &str,
+    build: &str,
+) -> serde_json::Value {
+    managed_binding_with_members(
+        operation,
+        round,
+        version,
+        build,
+        serde_json::json!([
+            {"machine_id": MANAGED_CARRIER, "role": "carrier", "admission_generation": 1}
+        ]),
+    )
+}
+
+pub fn valid_external_document(binding: &serde_json::Value) -> serde_json::Value {
     let installation = binding["installation_id"].as_str().unwrap();
-    let document = serde_json::json!({
+    serde_json::json!({
         "format": 1,
         "installation_id": installation,
         "current": {
@@ -401,11 +446,18 @@ pub fn write_external_record(layout: &Layout, binding: &serde_json::Value) {
             }
         },
         "last_aborted": null
-    });
+    })
+}
+
+pub fn write_external_document(layout: &Layout, document: &serde_json::Value) {
     let path = layout
         .hub_data()
         .join("maintenance-external-operation.json");
-    fs::write(path, serde_json::to_vec(&document).unwrap()).unwrap();
+    fs::write(path, serde_json::to_vec(document).unwrap()).unwrap();
+}
+
+pub fn write_external_record(layout: &Layout, binding: &serde_json::Value) {
+    write_external_document(layout, &valid_external_document(binding));
 }
 
 /// Кладёт в фиктивную БД строку удерживаемого запрета и его состав.

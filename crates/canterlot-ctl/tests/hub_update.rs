@@ -1497,3 +1497,290 @@ async fn managed_rollback_revalidates_before_restarting_previous_hub() {
             .any(|m| m.contains("restart-secret-payload-do-not-record"))
     );
 }
+
+/// Управляемая внешняя запись проверяется по тем же правилам, что и в хабе:
+/// подделанные область, состав, поколение допуска, квитанция и попытка не
+/// проходят как неуправляемая установка, даже если строки запрета совпадают.
+#[tokio::test]
+async fn managed_validation_matches_hub_external_contract() {
+    let cases = [
+        "fake_scope",
+        "uppercase_scope",
+        "unsorted_members",
+        "duplicate_member",
+        "carrier_mismatch",
+        "two_carriers",
+        "negative_generation",
+        "missing_receipt",
+        "receipt_attempt_mismatch",
+        "receipt_notes_mismatch",
+        "receipt_started_before_issued",
+        "issued_zero",
+        "snapshot_digest_bad",
+        "volid_bad",
+        "attempt_missing",
+        "unknown_phase",
+    ];
+    for case in cases {
+        let fx = Fixture::new();
+        let base = managed_binding(MANAGED_OPERATION, 1, NEW, MANAGED_BUILD);
+        let mut doc = valid_external_document(&base);
+        {
+            let current = doc["current"].as_object_mut().unwrap();
+            match case {
+                "fake_scope" => {
+                    current["binding"]["scope_digest"] = serde_json::Value::String("ab".repeat(32));
+                }
+                "uppercase_scope" => {
+                    let scope = scope_digest_hex(&current["binding"]["members"]);
+                    current["binding"]["scope_digest"] =
+                        serde_json::Value::String(scope.to_uppercase());
+                }
+                "unsorted_members" => {
+                    let members = serde_json::json!([
+                        {"machine_id": MANAGED_RUNNER, "role": "runner", "admission_generation": 1},
+                        {"machine_id": MANAGED_CARRIER, "role": "carrier", "admission_generation": 1}
+                    ]);
+                    let scope = scope_digest_hex(&members);
+                    current["binding"]["members"] = members;
+                    current["binding"]["scope_digest"] = serde_json::Value::String(scope);
+                }
+                "duplicate_member" => {
+                    let members = serde_json::json!([
+                        {"machine_id": MANAGED_CARRIER, "role": "carrier", "admission_generation": 1},
+                        {"machine_id": MANAGED_CARRIER, "role": "runner", "admission_generation": 1}
+                    ]);
+                    let scope = scope_digest_hex(&members);
+                    current["binding"]["members"] = members;
+                    current["binding"]["scope_digest"] = serde_json::Value::String(scope);
+                }
+                "carrier_mismatch" => {
+                    let members = serde_json::json!([
+                        {"machine_id": MANAGED_RUNNER, "role": "carrier", "admission_generation": 1}
+                    ]);
+                    let scope = scope_digest_hex(&members);
+                    current["binding"]["members"] = members;
+                    current["binding"]["scope_digest"] = serde_json::Value::String(scope);
+                }
+                "two_carriers" => {
+                    let members = serde_json::json!([
+                        {"machine_id": MANAGED_CARRIER, "role": "carrier", "admission_generation": 1},
+                        {"machine_id": MANAGED_RUNNER, "role": "carrier", "admission_generation": 1}
+                    ]);
+                    let scope = scope_digest_hex(&members);
+                    current["binding"]["members"] = members;
+                    current["binding"]["scope_digest"] = serde_json::Value::String(scope);
+                }
+                "negative_generation" => {
+                    let members = serde_json::json!([
+                        {"machine_id": MANAGED_CARRIER, "role": "carrier", "admission_generation": -1}
+                    ]);
+                    let scope = scope_digest_hex(&members);
+                    current["binding"]["members"] = members;
+                    current["binding"]["scope_digest"] = serde_json::Value::String(scope);
+                }
+                "missing_receipt" => {
+                    current["receipt"] = serde_json::Value::Null;
+                }
+                "receipt_attempt_mismatch" => {
+                    current["receipt"]["attempt_id"] =
+                        serde_json::Value::String("01900000-0000-7000-8000-0000000000a2".into());
+                }
+                "receipt_notes_mismatch" => {
+                    current["receipt"]["identity"]["notes"] =
+                        serde_json::Value::String(format!("pre-0123456789ab-{}", MANAGED_ATTEMPT));
+                }
+                "receipt_started_before_issued" => {
+                    current["receipt"]["identity"]["started_unix"] =
+                        serde_json::Value::from(1_759_999_999i64);
+                    current["receipt"]["identity"]["verified_unix"] =
+                        serde_json::Value::from(1_760_000_000i64);
+                }
+                "issued_zero" => {
+                    current["attempt_issued_unix"] = serde_json::Value::from(0);
+                }
+                "snapshot_digest_bad" => {
+                    current["receipt"]["snapshot_record_sha256"] =
+                        serde_json::Value::String("zz".repeat(32));
+                }
+                "volid_bad" => {
+                    current["receipt"]["identity"]["volid"] =
+                        serde_json::Value::String("bad volid".into());
+                }
+                "attempt_missing" => {
+                    current["attempt_id"] = serde_json::Value::Null;
+                }
+                "unknown_phase" => {
+                    current["phase"] = serde_json::Value::String("mystery".into());
+                }
+                _ => unreachable!(),
+            }
+        }
+        write_external_document(&fx.layout, &doc);
+        install_hold_row(&mut fx.world(), &doc["current"]["binding"]);
+        let err = fx.update().await.unwrap_err();
+        let CtlError::Ambiguous(rec) = err else {
+            panic!("{case}: expected an ambiguous managed refusal, got {err}");
+        };
+        assert_eq!(rec.phase, "prepare", "{case}");
+        assert_eq!(fx.count("stop hub"), 0, "{case}: {:?}", fx.events());
+        assert_eq!(fx.count("pg_dump"), 0, "{case}");
+        assert_eq!(fx.count("swap"), 0, "{case}");
+        assert_eq!(fx.world().hub.as_deref(), Some(OLD), "{case}");
+        assert_managed_hold_present(&fx);
+        assert!(!rec.details.manual.is_empty(), "{case}");
+    }
+}
+
+/// Нулевое поколение допуска допустимо (значение по умолчанию миграции 0126),
+/// а упорядоченный одиночный носитель с точным отпечатком области принимается.
+#[tokio::test]
+async fn managed_rollback_accepts_zero_generation_and_ordered_members() {
+    let fx = Fixture::new();
+    let members = serde_json::json!([
+        {"machine_id": MANAGED_CARRIER, "role": "carrier", "admission_generation": 0},
+        {"machine_id": MANAGED_RUNNER, "role": "runner", "admission_generation": 0}
+    ]);
+    let binding = managed_binding_with_members(MANAGED_OPERATION, 1, NEW, MANAGED_BUILD, members);
+    write_external_document(&fx.layout, &valid_external_document(&binding));
+    install_hold_row(&mut fx.world(), &binding);
+    fx.world().fail.insert("candidate");
+    let rec = finished(fx.update().await.unwrap());
+    assert!(
+        matches!(rec.result, Some(OpResult::RolledBack { .. })),
+        "{rec:#?}"
+    );
+    let doc = fx.record_json(&rec.id);
+    let proof = proof_of(&doc);
+    assert_eq!(
+        proof["maintenance_operation_id"].as_str(),
+        Some(MANAGED_OPERATION)
+    );
+    assert_eq!(
+        proof["scope_digest"].as_str(),
+        binding["scope_digest"].as_str()
+    );
+    assert_eq!(
+        proof["maintenance_carrier_id"].as_str(),
+        Some(MANAGED_CARRIER)
+    );
+    assert_managed_hold_present(&fx);
+}
+
+/// Действительная история доказанной отмены без активной операции — нормальная
+/// неуправляемая установка; испорченная или пустая запись — отказ, не старый путь.
+#[tokio::test]
+async fn managed_valid_aborted_history_is_legacy_but_invalid_is_not() {
+    let fx = Fixture::new();
+    let binding = managed_binding(MANAGED_OPERATION, 1, NEW, MANAGED_BUILD);
+    let doc = serde_json::json!({
+        "format": 1,
+        "installation_id": INSTALLATION,
+        "current": null,
+        "last_aborted": {
+            "installation_id": INSTALLATION,
+            "operation_id": MANAGED_OPERATION,
+            "round": 1,
+            "coordinator_id": MANAGED_COORDINATOR,
+            "coordinator_generation": MANAGED_COORDINATOR_GENERATION,
+            "carrier_id": MANAGED_CARRIER,
+            "restore_generation": GENERATION,
+            "members": binding["members"],
+            "scope_digest": binding["scope_digest"],
+            "target": {"version": NEW, "build_identity": MANAGED_BUILD}
+        }
+    });
+    write_external_document(&fx.layout, &doc);
+    fx.world().maintenance_tables = true;
+    let rec = finished(fx.update().await.unwrap());
+    assert_eq!(rec.result, Some(OpResult::Done), "{rec:#?}");
+    assert!(rec.details.managed_rollback.is_none());
+
+    for case in ["empty_record", "invalid_aborted_binding"] {
+        let fx = Fixture::new();
+        let mut bad = doc.clone();
+        if case == "empty_record" {
+            bad["last_aborted"] = serde_json::Value::Null;
+        } else {
+            bad["last_aborted"]["scope_digest"] = serde_json::Value::String("ab".repeat(32));
+        }
+        write_external_document(&fx.layout, &bad);
+        let err = fx.update().await.unwrap_err();
+        let CtlError::Ambiguous(rec) = err else {
+            panic!("{case}: expected an ambiguous refusal, got {err}");
+        };
+        assert_eq!(rec.phase, "prepare", "{case}");
+        assert_eq!(fx.count("stop hub"), 0, "{case}");
+        assert_eq!(fx.count("pg_dump"), 0, "{case}");
+        assert_eq!(fx.world().hub.as_deref(), Some(OLD), "{case}");
+        assert!(!rec.details.manual.is_empty(), "{case}");
+    }
+}
+
+/// Между фазами привязка квитанции и области точная: новая квитанция или новый
+/// состав с тем же владельцем не проходят уже записанное доказательство.
+#[tokio::test]
+async fn managed_rollback_binds_exact_receipt_and_scope_across_phases() {
+    for case in ["receipt", "scope"] {
+        let (fx, binding) = managed_fixture();
+        fx.add_job(
+            "01900000-0000-7000-8000-000000000161",
+            "echo keep",
+            "queued",
+        );
+        fx.world().fail.insert("candidate");
+        assert!(
+            fx.update_crashing(|w, cmd| {
+                !w.swapped && has(cmd, &["up", "-d", "--force-recreate", "--no-deps", "hub"])
+            })
+            .await,
+            "{case}: first run must stop before starting the candidate"
+        );
+        let open = ops::unfinished(&fx.layout.ops_dir()).unwrap().unwrap();
+        assert_eq!(open.phase, "candidate", "{case}");
+        let mut doc = valid_external_document(&binding);
+        if case == "receipt" {
+            let new_attempt = "01900000-0000-7000-8000-0000000000a2";
+            let current = doc["current"].as_object_mut().unwrap();
+            current["attempt_id"] = serde_json::Value::String(new_attempt.into());
+            current["attempt_issued_unix"] = serde_json::Value::from(1_760_000_100i64);
+            current["receipt"]["attempt_id"] = serde_json::Value::String(new_attempt.into());
+            current["receipt"]["snapshot_record_sha256"] =
+                serde_json::Value::String("ef".repeat(32));
+            current["receipt"]["identity"]["notes"] =
+                serde_json::Value::String(format!("pre-0123456789ab-{new_attempt}"));
+            current["receipt"]["identity"]["started_unix"] =
+                serde_json::Value::from(1_760_000_100i64);
+            current["receipt"]["identity"]["verified_unix"] =
+                serde_json::Value::from(1_760_000_101i64);
+            write_external_document(&fx.layout, &doc);
+        } else {
+            let members = serde_json::json!([
+                {"machine_id": MANAGED_CARRIER, "role": "carrier", "admission_generation": 1},
+                {"machine_id": MANAGED_RUNNER, "role": "runner", "admission_generation": 1}
+            ]);
+            let changed =
+                managed_binding_with_members(MANAGED_OPERATION, 1, NEW, MANAGED_BUILD, members);
+            write_external_document(&fx.layout, &valid_external_document(&changed));
+            install_hold_row(&mut fx.world(), &changed);
+        }
+        let err = fx.update().await.unwrap_err();
+        let CtlError::Ambiguous(rec) = err else {
+            panic!("{case}: expected an ambiguous managed refusal, got {err}");
+        };
+        assert_eq!(rec.phase, "candidate", "{case}");
+        assert_eq!(
+            fx.count(&format!("up hub {NEW} fenced")),
+            0,
+            "{case}: candidate must not start with changed evidence"
+        );
+        assert_eq!(fx.count("swap"), 0, "{case}");
+        assert_managed_hold_present(&fx);
+        assert!(!rec.details.manual.is_empty(), "{case}");
+        let serialized = fx.record_json(&rec.id).to_string();
+        assert!(
+            !serialized.contains("backup_storage") && !serialized.contains(&"cd".repeat(32)),
+            "{case}: snapshot identity must not leak into the op record"
+        );
+    }
+}
