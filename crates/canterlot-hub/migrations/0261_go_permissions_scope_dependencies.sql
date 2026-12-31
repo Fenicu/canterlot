@@ -23,11 +23,34 @@ $$;
 
 create function settings_bump_go_permissions_row(p_kind text, p_id uuid)
 returns void language plpgsql as $$
+declare
+    v_key text;
 begin
-    if p_id is not null then
-        perform settings_bump_dependency(
-            'value:go_permissions_' || p_kind || ':' || p_id::text
-        );
+    if p_id is null then return; end if;
+    v_key := 'value:go_permissions_' || p_kind || ':' || p_id::text;
+    if p_kind = 'command' then
+        if exists (
+            select 1 from commands
+             where id = p_id and kind in ('go_start', 'go_input', 'go_steer')
+        ) then
+            perform settings_bump_dependency(v_key);
+        else
+            delete from settings_dependency_generations where scope_key = v_key;
+        end if;
+    elsif p_kind = 'binding' then
+        if exists (select 1 from conversations where id = p_id) then
+            perform settings_bump_dependency(v_key);
+        else
+            delete from settings_dependency_generations where scope_key = v_key;
+        end if;
+    elsif p_kind = 'approval' then
+        if exists (select 1 from go_explicit_approvals where approval_id = p_id) then
+            perform settings_bump_dependency(v_key);
+        else
+            delete from settings_dependency_generations where scope_key = v_key;
+        end if;
+    else
+        perform settings_bump_dependency(v_key);
     end if;
 end;
 $$;
@@ -248,6 +271,19 @@ create trigger go_permissions_commands_upd
              or new.kind in ('go_start', 'go_input', 'go_steer')))
   execute function settings_go_permissions_command_dep();
 
+create function settings_go_permissions_conversation_del()
+returns trigger language plpgsql as $$
+begin
+    delete from settings_dependency_generations
+     where scope_key = 'value:go_permissions_binding:' || old.id::text;
+    return old;
+end;
+$$;
+
+create trigger go_permissions_conversations_del
+  after delete on conversations
+  for each row execute function settings_go_permissions_conversation_del();
+
 create function settings_go_permissions_command_policy_dep()
 returns trigger language plpgsql as $$
 declare
@@ -318,8 +354,7 @@ begin
           from go_command_policies p where p.command_id = old.command_id;
         if v_owner is null then
             select conv.owner_id into v_owner
-              from commands c join conversations conv on conv.id = c.conversation_id
-             where c.id = old.command_id;
+              from conversations conv where conv.id = old.conversation_id;
         end if;
         perform settings_bump_go_permissions_account(v_owner, old.account);
         return old;
@@ -329,8 +364,7 @@ begin
           from go_command_policies p where p.command_id = new.command_id;
         if v_owner is null then
             select conv.owner_id into v_owner
-              from commands c join conversations conv on conv.id = c.conversation_id
-             where c.id = new.command_id;
+              from conversations conv where conv.id = new.conversation_id;
         end if;
         perform settings_bump_go_permissions_account(v_owner, new.account);
         return new;
@@ -340,19 +374,18 @@ begin
           from go_command_policies p where p.command_id = old.command_id;
         if v_owner is null then
             select conv.owner_id into v_owner
-              from commands c join conversations conv on conv.id = c.conversation_id
-             where c.id = old.command_id;
+              from conversations conv where conv.id = old.conversation_id;
         end if;
         perform settings_bump_go_permissions_account(v_owner, old.account);
         if new.command_id is distinct from old.command_id
-           or new.account is distinct from old.account then
+           or new.account is distinct from old.account
+           or new.conversation_id is distinct from old.conversation_id then
             perform settings_bump_go_permissions_row('command', new.command_id);
             select p.owner_id into v_owner
               from go_command_policies p where p.command_id = new.command_id;
             if v_owner is null then
                 select conv.owner_id into v_owner
-                  from commands c join conversations conv on conv.id = c.conversation_id
-                 where c.id = new.command_id;
+                  from conversations conv where conv.id = new.conversation_id;
             end if;
             perform settings_bump_go_permissions_account(v_owner, new.account);
         end if;
