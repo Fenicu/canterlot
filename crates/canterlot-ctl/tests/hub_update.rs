@@ -2516,8 +2516,9 @@ async fn managed_terminal_history_validation_rejects_malformed_or_contradictory(
         let current = later_binding("01900000-0000-7000-8000-0000000000f5", 3);
         let mut doc = valid_external_document(&current);
         doc["last_reconciled"] = reconciled_record(&prior, "rolled_back");
+        let mut reconciled = doc["last_reconciled"].take();
         {
-            let terminal = doc["last_reconciled"].as_object_mut().unwrap();
+            let terminal = reconciled.as_object_mut().unwrap();
             match case {
                 "bad_outcome" => {
                     terminal["outcome"] = serde_json::Value::String("cancelled".into());
@@ -2564,6 +2565,9 @@ async fn managed_terminal_history_validation_rejects_malformed_or_contradictory(
                 "round_not_newer" => {
                     terminal["binding"]["round"] = serde_json::Value::from(3);
                 }
+                "aborted_round_not_newer" => {
+                    doc["last_aborted"] = current.clone();
+                }
                 "installation_mismatch" => {
                     terminal["binding"]["installation_id"] =
                         serde_json::Value::String("00000000-0000-7000-8000-000000000099".into());
@@ -2571,12 +2575,10 @@ async fn managed_terminal_history_validation_rejects_malformed_or_contradictory(
                 "unknown_field" => {
                     terminal.insert("extra".into(), serde_json::Value::from(true));
                 }
-                _ => unreachable!(),
+                _ => panic!("{case}: unknown terminal validation mutation"),
             }
         }
-        if case == "aborted_round_not_newer" {
-            doc["last_aborted"] = current.clone();
-        }
+        doc["last_reconciled"] = reconciled;
         write_external_document(&fx.layout, &doc);
         install_hold_row(&mut fx.world(), &current);
         let err = fx.update().await.unwrap_err();
