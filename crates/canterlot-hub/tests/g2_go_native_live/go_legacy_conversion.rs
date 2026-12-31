@@ -1167,6 +1167,165 @@ async fn go_legacy_conversion_settings_matches_direct_pwa_and_applies_only_after
 }
 
 #[tokio::test]
+async fn go_legacy_conversion_already_fresh_named_pair_is_not_a_legacy_conversion() {
+    let pool = testkit::db().await;
+    let (f, _data_tx, _data_down, scheduler) = legacy_conversion_fixture(pool).await;
+    let owner = f.scope().owner;
+    let machine = f.scope().machine;
+    let (_, execution, generation) = reader(&f, owner, "ask", None).await;
+    let now = f.now().await;
+    let setup = setup_legacy_conversion(&f, ACCOUNT, now).await;
+    let saved_machine = machines::add(&f.pool, owner, "synthetic-fresh-saved")
+        .await
+        .unwrap();
+    let confirmation = Uuid::now_v7();
+    assert_eq!(
+        sqlx::query(
+            "update quota_pair_lifecycle
+                set mode='named', origin='fresh', converted_at=clock_timestamp(),
+                    confirmation_id=$2, polling_machine_id=$3, updated_at=clock_timestamp()
+              where owner_id=$1 and provider='opencode' and account=$4",
+        )
+        .bind(owner)
+        .bind(confirmation)
+        .bind(saved_machine.machine_id)
+        .bind(ACCOUNT)
+        .execute(&f.pool)
+        .await
+        .unwrap()
+        .rows_affected(),
+        1
+    );
+    let direct = direct_preview_conversion(&f, ACCOUNT, machine).await;
+    assert_eq!(direct["status"], "conflicted", "{direct}");
+    let mut markers = private_markers(&f, &direct, &setup);
+    markers.push(confirmation.to_string());
+    let before = conversion_state(&f, ACCOUNT).await;
+    let requests_before = request_count(&f).await;
+    let read = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    assert_eq!(read["value_complete"], false);
+    assert_eq!(read["actions"], json!(["read"]));
+    assert!(read["read_proof"].is_null());
+    assert_eq!(read["value"]["status"], "conflicted");
+    assert!(
+        read["value"]["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "already_named"),
+        "{read}"
+    );
+    assert_eq!(read["value"]["lifecycle"], "named");
+    assert_eq!(read["value"]["converted"], false);
+    assert_eq!(
+        read["value"]["saved_polling_machine_id"],
+        json!(saved_machine.machine_id.to_string())
+    );
+    assert_eq!(read["value"]["machine_id"], json!(machine.to_string()));
+    assert_eq!(read["value"]["proposed_lifecycle"], "named");
+    assert_eq!(
+        read["value"]["proposed_polling_machine_id"],
+        json!(machine.to_string())
+    );
+    assert_eq!(read["value"]["proposed"]["applied"], false);
+    assert_eq!(read["value"]["proposed"]["effect"], "already_named");
+    assert_eq!(
+        read["value"]["effect"]["conversion"],
+        "registered_named_pair"
+    );
+    assert_eq!(read["value"]["effect"]["transition_reading"], "unknown");
+    assert_eq!(read["value"]["effect"]["limit_alarms"], "unknown");
+    assert_eq!(read["value"]["proposed"]["transition_reading"], "unknown");
+    assert_eq!(read["value"]["proposed"]["limit_alarms"], "unknown");
+    let text = read.to_string();
+    for forbidden in [
+        "converted_named_pair",
+        "convert_legacy_pair",
+        "\"published\"",
+        "may_evaluate",
+    ] {
+        assert!(!text.contains(forbidden), "{forbidden}: {text}");
+    }
+    assert_no_markers(&text, &markers);
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+    let refused = call_tool(
+        &f,
+        execution,
+        generation,
+        "settings.propose",
+        &proposal_args(
+            ACCOUNT,
+            machine,
+            &read,
+            "fresh named is not conversion",
+            "legacy-conversion-fresh-named-key",
+        ),
+    )
+    .await;
+    assert_eq!(refused.error_code, "invalid_arguments");
+    assert_eq!(request_count(&f).await, requests_before);
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before);
+
+    let _ = add_hidden_rows(&f, &setup, now, 1, "fresh").await;
+    let before_incomplete = conversion_state(&f, ACCOUNT).await;
+    let incomplete = read_ok(&f, execution, generation, read_args(ACCOUNT, machine)).await;
+    assert_eq!(incomplete["value_complete"], false);
+    assert_eq!(incomplete["actions"], json!(["read"]));
+    assert!(incomplete["read_proof"].is_null());
+    assert_eq!(incomplete["value"]["lifecycle"], "named");
+    assert_eq!(incomplete["value"]["converted"], false);
+    assert_eq!(
+        incomplete["value"]["saved_polling_machine_id"],
+        json!(saved_machine.machine_id.to_string())
+    );
+    assert_eq!(
+        incomplete["value"]["machine_id"],
+        json!(machine.to_string())
+    );
+    assert_eq!(incomplete["value"]["proposed"]["applied"], false);
+    assert_eq!(incomplete["value"]["proposed"]["effect"], "already_named");
+    assert_eq!(
+        incomplete["value"]["effect"]["conversion"],
+        "registered_named_pair"
+    );
+    assert_eq!(
+        incomplete["value"]["effect"]["transition_reading"],
+        "unknown"
+    );
+    assert_eq!(incomplete["value"]["effect"]["limit_alarms"], "unknown");
+    assert_eq!(
+        incomplete["value"]["proposed"]["transition_reading"],
+        "unknown"
+    );
+    assert_eq!(incomplete["value"]["proposed"]["limit_alarms"], "unknown");
+    assert!(
+        incomplete["value"]["incomplete"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "hidden_chat"),
+        "{incomplete}"
+    );
+    let incomplete_text = incomplete.to_string();
+    for forbidden in [
+        "converted_named_pair",
+        "convert_legacy_pair",
+        "\"published\"",
+        "may_evaluate",
+    ] {
+        assert!(
+            !incomplete_text.contains(forbidden),
+            "{forbidden}: {incomplete_text}"
+        );
+    }
+    assert_no_markers(&incomplete_text, &markers);
+    assert_eq!(conversion_state(&f, ACCOUNT).await, before_incomplete);
+    assert_eq!(request_count(&f).await, requests_before);
+    assert!(scheduler.still_held().await);
+    scheduler.release().await;
+}
+
+#[tokio::test]
 async fn go_legacy_conversion_denial_is_idempotent_and_distinct_key_opens_new_card() {
     let pool = testkit::db().await;
     let (f, _data_tx, _data_down, mut scheduler) = legacy_conversion_fixture(pool).await;
