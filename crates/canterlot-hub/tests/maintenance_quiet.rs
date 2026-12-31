@@ -379,11 +379,9 @@ fn make_reply(request: &JobQuietRequest, state: &ReplyState, mode: Mode) -> JobQ
         reply.pending_fact_writes = 1;
     }
     let action = JobQuietAction::try_from(request.action).ok();
-    if action == Some(JobQuietAction::Reconcile) {
-        if state.fence_open.load(Ordering::SeqCst) != 0 {
-            reply.state = JobQuietFenceState::Open as i32;
-            reply.drain = JobQuietDrainState::Open as i32;
-        }
+    if action == Some(JobQuietAction::Reconcile) && state.fence_open.load(Ordering::SeqCst) != 0 {
+        reply.state = JobQuietFenceState::Open as i32;
+        reply.drain = JobQuietDrainState::Open as i32;
     }
     if action == Some(JobQuietAction::Release) {
         if request.release_proof.is_empty() {

@@ -1501,7 +1501,7 @@ async fn coordinator_reconcile_rollback_requires_exact_evidence_and_ties_to_pin(
     );
     let wrong_target = ReconciliationEvidence::RolledBack(RollbackEvidence {
         record_target: "8.8.8".into(),
-        ..base_rollback
+        ..base_rollback.clone()
     });
     let refused = coordinator
         .reconcile_handoff(&request, &pinned, &wrong_target)
@@ -1540,11 +1540,31 @@ async fn coordinator_reconcile_rollback_requires_exact_evidence_and_ties_to_pin(
         .await
         .unwrap();
     assert!(idempotent.released);
-    let conflicting = coordinator
-        .reconcile_handoff(&request, &pinned, &wrong_oid)
+    let terminal_bytes = std::fs::read(external_record_path(&dir)).unwrap();
+    let other_record = ReconciliationEvidence::RolledBack(RollbackEvidence {
+        record_id: Uuid::from_u128(1),
+        ..base_rollback
+    });
+    for (candidate, expected) in [
+        (&wrong_oid, CoordinatorError::OutcomeMismatch),
+        (&other_record, CoordinatorError::ReconcileConflict),
+    ] {
+        let refused = coordinator
+            .reconcile_handoff(&request, &pinned, candidate)
+            .await
+            .unwrap_err();
+        assert_eq!(refused, expected);
+        assert_eq!(
+            std::fs::read(external_record_path(&dir)).unwrap(),
+            terminal_bytes
+        );
+        assert_eq!(maintenance::inspect(&pool).await.unwrap().unwrap(), fence);
+    }
+    let replay = coordinator
+        .reconcile_handoff(&request, &pinned, &evidence)
         .await
-        .unwrap_err();
-    assert_eq!(conflicting, CoordinatorError::ReconcileConflict);
+        .unwrap();
+    assert_eq!(replay, completed);
     // Старое снятие до передачи не открывает терминальный раунд.
     let abort = maintenance::abort_pre_handoff(&pool, &owner, "late")
         .await
