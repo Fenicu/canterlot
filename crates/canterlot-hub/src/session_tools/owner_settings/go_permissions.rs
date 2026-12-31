@@ -312,6 +312,33 @@ async fn visible_conversations_in_tx(
     Ok(out)
 }
 
+type BindingScopeRow = (Uuid, Uuid, String, Uuid, Uuid, i64, i64);
+type ApprovalScopeRow = (
+    Uuid,
+    String,
+    Uuid,
+    Option<Uuid>,
+    Uuid,
+    String,
+    Uuid,
+    Uuid,
+    i64,
+    i64,
+    String,
+    String,
+    String,
+);
+type ScheduleScopeRow = (
+    Uuid,
+    Option<String>,
+    Value,
+    bool,
+    Option<String>,
+    Option<String>,
+    i64,
+);
+type RuleScopeRow = (Uuid, String, String, String, i64);
+
 fn sort_scope(scope: &mut PermissionScope) {
     scope.unissued.sort_by(|left, right| {
         left.conversation_id
@@ -351,7 +378,7 @@ async fn impact_in_tx(
     if unissued.len() > MAX_SCOPE_IDENTITIES {
         incomplete.insert("response_budget");
     }
-    let bound: Vec<(Uuid, Uuid, String, Uuid, Uuid, i64, i64)> = sqlx::query_as(
+    let bound: Vec<BindingScopeRow> = sqlx::query_as(
         "select conversation_id,machine_id,harness,profile_id,current_binding_revision,
                 last_account_revision,last_catalog_generation
            from go_chat_bindings
@@ -367,21 +394,7 @@ async fn impact_in_tx(
     if bound.len() > MAX_SCOPE_IDENTITIES {
         incomplete.insert("response_budget");
     }
-    let approvals: Vec<(
-        Uuid,
-        String,
-        Uuid,
-        Option<Uuid>,
-        Uuid,
-        String,
-        Uuid,
-        Uuid,
-        i64,
-        i64,
-        String,
-        String,
-        String,
-    )> = sqlx::query_as(
+    let approvals: Vec<ApprovalScopeRow> = sqlx::query_as(
         "select approval_id,operation_key,requested_by_conversation_id,target_conversation_id,
                 machine_id,harness,profile_id,binding_revision,account_revision,
                 catalog_generation,model,pricing,state
@@ -398,15 +411,7 @@ async fn impact_in_tx(
     if approvals.len() > MAX_SCOPE_IDENTITIES {
         incomplete.insert("response_budget");
     }
-    let schedule_rows: Vec<(
-        Uuid,
-        Option<String>,
-        Value,
-        bool,
-        Option<String>,
-        Option<String>,
-        i64,
-    )> = sqlx::query_as(
+    let schedule_rows: Vec<ScheduleScopeRow> = sqlx::query_as(
         "select id,memory_domain,target,enabled,go_intent,go_account,visible_revision
            from schedules
           where owner_id=$1 and go_account=$2
@@ -421,7 +426,7 @@ async fn impact_in_tx(
     if schedule_rows.len() > MAX_SCOPE_IDENTITIES {
         incomplete.insert("response_budget");
     }
-    let rule_rows: Vec<(Uuid, String, String, String, i64)> = sqlx::query_as(
+    let rule_rows: Vec<RuleScopeRow> = sqlx::query_as(
         "select machine_id,harness,group_kind,provider_group,revision
            from quota_binding_overrides
           where owner_id=$1 and target_kind='pair' and target_subscription='opencode'
@@ -675,7 +680,7 @@ async fn identity_in_tx(
     account: &str,
     view: &go_sources::GoAccountView,
 ) -> Result<PermissionIdentity, sqlx::Error> {
-    let lifecycle_row: Option<(
+    type LifecycleRow = (
         String,
         String,
         Option<Uuid>,
@@ -684,7 +689,8 @@ async fn identity_in_tx(
         Option<Uuid>,
         Option<i64>,
         Option<DateTime<Utc>>,
-    )> = sqlx::query_as(
+    );
+    let lifecycle_row: Option<LifecycleRow> = sqlx::query_as(
         "select mode,origin,polling_machine_id,converted_at,confirmation_id,activation_epoch,
                 activation_attempt_floor,activation_established_at
            from quota_pair_lifecycle
