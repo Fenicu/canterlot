@@ -16521,6 +16521,54 @@
         }
       }
     },
+    "/api/v1/maintenance": {
+      "get": {
+        "tags": [
+          "snapshots"
+        ],
+        "operationId": "get__api_v1_maintenance",
+        "responses": {
+          "200": {
+            "description": "Владельческая проекция обслуживания: затронутые машины и свои задачи в очереди",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/MaintenanceStatusView"
+                }
+              }
+            }
+          },
+          "default": {
+            "description": "Ошибка в формате ErrorEnvelope; код из ErrorCode, повтор определяет retry",
+            "headers": {
+              "X-Server-Time-Ms": {
+                "schema": {
+                  "type": "integer",
+                  "minimum": 0
+                },
+                "description": "Часы хаба: целые миллисекунды Unix"
+              }
+            },
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/v1/me": {
       "get": {
         "tags": [
@@ -32536,6 +32584,83 @@
             "type": "integer",
             "format": "int64",
             "minimum": 0
+          }
+        }
+      },
+      "MaintenanceMachineView": {
+        "type": "object",
+        "description": "Машина в безопасной владельческой проекции обслуживания: только своё имя и роль.",
+        "required": [
+          "id",
+          "name",
+          "role"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          },
+          "name": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "description": "`carrier` или `runner`."
+          }
+        }
+      },
+      "MaintenanceQueuedJobView": {
+        "type": "object",
+        "description": "Задача владельца в очереди на затронутой машине: без команды, путей и вывода.",
+        "required": [
+          "id",
+          "conversation_id"
+        ],
+        "properties": {
+          "conversation_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "format": "uuid"
+          },
+          "id": {
+            "type": "string",
+            "format": "uuid"
+          }
+        }
+      },
+      "MaintenanceStatusView": {
+        "type": "object",
+        "description": "Владельческая проекция активного обслуживания: только свои машины и свои задачи.\nЗдесь нет причин, операций, координаторов, путей, команд, отпечатков и свидетельств.",
+        "required": [
+          "active",
+          "handoff_unknown",
+          "scope_changed",
+          "machines",
+          "queued_jobs"
+        ],
+        "properties": {
+          "active": {
+            "type": "boolean"
+          },
+          "handoff_unknown": {
+            "type": "boolean"
+          },
+          "machines": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MaintenanceMachineView"
+            }
+          },
+          "queued_jobs": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/MaintenanceQueuedJobView"
+            }
+          },
+          "scope_changed": {
+            "type": "boolean"
           }
         }
       },
