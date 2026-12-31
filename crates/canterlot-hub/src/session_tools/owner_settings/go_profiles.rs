@@ -477,10 +477,11 @@ fn next_steps(
         Some("register_named_pair")
     };
     let mut steps = std::collections::BTreeSet::new();
-    if evidence == "trial" && !needs_resolution {
-        if let Some(step) = lifecycle_step {
-            steps.insert(step);
-        }
+    if evidence == "trial"
+        && !needs_resolution
+        && let Some(step) = lifecycle_step
+    {
+        steps.insert(step);
     }
     for blocker in blockers {
         let step = match blocker.code.as_str() {
