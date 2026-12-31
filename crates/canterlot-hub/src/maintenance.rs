@@ -1508,16 +1508,6 @@ pub async fn inspect(pool: &PgPool) -> Result<Option<MaintenanceView>, Maintenan
     Ok(inspect_in_tx(&mut conn).await?)
 }
 
-/// Наблюдение точного раунда установки, в том числе исторического после терминальной сверки.
-pub(crate) async fn inspect_round(
-    pool: &PgPool,
-    installation_id: Uuid,
-    round: i64,
-) -> Result<Option<MaintenanceView>, MaintenanceError> {
-    let mut conn = pool.acquire().await?;
-    Ok(inspect_round_in_tx(&mut conn, installation_id, round).await?)
-}
-
 pub(crate) async fn inspect_round_in_tx(
     conn: &mut PgConnection,
     installation_id: Uuid,
